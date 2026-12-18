@@ -4,9 +4,9 @@
 # ///
 """LangGraph behaviors that Orcheo's compiler rules and adapter rely on.
 
-Run with uv run --script. If an upgrade changes one of these behaviors, review
-the routing rules, generated names and dispatch handling in design.md before
-adopting it.
+Run with uv run --script. To check a candidate release, change the pinned
+version above. If it changes one of these behaviors, review the routing rules,
+generated names and dispatch handling in design.md before adopting it.
 """
 
 import asyncio

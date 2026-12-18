@@ -2,7 +2,10 @@
 # requires-python = ">=3.11"
 # dependencies = ["micropython-wasm==0.1a2", "wasmtime==51.0.0"]
 # ///
-"""Compatibility check for the trusted triage example. Run with uv run --script."""
+"""Compatibility check for the trusted triage example.
+
+Run with uv run --script. To check a candidate runtime, change the pins above.
+"""
 
 import ast
 import json

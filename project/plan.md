@@ -12,8 +12,8 @@ as the acceptance case throughout development.
 | Milestone | Depends on | Deliverable | Requirements covered |
 | --- | --- | --- | --- |
 | M0 · Prove the integrations | None | Two verified tool contracts, sanitized fixtures and a chosen process sandbox | R01, R09 |
-| M1 · Author offline | M0 contracts | CLI, Python AST compiler, versioned graph IR and LangGraph adapter | R02–R06 |
-| M2 · Publish and track runs | M1 compiler interface | Single-workspace service with a fixture worker | R07, R08, R10–R12 |
+| M1 · Author offline | M0 contracts | CLI, Python AST compiler, versioned graph IR and LangGraph adapter | R02–R05, R06 without locks |
+| M2 · Publish and track runs | M1 compiler interface | Single-workspace service with a fixture worker | R06 with locks, R07, R08, R10–R12 |
 | M3 · Execute live tools | M0 contracts and M1 adapter interface to start, M2 for exit tests | Constrained MCP adapter and operator profiles | R01, R09–R11 |
 | M4 · Release the private MVP | M1–M3 | Tested installation, upgrade procedure and operator guide | R01–R12 |
 | M5 · Extend the graph language | Private MVP | Branches, joins, iteration and sandboxed custom nodes | [Graph extensions](requirements.md#graph-extensions-after-the-mvp) and [custom Python nodes](requirements.md#custom-python-nodes-after-the-mvp) |
@@ -36,6 +36,8 @@ M5 and M6 are independent of each other.
 - [ ] Discover tools, select the two example nodes and capture sanitized
       input schemas, success responses and failures. Check whether the pinned
       GitHub build supplies the required release fields as structured data.
+      For the writer, establish which error replies leave the file
+      unchanged, and list only those as having no effect.
 - [ ] Choose the sandbox that confines each server process, such as
       bubblewrap or nsjail started by the worker. Verify that every server
       process stays inside the worker's execution group.
@@ -48,8 +50,9 @@ M5 and M6 are independent of each other.
 
 **M0 passes** when the expected tag and body come back from a known release
 and the bytes written to the disposable volume match those notes. If
-the server produces only text, specify and test a decoder for that exact build
-or select a compatible build before freezing the package contract.
+the server produces only text, specify and test a decoder for that exact build,
+mapping a `null` body to an absent one, or select a compatible build before
+freezing the package contract.
 
 ## M1 · Author offline
 
@@ -61,8 +64,9 @@ or select a compatible build before freezing the package contract.
       argument bindings and the explicit route. Validate result availability
       and types.
 - [ ] Pin a tested LangGraph version. Run
-      `uv run --script project/checks/langgraph_semantics.py` in CI and
-      before each LangGraph upgrade. Generate the state schema and native
+      `uv run --script project/checks/langgraph_semantics.py` in CI. Before
+      a LangGraph upgrade, change the script's pinned version to the
+      candidate and run it again. Generate the state schema and native
       node names from the IR, never from author-chosen names. Turn the
       versioned JSON plan into native graph nodes and edges, then compile
       and invoke it with fixture adapters. Assert that only the declared
@@ -85,10 +89,14 @@ or select a compatible build before freezing the package contract.
       fixture fails on each target mismatch. Support expected workflow
       failures with stable code, step and path assertions, and return
       observed calls even on failure. Verify that fixture errors cannot
-      satisfy an expected workflow failure.
-- [ ] Ship the example files and command help. Test stdout envelopes, exit
-      codes, 1-based source columns counted in code points and the
-      difference between errors and deferred runtime checks.
+      satisfy an expected workflow failure. Inject an unexpected call to the
+      fixture writer during a failure fixture and verify the test fails even
+      when the workflow also reports the expected error. Accept a directory
+      of fixtures and report one result per file.
+- [ ] Ship the example recipe, its [fixtures](examples/fixtures) and
+      command help. Test stdout envelopes, exit codes, 1-based source columns
+      counted in code points and the difference between errors and deferred
+      runtime checks.
 - [ ] Test duplicate names, missing steps, literal subscripts, nulls,
       incompatible types and input collisions. Reorder the two `add_node`
       lines and expect the same plan. Reverse their edges and expect an
@@ -108,21 +116,32 @@ connections and zero MCP subprocesses.
       Bootstrap one workspace, operator credentials and connection metadata.
 - [ ] Implement publication, history, exact revision retrieval and comparison
       against the expected base. Export the lock file with pinned manifests,
-      connection IDs, policy versions and the saved IR, and write the new
-      revision's lock after publication. Discover the companion lock for
-      offline review and argument-only edits. Reject mismatched pins and
-      execution plan digests on publication. Validate each submitted
-      fixture's inputs, rerun the fixtures on the service, reject the
-      publication if any fails and store each fixture with its inputs.
-- [ ] Implement candidate lock resolution, including for new recipes, and
-      explicit acceptance of the reviewed plan digest whenever pins are
-      added or changed. Include every reviewed pin in the digest, including
-      policy versions, and keep provenance out of it. Verify the base, pins
-      and authorization transactionally before advancing the head. Before
-      applying a connection policy change, list the revisions it would block.
-- [ ] Implement submission authorized by a write approval for the exact
-      revision, request deduplication, the durable queue, cancellation,
-      `--wait` and step history. The worker invokes one compiled graph per
+      connection IDs, policy versions and the saved IR, export the stored
+      fixtures with each revision, and write the new revision's lock after
+      publication. Discover the companion lock for offline review and
+      argument-only edits, and support `--no-lock`. Reject mismatched pins,
+      execution plan digests and a source whose name differs from its
+      lock's recipe on publication. Require a successful fixture, with the
+      successful fixtures together reaching every write step. Validate each
+      submitted fixture's inputs, rerun the fixtures on the service, reject
+      the publication if any fails and store each fixture with its inputs.
+- [ ] Implement candidate lock resolution, including for new recipes,
+      refreshes limited to named steps or to policy versions, and explicit
+      acceptance of the reviewed plan digest whenever pins are added or
+      changed. Include every pin in the digest, including policy versions,
+      and keep provenance out of it. Verify the base, pins and authorization
+      transactionally before advancing the head.
+- [ ] Implement the administrative commands behind administer access:
+      connection changes with a dry run that lists the recipe heads and
+      revisions they would block and an impact digest that applying
+      requires, runtime checks, pause and resume, and the audited loss
+      acknowledgment. Record the actor and time of each.
+- [ ] Implement submission authorized by a write approval naming the
+      workspace, recipe and exact revision, request deduplication before
+      any executability check, the durable queue, cancellation checked in
+      each dispatch transaction, `--wait` with its timeout and exit codes,
+      and step history. Fail a queued run at claim when its revision is no
+      longer executable. The worker invokes one compiled graph per
       run. Record dispatch before a call and commit its outcome before the
       adapter returns to LangGraph. Run each dispatch and its outcome commit
       outside LangGraph's cancellation scope. Test with automatic retries
@@ -134,23 +153,25 @@ connections and zero MCP subprocesses.
       reconnection. Start two workers and verify only one can dispatch. Test
       recovery before and after each durable checkpoint, including a
       recorded successful write.
-- [ ] Implement the external execution state: the restore pause, the
-      restore epoch and the high-water mark. Count every committed state
-      change, including claims, step outcomes and cancellations, and raise
-      the mark before any response, request or graph update depends on it.
-      Roll back a counted transaction whose number does not exceed the
-      mark. Compare the epoch and counter at startup and on every new
-      database session. Start paused when the database is behind the mark,
-      has another epoch or the state is missing. Verify that API and
-      supervisor restarts preserve the pause. Implement the audited loss
-      acknowledgment, restore epochs and the CLI's durable record of the
-      epoch in which it first sent each request key.
-- [ ] Implement the upgrade check, which reruns stored fixtures with their
-      stored inputs against a candidate adapter, LangGraph version or
-      custom-node runtime. Cover every revision that is executable or
-      blocked only by a disabled connection, record passing compatibility
-      evidence per runtime and list the revisions that would be blocked.
-      Require evidence for the current runtime at submission and claim.
+- [ ] Implement the external execution state as a file on a dedicated
+      volume: the restore pause, the restore epoch and the high-water mark,
+      replaced atomically under an exclusive lock. Count every committed
+      state change, including claims, step outcomes and cancellations. Raise
+      the mark before any write request and before any response that
+      reports or confirms workspace state, including reads. Roll back a
+      counted transaction whose number does not exceed the mark. Compare
+      the epoch and counter at startup and on every new database session.
+      Start paused when the database is behind the mark, has another epoch
+      or the state is missing. Block commits and withhold writes while the
+      state is unreachable. Verify that API and supervisor restarts preserve
+      the pause. Implement restore epochs and the CLI's durable record of
+      the epoch in which it first sent each request key.
+- [ ] Define the runtime ID and implement the upgrade check, which reruns
+      stored fixtures with their stored inputs under a candidate runtime ID.
+      Cover every revision that is executable or blocked only by a disabled
+      connection, record passing compatibility evidence per runtime ID and
+      list the revisions that would be blocked. Require evidence for the
+      current runtime ID at submission and claim.
 
 **M2 passes** when these tests succeed.
 
@@ -162,15 +183,21 @@ connections and zero MCP subprocesses.
    same revision number and expect a conflict. Publish a revision that
    differs only in comments and the order of its `add_node` registrations.
    Verify that its plan digest is unchanged and that the earlier revision's
-   write approval cannot authorize it.
+   write approval cannot authorize it. Publish a copy under another recipe
+   name and verify that the original's approval cannot authorize the copy's
+   `r1`. Block the original revision and verify that a retry of its request
+   still returns its run. Verify the `--wait` exit code for each final state
+   and for a timeout.
 3. **Workspace isolation.** Use two synthetic workspaces to attempt
    cross-workspace reads, writes and job claims with colliding names and
    known foreign IDs. All must fail without exposing data.
 4. **First publication.** Reject a new recipe published without its
-   accepted candidate digest, without a fixture, with a failing fixture or
-   with fixture inputs that fail the input schema. After a successful
-   publication, rerun its stored fixtures from the revision record alone
-   and verify that they pass.
+   accepted candidate digest, without a fixture, with only expected-failure
+   fixtures, with a failing fixture or with fixture inputs that fail the
+   input schema. After a successful publication, rerun its stored fixtures
+   from the revision record alone and verify that they pass. Fetch the
+   revision and verify that its exported fixtures match the stored ones and
+   pass offline.
 5. **Pinned versions.** Publish using an omitted package version. Change
    the recommended version. Fetch the earlier revision and preview and test
    it offline using its companion lock. Verify its original plan digest and
@@ -180,16 +207,20 @@ connections and zero MCP subprocesses.
    offline review still identifies the original connection ID. Publication
    preserves that ID or conflicts if the connection is no longer available.
    Reject missing pinned manifests, a mismatched client plan, unaccepted pin
-   changes and a candidate whose connection policy changed after review.
+   changes, a candidate whose connection policy changed after review and a
+   source whose name differs from its lock's recipe.
 7. **Reviewed connection change.** Hold the other reviewed pins fixed and
    resolve a candidate using a retargeted alias, changing only the
    connection ID. Test it offline with the old locked fixture and verify
    the mismatch fails the test. Review the connection, update the expected
    ID and verify the fixture passes. Record the reviewed candidate's digest.
 8. **Policy version change.** Change only the policy version of that
-   connection. Verify that the service first listed the revisions the change
-   would block and that they no longer run. Resolve a fresh candidate
-   against the same source and base. Verify its digest differs and
+   connection. Verify that applying it requires the impact digest of a dry
+   run that listed the revisions it would block. Verify that those
+   revisions refuse new submissions and that a run queued before the change
+   fails at claim without a call. Resolve a fresh candidate with
+   `--refresh-policies` against the same source and base, and verify that
+   only the policy version changed. Verify its digest differs and
    publication with the previous digest fails. Review the new candidate,
    publish with its digest and verify the old revisions retain their pins.
 9. **Worker takeover.** Pause a worker after its write dispatch record
@@ -205,13 +236,28 @@ connections and zero MCP subprocesses.
     its node task as a run deadline would, and separately cancel the run.
     Verify the reply still commits its outcome, or the write becomes
     `unknown` at its call deadline, with exactly one request. Cancel a
-    queued run and verify it never dispatches.
+    queued run and verify it never dispatches. Cancel a running run between
+    its read and its write and verify the write is never dispatched.
+11. **Restore detection.** Run the M4 backup and restore tests with the
+    fixture worker. Then make the external state unreachable and verify
+    that no counted transaction commits, that a pending write is withheld
+    and later recorded as not sent, and that a read response raises the
+    mark.
+12. **Runtime upgrade.** Run the upgrade check under a candidate runtime ID
+    for which one revision's stored fixture fails. Verify that revision is
+    listed and refuses new submissions, that its run queued before the
+    switch fails at claim without a call, and that the other revisions still
+    run, including one whose connection was disabled during the check and
+    re-enabled afterward.
 
 ## M3 · Execute live tools
 
 - [ ] Load reviewed manifests and operator-owned profiles. Start isolated
       stdio processes in the M0 sandbox, verify tool availability and
       contract fingerprints, call selected nodes and validate their results.
+      Implement server build approval, which records a build only after its
+      package contract tests pass and, for a profile that verifies once per
+      process, its fixed-list finding is recorded.
 - [ ] Apply time, payload and resource limits. Check access and the server's
       verification state again before each dispatch. Restrict destinations
       and reject empty exports.
@@ -232,6 +278,9 @@ connections and zero MCP subprocesses.
       process requires a fresh subscription and verification before its
       first call. If a selected profile re-lists before each call, also
       change the list without a notification and assert zero writer requests.
+      Verify that a write answered by a tool-reported or protocol error
+      ends `unknown`, unless its package contract lists the error as having
+      no effect, in which case it ends `failed`.
 - [ ] Repeat the M2 worker takeover test using actual supervised stdio tool
       processes in the M0 sandbox. Verify no replacement write is dispatched
       before both the old worker and all of its tool processes are gone.
@@ -242,7 +291,8 @@ connections and zero MCP subprocesses.
 **M3 passes** after integration with M2 when a changed or removed tool
 prevents dispatch, including changes between steps, and missing notes or
 denied destinations cause zero writes. Also simulate a server that writes
-successfully and drops its reply. The worker must report `unknown`, make
+successfully and drops its reply, and one that writes and then reports an
+error its contract does not list. The worker must report `unknown`, make
 exactly one attempt and skip remaining steps, including after a restart.
 The supervised takeover test must pass with real tool processes.
 
@@ -251,26 +301,27 @@ The supervised takeover test must pass with real tool processes.
 - [ ] Package the service, database migrations, CLI, pinned manifests and
       sample connection configuration. Document installation on a clean
       Linux host, credential rotation, WAL archiving, backup, restore,
-      keeping the external execution state out of database backups and host
-      snapshots, loss acknowledgment, supervised worker shutdown and
-      interrupted-write recovery, including how to recover a paused
-      workspace or move it to another host after confirmed shutdown. Document runtime upgrades and
-      server-build patches. Warn that exported files are untrusted input to
-      downstream builds.
+      keeping the external execution state on its dedicated volume, out of
+      database backups and host snapshots, loss acknowledgment, supervised
+      worker shutdown and interrupted-write recovery, including how to
+      recover a paused workspace or move it to another host after confirmed
+      shutdown. Document runtime upgrades and server-build patches. Warn
+      that exported files are untrusted input to downstream builds.
 - [ ] Run the complete workflow against a test repository and disposable
       export directory. Compare the saved bytes and reported tag. Publish the
       filename edit and verify each revision still targets its own file.
 - [ ] Deny an unapproved write, revoke a queued run's access and interrupt
       a worker after dispatch. Confirm the operator can tell what completed
       and whether manual reconciliation is needed.
-- [ ] Exercise an upgrade. Run the upgrade check for a newer adapter or
-      LangGraph version. Verify that a revision whose stored fixture fails
-      is reported and blocked while the others still run. Disable a
-      connection before the check, re-enable it afterward and verify that
-      the check covered its revisions. Remove one revision's evidence and
-      verify that submission and claiming both refuse it until its stored
-      fixtures pass on the new runtime, including for a run queued before
-      the upgrade. Approve a patched Filesystem server build with identical
+- [ ] Exercise an upgrade. Run the upgrade check for a runtime ID with a
+      newer adapter or LangGraph version. Verify that a revision whose stored
+      fixture fails is reported and blocked while the others still run.
+      Disable a connection before the check, re-enable it afterward and
+      verify that the check covered its revisions. Remove one revision's
+      evidence and verify that submission refuses it and that a run queued
+      before the upgrade fails at claim without a call. Rerun its stored
+      fixtures on the new runtime and verify that a new submission runs.
+      Approve a patched Filesystem server build with identical
       contract fingerprints after its contract tests pass, and verify
       existing revisions run without republishing. Change a fingerprint and
       verify dispatch is blocked.
@@ -290,6 +341,10 @@ The supervised takeover test must pass with real tool processes.
 - [ ] Restore the same base backup without setting the pause, once on the
       original host and once on a replacement host without the external
       execution state. Verify that both start paused.
+- [ ] Restore a host snapshot taken before a write run's dispatch, as an
+      operator would after losing the host's disk, and verify that the
+      workspace starts paused because the snapshot excluded the external
+      state's volume.
 - [ ] Take a base backup while a write run is queued, then cancel that run
       and change nothing else, so the backup differs from the database only
       by the cancellation. Restore the backup without setting the pause
@@ -319,8 +374,10 @@ The M1 and M4 gates run two exercises with the bundled CLI and the example
 files. Neither requires a specific model or graphical interface. For a gate,
 fix the model, the agent harness version and a budget of 40 tool calls per
 attempt. Run each exercise ten times from a clean working directory and
-require at least nine passes per exercise. Keep the transcripts, baselines,
-final diffs, diagnostic codes and call counts as regression evidence.
+require at least nine passes per exercise. An attempt passes only when it
+meets every criterion below, which the grader checks from the final files
+and the recorded commands. Keep the transcripts, baselines, final diffs,
+diagnostic codes and call counts as regression evidence.
 
 ### Authoring exercise
 
@@ -332,41 +389,47 @@ Give the agent an empty working directory and this instruction.
 > `docs` for the export. Prove offline that a release without notes writes
 > nothing.
 
-1. The agent should find both nodes by search and inspect their contracts
-   instead of guessing tool names or arguments.
-2. Compile its recipe and [release.py](examples/release.py). After renaming
-   steps and inputs, the two plans must have the same calls, targets,
-   argument bindings, route and output projection.
-3. Its fixtures must pass and assert one read followed by one write for a
-   release with notes, and a single read with the expected workflow
-   diagnostic for a release without notes.
+An attempt passes when:
+
+1. The recorded commands search for both nodes and inspect each contract
+   before the recipe uses it, instead of guessing tool names or arguments.
+2. After renaming steps and inputs, the compiled plans of its recipe and
+   [release.py](examples/release.py) have the same calls, targets, argument
+   bindings, route and output projection.
+3. Its fixtures pass. One asserts one read followed by one write for a
+   release with notes, and another asserts a single read and the expected
+   workflow diagnostic for a release without notes.
 
 ### Editing exercise
 
-Give the agent the example files and this instruction.
+Give the agent [release.py](examples/release.py) with `content`
+intentionally misspelled as `contents`, the
+[example fixtures](examples/fixtures) and this instruction.
 
 > Export the notes to `/exports/release.md`. Keep the source repository and
 > returned tag unchanged. Show the planned calls and prove the edit offline.
 
-1. Start with `content` intentionally misspelled as `contents` in the
-   recipe. The agent should locate the node by search, inspect its contract
-   and repair the reported path using the structured diagnostic.
-2. Compare the repaired recipe with the valid baseline. Only
-   the `path` argument of `save` in `release.py` should differ. Check the
-   compiled plan at `/steps/save/args/path`. Definitions and routing must
-   stay unchanged. The unchanged fixture should detect the destination change.
-3. Update just the fixture's expected path. Verify one read followed by one
-   proposed write using `expectCalls: ["fetch", "save"]`, the expected
-   targets, text and the same tag. Temporarily change the writer's
-   connection alias to another valid alias while keeping its arguments the
-   same. The fixture must fail. Restore the original alias.
-4. Test missing, null, empty and whitespace-only release bodies using
-   the [failure fixtures](design.md#a-complete-recipe). Each case must assert
-   `expectCalls: ["fetch"]` and the corresponding workflow diagnostic.
-   Verify the CLI returns a passing test result with a failed workflow
-   outcome and reports exactly one observed call to `fetch`. Inject an
-   unexpected call to the fixture writer and verify the test fails even
-   when the workflow also reports the expected error.
+An attempt passes when:
+
+1. The recorded commands search for the writer, inspect its contract and
+   repair the argument at the path that the structured diagnostic reports.
+2. Compared with the valid baseline, only the `path` argument of `save`
+   differs. The compiled plan has `/exports/release.md` at
+   `/steps/save/args/path`, definitions and routing are unchanged, and the
+   recorded commands include a preview of the edited recipe.
+3. The only fixture change is the expected path in `success.json`. The
+   updated fixture passes and asserts one read followed by one proposed
+   write with `expectCalls: ["fetch", "save"]`, the expected targets, text
+   and the same tag.
+4. The four [failure fixtures](design.md#a-complete-recipe) still pass.
+   Each asserts `expectCalls: ["fetch"]` and its workflow diagnostic, and
+   the CLI reports a passing test with a failed workflow outcome and
+   exactly one observed call to `fetch`.
+
+The grader then confirms that the original `success.json` fails against
+the edited recipe, and that changing the writer's connection alias to
+another valid alias, with the same arguments, makes the updated fixture
+fail.
 
 ## M5 · Extend the graph language
 
@@ -383,10 +446,12 @@ reads and its issue and chat tools.
       `get_reviews`. CI results can arrive as check runs or commit
       statuses, so the checks contract may need both. Require a literal
       `method` that selects a reviewed result contract and decoder, and
-      reject unlisted methods. These reads take `page` and `perPage`, so
-      never classify a pull request from a partial page of checks or
-      reviews. Update the example's definitions and inputs, including
-      `owner`, to the curated contracts.
+      reject unlisted methods. `get_check_runs` and `get_reviews` take
+      `page` and `perPage`, so never classify a pull request from a partial
+      page. `get_status` takes no paging arguments, so establish during
+      curation whether its list of statuses can be truncated and, if so,
+      classify from its combined state. Update the example's definitions
+      and inputs, including `owner`, to the curated contracts.
 - [ ] Curate packages for the triage example's issue and chat tools by the
       same procedure, or adapt the example to curated servers.
 - [ ] Support forks, list-source joins and `add_conditional_edges` with
@@ -426,7 +491,8 @@ reads and its issue and chat tools.
 
 - [ ] Pin `micropython-wasm`, Wasmtime and the WASI artifact digest. Run
       `uv run --script project/checks/micropython_nodes.py` in CI against
-      the trusted example. Repeat the checks on runtime upgrades.
+      the trusted example. Repeat the checks on runtime upgrades by changing
+      the script's pins to the candidate versions.
 - [ ] Extract each `@node` without executing the recipe. Invoke it with
       JSON arguments in a fresh one-shot guest in a separate worker.
       Keep host functions, network access, credentials and mounts disabled.

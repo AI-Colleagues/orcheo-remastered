@@ -1,0 +1,30 @@
+{
+  "inputs": {
+    "owner": "octocat",
+    "repo": "hello-world"
+  },
+  "steps": {
+    "fetch": {
+      "expectTarget": {
+        "tool": "github.get_latest_release",
+        "version": "1.0.0",
+        "connection": "source"
+      },
+      "expectArgs": {
+        "owner": "octocat",
+        "repo": "hello-world"
+      },
+      "returns": {
+        "tag_name": "v1.2.3"
+      }
+    }
+  },
+  "expectCalls": [
+    "fetch"
+  ],
+  "expectFailure": {
+    "code": "MISSING_STATE_VALUE",
+    "step": "save",
+    "path": "/steps/save/args/content"
+  }
+}

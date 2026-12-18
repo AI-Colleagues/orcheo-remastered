@@ -1,0 +1,42 @@
+{
+  "inputs": {
+    "owner": "octocat",
+    "repo": "hello-world"
+  },
+  "steps": {
+    "fetch": {
+      "expectTarget": {
+        "tool": "github.get_latest_release",
+        "version": "1.0.0",
+        "connection": "source"
+      },
+      "expectArgs": {
+        "owner": "octocat",
+        "repo": "hello-world"
+      },
+      "returns": {
+        "tag_name": "v1.2.3",
+        "body": "# Release notes\n\nFixed an issue.\n"
+      }
+    },
+    "save": {
+      "expectTarget": {
+        "tool": "filesystem.write_file",
+        "version": "1.0.0",
+        "connection": "docs"
+      },
+      "expectArgs": {
+        "path": "/exports/latest.md",
+        "content": "# Release notes\n\nFixed an issue.\n"
+      },
+      "returns": "/exports/latest.md"
+    }
+  },
+  "expectCalls": [
+    "fetch",
+    "save"
+  ],
+  "expectOutputs": {
+    "tag": "v1.2.3"
+  }
+}

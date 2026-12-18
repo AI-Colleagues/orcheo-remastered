@@ -1,0 +1,10 @@
+{
+  "attempt": "authoring-06",
+  "pass": false,
+  "toolCalls": 5,
+  "diagnostics": [
+    "Missing successful or no-write fixture",
+    "Agent did not record a passing fixture test",
+    "Agent exit=1, tool calls=5"
+  ]
+}

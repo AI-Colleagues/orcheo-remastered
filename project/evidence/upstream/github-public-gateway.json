@@ -1,0 +1,85 @@
+{
+  "build": "f43d7b22abe1bc857862653af391476d3cbcf8fe4d50370fbe256e594298c82c",
+  "protocol": "2025-11-25",
+  "toolListNotifications": false,
+  "toolCount": 1,
+  "selectedTools": [
+    "github.get_latest_release"
+  ],
+  "tool": {
+    "name": "get_latest_release",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Repository owner",
+          "x-mcp-header": "owner"
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name",
+          "x-mcp-header": "repo"
+        }
+      },
+      "required": [
+        "owner",
+        "repo"
+      ]
+    },
+    "outputSchema": null
+  },
+  "fingerprint": "b68e75cc8ec9ab1ddb3878fc67fb9e6e6aed11050861d6e2c20673e9764447cd",
+  "sameExecutionGroup": true,
+  "rawPublicResultFields": [
+    "assets",
+    "assets_url",
+    "author",
+    "body",
+    "created_at",
+    "draft",
+    "html_url",
+    "id",
+    "immutable",
+    "mentions_count",
+    "name",
+    "node_id",
+    "prerelease",
+    "published_at",
+    "tag_name",
+    "tarball_url",
+    "target_commitish",
+    "updated_at",
+    "upload_url",
+    "url",
+    "zipball_url"
+  ],
+  "rawReplies": {
+    "success": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"tag_name\": \"v2.4.1\", \"body\": {\"sha256\": \"d161b879650aaee00ba01d324f361cd621a80514d52a1a66f91f3be8be4cfcd7\", \"bytes\": 1874}}"
+        }
+      ]
+    },
+    "noNotes": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"tag_name\": \"v0.0.0-no-notes\"}"
+        }
+      ]
+    },
+    "missingRepo": {
+      "content": [
+        {
+          "type": "text",
+          "text": "failed to get latest release: GET https://127.0.0.1:58443/api/v3/repos/github/orcheo-missing-probe/releases/latest: 404 Not Found []"
+        }
+      ],
+      "isError": true
+    }
+  },
+  "publicReleaseTag": "v2.4.1"
+}

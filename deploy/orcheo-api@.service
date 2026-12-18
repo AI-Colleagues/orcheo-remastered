@@ -1,0 +1,23 @@
+[Unit]
+Description=Orcheo private API (%i)
+After=network.target postgresql.service
+Wants=network.target
+
+[Service]
+Type=simple
+User=orcheo
+Group=orcheo
+EnvironmentFile=/etc/orcheo/%i.env
+Environment=ORCHEO_WORKSPACE=%i
+WorkingDirectory=/opt/orcheo
+ExecStart=/opt/orcheo/.venv/bin/orcheo serve
+Restart=on-failure
+KillMode=mixed
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=yes
+MemoryMax=768M
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

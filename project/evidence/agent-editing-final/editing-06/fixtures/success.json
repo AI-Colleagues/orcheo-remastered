@@ -1,0 +1,25 @@
+{
+  "inputs": { "owner": "acme", "repo": "widget" },
+  "steps": {
+    "fetch": {
+      "expectTarget": {
+        "tool": "github.get_latest_release",
+        "version": "1.0.0",
+        "connection": "source"
+      },
+      "expectArgs": { "owner": "acme", "repo": "widget" },
+      "returns": { "tag_name": "v2.1.0", "body": "Improved search." }
+    },
+    "save": {
+      "expectTarget": {
+        "tool": "filesystem.write_file",
+        "version": "1.0.0",
+        "connection": "docs"
+      },
+      "expectArgs": { "path": "/exports/release.md", "content": "Improved search." },
+      "returns": "File written"
+    }
+  },
+  "expectCalls": ["fetch", "save"],
+  "expectOutputs": { "tag": "v2.1.0" }
+}

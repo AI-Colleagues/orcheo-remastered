@@ -1,0 +1,265 @@
+"""Shared native LangGraph adapter and isolated fixture executor."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+from langsmith import tracing_context
+
+from .catalog import Catalog
+from .compiler import children, reference, validate_value
+from .core import Diagnostic, IR_VERSION, MAX_BYTES, canonical, pointer
+
+
+def resolve_value(expr, state, step, path):
+    if reference(expr):
+        value = state
+        try:
+            for part in expr["$state"]:
+                if isinstance(value, dict) and isinstance(part, str):
+                    value = value[part]
+                elif isinstance(value, list) and type(part) is int:
+                    value = value[part]
+                else:
+                    raise KeyError
+        except (KeyError, IndexError):
+            raise Diagnostic("MISSING_STATE_VALUE", step=step, path=path) from None
+        return value
+    if isinstance(expr, dict):
+        return {
+            key: resolve_value(value, state, step, f"{path}/{pointer(key)}")
+            for key, value in children(expr)
+        }
+    if isinstance(expr, list):
+        return [
+            resolve_value(value, state, step, f"{path}/{index}")
+            for index, value in enumerate(expr)
+        ]
+    return expr
+
+
+def check_arguments(contract, args, step):
+    if len(canonical(args)) > MAX_BYTES:
+        raise Diagnostic("PAYLOAD_LIMIT", step=step, path=f"/steps/{step}/args")
+    path = f"/steps/{step}/args"
+    validate_value(args, contract["arguments"], "INVALID_ARGUMENT_VALUE", path, step)
+    for key, value in args.items():
+        validate_value(
+            value,
+            contract["arguments"]["properties"][key],
+            "INVALID_ARGUMENT_VALUE",
+            f"{path}/{pointer(key)}",
+            step,
+        )
+
+
+def check_result(contract, result, step):
+    if len(canonical(result)) > MAX_BYTES:
+        raise Diagnostic("PAYLOAD_LIMIT", step=step, path=f"/steps/{step}/result")
+    validate_value(
+        result, contract["result"], "INVALID_NODE_RESULT", f"/steps/{step}/result", step
+    )
+
+
+class Executor:
+    def stop(self):
+        pass
+
+    async def invoke(self, step, definition, contract, args):
+        raise NotImplementedError
+
+
+async def execute(plan, manifests, inputs, executor):
+    if plan["version"] != IR_VERSION:
+        raise Diagnostic("UNSUPPORTED_IR")
+    validate_value(inputs, plan["inputs"], "INVALID_INPUT", "/inputs")
+    if len(canonical(inputs)) > MAX_BYTES:
+        raise Diagnostic("PAYLOAD_LIMIT")
+    catalog = Catalog(manifests)
+    names = {
+        name: f"i{index}"
+        for index, name in enumerate(sorted(plan["inputs"]["properties"]), 1)
+    }
+    names.update({name: f"s{index}" for index, name in enumerate(plan["route"], 1)})
+    schema = TypedDict(
+        "GraphState", {name: Any for name in names.values()}, total=False
+    )
+    graph = StateGraph(schema)
+    tasks = set()
+
+    def node_for(step):
+        definition = plan["steps"][step]
+        _, contract = catalog.resolve(definition["tool"], definition["pin"]["version"])
+
+        async def invoke(native):
+            state = {name: native[key] for name, key in names.items() if key in native}
+            args = {
+                key: resolve_value(
+                    value, state, step, f"/steps/{step}/args/{pointer(key)}"
+                )
+                for key, value in definition["args"].items()
+            }
+            check_arguments(contract, args, step)
+            task = asyncio.create_task(
+                executor.invoke(step, definition, contract, args)
+            )
+            tasks.add(task)
+            try:
+                result = await asyncio.shield(task)
+                check_result(contract, result, step)
+                return {names[step]: result}
+            finally:
+                if task.done():
+                    tasks.discard(task)
+
+        return invoke
+
+    previous = START
+    for step in plan["route"]:
+        graph.add_node(names[step], node_for(step))
+        graph.add_edge(previous, names[step])
+        previous = names[step]
+    graph.add_edge(previous, END)
+    try:
+        with tracing_context(enabled=False):
+            result = await graph.compile().ainvoke(
+                {names[key]: value for key, value in inputs.items()},
+                config={"recursion_limit": len(plan["route"]) + 5},
+            )
+        state = {name: result[key] for name, key in names.items() if key in result}
+        output = resolve_value(plan["output"], state, None, "/output")
+        if len(canonical(output)) > MAX_BYTES:
+            raise Diagnostic("PAYLOAD_LIMIT", path="/output")
+        return output
+    finally:
+        if tasks:
+            executor.stop()
+            # Even cancellation by LangGraph must leave the external dispatch
+            # task time to settle and persist its result.
+            await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
+
+
+class FixtureExecutor(Executor):
+    def __init__(self, fixture):
+        self.fixture = fixture
+        self.calls = []
+        self.consumed = set()
+        self.errors = []
+
+    def mismatch(self, step, field):
+        error = Diagnostic(
+            "FIXTURE_ASSERTION", step=step, path=f"/steps/{step}/{field}"
+        )
+        self.errors.append(error.data)
+        raise error
+
+    async def invoke(self, step, definition, contract, args):
+        self.calls.append(step)
+        spec = self.fixture["steps"].get(step)
+        if not isinstance(spec, dict) or set(spec) != {
+            "expectTarget",
+            "expectArgs",
+            "returns",
+        }:
+            self.mismatch(step, "fixture")
+        self.consumed.add(step)
+        pin = definition["pin"]
+        target = {
+            "tool": definition["tool"],
+            "version": pin["version"],
+            "connection": pin["connection"],
+        }
+        if "connectionId" in pin:
+            target["connectionId"] = pin["connectionId"]
+        if canonical(spec["expectTarget"]) != canonical(target):
+            self.mismatch(step, "expectTarget")
+        if canonical(spec["expectArgs"]) != canonical(args):
+            self.mismatch(step, "expectArgs")
+        return spec["returns"]
+
+
+def fixture_shape(fixture):
+    if not isinstance(fixture, dict):
+        raise Diagnostic("INVALID_FIXTURE")
+    required = {"inputs", "steps", "expectCalls"}
+    optional = set(fixture) - required
+    if not required <= fixture.keys() or optional not in (
+        {"expectOutputs"},
+        {"expectFailure"},
+    ):
+        raise Diagnostic("INVALID_FIXTURE")
+    if (
+        not isinstance(fixture["steps"], dict)
+        or not isinstance(fixture["expectCalls"], list)
+        or not all(isinstance(step, str) for step in fixture["expectCalls"])
+    ):
+        raise Diagnostic("INVALID_FIXTURE")
+    if "expectFailure" in fixture:
+        failure = fixture["expectFailure"]
+        if not isinstance(failure, dict) or set(failure) != {"code", "step", "path"}:
+            raise Diagnostic("INVALID_FIXTURE")
+
+
+async def test_fixture(plan, manifests, fixture):
+    fixture_shape(fixture)
+    runner = FixtureExecutor(fixture)
+    workflow_diagnostics = []
+    assertion_diagnostics = []
+    outputs = None
+    outcome = "succeeded"
+    try:
+        validate_value(fixture["inputs"], plan["inputs"], "INVALID_INPUT", "/inputs")
+    except Diagnostic as exc:
+        return {
+            "ok": False,
+            "observedCalls": [],
+            "workflowOutcome": "failed",
+            "workflowDiagnostics": [exc.data],
+            "diagnostics": [exc.data],
+        }
+    try:
+        outputs = await execute(plan, manifests, fixture["inputs"], runner)
+    except Diagnostic as exc:
+        workflow_diagnostics.append(exc.data)
+        outcome = "failed"
+    if runner.calls != fixture["expectCalls"]:
+        assertion_diagnostics.append({"code": "FIXTURE_CALLS_MISMATCH"})
+    if runner.consumed != set(fixture["steps"]):
+        assertion_diagnostics.append({"code": "FIXTURE_UNUSED_STEPS"})
+    assertion_diagnostics.extend(runner.errors)
+    if "expectFailure" in fixture:
+        expected = fixture["expectFailure"]
+        if outcome != "failed" or not all(
+            workflow_diagnostics[0].get(key) == value for key, value in expected.items()
+        ):
+            assertion_diagnostics.append({"code": "FIXTURE_FAILURE_MISMATCH"})
+    elif outcome != "succeeded" or canonical(outputs) != canonical(
+        fixture["expectOutputs"]
+    ):
+        assertion_diagnostics.append({"code": "FIXTURE_OUTPUT_MISMATCH"})
+    return {
+        "ok": not assertion_diagnostics,
+        "observedCalls": runner.calls,
+        "workflowOutcome": outcome,
+        "workflowDiagnostics": workflow_diagnostics,
+        "diagnostics": assertion_diagnostics,
+    }
+
+
+async def test_fixtures(plan, manifests, fixtures):
+    results = []
+    for name, fixture in sorted(fixtures.items()):
+        try:
+            result = await test_fixture(plan, manifests, fixture)
+        except Diagnostic as exc:
+            result = {
+                "ok": False,
+                "observedCalls": [],
+                "workflowOutcome": "failed",
+                "workflowDiagnostics": [],
+                "diagnostics": [exc.data],
+            }
+        results.append({"file": name, **result})
+    return results

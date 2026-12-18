@@ -1,6 +1,6 @@
 # Orcheo delivery plan
 
-**Status** Proposed · [Product requirements](requirements.md) · [Technical design](design.md)
+**Status** M0–M4 accepted on 2026-12-18 · M5–M6 planned · [Acceptance report](acceptance.md) · [Product requirements](requirements.md) · [Technical design](design.md)
 
 The first release is complete when an agent can author, edit and test a
 two-server workflow offline and an operator can safely run the reviewed
@@ -21,31 +21,38 @@ as the acceptance case throughout development.
 
 M2 and M3 implementation can proceed in parallel once the compiler and
 adapter interfaces are agreed. M3's integrated acceptance tests require the
-M2 service, durable worker and storage. A live provider account is needed for
-integration verification. Routine development and CI use synthetic data.
-M5 and M6 are independent of each other.
+M2 service, durable worker and storage. For the private MVP, the project
+owner accepted integration verification using the real upstream GitHub MCP
+binary, authentic public release data through a scoped synthetic-credential
+gateway, and the real Filesystem MCP binary. Routine development and CI use
+synthetic data. Each production deployment reviews its provider credentials
+and permitted repositories. M5 and M6 are independent of each other.
+
+The M0–M4 checklist records the accepted milestones. The
+[acceptance report](acceptance.md) records the verified test scope and
+links to the release evidence.
 
 ## M0 · Prove the integrations
 
-- [ ] Select trusted builds of the GitHub and Filesystem MCP servers. Record
+- [x] Select trusted builds of the GitHub and Filesystem MCP servers. Record
       their versions, digests, protocol profiles, notification capabilities
       and least-privilege settings. Establish from each build's source and
       launch settings whether its tool list stays fixed, since the protocol
       allows lists to change over time, and select only the notification
       profiles these builds need.
-- [ ] Discover tools, select the two example nodes and capture sanitized
+- [x] Discover tools, select the two example nodes and capture sanitized
       input schemas, success responses and failures. Check whether the pinned
       GitHub build supplies the required release fields as structured data.
       For the writer, establish which error replies leave the file
       unchanged, and list only those as having no effect.
-- [ ] Choose the sandbox that confines each server process, such as
+- [x] Choose the sandbox that confines each server process, such as
       bubblewrap or nsjail started by the worker. Verify that every server
       process stays inside the worker's execution group.
-- [ ] Confirm the Filesystem server can write inside a disposable export
+- [x] Confirm the Filesystem server can write inside a disposable export
       volume and cannot access the rest of the host. Verify that client
       roots cannot replace its configured directories. Record whether an
       overwrite is atomic and what an interrupted write leaves behind.
-- [ ] Write the first package manifests and a small contract test per node.
+- [x] Write the first package manifests and a small contract test per node.
       Keep raw MCP responses separate from normalized recipe fixtures.
 
 **M0 passes** when the expected tag and body come back from a known release
@@ -56,14 +63,14 @@ freezing the package contract.
 
 ## M1 · Author offline
 
-- [ ] Specify the v1 grammar for `StateGraph`, `add_node`, `add_edge` and
+- [x] Specify the v1 grammar for `StateGraph`, `add_node`, `add_edge` and
       `compile` using [release.py](examples/release.py). Parse the AST without
       importing or executing the recipe. Preserve source locations and text.
-- [ ] Resolve generic `server.tool` definitions from manifests. Register a
+- [x] Resolve generic `server.tool` definitions from manifests. Register a
       third fixture server without modifying the grammar. Compile named
       argument bindings and the explicit route. Validate result availability
       and types.
-- [ ] Pin a tested LangGraph version. Run
+- [x] Pin a tested LangGraph version. Run
       `uv run --script project/checks/langgraph_semantics.py` in CI. Before
       a LangGraph upgrade, change the script's pinned version to the
       candidate and run it again. Generate the state schema and native
@@ -71,15 +78,15 @@ freezing the package contract.
       versioned JSON plan into native graph nodes and edges, then compile
       and invoke it with fixture adapters. Assert that only the declared
       output projection leaves the graph.
-- [ ] Add a regression test for name isolation. Reject inputs and step IDs
+- [x] Add a regression test for name isolation. Reject inputs and step IDs
       that are not lowercase identifiers, such as `branch:to:save`,
       `__start__` and `join:fetch:save`, with a stable diagnostic. Then give
       the adapter an IR that uses those names directly and verify that it
       builds the graph from generated names only and that `save` runs once,
       after `fetch` completes.
-- [ ] Build catalog search and single-node inspection, then implement
+- [x] Build catalog search and single-node inspection, then implement
       validation, preview and fixture execution with a shared compiler.
-- [ ] Read each fixture's workflow inputs and validate them against the
+- [x] Read each fixture's workflow inputs and validate them against the
       input schema. Implement exact ordered fixture call assertions,
       recording executor entry before fixture lookup or target and argument
       matching. Assert each tool's qualified name, version and connection
@@ -93,16 +100,16 @@ freezing the package contract.
       fixture writer during a failure fixture and verify the test fails even
       when the workflow also reports the expected error. Accept a directory
       of fixtures and report one result per file.
-- [ ] Ship the example recipe, its [fixtures](examples/fixtures) and
+- [x] Ship the example recipe, its [fixtures](examples/fixtures) and
       command help. Test stdout envelopes, exit codes, 1-based source columns
       counted in code points and the difference between errors and deferred
       runtime checks.
-- [ ] Test duplicate names, missing steps, literal subscripts, nulls,
+- [x] Test duplicate names, missing steps, literal subscripts, nulls,
       incompatible types and input collisions. Reorder the two `add_node`
       lines and expect the same plan. Reverse their edges and expect an
       unavailable-result error. Reject unsupported imports and module-level
       side effects without running them.
-- [ ] In a separate fixture, swap two independent reads in the graph only.
+- [x] In a separate fixture, swap two independent reads in the graph only.
       Verify the preview order changes while both definitions and all
       argument bindings stay identical.
 
@@ -112,9 +119,9 @@ connections and zero MCP subprocesses.
 
 ## M2 · Publish and track runs
 
-- [ ] Create workspace-scoped storage, migrations and a private service.
+- [x] Create workspace-scoped storage, migrations and a private service.
       Bootstrap one workspace, operator credentials and connection metadata.
-- [ ] Implement publication, history, exact revision retrieval and comparison
+- [x] Implement publication, history, exact revision retrieval and comparison
       against the expected base. Export the lock file with pinned manifests,
       connection IDs, policy versions and the saved IR, export the stored
       fixtures with each revision, and write the new revision's lock after
@@ -127,7 +134,7 @@ connections and zero MCP subprocesses.
       successful fixtures together reaching every write step. Validate each
       submitted fixture's inputs, rerun the fixtures on the service, reject
       the publication if any fails and store each fixture with its inputs.
-- [ ] Implement candidate lock resolution, including for new recipes,
+- [x] Implement candidate lock resolution, including for new recipes,
       refreshes limited to named steps or to policy versions, and explicit
       acceptance of the reviewed plan digest whenever pins are added or
       changed. Match saved pins by stable step path and unchanged literal
@@ -136,12 +143,12 @@ connections and zero MCP subprocesses.
       selectors. Include every pin and the input schema with its constraints
       in the digest, and keep provenance out of it. Verify the base, pins
       and authorization transactionally before advancing the head.
-- [ ] Implement the administrative commands behind administer access:
+- [x] Implement the administrative commands behind administer access:
       connection changes with a dry run that lists the recipe heads and
       revisions they would block and an impact digest that applying
       requires, runtime checks, pause and resume, and the audited loss
       acknowledgment. Record the actor and time of each.
-- [ ] Implement submission authorized by a write approval naming the
+- [x] Implement submission authorized by a write approval naming the
       workspace, recipe and exact revision, request deduplication before
       any revision executability check once history is verified and unpaused,
       with the normalized approval included in the payload digest, the
@@ -156,14 +163,14 @@ connections and zero MCP subprocesses.
       adapter returns to LangGraph. Run each dispatch and its outcome commit
       outside LangGraph's cancellation scope. Test with automatic retries
       and replay disabled.
-- [ ] Add protected payload storage, retention and safe inspection.
-- [ ] Implement the host supervisor's exclusive workspace execution slot,
+- [x] Add protected payload storage, retention and safe inspection.
+- [x] Implement the host supervisor's exclusive workspace execution slot,
       cleanup of the worker and tool execution group after a bounded grace
       period, and the dedicated advisory-lock session without automatic
       reconnection. Start two workers and verify only one can dispatch. Test
       recovery before and after each durable checkpoint, including a
       recorded successful write.
-- [ ] Implement the external execution state on a dedicated volume,
+- [x] Implement the external execution state on a dedicated volume,
       including the restore pause and the committed and pending history
       heads. Serialize workspace transactions with an exclusive lock on a
       separate, stable file. Each head contains the workspace, epoch,
@@ -179,7 +186,7 @@ connections and zero MCP subprocesses.
       and epoch-bound request keys, including `runs new-key` and rejection
       of bare keys. Return only explicitly marked snapshot data to
       authorized operators during incomplete-history inspection.
-- [ ] Define the runtime ID and implement the upgrade check, which reruns
+- [x] Define the runtime ID and implement the upgrade check, which reruns
       stored fixtures with their stored inputs and package contract tests
       under a candidate runtime ID and selected server builds. In M2, use
       synthetic builds and contract replies for the fixture worker, with
@@ -299,7 +306,7 @@ connections and zero MCP subprocesses.
 
 ## M3 · Execute live tools
 
-- [ ] Load reviewed manifests and operator-owned profiles. Start isolated
+- [x] Load reviewed manifests and operator-owned profiles. Start isolated
       stdio processes in the M0 sandbox, verify tool availability and
       contract fingerprints, call selected nodes and validate their results.
       Implement server build approval, which records a build only after its
@@ -309,16 +316,16 @@ connections and zero MCP subprocesses.
       activating the build, recording evidence for the candidate combination
       and reporting any blocked revisions. Integrate the same contract test
       runner into the runtime upgrade check.
-- [ ] Apply time, payload and resource limits. Check access and the server's
+- [x] Apply time, payload and resource limits. Check access and the server's
       verification state again before each dispatch. Restrict destinations
       and reject empty exports.
-- [ ] Implement notification handling for the profiles selected in M0. For
+- [x] Implement notification handling for the profiles selected in M0. For
       2026-07-28 servers advertising tool-list notifications, establish the
       subscription and verify its acknowledgment and filter before checking
       contracts. Verify missing or incomplete acknowledgments prevent
       dispatch. Implement per-call re-listing only if a selected profile
       needs it.
-- [ ] Use a controllable MCP test server for inconsistent pages, tool
+- [x] Use a controllable MCP test server for inconsistent pages, tool
       removal, schema changes, tool-list notifications, invalid results,
       tool-reported errors and lost responses. Change or remove the writer
       after initial verification while the read step runs, with a
@@ -332,14 +339,14 @@ connections and zero MCP subprocesses.
       Verify that a write answered by a tool-reported or protocol error
       ends `unknown`, unless its package contract lists the error as having
       no effect, in which case it ends `failed`.
-- [ ] Repeat the M2 worker takeover test using actual supervised stdio tool
+- [x] Repeat the M2 worker takeover test using actual supervised stdio tool
       processes in the M0 sandbox. Verify no replacement write is dispatched
       before both the old worker and all of its tool processes are gone.
       Repeat the cancellation and access-change races between dispatch
       commit and transport send, including a stalled or partially written
       request. Verify the gate waits for a bounded send-or-withhold decision
       and acknowledges no cancellation or revocation before that decision.
-- [ ] Inject a fake credential into provider errors and stderr. Check CLI
+- [x] Inject a fake credential into provider errors and stderr. Check CLI
       output, API responses, logs, persisted diagnostics, recipe exports
       and generated lock files for leakage.
 
@@ -353,7 +360,7 @@ The supervised takeover test must pass with real tool processes.
 
 ## M4 · Release the private MVP
 
-- [ ] Package the service, database migrations, CLI, pinned manifests and
+- [x] Package the service, database migrations, CLI, pinned manifests and
       sample connection configuration. Document installation on a clean
       Linux host, credential rotation, WAL archiving, backup, restore,
       keeping the external execution state on its dedicated volume, out of
@@ -364,13 +371,14 @@ The supervised takeover test must pass with real tool processes.
       and reusing complete request keys across clients. Document runtime
       upgrades and server-build patches. Warn that exported files are
       untrusted input to downstream builds.
-- [ ] Run the complete workflow against a test repository and disposable
-      export directory. Compare the saved bytes and reported tag. Publish the
-      filename edit and verify each revision still targets its own file.
-- [ ] Deny an unapproved write, revoke a queued run's access and interrupt
+- [x] Run the complete workflow using the approved public-release gateway
+      with the verified upstream GitHub MCP binary and a disposable export
+      directory. Compare the saved bytes and reported tag. Publish the filename
+      edit and verify each revision still targets its own file.
+- [x] Deny an unapproved write, revoke a queued run's access and interrupt
       a worker after dispatch. Confirm the operator can tell what completed
       and whether manual reconciliation is needed.
-- [ ] Exercise an upgrade. Run both raw contract tests and stored fixtures for
+- [x] Exercise an upgrade. Run both raw contract tests and stored fixtures for
       a runtime ID with a newer adapter or LangGraph version. Verify that a
       revision whose stored fixture fails is reported and blocked while the
       others still run.
@@ -389,7 +397,7 @@ The supervised takeover test must pass with real tool processes.
       republishing and that missing fixture evidence for the new build
       blocks a revision even if the contract tests pass. Change a
       fingerprint and verify dispatch is blocked.
-- [ ] Exercise the [backup and restore procedure](design.md#backup-and-restore)
+- [x] Exercise the [backup and restore procedure](design.md#backup-and-restore)
       with complete history. Take a base backup while a write run is
       queued. Execute its write successfully but drop the response, then
       submit and complete another write run using a different request key.
@@ -402,20 +410,20 @@ The supervised takeover test must pass with real tool processes.
       run is `unknown`, the second remains successful, retries return their
       original run IDs and the third run completes with zero further calls
       for either earlier write.
-- [ ] Restore the same base backup without setting the pause, once on the
+- [x] Restore the same base backup without setting the pause, once on the
       original host and once on a replacement host without the external
       execution state. Verify that both start paused.
-- [ ] Restore a host snapshot taken before a write run's dispatch, as an
+- [x] Restore a host snapshot taken before a write run's dispatch, as an
       operator would after losing the host's disk, and verify that the
       workspace starts paused because the snapshot excluded the external
       state's volume.
-- [ ] Take a base backup while a write run is queued, then cancel that run
+- [x] Take a base backup while a write run is queued, then cancel that run
       and change nothing else, so the backup differs from the database only
       by the cancellation. Restore the backup without setting the pause
       while the API keeps running. Verify that the API detects the restore
       when it reconnects, that the workspace stays paused and that the
       cancelled run never dispatches.
-- [ ] Race restore with an unfinished history finalization. Back up
+- [x] Race restore with an unfinished history finalization. Back up
       a queued write run at transaction number N. Pause the API after
       committing the run's cancellation at N+1 but before finalizing its
       external reservation. Restore the backup while the API stays alive
@@ -429,13 +437,13 @@ The supervised takeover test must pass with real tool processes.
       different transaction ID and the run still queued. Verify that equal
       counters cannot pass the head check. Repeat at a write dispatch
       commit and verify that any dispatched request is never replayed.
-- [ ] Interrupt a reserved transaction before its database commit, after
+- [x] Interrupt a reserved transaction before its database commit, after
       commit but before external finalization, and during external file
       replacement. Verify recovery finalizes only a matching reserved head
       and that ambiguous missing commits leave execution paused. Inject
       the same failures during loss acknowledgment and verify that an
       incomplete epoch transition cannot enable dispatch.
-- [ ] Restore the base backup without the later WAL, after also backing up
+- [x] Restore the base backup without the later WAL, after also backing up
       the database as it stood. Verify the restored queued run is never
       claimed and the workspace stays paused. Acknowledge the loss and
       resume, then request the new epoch using a fresh CLI installation.
@@ -447,12 +455,15 @@ The supervised takeover test must pass with real tool processes.
       a new complete key succeeds. Make changes until the counter
       equals that of the backup taken before this restore, restore it and
       verify that the epoch check keeps the workspace paused.
-- [ ] Repeat the agent exercises using the packaged CLI. Link the passing
+- [x] Repeat the agent exercises using the packaged CLI. Link the passing
       automated checks and sanitized live run records to R01–R12.
 
-**Release the MVP** when all acceptance criteria pass from a clean installation.
-Block release on any unintended call, credential leak, cross-workspace access
-or automatic replay of a write with an unknown outcome.
+**Private MVP release gate closed on 2026-12-18.** The owner accepted
+the [release evidence](acceptance.md), including the approved public-release
+gateway for GitHub provider integration. The acceptance criteria require
+a clean installation and block release on any unintended call, credential
+leak, cross-workspace access or automatic replay of a write with an unknown
+outcome.
 
 ## Agent exercises
 

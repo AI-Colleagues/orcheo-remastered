@@ -1,0 +1,30 @@
+name: MVP acceptance
+on:
+  push:
+  pull_request:
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: orcheo
+          POSTGRES_PASSWORD: test-only
+          POSTGRES_DB: orcheo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U orcheo"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ORCHEO_TEST_DSN: postgresql://orcheo:test-only@localhost:5432/orcheo_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked --python 3.12
+      - run: uv run --locked python project/checks/langgraph_semantics.py
+      - run: uv run --locked pytest

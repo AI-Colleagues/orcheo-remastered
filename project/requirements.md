@@ -1,6 +1,6 @@
 # Orcheo product requirements
 
-**Status** Proposed · [Technical design](design.md) · [Delivery plan](plan.md)
+**Status** Private MVP accepted · [Acceptance report](acceptance.md) · [Technical design](design.md) · [Delivery plan](plan.md)
 
 Orcheo turns selected tools from Model Context Protocol (MCP) servers into
 repeatable workflows. A person or an AI agent writes a recipe that names the
@@ -51,7 +51,7 @@ If a release has no notes, the existing file must remain intact.
 
 ## Scope decisions
 
-The proposed MVP serves a single trusted team in a private deployment. Agents
+The MVP serves a single trusted team in a private deployment. Agents
 and people can author and test locally. A deployment operator configures
 connections and controls live execution. A person may perform both roles.
 
@@ -100,6 +100,14 @@ All authoring and operational commands must offer machine-readable results,
 documented exit codes and a non-interactive path. A release candidate passes
 only when an agent passes the [authoring and editing exercises](plan.md#agent-exercises)
 using the shipped interface and an operator can demonstrate the live workflow.
+
+For the private MVP, the project owner accepted the route-scoped
+public-release gateway as sufficient GitHub integration evidence on
+2026-12-18. The verification used the actual upstream MCP binaries, public
+GitHub release data, a synthetic restricted credential, and a disposable
+Filesystem export volume. The [acceptance report](acceptance.md) records
+the release decision. Production deployments review the credentials and
+repositories for their own connections.
 
 ## Graph extensions after the MVP
 

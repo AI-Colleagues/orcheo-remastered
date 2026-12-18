@@ -1,0 +1,178 @@
+{
+  "model": "gpt-6-luna",
+  "effort": "low",
+  "harness": "codex-cli 0.159.3",
+  "budget": 40,
+  "attempts": 10,
+  "passes": {
+    "authoring": 6,
+    "editing": 0
+  },
+  "results": [
+    {
+      "attempt": "authoring-01",
+      "pass": true,
+      "toolCalls": 12,
+      "diagnostics": []
+    },
+    {
+      "attempt": "authoring-02",
+      "pass": true,
+      "toolCalls": 9,
+      "diagnostics": []
+    },
+    {
+      "attempt": "authoring-03",
+      "pass": true,
+      "toolCalls": 10,
+      "diagnostics": []
+    },
+    {
+      "attempt": "authoring-04",
+      "pass": false,
+      "toolCalls": 30,
+      "diagnostics": [
+        "Missing ordered search and inspection for github.get_latest_release"
+      ]
+    },
+    {
+      "attempt": "authoring-05",
+      "pass": true,
+      "toolCalls": 11,
+      "diagnostics": []
+    },
+    {
+      "attempt": "authoring-06",
+      "pass": false,
+      "toolCalls": 17,
+      "diagnostics": [
+        "Output projection differs"
+      ]
+    },
+    {
+      "attempt": "authoring-07",
+      "pass": false,
+      "toolCalls": 12,
+      "diagnostics": [
+        "Missing ordered search and inspection for github.get_latest_release",
+        "Missing ordered search and inspection for filesystem.write_file"
+      ]
+    },
+    {
+      "attempt": "authoring-08",
+      "pass": false,
+      "toolCalls": 14,
+      "diagnostics": [
+        "Missing ordered search and inspection for github.get_latest_release",
+        "Missing ordered search and inspection for filesystem.write_file"
+      ]
+    },
+    {
+      "attempt": "authoring-09",
+      "pass": true,
+      "toolCalls": 23,
+      "diagnostics": []
+    },
+    {
+      "attempt": "authoring-10",
+      "pass": true,
+      "toolCalls": 18,
+      "diagnostics": []
+    },
+    {
+      "attempt": "editing-01",
+      "pass": false,
+      "toolCalls": 9,
+      "diagnostics": [
+        "Missing ordered search and inspection for filesystem.write_file",
+        "Missing structured misspelling diagnostic",
+        "Missing preview of edited plan"
+      ]
+    },
+    {
+      "attempt": "editing-02",
+      "pass": false,
+      "toolCalls": 12,
+      "diagnostics": [
+        "Unexpected fixture change: null-body.json",
+        "Unexpected fixture change: empty-body.json",
+        "Unexpected fixture change: missing-body.json",
+        "Unexpected fixture change: whitespace-body.json",
+        "Updated fixtures failed"
+      ]
+    },
+    {
+      "attempt": "editing-03",
+      "pass": false,
+      "toolCalls": 8,
+      "diagnostics": [
+        "Missing structured misspelling diagnostic"
+      ]
+    },
+    {
+      "attempt": "editing-04",
+      "pass": false,
+      "toolCalls": 18,
+      "diagnostics": [
+        "Missing structured misspelling diagnostic",
+        "Missing preview of edited plan",
+        "Updated fixtures failed"
+      ]
+    },
+    {
+      "attempt": "editing-05",
+      "pass": false,
+      "toolCalls": 10,
+      "diagnostics": [
+        "Missing ordered search and inspection for filesystem.write_file",
+        "Missing structured misspelling diagnostic",
+        "Updated fixtures failed"
+      ]
+    },
+    {
+      "attempt": "editing-06",
+      "pass": false,
+      "toolCalls": 8,
+      "diagnostics": [
+        "Missing ordered search and inspection for filesystem.write_file",
+        "Missing preview of edited plan"
+      ]
+    },
+    {
+      "attempt": "editing-07",
+      "pass": false,
+      "toolCalls": 13,
+      "diagnostics": [
+        "Missing ordered search and inspection for filesystem.write_file",
+        "Missing preview of edited plan"
+      ]
+    },
+    {
+      "attempt": "editing-08",
+      "pass": false,
+      "toolCalls": 8,
+      "diagnostics": [
+        "Missing ordered search and inspection for filesystem.write_file"
+      ]
+    },
+    {
+      "attempt": "editing-09",
+      "pass": false,
+      "toolCalls": 8,
+      "diagnostics": [
+        "Missing structured misspelling diagnostic",
+        "Updated fixtures failed"
+      ]
+    },
+    {
+      "attempt": "editing-10",
+      "pass": false,
+      "toolCalls": 5,
+      "diagnostics": [
+        "Missing structured misspelling diagnostic"
+      ]
+    }
+  ],
+  "status": "exploratory-run-superseded",
+  "notes": "Some command groups had later nonzero exits after successful discovery; the grading parser was corrected. Editing also exposed missing CLI workflow guidance and incomplete fixture/preview behavior. The final gate uses a freshly installed fixed package."
+}

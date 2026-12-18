@@ -1,0 +1,271 @@
+import asyncio
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from orcheo.catalog import Catalog
+from orcheo.compiler import compile_source
+from orcheo.core import Diagnostic, read_json
+from orcheo.runtime import test_fixtures as run_fixtures
+
+ROOT = Path(__file__).resolve().parents[1]
+EXAMPLE = ROOT / "project/examples/release.py"
+SOURCE = EXAMPLE.read_text()
+FIXTURES = {
+    file.name: read_json(file) for file in EXAMPLE.with_name("fixtures").glob("*.json")
+}
+
+
+def cli(*args):
+    result = subprocess.run(
+        [sys.executable, "-m", "orcheo.cli", *map(str, args), "--json"],
+        capture_output=True,
+        check=False,
+    )
+    return result.returncode, json.loads(result.stdout)
+
+
+@pytest.mark.parametrize("attempt", range(10))
+def test_documented_editing_exercise(tmp_path, attempt):
+    assert (
+        cli("nodes", "search", "release")[1]["data"][0]["tool"]
+        == "github.get_latest_release"
+    )
+    assert cli("nodes", "show", "filesystem.write_file")[1]["data"]["effect"] == "write"
+    path = tmp_path / "recipe.py"
+    path.write_text(
+        SOURCE.replace("content=state.fetch.body", "contents=state.fetch.body")
+    )
+    code, response = cli("validate", path)
+    assert code == 2
+    diagnostic = response["diagnostics"][0]
+    assert diagnostic["code"] == "UNKNOWN_ARGUMENT" and diagnostic["step"] == "save"
+    assert diagnostic["source"]["column"] == 62
+    assert diagnostic["repairCommands"] == [
+        ["orcheo", "nodes", "search", "filesystem.write_file", "--json"],
+        ["orcheo", "nodes", "show", "filesystem.write_file", "--json"],
+    ]
+    path.write_text(SOURCE.replace("/exports/latest.md", "/exports/release.md"))
+    code, response = cli("preview", path)
+    assert code == 0
+    assert (
+        response["data"]["plan"]["steps"]["save"]["args"]["path"]
+        == "/exports/release.md"
+    )
+    fixtures = tmp_path / "fixtures"
+    fixtures.mkdir()
+    for name in FIXTURES:
+        text = (EXAMPLE.with_name("fixtures") / name).read_text()
+        (fixtures / name).write_text(
+            text.replace("/exports/latest.md", "/exports/release.md")
+        )
+    assert cli("test", path, "--fixture", fixtures)[0] == 0
+    assert cli("test", path, "--fixture", EXAMPLE.with_name("fixtures"))[0] == 2
+    path.write_text(path.read_text().replace('connection="docs"', 'connection="other"'))
+    assert cli("test", path, "--fixture", fixtures)[0] == 2
+
+
+def test_registration_order_and_comments_do_not_change_digest():
+    lines = SOURCE.splitlines()
+    indices = [
+        index for index, line in enumerate(lines) if line.startswith("graph.add_node")
+    ]
+    lines[indices[0]], lines[indices[1]] = lines[indices[1]], lines[indices[0]]
+    assert compile_source("\n".join(lines)).digest == compile_source(SOURCE).digest
+
+
+@pytest.mark.parametrize(
+    "source,code",
+    [
+        (
+            SOURCE.replace("state.fetch.body", "state.save.body"),
+            "UNAVAILABLE_STATE_VALUE",
+        ),
+        (
+            SOURCE.replace('"fetch", "save"', '"save", "fetch"')
+            .replace('START, "fetch"', 'START, "save"')
+            .replace('"save", END', '"fetch", END'),
+            "UNAVAILABLE_STATE_VALUE",
+        ),
+        (
+            SOURCE.replace('"fetch", read_release', '"__start__", read_release'),
+            "INVALID_IDENTIFIER",
+        ),
+        (
+            SOURCE.replace('"owner": Input', '"branch:to:save": Input'),
+            "INVALID_IDENTIFIER",
+        ),
+        (SOURCE.replace('"save", write_file', '"fetch", write_file'), "DUPLICATE_STEP"),
+        (SOURCE.replace('"owner": Input', '"save": Input'), "DUPLICATE_STEP"),
+        ("import os\n" + SOURCE, "UNSUPPORTED_SYNTAX"),
+        (SOURCE + "\nprint('side effect')", "UNSUPPORTED_SYNTAX"),
+        (
+            SOURCE.replace('path="/exports/latest.md"', "path=state.repo"),
+            "LITERAL_ARGUMENT_REQUIRED",
+        ),
+    ],
+)
+def test_compiler_rejects(source, code):
+    with pytest.raises(Diagnostic) as err:
+        compile_source(source)
+    assert err.value.data["code"] == code
+
+
+def test_all_example_fixtures():
+    compiled = compile_source(SOURCE)
+    result = asyncio.run(run_fixtures(compiled.plan, compiled.manifests, FIXTURES))
+    assert all(item["ok"] for item in result)
+    assert [
+        item["observedCalls"] for item in result if item["workflowOutcome"] == "failed"
+    ] == [["fetch"]] * 4
+
+
+def test_generic_third_package_and_type_preservation():
+    manifest = {
+        "package": "example",
+        "version": "1",
+        "tools": {
+            "echo": {
+                "effect": "read",
+                "arguments": {
+                    "type": "object",
+                    "properties": {"value": {"type": "integer"}},
+                    "required": ["value"],
+                },
+                "result": {"type": "integer"},
+            }
+        },
+    }
+    catalog = Catalog([manifest])
+    source = """from orcheo import START, END, StateGraph, state, tool
+echo = tool("example.echo")
+g = StateGraph(inputs={"number": int})
+g.add_node("run", echo(value=state.number))
+g.add_edge(START, "run")
+g.add_edge("run", END)
+workflow = g.compile(name="echo", output=state.run)
+"""
+    compiled = compile_source(source, catalog=catalog)
+    fixture = {
+        "inputs": {"number": 7},
+        "steps": {
+            "run": {
+                "expectTarget": {
+                    "tool": "example.echo",
+                    "version": "1",
+                    "connection": "example",
+                },
+                "expectArgs": {"value": 7},
+                "returns": 7,
+            }
+        },
+        "expectCalls": ["run"],
+        "expectOutputs": 7,
+    }
+    assert asyncio.run(
+        run_fixtures(compiled.plan, compiled.manifests, {"echo": fixture})
+    )[0]["ok"]
+
+
+def test_unexpected_call_cannot_pass_as_workflow_failure():
+    compiled = compile_source(SOURCE)
+    fixture = dict(FIXTURES["missing-body.json"])
+    fixture["steps"] = {}
+    fixture["expectCalls"] = ["fetch"]
+    fixture["expectFailure"] = {
+        "code": "FIXTURE_ASSERTION",
+        "step": "fetch",
+        "path": "/steps/fetch/fixture",
+    }
+    result = asyncio.run(
+        run_fixtures(compiled.plan, compiled.manifests, {"case": fixture})
+    )[0]
+    assert not result["ok"] and result["observedCalls"] == ["fetch"]
+
+
+def test_generated_names_isolate_adapter_from_ir():
+    compiled = compile_source(SOURCE)
+    plan = compiled.plan
+    plan["inputs"]["properties"]["branch:to:s2"] = plan["inputs"]["properties"].pop(
+        "owner"
+    )
+    plan["inputs"]["required"] = ["branch:to:s2", "repo"]
+    plan["steps"]["fetch"]["args"]["owner"] = {"$state": ["branch:to:s2"]}
+    fixture = json.loads(json.dumps(FIXTURES["success.json"]))
+    fixture["inputs"] = {"branch:to:s2": "acme", "repo": "widget"}
+    assert asyncio.run(run_fixtures(plan, compiled.manifests, {"success": fixture}))[0][
+        "ok"
+    ]
+
+
+@pytest.mark.parametrize("attempt", range(10))
+def test_scripted_authoring_exercise(tmp_path, attempt):
+    # Exercise the documented CLI sequence from a fresh working directory.
+    assert cli("nodes", "search", "release")[0] == 0
+    assert (
+        cli("nodes", "search", "write_file")[1]["data"][0]["tool"]
+        == "filesystem.write_file"
+    )
+    assert cli("nodes", "show", "github.get_latest_release")[0] == 0
+    assert cli("nodes", "show", "filesystem.write_file")[0] == 0
+    path = tmp_path / "workflow.py"
+    path.write_text(SOURCE)
+    output = cli("preview", path)[1]["data"]
+    assert output["plan"] == compile_source(SOURCE).plan
+    directory = tmp_path / "fixtures"
+    directory.mkdir()
+    for name in ("success.json", "missing-body.json"):
+        (directory / name).write_text(json.dumps(FIXTURES[name]))
+    result = cli("test", path, "--fixture", directory)
+    assert result[0] == 0
+    outcomes = {fixture["file"]: fixture for fixture in result[1]["data"]["fixtures"]}
+    assert outcomes["success.json"]["observedCalls"] == ["fetch", "save"]
+    assert outcomes["missing-body.json"]["observedCalls"] == ["fetch"]
+
+
+@pytest.mark.parametrize(
+    "state,expected",
+    [("succeeded", 0), ("failed", 4), ("cancelled", 4), ("unknown", 5), ("queued", 6)],
+)
+def test_wait_exit_codes(tmp_path, monkeypatch, state, expected):
+    from orcheo import cli as interface
+
+    inputs = tmp_path / "input.json"
+    inputs.write_text("{}")
+    monkeypatch.setattr(interface, "api", lambda *_: {"state": state, "id": "run_test"})
+    args = interface.parser().parse_args(
+        [
+            "run",
+            "recipe@revision",
+            "--input",
+            str(inputs),
+            "--key",
+            "test",
+            "--wait",
+            "--timeout",
+            "0",
+        ]
+    )
+    data, _, code = interface.command(args)
+    assert code == expected and data["state"] == state
+
+
+def test_adapter_generated_node_names_ignore_ir_channel_names():
+    compiled = compile_source(SOURCE)
+    plan = compiled.plan
+    names = {"fetch": "__start__", "save": "join:fetch:save"}
+    plan["steps"] = {names[name]: value for name, value in plan["steps"].items()}
+    plan["route"] = [names[name] for name in plan["route"]]
+    plan["steps"][names["save"]]["args"]["content"] = {
+        "$state": [names["fetch"], "body"]
+    }
+    plan["output"]["tag"] = {"$state": [names["fetch"], "tag_name"]}
+    fixture = json.loads(json.dumps(FIXTURES["success.json"]))
+    fixture["steps"] = {names[name]: value for name, value in fixture["steps"].items()}
+    fixture["expectCalls"] = [names[name] for name in fixture["expectCalls"]]
+    assert asyncio.run(run_fixtures(plan, compiled.manifests, {"success": fixture}))[0][
+        "ok"
+    ]

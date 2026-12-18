@@ -1,0 +1,338 @@
+"""PostgreSQL transactions fenced by an independently durable history head."""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from .core import Diagnostic, canonical, conflict, new_id, parse_json
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version integer PRIMARY KEY, applied timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS workspaces (
+    workspace_id text PRIMARY KEY, head jsonb NOT NULL
+);
+CREATE TABLE IF NOT EXISTS grants (
+    workspace_id text REFERENCES workspaces, actor text, token_hash text NOT NULL,
+    permissions jsonb NOT NULL, PRIMARY KEY(workspace_id, actor),
+    UNIQUE(workspace_id, token_hash)
+);
+CREATE TABLE IF NOT EXISTS connections (
+    workspace_id text REFERENCES workspaces, id text, record jsonb NOT NULL,
+    PRIMARY KEY(workspace_id, id)
+);
+CREATE TABLE IF NOT EXISTS aliases (
+    workspace_id text, alias text, connection_id text NOT NULL,
+    PRIMARY KEY(workspace_id, alias),
+    FOREIGN KEY(workspace_id, connection_id) REFERENCES connections
+);
+CREATE TABLE IF NOT EXISTS recipes (
+    workspace_id text REFERENCES workspaces, id text, head text,
+    PRIMARY KEY(workspace_id, id)
+);
+CREATE TABLE IF NOT EXISTS revisions (
+    workspace_id text, recipe text, id text, record jsonb NOT NULL,
+    created timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(workspace_id, recipe, id),
+    FOREIGN KEY(workspace_id, recipe) REFERENCES recipes
+);
+CREATE TABLE IF NOT EXISTS runs (
+    workspace_id text, id text, recipe text NOT NULL, revision text NOT NULL,
+    actor text NOT NULL, request_key text NOT NULL, record jsonb NOT NULL,
+    created timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(workspace_id, id), UNIQUE(workspace_id, actor, request_key),
+    FOREIGN KEY(workspace_id, recipe, revision) REFERENCES revisions
+);
+CREATE TABLE IF NOT EXISTS evidence (
+    workspace_id text REFERENCES workspaces, kind text, id text,
+    record jsonb NOT NULL, PRIMARY KEY(workspace_id,kind,id)
+);
+CREATE TABLE IF NOT EXISTS audit (
+    workspace_id text REFERENCES workspaces, id text, record jsonb NOT NULL,
+    created timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(workspace_id,id)
+);
+CREATE TABLE IF NOT EXISTS recommendations (
+    workspace_id text REFERENCES workspaces, package text, version text NOT NULL,
+    PRIMARY KEY(workspace_id, package)
+);
+CREATE TABLE IF NOT EXISTS package_contracts (
+    package text, version text, tool text, fingerprint text NOT NULL,
+    PRIMARY KEY(package, version, tool)
+);
+CREATE TABLE IF NOT EXISTS packages (
+    package text, version text, manifest jsonb NOT NULL, PRIMARY KEY(package,version)
+);
+"""
+
+
+class Storage:
+    def __init__(self, dsn, workspace, state_dir):
+        self.dsn = dsn
+        self.workspace = workspace
+        if not workspace or any(
+            c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+            for c in workspace
+        ):
+            raise ValueError("Invalid workspace ID")
+        self.directory = Path(state_dir)
+        self.state_path = self.directory / f"{workspace}.json"
+        self.lock_path = self.directory / f"{workspace}.lock"
+
+    def connect(self):
+        conn = psycopg.connect(
+            self.dsn,
+            row_factory=dict_row,
+            connect_timeout=5,
+            options="-c synchronous_commit=on -c statement_timeout=15000 -c lock_timeout=15000",
+        )
+        conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        return conn
+
+    @contextmanager
+    def lock(self, timeout=15):
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with self.lock_path.open("a+b") as lock:
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise Diagnostic("HISTORY_LOCK_TIMEOUT", exit_code=1)
+                    time.sleep(0.025)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+    def state(self):
+        try:
+            value = parse_json(self.state_path.read_bytes())
+            if not isinstance(value, dict) or set(value) != {
+                "committed",
+                "pending",
+                "paused",
+            }:
+                raise ValueError
+            return value
+        except (OSError, ValueError):
+            return {"committed": None, "pending": None, "paused": True}
+
+    def save_state(self, state):
+        fd, tmp = tempfile.mkstemp(dir=self.directory)
+        try:
+            with os.fdopen(fd, "wb") as file:
+                file.write(canonical(state))
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(tmp, self.state_path)
+            directory = os.open(self.directory, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+    def db_head(self, conn):
+        row = conn.execute(
+            "SELECT head FROM workspaces WHERE workspace_id=%s", (self.workspace,)
+        ).fetchone()
+        if not row:
+            raise conflict("WORKSPACE_NOT_INITIALIZED")
+        return row["head"]
+
+    def verify(self, conn):
+        state = self.state()
+        head = self.db_head(conn)
+        if state["pending"] is not None and head == state["pending"]:
+            state = {**state, "committed": head, "pending": None}
+            self.save_state(state)
+        verified = state["pending"] is None and state["committed"] == head
+        if not verified:
+            state["paused"] = True
+            self.save_state(state)
+        return state, verified
+
+    def migrate(self):
+        with self.connect() as conn:
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended('orcheo-schema',0))"
+            )
+            conn.execute(SCHEMA)
+            conn.execute(
+                "INSERT INTO schema_migrations(version) VALUES (1) ON CONFLICT DO NOTHING"
+            )
+
+    def initialize(self, actor, token_hash, permissions):
+        self.migrate()
+        with self.lock(), self.connect() as conn:
+            existing = conn.execute(
+                "SELECT 1 FROM workspaces WHERE workspace_id=%s", (self.workspace,)
+            ).fetchone()
+            if existing or self.state_path.exists():
+                raise conflict("WORKSPACE_ALREADY_INITIALIZED")
+            head = {
+                "workspace": self.workspace,
+                "epoch": new_id(),
+                "number": 0,
+                "transaction": new_id(),
+            }
+            state = {"committed": None, "pending": head, "paused": False}
+            conn.execute(
+                "INSERT INTO workspaces VALUES (%s,%s)", (self.workspace, Jsonb(head))
+            )
+            conn.execute(
+                "INSERT INTO grants VALUES (%s,%s,%s,%s)",
+                (self.workspace, actor, token_hash, Jsonb(permissions)),
+            )
+            self.save_state(state)
+            conn.commit()
+            self.save_state({**state, "committed": head, "pending": None})
+
+    @contextmanager
+    def transaction(
+        self,
+        *,
+        write=False,
+        execution=False,
+        snapshot=False,
+        session=None,
+        locked=False,
+    ):
+        if not locked:
+            with self.lock():
+                with self.transaction(
+                    write=write,
+                    execution=execution,
+                    snapshot=snapshot,
+                    session=session,
+                    locked=True,
+                ) as value:
+                    yield value
+            return
+        conn = session if session is not None else self.connect()
+        try:
+            state, verified = self.verify(conn)
+            if not verified and (write or not snapshot):
+                raise conflict("HISTORY_UNVERIFIED")
+            if execution and state["paused"]:
+                raise conflict("WORKSPACE_PAUSED")
+            yield conn, state, verified
+            if write:
+                head = state["committed"]
+                next_head = {
+                    **head,
+                    "number": head["number"] + 1,
+                    "transaction": new_id(),
+                }
+                updated = conn.execute(
+                    "UPDATE workspaces SET head=%s WHERE workspace_id=%s AND head=%s",
+                    (Jsonb(next_head), self.workspace, Jsonb(head)),
+                )
+                if updated.rowcount != 1:
+                    raise conflict("HISTORY_UNVERIFIED")
+                self.save_state({**state, "pending": next_head})
+                conn.commit()
+                self.save_state({**state, "committed": next_head, "pending": None})
+            else:
+                conn.rollback()
+        except BaseException:
+            # A reserved head is intentionally retained after an uncertain
+            # commit. The next session must observe its exact identity.
+            try:
+                conn.rollback()
+            except psycopg.Error:
+                pass
+            raise
+        finally:
+            if session is None:
+                conn.close()
+
+    def pause(self, authorize, paused):
+        with self.lock(), self.connect() as conn:
+            state, verified = self.verify(conn)
+            authorize(conn)
+            if not paused and not verified:
+                raise conflict("HISTORY_UNVERIFIED")
+            # Pause is persisted on the independent volume before audit.
+            if paused:
+                self.save_state({**state, "paused": True})
+            if verified:
+                conn.rollback()
+                with self.transaction(write=True, session=conn, locked=True) as (
+                    tx,
+                    current,
+                    _,
+                ):
+                    self.audit(tx, authorize(tx), "pause" if paused else "resume")
+                    current["paused"] = paused
+            return {"paused": paused, "verified": verified}
+
+    def acknowledge_loss(self, authorize, reason):
+        if not isinstance(reason, str) or not reason.strip():
+            raise Diagnostic("LOSS_REASON_REQUIRED")
+        # Caller must hold the host execution slot and quiesce other sessions.
+        with self.lock(), self.connect() as conn:
+            state, verified = self.verify(conn)
+            actor = authorize(conn)
+            if verified or not state["paused"]:
+                raise conflict("HISTORY_NOT_LOST")
+            head = {
+                "workspace": self.workspace,
+                "epoch": new_id(),
+                "number": 0,
+                "transaction": new_id(),
+            }
+            rows = conn.execute(
+                "SELECT id,record FROM runs WHERE workspace_id=%s", (self.workspace,)
+            ).fetchall()
+            for row in rows:
+                run = row["record"]
+                if run["state"] in ("queued", "running", "unknown"):
+                    from datetime import datetime, timezone
+
+                    run["state"] = "unknown"
+                    run["finished"] = datetime.now(timezone.utc).isoformat()
+                    run["diagnostics"].append({"code": "HISTORY_LOSS"})
+                    for step in run["steps"].values():
+                        if step["state"] == "dispatching":
+                            step["state"] = "unknown"
+                    conn.execute(
+                        "UPDATE runs SET record=%s WHERE workspace_id=%s AND id=%s",
+                        (Jsonb(run), self.workspace, row["id"]),
+                    )
+            self.audit(conn, actor, "acknowledge-loss", reason=reason)
+            conn.execute(
+                "UPDATE workspaces SET head=%s WHERE workspace_id=%s",
+                (Jsonb(head), self.workspace),
+            )
+            self.save_state(
+                {"committed": state["committed"], "pending": head, "paused": True}
+            )
+            conn.commit()
+            self.save_state({"committed": head, "pending": None, "paused": True})
+            return {"epoch": head["epoch"], "paused": True}
+
+    def audit(self, conn, actor, action, **details):
+        conn.execute(
+            "INSERT INTO audit(workspace_id,id,record) VALUES (%s,%s,%s)",
+            (
+                self.workspace,
+                new_id(),
+                Jsonb({"actor": actor, "action": action, **details}),
+            ),
+        )

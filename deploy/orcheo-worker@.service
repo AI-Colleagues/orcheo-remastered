@@ -1,0 +1,27 @@
+[Unit]
+Description=Orcheo supervised worker (%i)
+After=network.target postgresql.service
+Wants=network.target
+
+[Service]
+Type=simple
+User=orcheo
+Group=orcheo
+EnvironmentFile=/etc/orcheo/%i.env
+Environment=ORCHEO_WORKSPACE=%i
+WorkingDirectory=/opt/orcheo
+ExecStart=/opt/orcheo/.venv/bin/orcheo worker
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=3
+KillMode=mixed
+TimeoutStopSec=15
+SendSIGKILL=yes
+UMask=0077
+NoNewPrivileges=yes
+MemoryMax=768M
+TasksMax=128
+CPUQuota=200%
+
+[Install]
+WantedBy=multi-user.target

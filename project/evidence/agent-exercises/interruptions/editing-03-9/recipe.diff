@@ -1,0 +1,11 @@
+--- baseline
++++ edited
+@@ -10,7 +10,7 @@
+     "repo": Input(str, min_length=1),
+ })
+ graph.add_node("fetch", read_release(owner=state.owner, repo=state.repo))
+-graph.add_node("save", write_file(path="/exports/latest.md", content=state.fetch.body))
++graph.add_node("save", write_file(path="/exports/latest.md", contents=state.fetch.body))
+ 
+ # Edges and exported result
+ graph.add_edge(START, "fetch")

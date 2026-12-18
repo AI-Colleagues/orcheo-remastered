@@ -1,0 +1,106 @@
+{
+  "installedModule": "/opt/orcheo/.venv/lib/python3.12/site-packages/orcheo/__init__.py",
+  "compatibility": {
+    "approved": null,
+    "blocked": [],
+    "checkedRevisions": [
+      "r_74c3aa4297244836a8792cad98f11e81",
+      "r_934a149334cc4dbb853f8b33eca00764"
+    ],
+    "contractTestsPassed": true,
+    "runtime": "fcd17fe58a5ecb9f7350482316098bfebebd2f5488899a741e3fb4433871ab0b"
+  },
+  "runs": [
+    {
+      "builds": {
+        "conn_a14e60498c114fcdbf6b8e1f246dc036_4ca0b52db95b4a629f70b39c1ab6ff65": {
+          "build": "fe8dacf76ad7ef4c87bdb22c261944090c5da2692aa25b523f42b0822c3b8888",
+          "launchDigest": "30a527dcaa0fd87e6dd81b18a8c306bcb76b06865e0c91e38a0d6ba3e0409009",
+          "profile": "filesystem"
+        },
+        "conn_a14e60498c114fcdbf6b8e1f246dc036_7814b407f7074635907d7f110460bd63": {
+          "build": "f43d7b22abe1bc857862653af391476d3cbcf8fe4d50370fbe256e594298c82c",
+          "launchDigest": "9fb05018ffede7cdbee9490924f729f1659c933e2fa8465b35c366ab5ab5b7b3",
+          "profile": "github"
+        }
+      },
+      "created": "2026-12-18T20:24:04.393607+00:00",
+      "diagnostics": [],
+      "finished": "2026-12-18T20:24:05.420886+00:00",
+      "id": "run_10501999d1094d9da8625ebeef041c28",
+      "outputs": {
+        "tag": "v2.4.1"
+      },
+      "recipe": "release-notes",
+      "revision": "r_934a149334cc4dbb853f8b33eca00764",
+      "runtime": "fcd17fe58a5ecb9f7350482316098bfebebd2f5488899a741e3fb4433871ab0b",
+      "started": "2026-12-18T20:24:04.509157+00:00",
+      "state": "succeeded",
+      "steps": [
+        {
+          "effect": "read",
+          "finished": "2026-12-18T20:24:04.631696+00:00",
+          "started": "2026-12-18T20:24:04.613283+00:00",
+          "state": "succeeded",
+          "step": "fetch",
+          "tool": "github.get_latest_release"
+        },
+        {
+          "effect": "write",
+          "finished": "2026-12-18T20:24:05.410000+00:00",
+          "started": "2026-12-18T20:24:05.393909+00:00",
+          "state": "succeeded",
+          "step": "save",
+          "tool": "filesystem.write_file"
+        }
+      ],
+      "verifiedDestination": "latest.md"
+    },
+    {
+      "builds": {
+        "conn_a14e60498c114fcdbf6b8e1f246dc036_4ca0b52db95b4a629f70b39c1ab6ff65": {
+          "build": "fe8dacf76ad7ef4c87bdb22c261944090c5da2692aa25b523f42b0822c3b8888",
+          "launchDigest": "30a527dcaa0fd87e6dd81b18a8c306bcb76b06865e0c91e38a0d6ba3e0409009",
+          "profile": "filesystem"
+        },
+        "conn_a14e60498c114fcdbf6b8e1f246dc036_7814b407f7074635907d7f110460bd63": {
+          "build": "f43d7b22abe1bc857862653af391476d3cbcf8fe4d50370fbe256e594298c82c",
+          "launchDigest": "9fb05018ffede7cdbee9490924f729f1659c933e2fa8465b35c366ab5ab5b7b3",
+          "profile": "github"
+        }
+      },
+      "created": "2026-12-18T20:24:06.536129+00:00",
+      "diagnostics": [],
+      "finished": "2026-12-18T20:24:07.775392+00:00",
+      "id": "run_eb1dbf10ad3c4583b5eb737ed2429958",
+      "outputs": {
+        "tag": "v2.4.1"
+      },
+      "recipe": "release-notes",
+      "revision": "r_74c3aa4297244836a8792cad98f11e81",
+      "runtime": "fcd17fe58a5ecb9f7350482316098bfebebd2f5488899a741e3fb4433871ab0b",
+      "started": "2026-12-18T20:24:06.942564+00:00",
+      "state": "succeeded",
+      "steps": [
+        {
+          "effect": "read",
+          "finished": "2026-12-18T20:24:07.078720+00:00",
+          "started": "2026-12-18T20:24:07.063059+00:00",
+          "state": "succeeded",
+          "step": "fetch",
+          "tool": "github.get_latest_release"
+        },
+        {
+          "effect": "write",
+          "finished": "2026-12-18T20:24:07.768339+00:00",
+          "started": "2026-12-18T20:24:07.754033+00:00",
+          "state": "succeeded",
+          "step": "save",
+          "tool": "filesystem.write_file"
+        }
+      ],
+      "verifiedDestination": "release.md"
+    }
+  ],
+  "releaseSha256": "d161b879650aaee00ba01d324f361cd621a80514d52a1a66f91f3be8be4cfcd7"
+}

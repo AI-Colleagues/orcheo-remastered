@@ -1,0 +1,26 @@
+# Substitute actual IDs from "orcheo connections new-id", and the build and
+# exact tool schema fingerprints from "orcheo servers discover".
+# The following fingerprints were verified with the curated upstream builds;
+# verify them against discovery on the actual deployment before review.
+[[connections]]
+id = "REVIEWED_SOURCE_ID"
+alias = "source"
+package = "github"
+profile = "github"
+build = "REVIEWED_GITHUB_BUILD_DIGEST"
+enabled = true
+allowedTools = ["github.get_latest_release"]
+credentialRef = "ORCHEO_GITHUB_TOKEN"
+contracts = { "github.get_latest_release" = "b68e75cc8ec9ab1ddb3878fc67fb9e6e6aed11050861d6e2c20673e9764447cd" }
+policy = { repositories = ["YOUR_TEST_OWNER/YOUR_TEST_REPO"] }
+
+[[connections]]
+id = "REVIEWED_DOCS_ID"
+alias = "docs"
+package = "filesystem"
+profile = "filesystem"
+build = "REVIEWED_FILESYSTEM_BUILD_DIGEST"
+enabled = true
+allowedTools = ["filesystem.write_file"]
+contracts = { "filesystem.write_file" = "77f3f31bffac75418b8642b245c14d7a9f16341d920622e8a4c41f2c2c6fdf3f" }
+policy = { extensions = [".md"] }

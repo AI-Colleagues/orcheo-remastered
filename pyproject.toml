@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "orcheo"
+version = "0.1.0"
+description = "Reviewed MCP workflows with a static Python recipe compiler"
+requires-python = ">=3.11"
+dependencies = [
+  "langgraph==1.2.15",
+  "langsmith==0.18.0",
+  "jsonschema==4.26.0",
+  "psycopg[binary]==3.3.4",
+  "cryptography==51.0.1",
+]
+
+[project.scripts]
+orcheo = "orcheo.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/orcheo"]
+
+[dependency-groups]
+dev = ["pytest>=8,<10"]

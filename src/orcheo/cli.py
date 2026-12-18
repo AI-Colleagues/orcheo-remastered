@@ -1,0 +1,674 @@
+"""Machine-readable command line interface for offline authoring and operations."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+import time
+import tomllib
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+from . import __version__
+from .catalog import Catalog
+from .compiler import Compiler, compile_locked, compile_source, preview
+from .core import (
+    Diagnostic,
+    MAX_BYTES,
+    canonical,
+    envelope,
+    new_id,
+    parse_json,
+    read_json,
+    write_json,
+)
+from .runtime import test_fixtures
+
+
+RECIPE_HELP = """Recipe shape (replace the illustrative tool selector using nodes search/show):
+  from orcheo import END, START, Input, StateGraph, state, tool
+  operation = tool("package.tool_name", version="1.0.0", connection="alias")
+  graph = StateGraph(inputs={"value": Input(str, min_length=1)})
+  graph.add_node("read", operation(value=state.value))
+  graph.add_edge(START, "read")
+  graph.add_edge("read", END)
+  workflow = graph.compile(name="my-recipe", output={"result": state.read})
+
+Use literal JSON values and state.<input-or-step>.<field> references as arguments.
+For a sequence use one edge between each adjacent pair of steps.
+Inspect actual argument and result contracts with orcheo nodes show.
+"""
+
+FIXTURE_HELP = """A JSON fixture asserts every call's target and arguments and supplies its result.
+For the illustrative single read step in orcheo validate --help:
+  {
+    "inputs": {"value": "sample"},
+    "steps": {
+      "read": {
+        "expectTarget": {"tool": "package.tool_name", "version": "1.0.0", "connection": "alias"},
+        "expectArgs": {"value": "sample"},
+        "returns": "result"
+      }
+    },
+    "expectCalls": ["read"],
+    "expectOutputs": {"result": "result"}
+  }
+
+For a failure case list only the calls that should occur; replace expectOutputs
+with expectFailure, e.g. {"code": "MISSING_STATE_VALUE", "step": "save",
+"path": "/steps/save/args/content"}. A pinned fixture also includes connectionId
+in each expectTarget. Use separate JSON files for success and failure cases.
+"""
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Diagnostic(
+            "INVALID_COMMAND", hint="Use orcheo --help for command options."
+        )
+
+
+def sub(parent, name, help):
+    return parent.add_parser(name, help=help, description=help)
+
+
+def source_options(parser, *, fixtures=False, inputs=False):
+    parser.add_argument("source")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--lock")
+    group.add_argument("--no-lock", action="store_true")
+    if fixtures:
+        parser.add_argument(
+            "--fixture",
+            action="append",
+            metavar="JSON_FILE_OR_DIR",
+            required=True,
+            help="One fixture JSON file or a directory of fixtures; repeat for more",
+        )
+    if inputs:
+        parser.add_argument(
+            "--input",
+            metavar="INPUT_JSON_FILE",
+            help="Path to a JSON file of input values; omit to preview symbolic arguments",
+        )
+
+
+def parser():
+    root = Parser(
+        prog="orcheo",
+        description="Compile, review and execute MCP workflow recipes.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Offline authoring workflow:
+  orcheo nodes search <keyword> --json          Discover candidate tools
+  orcheo nodes show <qualified-tool> --json    Inspect a specific contract and example
+  orcheo validate recipe.py --json             Check an existing recipe before editing
+  orcheo preview recipe.py --json              Show the planned calls
+  orcheo test recipe.py --fixture fixtures --json
+For fixture syntax use orcheo test --help; for recipe syntax use orcheo validate --help.
+These commands work with the bundled catalog in a clean directory, with no server.
+""",
+    )
+    root.add_argument("--version", action="version", version=f"orcheo {__version__}")
+    root.add_argument(
+        "--json", action="store_true", help="Versioned JSON output (accepted anywhere)"
+    )
+    commands = root.add_subparsers(dest="command", required=True)
+    packages = sub(
+        commands, "packages", "Register immutable package manifests"
+    ).add_subparsers(dest="operation", required=True)
+    package = sub(packages, "apply", "Register a reviewed package")
+    package.add_argument("manifest")
+    package.add_argument("--recommend", action="store_true")
+    snapshot = sub(
+        packages, "snapshot", "Export a public catalog snapshot for offline authoring"
+    )
+    snapshot.add_argument("--out", required=True)
+    nodes = sub(commands, "nodes", "Discover curated tools").add_subparsers(
+        dest="operation", required=True
+    )
+    search = sub(nodes, "search", "Search qualified tool names and summaries")
+    search.add_argument(
+        "query", help="Keyword or qualified tool name (e.g. release, write_file)"
+    )
+    show = sub(nodes, "show", "Inspect a single node contract")
+    show.add_argument("tool")
+    show.add_argument("--version")
+    for name in ("schema", "validate", "preview", "test"):
+        offline = sub(commands, name, "Offline " + name)
+        offline.formatter_class = argparse.RawDescriptionHelpFormatter
+        source_options(offline, fixtures=name == "test", inputs=name == "preview")
+        offline.epilog = RECIPE_HELP if name != "test" else FIXTURE_HELP
+    recipes = sub(commands, "recipes", "Resolve and inspect revisions").add_subparsers(
+        dest="operation", required=True
+    )
+    resolve = sub(recipes, "resolve", "Resolve candidate pins")
+    resolve.add_argument("source")
+    resolve.add_argument("--base", required=True)
+    resolve.add_argument("--lock-out", required=True)
+    resolve.add_argument("--refresh-pins", nargs="*", default=None)
+    resolve.add_argument("--refresh-policies", action="store_true")
+    history = sub(recipes, "history", "List immutable revisions")
+    history.add_argument("recipe")
+    get = sub(recipes, "get", "Fetch a revision and its lock and fixtures")
+    get.add_argument("revision")
+    get.add_argument("--out", required=True)
+    get.add_argument("--lock-out")
+    get.add_argument("--fixtures-out")
+    publish = sub(commands, "publish", "Publish a reviewed revision")
+    source_options(publish, fixtures=True)
+    publish.add_argument("--base", required=True)
+    publish.add_argument("--accept-pin-changes")
+    publish.add_argument("--lock-out")
+    run = sub(commands, "run", "Submit a manual run")
+    run.add_argument("revision")
+    run.add_argument("--input", required=True)
+    run.add_argument("--allow-write", action="append", default=[])
+    run.add_argument("--approval")
+    run.add_argument("--key", required=True)
+    run.add_argument("--wait", action="store_true")
+    run.add_argument("--timeout", type=float, default=600)
+    runs = sub(commands, "runs", "Inspect or cancel runs").add_subparsers(
+        dest="operation", required=True
+    )
+    sub(runs, "new-key", "Create a full epoch-bound request key")
+    for name in ("get", "cancel"):
+        sub(runs, name, "Run " + name).add_argument("id")
+    connections = sub(
+        commands, "connections", "Review or configure connections"
+    ).add_subparsers(dest="operation", required=True)
+    sub(connections, "list", "List connection summaries")
+    sub(connections, "new-id", "Generate a never-reused ID for a new connection")
+    apply = sub(connections, "apply", "Review or apply connection changes")
+    apply.add_argument("config")
+    apply.add_argument("--dry-run", action="store_true")
+    apply.add_argument("--accept-impact")
+    runtime = sub(commands, "runtime", "Runtime compatibility").add_subparsers(
+        dest="operation", required=True
+    )
+    sub(runtime, "check", "Check stored fixtures and raw contracts while paused")
+    servers = sub(commands, "servers", "Server build administration").add_subparsers(
+        dest="operation", required=True
+    )
+    discover = sub(
+        servers,
+        "discover",
+        "Inspect upstream tool schemas using a disposable test connection",
+    )
+    discover.add_argument("profile")
+    discover.add_argument("--synthetic", action="store_true")
+    approve = sub(servers, "approve", "Test and approve a candidate server build")
+    approve.add_argument("profile")
+    approve.add_argument("--build", required=True)
+    workspace = sub(
+        commands, "workspace", "Execution history administration"
+    ).add_subparsers(dest="operation", required=True)
+    sub(workspace, "pause", "Pause dispatch")
+    sub(workspace, "resume", "Resume verified history")
+    sub(
+        workspace, "acknowledge-loss", "Acknowledge incomplete restored history"
+    ).add_argument("--reason", required=True)
+    grants = sub(commands, "grants", "Change an actor's permissions").add_subparsers(
+        dest="operation", required=True
+    )
+    grant = sub(
+        grants,
+        "apply",
+        "Set permissions and optionally read a token from an environment variable",
+    )
+    grant.add_argument("actor")
+    grant.add_argument("--permission", action="append", default=[])
+    grant.add_argument("--token-env")
+    sub(
+        commands, "migrate", "Apply database schema migrations from the installed build"
+    )
+    bootstrap = sub(commands, "init", "Initialize a new empty workspace")
+    bootstrap.add_argument("--actor", default="operator")
+    server = sub(commands, "serve", "Start the private API")
+    server.add_argument("--port", type=int, default=8745)
+    server.add_argument(
+        "--synthetic", action="store_true", help="Controlled test processes only"
+    )
+    worker = sub(commands, "worker", "Start the designated host worker")
+    worker.add_argument("--once", action="store_true")
+    worker.add_argument(
+        "--synthetic", action="store_true", help="Controlled test processes only"
+    )
+    build = sub(commands, "build-digest", "Hash reviewed server build artifacts")
+    build.add_argument("profile")
+    return root
+
+
+def source_file(path):
+    try:
+        data = Path(path).read_bytes()
+        if len(data) > MAX_BYTES:
+            raise Diagnostic("PAYLOAD_LIMIT")
+        return data.decode("utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise Diagnostic("INVALID_SOURCE") from exc
+
+
+def companion(path):
+    return Path(path).with_suffix(".lock.json")
+
+
+def local_catalog():
+    path = os.environ.get("ORCHEO_CATALOG")
+    if not path:
+        return Catalog()
+    snapshot = read_json(path)
+    return Catalog(snapshot["manifests"], snapshot["recommended"])
+
+
+def local_compile(args):
+    source = source_file(args.source)
+    lock = None
+    if not args.no_lock and (args.lock or companion(args.source).exists()):
+        lock = read_json(args.lock or companion(args.source))
+        compiled = compile_locked(source, args.source, lock)
+    else:
+        compiled = compile_source(source, args.source, local_catalog())
+    return compiled, lock
+
+
+def fixture_files(paths):
+    result = {}
+    for value in paths:
+        path = Path(value)
+        files = sorted(path.glob("*.json")) if path.is_dir() else [path]
+        if not files:
+            raise Diagnostic("FIXTURES_REQUIRED")
+        for file in files:
+            if file.name in result:
+                raise Diagnostic("DUPLICATE_FIXTURE_NAME")
+            result[file.name] = read_json(file)
+    return result
+
+
+def revision_parts(value):
+    recipe, separator, revision = value.partition("@")
+    if not separator or not recipe or not revision:
+        raise Diagnostic("EXACT_REVISION_REQUIRED")
+    return recipe, revision
+
+
+def api(method, path, body=None):
+    token = os.environ.get("ORCHEO_TOKEN")
+    if not token:
+        raise Diagnostic("CREDENTIAL_REQUIRED", exit_code=3)
+    url = os.environ.get("ORCHEO_URL", "http://127.0.0.1:8745").rstrip("/") + path
+    req = Request(
+        url,
+        method=method,
+        data=canonical(body) if body is not None else None,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urlopen(req, timeout=120) as response:
+            result = parse_json(response.read())
+    except HTTPError as exc:
+        result = parse_json(exc.read())
+    except (URLError, OSError, ValueError):
+        raise Diagnostic("SERVICE_UNAVAILABLE", exit_code=1) from None
+    if not result["ok"]:
+        detail = result["diagnostics"][0]
+        raise Diagnostic(
+            detail["code"],
+            exit_code=result.get("exitCode", 1),
+            **{key: value for key, value in detail.items() if key != "code"},
+        )
+    return result["data"]
+
+
+def load_config(path):
+    try:
+        with open(path, "rb") as file:
+            return (
+                tomllib.load(file)
+                if str(path).endswith(".toml")
+                else parse_json(file.read())
+            )
+    except (OSError, ValueError):
+        raise Diagnostic("INVALID_CONFIG") from None
+
+
+def local_service():
+    from .service import Service
+    from .storage import Storage
+
+    try:
+        profiles = (
+            load_config(os.environ["ORCHEO_PROFILES"])["profiles"]
+            if "ORCHEO_PROFILES" in os.environ
+            else {}
+        )
+        storage = Storage(
+            os.environ["ORCHEO_DSN"],
+            os.environ.get("ORCHEO_WORKSPACE", "default"),
+            os.environ["ORCHEO_STATE_DIR"],
+        )
+        return Service(
+            storage,
+            os.environ["ORCHEO_PAYLOAD_KEY"],
+            profiles,
+            retention_seconds=int(
+                os.environ.get("ORCHEO_PAYLOAD_RETENTION_SECONDS", "604800")
+            ),
+            run_timeout=int(os.environ.get("ORCHEO_RUN_TIMEOUT_SECONDS", "600")),
+        )
+    except (KeyError, ValueError):
+        raise Diagnostic("SERVICE_CONFIGURATION_REQUIRED", exit_code=1) from None
+
+
+def command(args):
+    name = args.command
+    if name == "packages":
+        if args.operation == "snapshot":
+            snapshot = api("GET", "/packages")
+            write_json(args.out, snapshot)
+            return {"catalogFile": args.out}, [], 0
+        return (
+            api(
+                "POST",
+                "/packages",
+                {"manifest": read_json(args.manifest), "recommend": args.recommend},
+            ),
+            [],
+            0,
+        )
+    if name == "nodes":
+        catalog = local_catalog()
+        data = (
+            catalog.search(args.query)
+            if args.operation == "search"
+            else catalog.show(args.tool, args.version)
+        )
+        return data, [], 0
+    if name in ("schema", "validate", "preview", "test", "publish"):
+        compiled, lock = local_compile(args)
+        if name == "schema":
+            return compiled.plan["inputs"], compiled.diagnostics, 0
+        if name == "validate":
+            return (
+                {"recipe": compiled.recipe, "planDigest": compiled.digest},
+                compiled.diagnostics,
+                0,
+            )
+        if name == "preview":
+            return (
+                preview(compiled, read_json(args.input) if args.input else None, lock),
+                compiled.diagnostics,
+                0,
+            )
+        if name == "test":
+            results = asyncio.run(
+                test_fixtures(
+                    compiled.plan, compiled.manifests, fixture_files(args.fixture)
+                )
+            )
+            data = results[0] if len(results) == 1 else {"fixtures": results}
+            return data, [], 0 if all(value["ok"] for value in results) else 2
+        if not lock:
+            raise Diagnostic("LOCK_REQUIRED")
+        result = api(
+            "POST",
+            f"/recipes/{quote(compiled.recipe)}/revisions",
+            {
+                "source": compiled.source,
+                "base": args.base,
+                "lock": lock,
+                "accepted": args.accept_pin_changes,
+                "fixtures": fixture_files(args.fixture),
+                "planDigest": compiled.digest,
+            },
+        )
+        lock_out = args.lock_out or companion(args.source)
+        write_json(lock_out, result.pop("lock"))
+        return {**result, "lockFile": str(lock_out)}, [], 0
+    if name == "recipes":
+        if args.operation == "resolve":
+            source = source_file(args.source)
+            compiler = Compiler(source, args.source)
+            compiler.parse()
+            recipe = compiler.root[0]
+            refresh = ["*"] if args.refresh_pins == [] else args.refresh_pins
+            result = api(
+                "POST",
+                f"/recipes/{quote(recipe)}/resolve",
+                {
+                    "source": source,
+                    "base": args.base,
+                    "refresh": refresh,
+                    "refreshPolicies": args.refresh_policies,
+                },
+            )
+            write_json(args.lock_out, result.pop("lock"))
+            return {**result, "lockFile": args.lock_out}, [], 0
+        if args.operation == "history":
+            return api("GET", f"/recipes/{quote(args.recipe)}/revisions"), [], 0
+        recipe, revision = revision_parts(args.revision)
+        record = api("GET", f"/recipes/{quote(recipe)}/revisions/{quote(revision)}")
+        path = Path(args.out)
+        path.write_bytes(record["source"].encode())
+        lock_out = args.lock_out or companion(path)
+        write_json(lock_out, record["lock"])
+        fixtures_out = Path(args.fixtures_out or path.with_suffix(".fixtures"))
+        fixtures_out.mkdir(parents=True, exist_ok=True)
+        for file, value in record["fixtures"].items():
+            write_json(fixtures_out / file, value)
+        return (
+            {
+                "recipe": recipe,
+                "revision": revision,
+                "sourceFile": str(path),
+                "lockFile": str(lock_out),
+                "fixtures": [str(fixtures_out / file) for file in record["fixtures"]],
+            },
+            [],
+            0,
+        )
+    if name == "runs":
+        if args.operation == "new-key":
+            epoch = api("GET", "/workspace/epoch")["epoch"]
+            return {"key": f"{epoch}:{new_id()}"}, [], 0
+        path = f"/runs/{quote(args.id)}"
+        return (
+            api("GET", path)
+            if args.operation == "get"
+            else api("POST", path + "/cancel", {}),
+            [],
+            0,
+        )
+    if name == "run":
+        import math
+
+        if not math.isfinite(args.timeout) or args.timeout < 0:
+            raise Diagnostic("INVALID_WAIT_TIMEOUT")
+        recipe, revision = revision_parts(args.revision)
+        try:
+            reviewed = parse_json(args.approval) if args.approval else None
+        except ValueError:
+            raise Diagnostic("INVALID_WRITE_APPROVAL") from None
+        result = api(
+            "POST",
+            "/runs",
+            {
+                "recipe": recipe,
+                "revision": revision,
+                "inputs": read_json(args.input),
+                "writes": args.allow_write,
+                "approval": reviewed,
+                "key": args.key,
+            },
+        )
+        if not args.wait:
+            return result, [], 0
+        deadline = time.monotonic() + args.timeout
+        while result["state"] in ("queued", "running"):
+            if time.monotonic() >= deadline:
+                return result, [], 6
+            time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+            result = api("GET", f"/runs/{quote(result['id'])}")
+        return (
+            result,
+            [],
+            {"succeeded": 0, "failed": 4, "cancelled": 4, "unknown": 5}[
+                result["state"]
+            ],
+        )
+    if name == "connections":
+        if args.operation == "list":
+            return api("GET", "/connections"), [], 0
+        if args.operation == "new-id":
+            return api("GET", "/connections/new-id"), [], 0
+        return (
+            api(
+                "POST",
+                "/connections",
+                {
+                    "connections": load_config(args.config)["connections"],
+                    "dryRun": args.dry_run,
+                    "acceptImpact": args.accept_impact,
+                },
+            ),
+            [],
+            0,
+        )
+    if name == "runtime":
+        result = api("POST", "/runtime/check", {})
+        return (
+            result,
+            [],
+            0 if result["contractTestsPassed"] and not result["blocked"] else 3,
+        )
+    if name == "servers":
+        if args.operation == "discover":
+            from .mcp import StdioSession, build_digest, fingerprint, launch, PROTOCOL
+
+            profile = load_config(os.environ["ORCHEO_PROFILES"])["profiles"][
+                args.profile
+            ]
+            build = build_digest(profile)
+            command, env = launch(
+                profile,
+                {"package": profile["package"], "build": build},
+                testing=True,
+                synthetic=args.synthetic,
+            )
+            session = StdioSession(command, env, profile.get("timeout", 30))
+            try:
+                session.verify({})
+                return (
+                    {
+                        "build": build,
+                        "protocol": PROTOCOL,
+                        "toolListNotifications": session.notifications,
+                        "tools": [
+                            {
+                                "name": name,
+                                "inputSchema": tool["inputSchema"],
+                                "outputSchema": tool.get("outputSchema"),
+                                "fingerprint": fingerprint(tool),
+                            }
+                            for name, tool in sorted(session.schemas.items())
+                        ],
+                    },
+                    [],
+                    0,
+                )
+            finally:
+                session.close()
+        result = api(
+            "POST", f"/servers/{quote(args.profile)}/approve", {"build": args.build}
+        )
+        return result, [], 0 if result["approved"] else 3
+    if name == "workspace":
+        return (
+            api(
+                "POST",
+                f"/workspace/{args.operation}",
+                {"reason": args.reason} if args.operation == "acknowledge-loss" else {},
+            ),
+            [],
+            0,
+        )
+    if name == "grants":
+        return (
+            api(
+                "POST",
+                "/grants",
+                {
+                    "actor": args.actor,
+                    "permissions": args.permission,
+                    "credential": os.environ.get(args.token_env)
+                    if args.token_env
+                    else None,
+                },
+            ),
+            [],
+            0,
+        )
+    if name == "build-digest":
+        from .mcp import build_digest
+
+        profiles = load_config(os.environ["ORCHEO_PROFILES"])["profiles"]
+        return {"build": build_digest(profiles[args.profile])}, [], 0
+    service = local_service()
+    if name == "migrate":
+        service.storage.migrate()
+        return {"schemaVersion": 1}, [], 0
+    if name == "init":
+        from .service import token_hash
+
+        token = os.environ.get("ORCHEO_TOKEN")
+        if not token:
+            raise Diagnostic("CREDENTIAL_REQUIRED", exit_code=3)
+        service.storage.initialize(
+            args.actor, token_hash(token), ["read", "publish", "execute", "administer"]
+        )
+        return {"workspace": service.workspace}, [], 0
+    if name == "serve":
+        from .api import serve
+
+        serve(service, port=args.port, synthetic=args.synthetic)
+    if name == "worker":
+        from .worker import Worker
+
+        Worker(service, synthetic=args.synthetic).serve(once=args.once)
+    return {}, [], 0
+
+
+def main():
+    argv = [arg for arg in sys.argv[1:] if arg != "--json"]
+    try:
+        args = parser().parse_args(argv)
+        data, diagnostics, code = command(args)
+        response = envelope(data, diagnostics, ok=code == 0)
+    except Diagnostic as exc:
+        response, code = envelope(diagnostics=[exc.data], ok=False), exc.exit_code
+    except KeyboardInterrupt:
+        response, code = envelope(diagnostics=[{"code": "INTERRUPTED"}], ok=False), 1
+    except (OSError, KeyError, ValueError, TypeError):
+        response, code = (
+            envelope(diagnostics=[{"code": "INVALID_OR_UNAVAILABLE_DATA"}], ok=False),
+            2,
+        )
+    except Exception:
+        response, code = (
+            envelope(diagnostics=[{"code": "OPERATIONAL_FAILURE"}], ok=False),
+            1,
+        )
+    sys.stdout.write(json.dumps(response, ensure_ascii=False, allow_nan=False) + "\n")
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,782 @@
+"""Compile the v1 recipe dialect from Python AST into a canonical JSON plan."""
+
+from __future__ import annotations
+
+import ast
+import difflib
+import keyword
+import re
+from dataclasses import dataclass
+from typing import Callable
+
+from jsonschema import Draft202012Validator
+
+from .catalog import Catalog
+from .core import (
+    Diagnostic,
+    IR_VERSION,
+    MAX_BYTES,
+    MAX_STEPS,
+    canonical,
+    conflict,
+    digest,
+    plan_digest,
+    pointer,
+    source_digest,
+)
+
+START = "__start__"
+END = "__end__"
+TYPES = {
+    "str": "string",
+    "int": "integer",
+    "float": "number",
+    "bool": "boolean",
+    "dict": "object",
+    "list": "array",
+}
+CONSTRAINTS = {
+    "min_length": "minLength",
+    "max_length": "maxLength",
+    "minimum": "minimum",
+    "maximum": "maximum",
+    "min_items": "minItems",
+    "max_items": "maxItems",
+    "pattern": "pattern",
+}
+
+
+def validation_error(value, schema):
+    error = next(Draft202012Validator(schema).iter_errors(value), None)
+    if error:
+        return list(error.absolute_path)
+    if schema.get("x-nonblank") and isinstance(value, str) and not value.strip():
+        return []
+    if schema.get("x-export-path") and isinstance(value, str):
+        filename = value.removeprefix("/exports/")
+        if (
+            not value.startswith("/exports/")
+            or filename in ("", ".", "..")
+            or any(c in filename for c in "/\\\0\n\r")
+        ):
+            return []
+    return None
+
+
+def validate_value(value, schema, code, path, step=None):
+    error = validation_error(value, schema)
+    if error is not None:
+        details = {"path": path + "".join("/" + pointer(part) for part in error)}
+        if step is not None:
+            details["step"] = step
+        raise Diagnostic(code, **details)
+
+
+def reference(expr):
+    return isinstance(expr, dict) and set(expr) == {"$state"}
+
+
+def children(expr):
+    if isinstance(expr, dict):
+        return expr.get("$object", expr).items()
+    return enumerate(expr) if isinstance(expr, list) else ()
+
+
+def is_dynamic(expr):
+    return reference(expr) or any(is_dynamic(value) for _, value in children(expr))
+
+
+def literal_value(expr):
+    if isinstance(expr, list):
+        return [literal_value(value) for value in expr]
+    if isinstance(expr, dict):
+        return {key: literal_value(value) for key, value in children(expr)}
+    return expr
+
+
+def write_set(plan):
+    return [step for step in plan["route"] if plan["steps"][step]["effect"] == "write"]
+
+
+@dataclass
+class Compilation:
+    recipe: str
+    source: str
+    plan: dict
+    manifests: list
+    diagnostics: list
+    source_map: dict
+
+    @property
+    def digest(self):
+        return plan_digest(self.plan)
+
+
+class Compiler:
+    def __init__(
+        self,
+        source,
+        filename="recipe.py",
+        catalog=None,
+        resolve_pin: Callable | None = None,
+    ):
+        self.source = source
+        self.filename = filename
+        self.catalog = catalog or Catalog()
+        self.resolve_pin = resolve_pin
+        self.definitions = {}
+        self.inputs = {}
+        self.nodes = {}
+        self.edges = []
+        self.graph = None
+        self.root = None
+        self.imports = set()
+        self.diagnostics = []
+        self.manifests = {}
+        self.source_map = {}
+
+    def location(self, node):
+        line = self.source.splitlines()[node.lineno - 1]
+        column = len(line.encode()[: node.col_offset].decode("utf-8")) + 1
+        return {"file": self.filename, "line": node.lineno, "column": column}
+
+    def fail(self, code, node, **details):
+        raise Diagnostic(code, severity="error", source=self.location(node), **details)
+
+    def call(self, expr, positional, names):
+        if not isinstance(expr, ast.Call) or len(expr.args) != positional:
+            self.fail("UNSUPPORTED_SYNTAX", expr)
+        result = {}
+        for arg in expr.keywords:
+            if (
+                arg.arg is None
+                or arg.arg in result
+                or (names is not None and arg.arg not in names)
+            ):
+                self.fail("UNSUPPORTED_SYNTAX", arg)
+            result[arg.arg] = arg.value
+        return result
+
+    def name(self, expr):
+        if isinstance(expr, ast.Name):
+            return expr.id
+        return None
+
+    def string(self, expr):
+        if not isinstance(expr, ast.Constant) or type(expr.value) is not str:
+            self.fail("EXPECTED_LITERAL_STRING", expr)
+        return expr.value
+
+    def identifier(self, name, expr):
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name) or keyword.iskeyword(name):
+            self.fail("INVALID_IDENTIFIER", expr, name=name)
+        return name
+
+    def mapping(self, expr):
+        if not isinstance(expr, ast.Dict):
+            self.fail("EXPECTED_MAPPING", expr)
+        result = {}
+        for key_node, value in zip(expr.keys, expr.values):
+            if key_node is None:
+                self.fail("UNSUPPORTED_SYNTAX", expr)
+            key = self.string(key_node)
+            if key in result:
+                self.fail("DUPLICATE_KEY", key_node)
+            result[key] = value
+        return result
+
+    def expression(self, expr):
+        if isinstance(expr, ast.Constant) and type(expr.value) in (
+            str,
+            int,
+            float,
+            bool,
+            type(None),
+        ):
+            try:
+                canonical(expr.value)
+            except ValueError:
+                self.fail("INVALID_LITERAL", expr)
+            return expr.value
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.USub):
+            value = self.expression(expr.operand)
+            if type(value) in (int, float):
+                return -value
+        if isinstance(expr, ast.List):
+            return [self.expression(value) for value in expr.elts]
+        if isinstance(expr, ast.Dict):
+            result = {
+                key: self.expression(value) for key, value in self.mapping(expr).items()
+            }
+            return (
+                {"$object": result}
+                if "$state" in result or "$object" in result
+                else result
+            )
+        if isinstance(expr, (ast.Attribute, ast.Subscript)):
+            path = []
+            node = expr
+            while isinstance(node, (ast.Attribute, ast.Subscript)):
+                if isinstance(node, ast.Attribute):
+                    path.append(node.attr)
+                else:
+                    value = self.expression(node.slice)
+                    if type(value) not in (str, int) or (
+                        type(value) is int and value < 0
+                    ):
+                        self.fail("INVALID_STATE_PATH", node)
+                    path.append(value)
+                node = node.value
+            if self.name(node) == "state" and isinstance(path[-1], str):
+                return {"$state": list(reversed(path))}
+        self.fail("UNSUPPORTED_SYNTAX", expr)
+
+    def input_schema(self, expr):
+        if self.name(expr) in TYPES:
+            return {"type": TYPES[expr.id]}
+        if isinstance(expr, ast.Subscript) and self.name(expr.value) == "list":
+            return {"type": "array", "items": self.input_schema(expr.slice)}
+        if isinstance(expr, ast.Call) and self.name(expr.func) == "Input":
+            values = self.call(expr, 1, set(CONSTRAINTS))
+            schema = self.input_schema(expr.args[0])
+            for key, value in values.items():
+                literal = self.expression(value)
+                if is_dynamic(literal) or isinstance(literal, (list, dict)):
+                    self.fail("INVALID_INPUT_CONSTRAINT", value)
+                allowed_kinds = {
+                    "minLength": "string",
+                    "maxLength": "string",
+                    "pattern": "string",
+                    "minItems": "array",
+                    "maxItems": "array",
+                }
+                constraint = CONSTRAINTS[key]
+                if (
+                    constraint in allowed_kinds
+                    and schema.get("type") != allowed_kinds[constraint]
+                ):
+                    self.fail("INVALID_INPUT_CONSTRAINT", value)
+                if constraint in ("minimum", "maximum") and schema.get("type") not in (
+                    "integer",
+                    "number",
+                ):
+                    self.fail("INVALID_INPUT_CONSTRAINT", value)
+                schema[constraint] = literal
+            try:
+                Draft202012Validator.check_schema(schema)
+            except Exception:
+                self.fail("INVALID_INPUT_CONSTRAINT", expr)
+            return schema
+        self.fail("UNSUPPORTED_INPUT_TYPE", expr)
+
+    def definition(self, name, expr):
+        values = self.call(expr, 1, {"version", "connection"})
+        selector = {"tool": self.string(expr.args[0])}
+        selector.update({key: self.string(value) for key, value in values.items()})
+        self.definitions[name] = selector
+
+    def graph_declaration(self, name, expr):
+        if self.graph is not None:
+            self.fail("UNSUPPORTED_GRAPH_SHAPE", expr)
+        values = self.call(expr, 0, {"inputs"})
+        self.graph = name
+        if "inputs" in values:
+            for key, value in self.mapping(values["inputs"]).items():
+                self.identifier(key, value)
+                self.inputs[key] = self.input_schema(value)
+                self.source_map[f"/inputs/{pointer(key)}"] = self.location(value)
+
+    def assignment(self, stmt):
+        if (
+            len(stmt.targets) != 1
+            or not isinstance(stmt.targets[0], ast.Name)
+            or not isinstance(stmt.value, ast.Call)
+        ):
+            self.fail("UNSUPPORTED_SYNTAX", stmt)
+        name = stmt.targets[0].id
+        if (
+            name in self.definitions
+            or name in self.imports
+            or name == self.graph
+            or self.root
+        ):
+            self.fail("DUPLICATE_DECLARATION", stmt)
+        expr = stmt.value
+        if self.name(expr.func) == "tool":
+            self.definition(name, expr)
+        elif self.name(expr.func) == "StateGraph":
+            self.graph_declaration(name, expr)
+        elif (
+            name == "workflow"
+            and isinstance(expr.func, ast.Attribute)
+            and self.name(expr.func.value) == self.graph
+            and expr.func.attr == "compile"
+        ):
+            values = self.call(expr, 0, {"name", "output"})
+            if set(values) != {"name", "output"}:
+                self.fail("INVALID_ROOT", expr)
+            recipe = self.string(values["name"])
+            if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", recipe):
+                self.fail("INVALID_RECIPE_NAME", values["name"])
+            self.root = (recipe, self.expression(values["output"]), values["output"])
+        else:
+            self.fail("UNSUPPORTED_SYNTAX", stmt)
+
+    def endpoint(self, expr):
+        name = self.name(expr)
+        if name in ("START", "END"):
+            return START if name == "START" else END
+        value = self.string(expr)
+        self.identifier(value, expr)
+        return value
+
+    def builder(self, stmt):
+        expr = stmt.value
+        if (
+            self.root
+            or not isinstance(expr, ast.Call)
+            or not isinstance(expr.func, ast.Attribute)
+            or self.name(expr.func.value) != self.graph
+        ):
+            self.fail("UNSUPPORTED_SYNTAX", stmt)
+        self.call(expr, 2, set())
+        if expr.func.attr == "add_edge":
+            self.edges.append(
+                (self.endpoint(expr.args[0]), self.endpoint(expr.args[1]), expr)
+            )
+            return
+        if expr.func.attr != "add_node":
+            self.fail("UNSUPPORTED_SYNTAX", expr)
+        step = self.identifier(self.string(expr.args[0]), expr.args[0])
+        if step in self.nodes or step in self.inputs:
+            self.fail("DUPLICATE_STEP", expr.args[0], step=step)
+        node = expr.args[1]
+        if (
+            not isinstance(node, ast.Call)
+            or self.name(node.func) not in self.definitions
+        ):
+            self.fail("UNKNOWN_DEFINITION", node, step=step)
+        args = self.call(node, 0, None)
+        self.nodes[step] = (self.definitions[node.func.id], args, node)
+        self.source_map[f"/steps/{step}"] = self.location(node)
+        for key, value in args.items():
+            self.source_map[f"/steps/{step}/args/{pointer(key)}"] = self.location(value)
+
+    def parse(self):
+        if len(self.source.encode()) > MAX_BYTES:
+            raise Diagnostic("PAYLOAD_LIMIT")
+        try:
+            tree = ast.parse(self.source, filename=self.filename)
+        except SyntaxError as exc:
+            raise Diagnostic(
+                "SYNTAX_ERROR",
+                severity="error",
+                source={
+                    "file": self.filename,
+                    "line": exc.lineno,
+                    "column": exc.offset,
+                },
+            ) from exc
+        allowed = {"END", "START", "Input", "StateGraph", "state", "tool"}
+        for index, stmt in enumerate(tree.body):
+            if (
+                index == 0
+                and isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            ):
+                continue
+            if (
+                isinstance(stmt, ast.ImportFrom)
+                and stmt.module == "orcheo"
+                and stmt.level == 0
+                and not self.graph
+                and not self.definitions
+            ):
+                for alias in stmt.names:
+                    if (
+                        alias.asname
+                        or alias.name not in allowed
+                        or alias.name in self.imports
+                    ):
+                        self.fail("UNSUPPORTED_IMPORT", stmt)
+                    self.imports.add(alias.name)
+            elif isinstance(stmt, ast.Assign):
+                self.assignment(stmt)
+            elif isinstance(stmt, ast.Expr):
+                self.builder(stmt)
+            else:
+                self.fail("UNSUPPORTED_SYNTAX", stmt)
+        if not self.root or not self.nodes or len(self.nodes) > MAX_STEPS:
+            raise Diagnostic("INVALID_ROOT")
+        required = {"StateGraph", "tool", "START", "END"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id in allowed:
+                required.add(node.id)
+        if not required <= self.imports:
+            raise Diagnostic(
+                "MISSING_ORCHEO_IMPORT", expected=sorted(required - self.imports)
+            )
+        return tree
+
+    def route(self):
+        outgoing = {}
+        incoming = set()
+        for start, end, node in self.edges:
+            if (
+                start not in self.nodes
+                and start != START
+                or end not in self.nodes
+                and end != END
+            ):
+                self.fail("UNKNOWN_ENDPOINT", node)
+            if start in outgoing or end in incoming:
+                self.fail("UNSUPPORTED_GRAPH_SHAPE", node)
+            outgoing[start] = end
+            incoming.add(end)
+        route = []
+        current = START
+        while current != END:
+            if current not in outgoing:
+                raise Diagnostic("UNREACHABLE_STEP", step=current)
+            current = outgoing[current]
+            if current in route:
+                raise Diagnostic("CYCLE", step=current)
+            if current != END:
+                route.append(current)
+        if set(route) != set(self.nodes):
+            raise Diagnostic(
+                "UNREACHABLE_STEP", expected=sorted(set(self.nodes) - set(route))
+            )
+        return route
+
+    def inferred_schema(self, expr, available, node, path, step):
+        if reference(expr):
+            root, *parts = expr["$state"]
+            if root not in available:
+                self.fail("UNAVAILABLE_STATE_VALUE", node, path=path, step=step)
+            schema = available[root]
+            uncertain = False
+            for part in parts:
+                kind = schema.get("type")
+                if kind == "object" and type(part) is str:
+                    properties = schema.get("properties", {})
+                    if (
+                        part not in properties
+                        and schema.get("additionalProperties") is False
+                    ):
+                        self.fail("UNKNOWN_STATE_PATH", node, step=step, path=path)
+                    uncertain |= part not in schema.get("required", [])
+                    schema = properties.get(part, {})
+                elif kind == "array" and type(part) is int:
+                    uncertain = True
+                    schema = schema.get("items", {})
+                elif not kind:
+                    uncertain = True
+                    schema = {}
+                else:
+                    self.fail("INVALID_STATE_PATH", node, step=step, path=path)
+            if uncertain:
+                self.diagnostics.append(
+                    {
+                        "severity": "warning",
+                        "code": "RUNTIME_STATE_CHECK",
+                        "step": step,
+                        "path": path,
+                        "source": self.location(node),
+                    }
+                )
+            return schema
+        if isinstance(expr, dict):
+            return {
+                "type": "object",
+                "properties": {
+                    key: self.inferred_schema(
+                        value, available, node, path + "/" + pointer(key), step
+                    )
+                    for key, value in children(expr)
+                },
+            }
+        if isinstance(expr, list):
+            return {
+                "type": "array",
+                "prefixItems": [
+                    self.inferred_schema(
+                        value, available, node, path + "/" + str(index), step
+                    )
+                    for index, value in enumerate(expr)
+                ],
+            }
+        kind = {
+            str: "string",
+            int: "integer",
+            float: "number",
+            bool: "boolean",
+            type(None): "null",
+        }[type(expr)]
+        return {"type": kind}
+
+    def check_expression(self, expr, inferred, expected, node, path, step):
+        actual_type = inferred.get("type")
+        expected_type = expected.get("type")
+        if (
+            actual_type
+            and expected_type
+            and actual_type != expected_type
+            and (actual_type, expected_type) != ("integer", "number")
+        ):
+            self.fail(
+                "INVALID_ARGUMENT_TYPE",
+                node,
+                step=step,
+                path=path,
+                expected=expected_type,
+            )
+        if expected.get("x-literal") and is_dynamic(expr):
+            self.fail("LITERAL_ARGUMENT_REQUIRED", node, step=step, path=path)
+        if not is_dynamic(expr):
+            if validation_error(literal_value(expr), expected) is not None:
+                self.fail("INVALID_ARGUMENT_VALUE", node, step=step, path=path)
+        elif not reference(expr) and isinstance(expr, dict):
+            properties = expected.get("properties", {})
+            keys = dict(children(expr))
+            if set(expected.get("required", [])) - keys.keys():
+                self.fail("INVALID_ARGUMENT_VALUE", node, step=step, path=path)
+            for key, value in keys.items():
+                if (
+                    key not in properties
+                    and expected.get("additionalProperties") is False
+                ):
+                    self.fail(
+                        "INVALID_ARGUMENT_VALUE",
+                        node,
+                        step=step,
+                        path=f"{path}/{pointer(key)}",
+                    )
+                self.check_expression(
+                    value,
+                    inferred.get("properties", {}).get(key, {}),
+                    properties.get(key, {}),
+                    node,
+                    f"{path}/{pointer(key)}",
+                    step,
+                )
+        elif isinstance(expr, list):
+            for index, value in enumerate(expr):
+                self.check_expression(
+                    value,
+                    inferred.get("prefixItems", [])[index],
+                    expected.get("items", {}),
+                    node,
+                    f"{path}/{index}",
+                    step,
+                )
+
+    def compile(self):
+        self.parse()
+        route = self.route()
+        available = dict(self.inputs)
+        steps = {}
+        for step in route:
+            selector, args, node = self.nodes[step]
+            tool = selector["tool"]
+            pin = self.resolve_pin(step, selector) if self.resolve_pin else None
+            manifest, contract = self.catalog.resolve(
+                tool, pin["version"] if pin else selector.get("version")
+            )
+            manifest_hash = digest(manifest)
+            self.manifests[manifest_hash] = manifest
+            if pin:
+                if pin["manifestDigest"] != manifest_hash:
+                    raise conflict("PIN_MANIFEST_MISMATCH", step=step)
+            else:
+                pin = {
+                    "version": manifest["version"],
+                    "manifestDigest": manifest_hash,
+                    "connection": selector.get("connection", manifest["package"]),
+                }
+            properties = contract["arguments"]["properties"]
+            for key in args:
+                if key not in properties:
+                    close = difflib.get_close_matches(key, properties, n=1)
+                    details = {
+                        "step": step,
+                        "path": f"/steps/{step}/args/{pointer(key)}",
+                        "expected": list(properties),
+                        "tool": tool,
+                        "repairCommands": [
+                            ["orcheo", "nodes", "search", tool, "--json"],
+                            ["orcheo", "nodes", "show", tool, "--json"],
+                        ],
+                    }
+                    if close:
+                        details["hint"] = (
+                            f"Run the catalog search and inspection in repairCommands to confirm "
+                            f"the reviewed arguments. Rename {key} to {close[0]}."
+                        )
+                    keyword_node = next(
+                        item for item in node.keywords if item.arg == key
+                    )
+                    self.fail("UNKNOWN_ARGUMENT", keyword_node, **details)
+            missing = set(contract["arguments"].get("required", [])) - args.keys()
+            if missing:
+                self.fail("MISSING_ARGUMENT", node, step=step, expected=sorted(missing))
+            bound = {}
+            for key, arg in args.items():
+                expr = self.expression(arg)
+                path = f"/steps/{step}/args/{pointer(key)}"
+                expected = properties[key]
+                inferred = self.inferred_schema(expr, available, arg, path, step)
+                self.check_expression(expr, inferred, expected, arg, path, step)
+                bound[key] = expr
+            steps[step] = {
+                "tool": tool,
+                "selector": selector,
+                "pin": pin,
+                "effect": contract["effect"],
+                "args": bound,
+            }
+            available[step] = contract["result"]
+        recipe, output, node = self.root
+        self.inferred_schema(output, available, node, "/output", None)
+        self.source_map["/output"] = self.location(node)
+        input_schema = {
+            "type": "object",
+            "properties": self.inputs,
+            "required": sorted(self.inputs),
+            "additionalProperties": False,
+        }
+        plan = {
+            "version": IR_VERSION,
+            "inputs": input_schema,
+            "steps": steps,
+            "route": route,
+            "output": output,
+        }
+        return Compilation(
+            recipe,
+            self.source,
+            plan,
+            list(self.manifests.values()),
+            self.diagnostics,
+            self.source_map,
+        )
+
+
+def compile_source(source, filename="recipe.py", catalog=None, resolve_pin=None):
+    return Compiler(source, filename, catalog, resolve_pin).compile()
+
+
+def check_lock(lock):
+    try:
+        if lock["version"] != 1 or lock["kind"] not in ("candidate", "published"):
+            raise ValueError
+        plan = lock["plan"]
+        if plan["version"] != IR_VERSION or plan_digest(plan) != lock["planDigest"]:
+            raise ValueError
+        catalog = Catalog(lock["manifests"])
+        for step in plan["steps"].values():
+            pin = step["pin"]
+            manifest, contract = catalog.resolve(step["tool"], pin["version"])
+            if contract.get(
+                "upstreamFingerprint", pin.get("contractFingerprint")
+            ) != pin.get("contractFingerprint"):
+                raise ValueError
+            if (
+                digest(manifest) != pin["manifestDigest"]
+                or step["effect"] != contract["effect"]
+                or not pin["connectionId"]
+                or not pin["policyVersion"]
+            ):
+                raise ValueError
+            if (
+                step["selector"]["tool"] != step["tool"]
+                or step["selector"].get("version", pin["version"]) != pin["version"]
+                or step["selector"].get("connection", manifest["package"])
+                != pin["connection"]
+            ):
+                raise ValueError
+        return catalog
+    except (KeyError, TypeError, ValueError, Diagnostic) as exc:
+        raise conflict("INVALID_LOCK") from exc
+
+
+def compile_locked(source, filename, lock):
+    catalog = check_lock(lock)
+    if source_digest(source) == lock["sourceDigest"]:
+        compiler = Compiler(source, filename)
+        compiler.parse()
+        if compiler.root[0] != lock["recipe"]:
+            raise conflict("LOCK_RECIPE_MISMATCH")
+        return Compilation(
+            lock["recipe"],
+            source,
+            lock["plan"],
+            lock["manifests"],
+            lock.get("diagnostics", []),
+            lock.get("sourceMap", {}),
+        )
+
+    def resolve(step, selector):
+        previous = lock["plan"]["steps"].get(step)
+        if not previous or selector != previous["selector"]:
+            raise conflict("PIN_RESOLUTION_REQUIRED", step=step)
+        return previous["pin"]
+
+    result = compile_source(source, filename, catalog, resolve)
+    if result.recipe != lock["recipe"]:
+        raise conflict("LOCK_RECIPE_MISMATCH")
+    return result
+
+
+def approval(workspace, recipe, revision, plan_hash):
+    return {
+        "workspace": workspace,
+        "recipe": recipe,
+        "revision": revision,
+        "planDigest": plan_hash,
+    }
+
+
+def preview(compilation, inputs=None, lock=None):
+    from .runtime import resolve_value
+
+    plan = compilation.plan
+    if inputs is not None:
+        validate_value(inputs, plan["inputs"], "INVALID_INPUT", "/inputs")
+    calls = []
+    for step in plan["route"]:
+        definition = plan["steps"][step]
+        args = {}
+        for key, expr in definition["args"].items():
+            try:
+                args[key] = resolve_value(expr, inputs or {}, step, "")
+            except Diagnostic:
+                args[key] = expr
+        calls.append(
+            {
+                "step": step,
+                **definition,
+                "args": args,
+                "bindingResolved": bool(definition["pin"].get("connectionId")),
+            }
+        )
+    data = {
+        "recipe": compilation.recipe,
+        "planDigest": compilation.digest,
+        "plan": plan,
+        "calls": calls,
+        "writeSet": write_set(plan),
+        "sourceMap": compilation.source_map,
+    }
+    if (
+        lock
+        and lock["kind"] == "published"
+        and source_digest(compilation.source) == lock["sourceDigest"]
+        and compilation.digest == lock["planDigest"]
+        and compilation.recipe == lock["recipe"]
+    ):
+        data["approval"] = approval(
+            lock["workspace"], lock["recipe"], lock["revision"], compilation.digest
+        )
+    return data

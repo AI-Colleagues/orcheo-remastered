@@ -1,0 +1,496 @@
+{
+  "workspace": "gates",
+  "tag": "v2.4.1",
+  "bodyBytes": 1874,
+  "bodySha256": "d161b879650aaee00ba01d324f361cd621a80514d52a1a66f91f3be8be4cfcd7",
+  "revisions": [
+    "r_934a149334cc4dbb853f8b33eca00764",
+    "r_74c3aa4297244836a8792cad98f11e81"
+  ],
+  "runs": {
+    "initial": {
+      "builds": {
+        "conn_a14e60498c114fcdbf6b8e1f246dc036_4ca0b52db95b4a629f70b39c1ab6ff65": {
+          "build": "dc8a1897405108ca4675ea100db6ac5decd5cfb3b25a9b42a2bd3c5730f342a0",
+          "launchDigest": "82c671776e1cb3968328e4abdea290318f890d87d27eccd80f8e75c61cf893a7",
+          "profile": "filesystem"
+        },
+        "conn_a14e60498c114fcdbf6b8e1f246dc036_7814b407f7074635907d7f110460bd63": {
+          "build": "f43d7b22abe1bc857862653af391476d3cbcf8fe4d50370fbe256e594298c82c",
+          "launchDigest": "9fb05018ffede7cdbee9490924f729f1659c933e2fa8465b35c366ab5ab5b7b3",
+          "profile": "github"
+        }
+      },
+      "created": "2026-12-18T20:02:17.682759+00:00",
+      "diagnostics": [],
+      "finished": "2026-12-18T20:02:18.627730+00:00",
+      "id": "run_3b49e2ba541743ebb343c6a0bd22850b",
+      "outputs": {
+        "tag": "v2.4.1"
+      },
+      "recipe": "release-notes",
+      "revision": "r_934a149334cc4dbb853f8b33eca00764",
+      "runtime": "d684f826a8006d8084aacb1f6435144234163242908a511921dec00f6cc8e90a",
+      "started": "2026-12-18T20:02:18.056308+00:00",
+      "state": "succeeded",
+      "steps": [
+        {
+          "effect": "read",
+          "finished": "2026-12-18T20:02:18.205290+00:00",
+          "started": "2026-12-18T20:02:18.194004+00:00",
+          "state": "succeeded",
+          "step": "fetch",
+          "tool": "github.get_latest_release"
+        },
+        {
+          "effect": "write",
+          "finished": "2026-12-18T20:02:18.621234+00:00",
+          "started": "2026-12-18T20:02:18.610241+00:00",
+          "state": "succeeded",
+          "step": "save",
+          "tool": "filesystem.write_file"
+        }
+      ]
+    },
+    "noNotes": {
+      "builds": {
+        "conn_a14e60498c114fcdbf6b8e1f246dc036_4ca0b52db95b4a629f70b39c1ab6ff65": {
+          "build": "dc8a1897405108ca4675ea100db6ac5decd5cfb3b25a9b42a2bd3c5730f342a0",
+          "launchDigest": "82c671776e1cb3968328e4abdea290318f890d87d27eccd80f8e75c61cf893a7",
+          "profile": "filesystem"
+        },
+        "conn_a14e60498c114fcdbf6b8e1f246dc036_7814b407f7074635907d7f110460bd63": {
+          "build": "f43d7b22abe1bc857862653af391476d3cbcf8fe4d50370fbe256e594298c82c",
+          "launchDigest": "9fb05018ffede7cdbee9490924f729f1659c933e2fa8465b35c366ab5ab5b7b3",
+          "profile": "github"
+        }
+      },
+      "created": "2026-12-18T20:02:19.311665+00:00",
+      "diagnostics": [
+        {
+          "code": "MISSING_STATE_VALUE",
+          "path": "/steps/save/args/content",
+          "step": "save"
+        }
+      ],
+      "finished": "2026-12-18T20:02:19.769710+00:00",
+      "id": "run_a8fd210bf720460e8064e712b5622bc6",
+      "recipe": "release-notes",
+      "revision": "r_934a149334cc4dbb853f8b33eca00764",
+      "runtime": "d684f826a8006d8084aacb1f6435144234163242908a511921dec00f6cc8e90a",
+      "started": "2026-12-18T20:02:19.639865+00:00",
+      "state": "failed",
+      "steps": [
+        {
+          "effect": "read",
+          "finished": "2026-12-18T20:02:19.765849+00:00",
+          "started": "2026-12-18T20:02:19.753282+00:00",
+          "state": "succeeded",
+          "step": "fetch",
+          "tool": "github.get_latest_release"
+        },
+        {
+          "diagnostic": {
+            "code": "MISSING_STATE_VALUE",
+            "path": "/steps/save/args/content",
+            "step": "save"
+          },
+          "finished": "2026-12-18T20:02:19.769705+00:00",
+          "state": "failed",
+          "step": "save"
+        }
+      ]
+    },
+    "edited": {
+      "builds": {
+        "conn_a14e60498c114fcdbf6b8e1f246dc036_4ca0b52db95b4a629f70b39c1ab6ff65": {
+          "build": "dc8a1897405108ca4675ea100db6ac5decd5cfb3b25a9b42a2bd3c5730f342a0",
+          "launchDigest": "82c671776e1cb3968328e4abdea290318f890d87d27eccd80f8e75c61cf893a7",
+          "profile": "filesystem"
+        },
+        "conn_a14e60498c114fcdbf6b8e1f246dc036_7814b407f7074635907d7f110460bd63": {
+          "build": "f43d7b22abe1bc857862653af391476d3cbcf8fe4d50370fbe256e594298c82c",
+          "launchDigest": "9fb05018ffede7cdbee9490924f729f1659c933e2fa8465b35c366ab5ab5b7b3",
+          "profile": "github"
+        }
+      },
+      "created": "2026-12-18T20:02:21.619027+00:00",
+      "diagnostics": [],
+      "finished": "2026-12-18T20:02:22.347306+00:00",
+      "id": "run_ee4ebe52dc0142dda2d471387e7c0ab0",
+      "outputs": {
+        "tag": "v2.4.1"
+      },
+      "recipe": "release-notes",
+      "revision": "r_74c3aa4297244836a8792cad98f11e81",
+      "runtime": "d684f826a8006d8084aacb1f6435144234163242908a511921dec00f6cc8e90a",
+      "started": "2026-12-18T20:02:21.790410+00:00",
+      "state": "succeeded",
+      "steps": [
+        {
+          "effect": "read",
+          "finished": "2026-12-18T20:02:21.932781+00:00",
+          "started": "2026-12-18T20:02:21.922377+00:00",
+          "state": "succeeded",
+          "step": "fetch",
+          "tool": "github.get_latest_release"
+        },
+        {
+          "effect": "write",
+          "finished": "2026-12-18T20:02:22.339555+00:00",
+          "started": "2026-12-18T20:02:22.333350+00:00",
+          "state": "succeeded",
+          "step": "save",
+          "tool": "filesystem.write_file"
+        }
+      ]
+    },
+    "revoked": {
+      "builds": {
+        "conn_a14e60498c114fcdbf6b8e1f246dc036_4ca0b52db95b4a629f70b39c1ab6ff65": {
+          "build": "dc8a1897405108ca4675ea100db6ac5decd5cfb3b25a9b42a2bd3c5730f342a0",
+          "launchDigest": "82c671776e1cb3968328e4abdea290318f890d87d27eccd80f8e75c61cf893a7",
+          "profile": "filesystem"
+        },
+        "conn_a14e60498c114fcdbf6b8e1f246dc036_7814b407f7074635907d7f110460bd63": {
+          "build": "f43d7b22abe1bc857862653af391476d3cbcf8fe4d50370fbe256e594298c82c",
+          "launchDigest": "9fb05018ffede7cdbee9490924f729f1659c933e2fa8465b35c366ab5ab5b7b3",
+          "profile": "github"
+        }
+      },
+      "created": "2026-12-18T20:02:23.022686+00:00",
+      "diagnostics": [
+        {
+          "code": "ACCESS_REVOKED"
+        }
+      ],
+      "finished": "2026-12-18T20:02:23.749730+00:00",
+      "id": "run_674e5d8c99ec452a87c0d28ac07b64a1",
+      "recipe": "release-notes",
+      "revision": "r_74c3aa4297244836a8792cad98f11e81",
+      "runtime": "d684f826a8006d8084aacb1f6435144234163242908a511921dec00f6cc8e90a",
+      "state": "failed",
+      "steps": [
+        {
+          "state": "skipped",
+          "step": "fetch"
+        },
+        {
+          "state": "skipped",
+          "step": "save"
+        }
+      ]
+    }
+  },
+  "unapprovedWriteDenied": true,
+  "bothRevisionDestinationsMatch": true,
+  "compatibility": {
+    "approved": null,
+    "blocked": [],
+    "checkedRevisions": [],
+    "contractTestsPassed": true,
+    "runtime": "d684f826a8006d8084aacb1f6435144234163242908a511921dec00f6cc8e90a"
+  },
+  "commands": [
+    {
+      "command": [
+        "connections",
+        "new-id"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "build-digest",
+        "github"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "connections",
+        "new-id"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "build-digest",
+        "filesystem"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "connections",
+        "apply"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "connections",
+        "apply"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "workspace",
+        "pause"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "runtime",
+        "check"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "workspace",
+        "resume"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "recipes",
+        "resolve"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "test",
+        "/srv/orcheo/live-gate/release.py"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "publish",
+        "/srv/orcheo/live-gate/release.py"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "preview",
+        "/srv/orcheo/live-gate/release.py"
+      ],
+      "exit": 0,
+      "diagnostics": [
+        {
+          "code": "RUNTIME_STATE_CHECK",
+          "path": "/steps/save/args/content",
+          "severity": "warning",
+          "source": {
+            "column": 70,
+            "file": "recipe.py",
+            "line": 13
+          },
+          "step": "save"
+        }
+      ]
+    },
+    {
+      "command": [
+        "runs",
+        "new-key"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "run",
+        "release-notes@r_934a149334cc4dbb853f8b33eca00764"
+      ],
+      "exit": 3,
+      "diagnostics": [
+        {
+          "code": "WRITE_APPROVAL_REQUIRED"
+        }
+      ]
+    },
+    {
+      "command": [
+        "runs",
+        "new-key"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "run",
+        "release-notes@r_934a149334cc4dbb853f8b33eca00764"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "runs",
+        "new-key"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "run",
+        "release-notes@r_934a149334cc4dbb853f8b33eca00764"
+      ],
+      "exit": 4,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "runs",
+        "get"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "test",
+        "/srv/orcheo/live-gate/release.py"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "publish",
+        "/srv/orcheo/live-gate/release.py"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "preview",
+        "/srv/orcheo/live-gate/release.py"
+      ],
+      "exit": 0,
+      "diagnostics": [
+        {
+          "code": "RUNTIME_STATE_CHECK",
+          "path": "/steps/save/args/content",
+          "severity": "warning",
+          "source": {
+            "column": 71,
+            "file": "recipe.py",
+            "line": 13
+          },
+          "step": "save"
+        }
+      ]
+    },
+    {
+      "command": [
+        "runs",
+        "new-key"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "run",
+        "release-notes@r_74c3aa4297244836a8792cad98f11e81"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "runs",
+        "new-key"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "run",
+        "release-notes@r_74c3aa4297244836a8792cad98f11e81"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "grants",
+        "apply"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "runs",
+        "get"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "runs",
+        "get"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "grants",
+        "apply"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "runs",
+        "get"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "runs",
+        "get"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    },
+    {
+      "command": [
+        "runs",
+        "get"
+      ],
+      "exit": 0,
+      "diagnostics": []
+    }
+  ]
+}

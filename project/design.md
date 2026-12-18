@@ -1,6 +1,6 @@
 # Orcheo technical design
 
-**Status** Proposed · [Product requirements](requirements.md) · [Delivery plan](plan.md)
+**Status** Private MVP accepted · [Acceptance report](acceptance.md) · [Product requirements](requirements.md) · [Delivery plan](plan.md)
 
 Orcheo uses **LangGraph as its graph engine**. A recipe is a single Python
 file using a small dialect of the [LangGraph Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api).
@@ -832,6 +832,13 @@ remain necessary.
 
 Enforce the bundled contract before invoking either a fixture or a live tool.
 Live connections can further restrict access.
+
+MVP acceptance used the verified upstream MCP binaries in the Linux sandbox,
+authentic public GitHub release data through a route-scoped synthetic-credential
+gateway, and a disposable export volume. The project owner accepted this
+provider verification on 2026-12-18. See the
+[release evidence](acceptance.md). Production GitHub connections use reviewed
+repository-scoped read-only credentials.
 
 | Node | Bundled contract | Live connection policy |
 | --- | --- | --- |

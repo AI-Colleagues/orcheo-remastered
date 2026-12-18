@@ -1,0 +1,28 @@
+{
+  "package": "github",
+  "version": "1.0.0",
+  "tools": {
+    "get_latest_release": {
+      "summary": "Get the latest published release of a GitHub repository.",
+      "effect": "read",
+      "arguments": {
+        "type": "object",
+        "properties": {
+          "owner": {"type": "string", "minLength": 1},
+          "repo": {"type": "string", "minLength": 1}
+        },
+        "required": ["owner", "repo"],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {"tag_name": {"type": "string"}, "body": {"type": "string"}},
+        "required": ["tag_name"],
+        "additionalProperties": false
+      },
+      "decoder": "release",
+      "policy": "approved_repositories",
+      "example": "read_release = tool(\"github.get_latest_release\", version=\"1.0.0\", connection=\"source\")\ngraph.add_node(\"fetch\", read_release(owner=state.owner, repo=state.repo))"
+    }
+  }
+}

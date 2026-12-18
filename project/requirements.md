@@ -35,6 +35,7 @@ If a release has no notes, the existing file must remain intact.
 | Connection | A workspace's configured access to a server, including its permitted tools and any credential reference. |
 | Recipe | One Python source file with input declarations, node definitions, named steps and a root graph. |
 | Step | A named use of a definition with bound arguments. The first argument to `add_node` is its stable ID. |
+| Step invocation | One execution of a step. Repeated child steps have distinct invocation identities within a run. |
 | Route | The execution order, branches and joins declared by the graph's edges. |
 | Revision | An immutable published recipe with its exact node contracts and connection bindings. |
 | Run | One execution of one revision with a particular set of inputs. |
@@ -74,16 +75,16 @@ recurring billing and autonomous tool selection during a run.
 | ID | Requirement | Acceptance test |
 | --- | --- | --- |
 | R05 | Make errors repairable without guessing or parsing prose. | A misspelled argument produces a stable code, step ID, source location, expected name and a correction. Uncertain output paths are identified for runtime checking. |
-| R06 | Compile, preview and test offline without executing recipe source. | With the network disabled and no credentials, an agent can inspect the route and possible writes and assert exact calls using fixtures. Missing fixtures and unsupported syntax fail closed. No imports run, servers start or live calls occur. |
-| R07 | Publish an immutable, reviewable revision. | Two changes based on the same revision cannot silently overwrite one another. A run can still select the earlier revision. A package update never changes the meaning of an existing package version. |
+| R06 | Compile, preview and test offline without executing recipe source. | With the network disabled and no credentials, an agent can inspect the route and possible writes and assert exact calls using fixtures, including zero write attempts on expected failures. An unexpected call fails the test even if it produces an error. Missing fixtures and unsupported syntax fail closed. No imports run, servers start or live calls occur. |
+| R07 | Publish an immutable, reviewable revision. | Two changes based on the same revision cannot silently overwrite one another. A run can still select the earlier revision. Each package version remains immutable. After a catalog update or connection alias retarget, the fetched revision previews its pinned plan. An argument-only edit preserves its bindings or reports a conflict. Changed package versions, connection bindings, policy versions or runtimes require explicit review. |
 
 ### Operate a workflow
 
 | ID | Requirement | Acceptance test |
 | --- | --- | --- |
 | R08 | Require deliberate live execution. | A manual request names the revision and supplies valid inputs. It must explicitly authorize its write steps. Repeating the same request key and payload returns the same run. Reusing the key for a different payload fails. |
-| R09 | Check current access and tool compatibility. | A disabled connection, missing tool or changed contract prevents the affected call. A failed prerequisite prevents subsequent calls. An absent or empty release body never triggers an overwrite. |
-| R10 | Preserve evidence when a run fails or is interrupted. | Inspection shows revision, step order, timing, outcome and safe failure details. After a lost write response, the run reports an unknown outcome and the engine issues no automatic second write. |
+| R09 | Check current access and tool compatibility. | Pre-dispatch checks detect a disabled connection, missing tool or changed contract and prevent the affected call, including changes between steps. A failed prerequisite prevents subsequent calls. An absent, null, empty or whitespace-only release body never triggers an overwrite. |
+| R10 | Preserve evidence when a run fails or is interrupted. | Inspection shows revision, step order, timing, outcome and safe failure details. After a lost write response, the run reports an unknown outcome and the engine issues no automatic second write. After worker ownership is lost, a replacement cannot dispatch while the previous worker or its tool processes might still dispatch. |
 | R11 | Keep operational credentials and private data out of authoring and diagnostics. | A test token appears in none of the recipe exports, previews, logs, errors or run summaries. Raw tool payloads are excluded from routine inspection. Only explicitly selected outputs are returned to an authorized caller. |
 | R12 | Own all private state within one workspace. | With two synthetic workspaces using the same names, each can access only its own connections, revisions, jobs, runs and outputs. A recipe cannot select a workspace or launch a server. |
 
@@ -91,6 +92,15 @@ All authoring and operational commands must offer machine-readable results,
 documented exit codes and a non-interactive path. A release candidate passes
 only when an agent can complete the [editing exercise](plan.md#agent-editing-exercise)
 using the shipped interface and an operator can demonstrate the live workflow.
+
+## Graph extensions after the MVP
+
+Each child step invocation has its own history and outcome, even when many
+items use the same subgraph. Authorizing a repeated write identifies the
+graph-qualified step and bounds its total invocations per run. A partial batch
+failure preserves completed writes and reports an unknown outcome if any
+dispatched write is unresolved. Dependent writes require successful completion
+of their prerequisites.
 
 ## Custom Python nodes after the MVP
 
@@ -109,5 +119,5 @@ needs only the ownership and access boundaries above.
 | --- | --- |
 | S01 | Authenticate people and service accounts, check workspace membership and separate rights to view, publish, execute and administer connections. Revocation applies to queued work. |
 | S02 | Enforce isolation across storage, workers, secrets, filesystem access, caches, logs and exports. Verify it under concurrent requests and worker reuse. |
-| S03 | Limit concurrency, runtime and storage per tenant. A busy tenant must leave execution capacity for others. Meter consumption by workspace. |
+| S03 | Limit concurrency, runtime and storage per tenant. A busy tenant must leave execution capacity for others. Meter consumption by workspace. Recover lost worker leases without allowing stale dispatch or replaying unresolved writes. |
 | S04 | Audit privileged actions and support tenant-specific export, retention, deletion and recovery with tested procedures. |

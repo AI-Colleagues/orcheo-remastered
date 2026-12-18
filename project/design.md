@@ -254,8 +254,9 @@ limit of one. Reject a second dispatch reservation for the same invocation
 path before sending any request, even if its graph-qualified write path
 still has unused approved invocations.
 
-When any child fails, close the run's shared dispatch gate before sending
-further requests and settle calls already sent, recording their individual
+When any child fails, immediately close the run's in-memory dispatch gate
+and recheck it before each transport send, using the synchronization
+described below. Settle calls already sent, recording their individual
 outcomes. LangGraph cancels sibling tasks when one fails, so settling relies
 on dispatches that run outside its cancellation scope, as described in
 [worker and failure semantics](#worker-and-failure-semantics). Mark any
@@ -331,9 +332,10 @@ result, so the runtime can be replaced without changing recipes.
    each step's package version, manifest digest and upstream contract
    fingerprints, and its connection ID and policy version. Hash the
    canonical execution plan together with its pins. The plan part covers
-   the IR version, qualified tool names, arguments, routes, output
-   projections and any custom-node source hashes. Adding or changing a pin,
-   including a policy version on an otherwise unchanged binding, changes
+   the IR version, declared input schema including constraints, qualified
+   tool names, arguments, routes, output projections and any custom-node
+   source hashes. Adding or changing a pin, including a policy version on
+   an otherwise unchanged binding, changes
    the digest and needs explicit acceptance at publication. Changing only
    the plan part also changes the digest but needs no acceptance. Keep
    source locations, registration order and provenance out of the digest.
@@ -508,11 +510,13 @@ orcheo preview release.py --lock release.candidate.lock.json --input input.json 
 ```
 
 Resolve returns a candidate lock, its plan digest and the pins it adds or
-changes. The versioned lock file carries its base or revision ID, source and
-plan digests, compiled IR, compiler and backend versions, exact catalog
-manifests and their digests, and each step's connection ID and policy
-version. Include only public package metadata and authorized connection
-summaries. Omit credentials, secret handles, launch settings and run
+changes. The versioned lock file distinguishes candidate and published
+revision locks. It carries the workspace and recipe IDs, base or revision ID,
+source and plan digests, compiled IR, compiler and backend versions, exact
+catalog manifests and their digests, and pins indexed by step path with the
+literal tool selector, connection ID and policy version. Include only public
+package metadata and authorized connection summaries. Omit credentials,
+secret handles, launch settings and run
 payloads.
 
 After reviewing the connection summaries, copy the `fixtures` directory to
@@ -552,18 +556,27 @@ the new revision's lock to the source's companion lock path,
 An operator reviews the published revision offline before authorizing its
 writes. Set `approval` to the write approval that preview reports for the
 fetched revision. It combines the workspace, recipe and revision IDs with
-the plan digest. Preview reports an approval only when the source and lock
-compile to that revision's own plan digest, so an edited copy never yields
-one.
+the plan digest. Preview reports an approval only from a published revision
+lock whose recipe name, exact source digest (including comments and
+registration order) and plan digest all match the reviewed file. Candidate
+locks and edited copies do not yield an approval, even with an unchanged
+plan digest.
 
 ```sh
 orcheo recipes history release-notes --json
 orcheo recipes get release-notes@r1 --out review.py --json
 orcheo preview review.py --lock review.lock.json --input input.json --json
 orcheo test review.py --lock review.lock.json --fixture review.fixtures --json
-orcheo run release-notes@r1 --input input.json --allow-write save --approval "$approval" --key build-42 --wait --json
+orcheo runs new-key --json
+orcheo run release-notes@r1 --input input.json --allow-write save --approval "$approval" --key "$request_key" --wait --json
 orcheo runs get run_42 --json
 ```
+
+Set `request_key` to the complete key returned in `data.key` by
+`runs new-key` and save it with the submission before invoking
+`orcheo run`. Reuse that exact key for retries, including from another machine.
+Generate a new key only for a deliberate new submission. See
+[backup and restore](#backup-and-restore).
 
 With `--out`, the caller gets the original recipe in `review.py`, a
 companion lock file named `review.lock.json` and the stored fixtures in
@@ -583,10 +596,14 @@ returned state to determine the final outcome.
 The recipe remains a single Python file. The lock file provides the saved
 resolution context for offline review and editing. With unchanged source,
 preview uses the saved IR and fixture execution uses the pinned plan. With
-edited source, the compiler resolves each existing literal tool selector
-(qualified name, version and connection as written) using the saved pins.
-Current catalog defaults and current alias mappings never replace these
-pins during an ordinary edit. Offline schema, validation, preview and test
+edited source, the compiler matches each step by its stable graph-qualified
+path and checks that its literal tool selector (qualified name, version and
+connection as written, including omissions) is unchanged before reusing its
+saved pins. Two steps using the same selector may have different pins after
+a targeted refresh. Preserve each independently. A new step or a changed
+selector requires a candidate resolution from the service. Current catalog
+defaults and current alias mappings never replace saved pins during an
+ordinary edit. Offline schema, validation, preview and test
 commands discover the companion lock, `review.lock.json` for `review.py`,
 automatically. `--lock` selects a different file, and `--no-lock` checks the
 source alone against the bundled catalog, with fixtures that omit
@@ -631,11 +648,13 @@ orcheo recipes resolve review.py --base r1 --refresh-pins --lock-out candidate.l
 orcheo preview review.py --lock candidate.lock.json --input input.json --json
 ```
 
-The resolve command preserves existing pins by default and fills in new tool
-selectors. `--refresh-pins` resolves every tool selector in the source
-against current package recommendations and connection bindings, respecting
+The resolve command preserves existing step pins by default and fills in
+pins for new steps and changed selectors. `--refresh-pins` resolves every tool
+step in the source against current package recommendations and connection
+bindings, respecting
 explicit tool versions and aliases in the source. Naming steps, as in
-`--refresh-pins save`, limits the refresh to those steps.
+`--refresh-pins save`, limits the refresh to those steps, leaving other
+unchanged steps using the same selector pinned to their original values.
 `--refresh-policies` adopts the current policy version of each pinned
 connection and changes nothing else. Resolve returns the candidate plan
 digest and the differences from the base, including any changed versions,
@@ -700,9 +719,10 @@ write approval record intent and grant no permissions.
 | `POST /recipes/{id}/revisions` | Check base revision and that the source's name matches the recipe, recompile source, compare the resolved plan digest and verify the requested pins against current connection records. Require the accepted digest when pins are added or changed, including every pin of a new recipe. Require at least one successful fixture, with the successful fixtures together reaching every write step. Validate each fixture's inputs, run every fixture, reject the publication if any fails and store each fixture with its inputs. Return revision ID, plan digest and write set. |
 | `GET /recipes/{id}/revisions` | List revision IDs, parents, timestamps and authors, newest first. |
 | `GET /recipes/{id}/revisions/{revision}` | Return source, the stored fixtures with their inputs and the pinned resolution context for offline review, including the IR and safe connection summaries. |
-| `POST /runs` | Look up the request key first. An identical request returns its run after an access check, even if the revision has since been blocked, and a different payload conflicts. Otherwise check the key's restore epoch, check that the write approval names the workspace, recipe and revision being run and that revision's plan digest, and check that the revision is executable with compatibility evidence for the current runtime ID. Authorize inputs and the exact write set, then durably enqueue. |
+| `GET /workspace/epoch` | With execute access and verified, unpaused history, return the current restore epoch for creating request keys. |
+| `POST /runs` | With verified, unpaused history, look up the complete request key before checking revision executability. An identical request returns its run after an access check, even if the revision has since been blocked, and a different payload conflicts. Otherwise check the epoch encoded in the key, check that the write approval names the workspace, recipe and revision being run and that revision's plan digest, and check that the revision is executable with compatibility evidence for the active runtime and server builds. Authorize inputs and the exact write set, then durably enqueue. |
 | `GET /runs/{id}` | Return state, step history, safe diagnostics and authorized named outputs. When the run did not succeed, list completed and unresolved writes first. |
-| `POST /runs/{id}/cancel` | Cancel a queued run, or record the cancellation of a running run, which closes its dispatch gate at the next dispatch transaction. Calls already sent still settle and record their outcomes. |
+| `POST /runs/{id}/cancel` | Cancel a queued run, or durably record the cancellation of a running run under the same lock used for dispatch and transport send. Acknowledgment guarantees that no new request will be sent for the run. Calls already sent still settle and record their outcomes. |
 
 ### Administration
 
@@ -713,9 +733,9 @@ operation.
 | Operation | Command | Rules |
 | --- | --- | --- |
 | Change connections | `orcheo connections apply connections.toml --dry-run` | Create connections, change secret handles, retarget aliases, enable or disable connections and issue policy versions from a reviewed file that holds no secrets. The dry run lists each change and the recipe heads and revisions it would block, with an impact digest. Applying a change that blocks anything requires `--accept-impact` with that digest, and the service rejects it if the impact has changed since. |
-| Approve a server build | `orcheo servers approve <profile> --build <digest>` | Requires passing package contract tests against the build and, for a profile that verifies once per process, a recorded fixed-list finding for that build. |
-| Check a runtime | `orcheo runtime check` | Run from a candidate installation. Reruns stored fixtures under its runtime ID, records each pass as evidence and lists the revisions that would be blocked. |
-| Pause or resume execution | `orcheo workspace pause`, `orcheo workspace resume` | Resuming requires the database's epoch to match and its counter to reach the high-water mark. |
+| Approve a server build | `orcheo servers approve <profile> --build <digest>` | Requires passing package contract tests with the active runtime against the candidate build and, for a profile that verifies once per process, a recorded fixed-list finding for that build. Rerun affected revisions' stored fixtures and report any that would be blocked before activation. |
+| Check a runtime | `orcheo runtime check` | Run from a candidate installation. Reruns stored fixtures and package contract tests with its runtime and the selected server builds, records passing evidence for that combination and lists the revisions that would be blocked. |
+| Pause or resume execution | `orcheo workspace pause`, `orcheo workspace resume` | Pause closes dispatch under the send lock and remains set across restarts. Resuming requires the database's history head to match the external state exactly, with no pending transaction. |
 | Acknowledge a loss | `orcheo workspace acknowledge-loss --reason <text>` | Allowed only while paused with incomplete history, as [backup and restore](#backup-and-restore) describes. |
 
 Cancelling a run with `orcheo runs cancel run_42` needs execute access, not
@@ -842,13 +862,17 @@ Every private table carries `workspace_id`. Use composite keys and foreign
 keys that include it, including those between a run and its revision. An
 explicit workspace context is required for every repository operation.
 Public, immutable package manifests can be shared.
+Use never-reused identifiers for revisions, runs, connections and policy
+versions, including after an acknowledged loss. The example IDs in these
+documents stand for actual identifiers returned by the service.
 
 | Record | Data and invariants |
 | --- | --- |
 | Connection | Stable connection ID, server profile and approved build, grant, secret handle, policy version and enabled state. An active alias names one connection in the workspace. Credential rotation preserves the connection ID. Changing reviewed connection restrictions requires a new, never-reused policy version for that connection. Retargeting points the alias at another connection ID. Retain the old connection record for referenced revisions. |
-| Recipe and revisions | Head pointer plus immutable source, compiled IR and plan digest, parent revision, compiler and backend versions, tool selector resolutions, retained package manifests and digests, each step's connection ID and policy version, safe connection summaries, stored fixtures with their inputs, author and time. Compatibility evidence records each runtime ID on which the stored fixtures passed. |
+| Recipe and revisions | Head pointer plus immutable source and source digest, compiled IR and plan digest, parent revision, compiler and backend versions, tool selector resolutions indexed by step path, retained package manifests and digests, each step's connection ID and policy version, safe connection summaries, stored fixtures with their inputs, author and time. Compatibility evidence records the tested runtime and server build combinations. |
 | Run | ID, revision, write approval, actor, request key and the restore epoch in which it was accepted, payload digest, authorized write set, protected inputs and named results, runtime ID and server builds used, state and timestamps. |
 | Step run | Run ID, step ID, node, order, dispatch state, timestamps, safe error code and diagnostic path. Unique per run and step in the MVP. |
+| History head | Workspace ID, restore epoch, consecutive transaction number and unique transaction ID. Updated atomically with every workspace mutation and verified against the external state before use. |
 
 Before enabling subgraphs and iteration, migrate step runs to a unique
 `(workspace_id, run_id, invocation_path)` key, using the typed JSON array
@@ -871,12 +895,15 @@ Otherwise, re-running an older revision uses current credentials and access
 grants with its pinned contracts and connection IDs.
 
 Deduplicate submissions with a unique `(workspace_id, actor_id, request_key)`.
-Hash the recipe ID, revision ID, canonical inputs and sorted write set.
+Hash the recipe ID, revision ID, canonical inputs, sorted write set and
+normalized write approval (including explicit absence). Reject malformed
+approvals before comparing digests.
 When repeated writes are supported, include their graph-qualified paths and
 approved limits in the canonical write set.
-An identical request returns the original run after an access check, even
-if its revision has since been blocked. A different digest conflicts. A
-retry carries the restore epoch recorded with its key, as
+When history is verified and execution is unpaused, an identical request
+returns the original run after an access check, even if its revision has
+since been blocked. A different digest conflicts, including a change to the
+approval alone. The key itself carries its original restore epoch, as
 [backup and restore](#backup-and-restore) describes. This
 prevents duplicate submissions but cannot guarantee exactly-once delivery of
 a remote side effect.
@@ -900,22 +927,38 @@ every revision.
   compilations without changing any pins. The client and service must
   compile with the same IR version, and publication reports a mismatch as
   a version conflict.
-- Before enabling a new runtime ID, rerun the stored fixtures of every
-  revision that is executable or blocked only by a disabled connection,
-  using their stored inputs. Record each pass as compatibility evidence for
-  that revision and runtime ID. Postpone the upgrade, or accept that
-  revisions whose fixtures fail stay blocked until they are republished.
-- Submission and claiming both require compatibility evidence for the
-  runtime ID that will execute the run. Publication records a revision's
-  first evidence. A revision without it, such as one the check skipped,
-  stays blocked until its stored fixtures pass on the current runtime. Its
-  runs queued before the change fail at claim without a call.
-  Re-enabling a connection therefore cannot expose an untested runtime.
-- A new server build can serve an existing package version once the
-  package's contract tests pass against it, including a fresh fixed-list
-  finding for a profile that verifies once per process. The operator
-  approves it in the server profile without changing the policy version.
-  Runtime fingerprint checks still block any contract drift.
+- On a runtime upgrade or server-build change, rerun both kinds of checks.
+  Run package contract tests through the candidate runtime's live MCP
+  adapter, including raw response decoding and error handling, against the
+  selected builds in controlled test connections. Record evidence for each
+  runtime, package version, profile and build, including the reviewed
+  launch settings. A new build also needs a fresh fixed-list finding for
+  a profile that verifies once per process. Only approve builds with
+  passing contract tests for the packages they serve.
+- Rerun the stored fixtures with their stored inputs for every affected
+  revision with still-valid pins and a supported IR, including disabled
+  connections and revisions missing compatibility evidence.
+  Test against the stored plan and pins and record passing fixture evidence
+  for the revision, runtime ID and exact mapping of its pinned connections
+  to selected server profile and build digests. A runtime change
+  affects all such revisions. A server-build change affects revisions
+  using that profile. Postpone activation, or accept that revisions whose
+  fixtures fail stay blocked until their checks pass or they are
+  republished. Activate the tested runtime and builds while execution is
+  paused and the old worker group has stopped.
+- Submission and claiming both require passing fixture and contract
+  evidence for the active runtime and builds. Publication remains an
+  offline fixture check in the service and records the revision's first
+  fixture evidence for the tested combination. It can reuse passing
+  package contract evidence already recorded for that combination. A
+  revision without the required evidence, such as one the upgrade check
+  skipped, stays blocked until the missing checks pass. Its runs queued
+  before the change fail at claim without a call. Re-enabling a connection
+  therefore cannot expose an untested combination. Recheck the evidence
+  at activation and before dispatch. Runtime fingerprint checks still
+  block any contract drift.
+- A compatible new server build can serve the existing package version
+  without changing its pins or policy version.
 - A connection policy change blocks revisions pinned to the previous policy
   version. Its dry run lists the recipe heads and revisions it would block,
   and applying it requires that list's impact digest, as
@@ -953,21 +996,46 @@ is still alive, so acquiring it alone cannot authorize recovery or new
 dispatch. The supervisor must first confirm cleanup. A replacement then
 acquires the lock, recovers interrupted runs and begins taking queued work.
 
-1. Claim the oldest queued run in a short transaction. If the actor's
-   grant, a pinned binding, the IR version or the compatibility evidence
-   for this runtime ID no longer allows it, mark it `failed` with a
+1. With verified history and execution unpaused, claim the oldest queued
+   run in a short transaction. If the actor's grant, a pinned binding, the
+   IR version or compatibility evidence for the active runtime and server
+   builds no longer allows it, mark it `failed` with a
    diagnostic that names the blocker and claim the next. Otherwise mark it
    `running`. Never hold a transaction open across a tool call.
 2. Verify the inputs and live tool contracts. Invoke the compiled graph
-   once. As LangGraph schedules each step, its adapter resolves arguments,
-   rechecks the affected tool contract and access, and commits a
-   `dispatching` record using the lock-holding session before sending a
-   request. That transaction locks the run's row and refuses to dispatch
-   once a cancellation is recorded, so an acknowledged cancellation is
-   never followed by a new request. Abort on a failed or uncertain commit.
+   once. As LangGraph schedules each step, its adapter resolves arguments
+   and checks the affected tool contract. Acquire the workspace's external
+   state lock (see [backup and restore](#backup-and-restore)) before the
+   dispatch transaction and hold it through the transport send-or-withhold
+   decision. In the transaction, lock the run's row, check that execution is
+   unpaused and that the run's dispatch gate, grant, binding, compatibility
+   evidence and write allowance still permit the call, then commit a
+   `dispatching` record using the advisory-lock session and finalize the
+   external history head. Abort the send on a failed or uncertain commit
+   or external state update.
+
+   Before beginning the send, synchronize the final tool-verification
+   and in-memory dispatch gate checks with the transport's notification
+   handling and send boundary. Keep the workspace
+   lock until the request has been handed to the transport without any
+   deferred send, or until sending has been definitively withheld or
+   the transport has been closed with no pending sends. Bound this
+   handoff by a deadline. An interrupted or partial send with uncertain
+   effects is a dispatched call. Release the lock before awaiting the
+   reply.
+
+   Cancellation, access revocation, connection disabling and workspace
+   pause acquire the same lock before recording their changes. A
+   cancellation arriving during a send waits for the send-or-withhold
+   decision before it can commit and be acknowledged. Later sends see
+   the closed gate. If the lock cannot be obtained within the operation's
+   deadline, return a failure without acknowledging the change. Closing
+   the in-memory gate after a child fails prevents subsequent sends,
+   including those waiting for the workspace lock. A send already begun
+   is allowed to settle.
    A known pre-send invalidation can be recorded as a failure without a
-   write. If interrupted before this outcome commits, recovery treats the
-   unresolved dispatch conservatively.
+   write. If interrupted before that outcome commits, recovery treats
+   the unresolved dispatch conservatively.
    A paused worker could still send a request after its database session was
    lost but before it detects the loss. The execution slot prevents any
    replacement from starting while that worker or its tool processes remain.
@@ -989,7 +1057,7 @@ acquires the lock, recovers interrupted runs and begins taking queued work.
 | A write was dispatched and its effect cannot be established, including a lost or invalid reply, or an error reply that its package contract does not list as having no effect | `unknown` | Check the external system before deciding whether to repeat it. For a local file, also check that the destination is intact. |
 | An operator cancels the run | `cancelled`, or `unknown` if a dispatched write stays unresolved | Calls already sent settle and record their outcomes. Unstarted steps are skipped. |
 | Worker restarts with current durable history | Queued work remains queued. An interrupted run with an unresolved write becomes `unknown`, including a committed dispatch record whose request may never have been sent. Other interrupted runs become `failed`. | Recover only after confirming the old worker group's termination. Preserve completed steps, including successful writes. Never silently restart from the beginning. |
-| Database restored from backup | The snapshot may omit dispatch records, cancellations and entire runs accepted after the backup. Execution stays paused until the restored history reaches the high-water mark or an operator acknowledges the loss. | Use the restore procedure below before allowing claims or new submissions. |
+| Database restored from backup | The snapshot may omit dispatch records, cancellations and entire runs accepted after the backup. Execution stays paused until the restored history matches the external history head or an operator acknowledges the loss. | Use the restore procedure below before allowing claims or new submissions. |
 
 A run is `queued`, `running`, `succeeded`, `failed`, `unknown` or
 `cancelled`. `unknown` takes precedence whenever a dispatched write is
@@ -1020,7 +1088,8 @@ deployment configuration. Reject excess work with an actionable diagnostic.
 Record run and step IDs, durations, outcome codes and counts. Keep raw
 provider errors, stderr, headers, arguments and results out of logs. Protect
 stored inputs and outputs with encryption at rest and a configured retention
-period. Expiring payloads leaves a minimal run record for inspection.
+period. Expiring payloads leaves a minimal run record for inspection,
+including the request key and payload digest required for deduplication.
 
 ### Backup and restore
 
@@ -1031,90 +1100,133 @@ operator cancelled it. It may also omit accepted request keys, allowing
 client retries to create duplicate runs.
 
 Keep a small execution state outside the database, where neither a database
-restore nor a host snapshot can roll it back: the restore pause, the current
-restore epoch and a high-water mark. Every transaction that changes
-workspace state also increments a single-row counter, so committed changes
-are numbered without gaps. This includes accepting, claiming, cancelling and
-finishing runs, recording dispatches and step outcomes, publishing revisions
-and changing connections. The worker raises the mark before it sends a
-write request, and the API raises it before any response that reports or
-confirms workspace state. Each raises it durably to the highest number that
-the request or response depends on. A response to a read request raises it
-to the counter in the read's own snapshot, which changes nothing when the
-mark is already that high.
-Within one epoch, committed changes form a single sequence, so a database
-whose counter reaches the mark holds every change that a client was shown
-or that preceded a write request. That includes a cancellation that no
-other change followed. Any other lost change was neither shown to a client
-nor followed by a write, so the worker can at most repeat reads, and a
-client retries as if its request had failed. A lost write outcome leaves a
-dispatch record that recovery treats as unresolved.
+restore nor a host snapshot can roll it back. It contains the restore pause,
+the committed history head and, while a transaction is in progress, a
+pending history head. A head is the workspace ID, restore epoch, consecutive
+transaction number and randomly generated, never-reused transaction ID.
+Store the same head in a single database row. Every transaction that changes
+workspace state advances that row, including claims, dispatch reservations,
+cancellations, step outcomes, publication, compatibility evidence and access
+changes. A counter alone cannot identify history: two backups may contain
+different changes at the same transaction number.
 
-Each counted transaction also checks, before committing, that the
-database's epoch matches the external one and that its new number exceeds
-the mark. Otherwise the database no longer holds the history already
-confirmed, so the transaction rolls back and execution pauses. The API
-and the supervisor compare the database's epoch and counter with the
-external state at startup and whenever they open a database session,
-including after a reconnection. They pause if the epochs differ, the
-counter is below the mark, or the external state is missing while the
-database holds execution history, as after restoring onto a replacement
-host. A restore that nobody announced therefore fails closed, even if the
-API kept running throughout.
+For the private installation, put the state in a file on a dedicated local
+volume excluded from database backups and host snapshots. Use a separate,
+stable lock file on that volume to serialize the API and worker's access
+across processes, and serialize callers within each process as well.
+Always acquire the lock before opening a workspace transaction. Keep
+transactions short, performing lengthy fixture or contract checks
+before the final transaction and revalidating their evidence inside it.
+Replace the state file atomically by writing and flushing a
+new copy, renaming it over the old one and flushing the directory. All
+workspace mutations use this protocol under the lock:
 
-In the MVP, keep this state in one small file on a dedicated local volume
-that the installation excludes from database backups and host snapshots.
-Replace the file atomically: write a new copy, flush it, rename it over the
-old one and flush the directory. Change it only under an exclusive file
-lock, so the mark never falls within an epoch. A snapshot that includes
-the volume would roll the state back together with the database, which no
-check can detect. The installation guide therefore states the exclusion as
-an invariant, and M4 tests it by restoring a host snapshot. Hosted
-operation can keep the state in a separate service with compare-and-set
-updates.
+1. Verify that there is no unresolved reservation and that the database
+   head in the transaction matches the external committed head exactly.
+   If verification fails, pause without committing a change.
+2. Perform the mutation and update the database head to the next transaction
+   number with a fresh transaction ID in the same transaction. Before
+   attempting the database commit, durably reserve that exact new head
+   as pending in the external file, retaining the preceding committed head.
+3. Commit PostgreSQL durably. On confirmed success, finalize the external
+   head to the reserved value and clear the reservation. Only then may the
+   API confirm the mutation or the worker send a tool request. A known
+   rollback before attempting commit can clear the reservation after
+   verifying the preceding head. Otherwise retain it on an uncertain
+   commit, rollback or external update.
 
-If the state cannot be read or raised, nothing that depends on it
-proceeds. No counted transaction commits, the API returns an operational
-failure instead of a success response and the worker withholds the write.
-When the state is reachable again, the worker records the withheld write
-as not sent and the run as `failed`. If the worker stops first, recovery
-treats its dispatch record as unresolved. An outage alone is not a
-restore, so work resumes without an operator once the session checks pass.
+If a process stops with a reservation pending, another process can finalize
+it after acquiring the lock and verifying that a fresh database snapshot
+contains the exact reserved head, including the transaction ID. If the
+database shows the preceding head or any other value, keep execution
+paused. The missing transaction might have committed and then been lost in
+a restore. Do not reuse its number to extend that history. Recover the
+reserved head from retained WAL or acknowledge the loss. This also handles a
+database commit whose result never reached the caller.
+
+The API and supervisor perform the same verification at startup and on
+every new database session, including reconnection. Verify the head again
+under the lock before each workspace mutation, each dispatch and each
+authoritative read response, using the snapshot from which the response is
+built. Every committed change has an external reservation, so a response
+does not have to advance a separate mark. If the file is absent, the heads
+differ or an unresolved reservation remains, execution and submissions
+stay paused. Persist that pause whenever the external state is writable.
+An unannounced restore cannot advance a different history
+past a pending or committed head, even while the API continues running.
+Inspection remains available to authorized operators while paused, with
+an explicit recovery status marking unverified database records as a
+restored snapshot. Initialize the external state only for an explicitly
+created, empty workspace or through the loss-acknowledgment procedure.
+
+If the external state cannot be read or durably updated, do not attempt an
+unreserved commit or send a request. If the database commit already
+succeeded but finalizing its reservation failed, return an operational
+failure and revalidate the external state on recovery, including its
+durability if replacement was interrupted. Once the state is reachable
+again, work can continue if the head is verified, no reservation remains
+and the workspace was not paused. A worker that withheld a write can then
+record it as not sent and fail the run. If it stops before recording that
+outcome, recovery treats the unresolved dispatch conservatively.
+
+A snapshot that includes the external volume could roll both copies of
+the head back together, which no comparison can detect. Exclusion of
+that volume is an installation invariant tested in M4. For hosted
+operation, a separate durable service can provide equivalent reservations
+and compare-and-set updates, with workspace-scoped serialization and
+fencing of dispatches.
 
 Use an operator-controlled restore procedure. Before replacing the
-database, set the pause with `orcheo workspace pause`, then terminate and
-reap the old worker and tool group. Restore the base backup and replay
-retained PostgreSQL WAL up to the point at which submissions and execution
-stopped. Retain the referenced revisions and bindings needed to interpret
-those records. The restored history is complete when its epoch matches and
-its counter reaches the mark. It then includes every change that a client
-was shown or that preceded a write request, so the normal restart rules
-apply and retries still refer to their original runs. Once the history is
-complete or its loss is acknowledged, reconcile connection policies and
-access grants with the operator's current configuration, then resume with
+database, set the pause with `orcheo workspace pause`, which uses the
+same lock as dispatch and waits for any ongoing send-or-withhold decision.
+Terminate and reap the old worker and tool group, and quiesce in-flight
+API mutations and their database sessions. Restore the base backup and
+replay retained PostgreSQL WAL to recover the exact committed or pending
+head. Retain the referenced revisions and bindings needed to interpret
+those records. History is verified only when its head matches the external
+committed head exactly, or a matching pending reservation has been
+finalized. It then contains every committed change required by the normal
+restart rules, including cancellations and dispatch records, and retries
+still refer to their original runs. Once the history is verified or its
+loss is acknowledged, reconcile connection policies and access grants with
+the operator's current configuration, then resume with
 `orcheo workspace resume`.
 
-If the restored history cannot be shown complete, keep execution and new
-submissions paused until the operator records an audited loss
-acknowledgment with `orcheo workspace acknowledge-loss`, the one change
-accepted while the history is incomplete. It marks every queued, running
-or unresolved run in the restored data `unknown` without claiming it, even
-when the snapshot has no dispatch record. It also starts a new restore
-epoch with a random identifier and records that epoch and the resulting
-counter in both the database and the external state. A backup from an
-earlier epoch then fails the epoch check, even if its counter equals the
-current one.
+If the restored history cannot be verified, keep execution and new
+submissions paused until an operator records an audited loss
+acknowledgment with `orcheo workspace acknowledge-loss --reason <text>`.
+This is the only database mutation permitted against incomplete history. First
+confirm termination of the old worker and tool group and quiesce all
+other mutating sessions, including any with an uncertain commit. Under
+the external state lock, reserve a new head with a fresh restore epoch and
+transaction ID before committing the acknowledgment. This special
+reservation replaces any unresolved reservation from the previous history
+(or establishes the external state if it was lost). In the same database
+transaction, record the acknowledgment, mark every queued, running or
+unresolved run in the restored data `unknown` with a history-loss
+diagnostic and record the new head. Preserve completed step records and
+mark unresolved dispatched writes unknown. Finalize the reserved head
+after commit and leave the pause set. If interrupted, a matching pending
+head can be finalized as usual. Otherwise remain paused and require an
+explicit recovery or renewed loss acknowledgment after confirming all
+old mutating sessions have ended. A backup from an earlier epoch or
+another transaction history then fails the head check, even at the same
+transaction number.
 
-Before first sending a request key, the CLI fetches the current epoch and
-durably records it with the key. Every retry of that key sends the recorded
-epoch, never a newer one from a later response, such as a status request
-made after the loss. When a submission's key matches no run and its epoch
-is not current, the service rejects it with a recovery diagnostic, because
-the key may have been accepted before the loss. Repeating that work
-requires a deliberate submission with a new key, after checking the
-external destination. A client that has lost its record of a key could
-still repeat a lost request, so stop automated submitters before
-acknowledging the loss. Never replay a run automatically.
+A request key has the form `<restore-epoch>:<random-id>`. Both components
+are random identifiers. `orcheo runs new-key --json` fetches the verified
+current epoch from the service and returns a key with a fresh random ID.
+The caller must save the full key with the intended submission before
+sending it. The CLI and API require a complete key on every submission,
+reject bare labels and never replace the epoch inside a key. After recovery,
+look up the entire key first, within the actor and workspace scope. If it
+matches an existing run, compare the full payload digest and recheck
+access. If it matches no run and encodes an earlier epoch, reject it with a
+recovery diagnostic, regardless of the client that sent it. A retry from
+a fresh CLI installation therefore works the same as a retry from the
+original installation. A caller that loses its key must reconcile the
+original operation before deliberately creating a new one. Never mint a
+replacement key automatically when a request fails or is lost.
 
 ## From one workspace to shared SaaS
 
@@ -1131,7 +1243,7 @@ the following controls before accepting a second independent customer.
 | Database | Add [PostgreSQL row security](https://www.postgresql.org/docs/current/ddl-rowsecurity.html) with transaction-local workspace context, default deny and a non-owner application role without bypass privileges. Verify context reset on pooled connections. |
 | Scheduling | Split API and workers. A dispatcher sees only job routing metadata, leases work under per-workspace quotas and hands out scoped run IDs. Use fencing tokens for state updates. Before enabling replacement dispatch, confirm old execution groups have terminated or use a dispatch mechanism that rejects stale ownership at the tool boundary. Pause dispatch for the affected workspace if neither guarantee is available. Expired leases follow the same uncertain-write rules. |
 | Execution | Use isolated runtimes, scoped secret access, restricted egress and tenant-specific volumes. Never share a local server process or a writable mount across tenants. Disable packages lacking a safe hosted profile. |
-| Operations | Partition caches, logs, artifacts and usage records by workspace. Audit access and policy changes. Enforce retention and support isolated export, deletion and recovery. Scope the restore pause, restore epoch, high-water mark and loss acknowledgment to each affected workspace. |
+| Operations | Partition caches, logs, artifacts and usage records by workspace. Audit access and policy changes. Enforce retention and support isolated export, deletion and recovery. Scope the restore pause, history head, pending reservation and loss acknowledgment to each affected workspace. |
 
 The same connection alias can exist in many workspaces. Moving a recipe
 requires the receiving workspace to bind its own connections and publish

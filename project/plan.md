@@ -119,7 +119,9 @@ connections and zero MCP subprocesses.
       connection IDs, policy versions and the saved IR, export the stored
       fixtures with each revision, and write the new revision's lock after
       publication. Discover the companion lock for offline review and
-      argument-only edits, and support `--no-lock`. Reject mismatched pins,
+      argument-only edits, and support `--no-lock`. Emit a write approval
+      only from a published revision lock matching its exact source digest,
+      recipe name and plan digest. Reject mismatched pins,
       execution plan digests and a source whose name differs from its
       lock's recipe on publication. Require a successful fixture, with the
       successful fixtures together reaching every write step. Validate each
@@ -128,9 +130,12 @@ connections and zero MCP subprocesses.
 - [ ] Implement candidate lock resolution, including for new recipes,
       refreshes limited to named steps or to policy versions, and explicit
       acceptance of the reviewed plan digest whenever pins are added or
-      changed. Include every pin in the digest, including policy versions,
-      and keep provenance out of it. Verify the base, pins and authorization
-      transactionally before advancing the head.
+      changed. Match saved pins by stable step path and unchanged literal
+      selector, including when steps sharing a selector have different
+      pins. Require candidate resolution for new steps and changed
+      selectors. Include every pin and the input schema with its constraints
+      in the digest, and keep provenance out of it. Verify the base, pins
+      and authorization transactionally before advancing the head.
 - [ ] Implement the administrative commands behind administer access:
       connection changes with a dry run that lists the recipe heads and
       revisions they would block and an impact digest that applying
@@ -138,11 +143,16 @@ connections and zero MCP subprocesses.
       acknowledgment. Record the actor and time of each.
 - [ ] Implement submission authorized by a write approval naming the
       workspace, recipe and exact revision, request deduplication before
-      any executability check, the durable queue, cancellation checked in
-      each dispatch transaction, `--wait` with its timeout and exit codes,
-      and step history. Fail a queued run at claim when its revision is no
+      any revision executability check once history is verified and unpaused,
+      with the normalized approval included in the payload digest, the
+      durable queue, cancellation synchronized with transport send,
+      `--wait` with its timeout and exit codes, and step history.
+      Fail a queued run at claim when its revision is no
       longer executable. The worker invokes one compiled graph per
-      run. Record dispatch before a call and commit its outcome before the
+      run. Hold the workspace's external state lock from the dispatch
+      transaction through the bounded send-or-withhold decision. Use that
+      lock for cancellation, revocation, disabling a connection and pausing.
+      Record dispatch before a call and commit its outcome before the
       adapter returns to LangGraph. Run each dispatch and its outcome commit
       outside LangGraph's cancellation scope. Test with automatic retries
       and replay disabled.
@@ -153,25 +163,32 @@ connections and zero MCP subprocesses.
       reconnection. Start two workers and verify only one can dispatch. Test
       recovery before and after each durable checkpoint, including a
       recorded successful write.
-- [ ] Implement the external execution state as a file on a dedicated
-      volume: the restore pause, the restore epoch and the high-water mark,
-      replaced atomically under an exclusive lock. Count every committed
-      state change, including claims, step outcomes and cancellations. Raise
-      the mark before any write request and before any response that
-      reports or confirms workspace state, including reads. Roll back a
-      counted transaction whose number does not exceed the mark. Compare
-      the epoch and counter at startup and on every new database session.
-      Start paused when the database is behind the mark, has another epoch
-      or the state is missing. Block commits and withhold writes while the
-      state is unreachable. Verify that API and supervisor restarts preserve
-      the pause. Implement restore epochs and the CLI's durable record of
-      the epoch in which it first sent each request key.
+- [ ] Implement the external execution state on a dedicated volume,
+      including the restore pause and the committed and pending history
+      heads. Serialize workspace transactions with an exclusive lock on a
+      separate, stable file. Each head contains the workspace, epoch,
+      transaction number and unique transaction ID. Verify an exact match
+      before each mutation and authoritative read, at startup and on every
+      new database session. Durably reserve the next head before attempting
+      commit and finalize it after confirmed commit before acknowledging
+      the mutation or sending a request. Recover a pending reservation
+      only on an exact match, except for a confirmed rollback before the
+      commit attempt. Test persistence of the pause across restarts. Block
+      commits without a reservation and withhold sends until history is
+      verified. Implement the resumable loss-acknowledgment transaction
+      and epoch-bound request keys, including `runs new-key` and rejection
+      of bare keys. Return only explicitly marked snapshot data to
+      authorized operators during incomplete-history inspection.
 - [ ] Define the runtime ID and implement the upgrade check, which reruns
-      stored fixtures with their stored inputs under a candidate runtime ID.
-      Cover every revision that is executable or blocked only by a disabled
-      connection, record passing compatibility evidence per runtime ID and
-      list the revisions that would be blocked. Require evidence for the
-      current runtime ID at submission and claim.
+      stored fixtures with their stored inputs and package contract tests
+      under a candidate runtime ID and selected server builds. In M2, use
+      synthetic builds and contract replies for the fixture worker, with
+      real MCP contract checks integrated in M3. Cover every affected
+      revision with current pins and a supported IR, including disabled
+      connections and missing compatibility evidence. Record passing
+      compatibility evidence for the tested combination and
+      list the revisions that would be blocked. Require both kinds of
+      evidence for the active combination at submission and claim.
 
 **M2 passes** when these tests succeed.
 
@@ -180,7 +197,14 @@ connections and zero MCP subprocesses.
    through history.
 2. **Submission.** Submit one request concurrently twice and observe one
    run. Reuse its key with different inputs or a different recipe at the
-   same revision number and expect a conflict. Publish a revision that
+   same revision number and expect a conflict. Retry the original payload
+   with only its approval omitted or changed to another revision's
+   approval and expect a conflict. Preview an argument-only edit, a
+   comment-only edit and a reordered copy using the published lock, and
+   verify that none yields an approval. Verify that a candidate lock
+   does not yield one and that the exact exported revision does. Change
+   only an input constraint and assert that the plan digest changes while
+   the pins stay the same. Publish a revision that
    differs only in comments and the order of its `add_node` registrations.
    Verify that its plan digest is unchanged and that the earlier revision's
    write approval cannot authorize it. Publish a copy under another recipe
@@ -213,13 +237,22 @@ connections and zero MCP subprocesses.
    resolve a candidate using a retargeted alias, changing only the
    connection ID. Test it offline with the old locked fixture and verify
    the mismatch fails the test. Review the connection, update the expected
-   ID and verify the fixture passes. Record the reviewed candidate's digest.
-8. **Policy version change.** Change only the policy version of that
-   connection. Verify that applying it requires the impact digest of a dry
+   ID and verify the fixture passes. Publish the candidate with its reviewed
+   digest, and queue a run of that revision before the policy change in
+   test 8. In a separate case with independent aliases, exercise a recipe
+   with two sequential steps using one tool definition and the same alias.
+   Retarget that alias and refresh only one
+   of the steps, then publish. Fetch the resulting revision, edit an
+   argument without changing either selector and verify that offline review
+   and publication preserve both distinct pins. The other step must never
+   silently adopt the refreshed binding.
+8. **Policy version change.** Change only the policy version of the
+   connection in the first case of test 7. Verify that applying it requires the impact digest of a dry
    run that listed the revisions it would block. Verify that those
    revisions refuse new submissions and that a run queued before the change
    fails at claim without a call. Resolve a fresh candidate with
-   `--refresh-policies` against the same source and base, and verify that
+   `--refresh-policies` against the source and published base from test 7
+   that pins the changed connection, and verify that
    only the policy version changed. Verify its digest differs and
    publication with the previous digest fails. Review the new candidate,
    publish with its digest and verify the old revisions retain their pins.
@@ -237,18 +270,32 @@ connections and zero MCP subprocesses.
     Verify the reply still commits its outcome, or the write becomes
     `unknown` at its call deadline, with exactly one request. Cancel a
     queued run and verify it never dispatches. Cancel a running run between
-    its read and its write and verify the write is never dispatched.
+    its read and its write and verify the write is never dispatched. Pause
+    the worker after the dispatch commit but before send and request
+    cancellation concurrently. Verify that successful cancellation
+    acknowledgment cannot precede a later request. Resume the worker to
+    complete or withhold the send, and repeat with a send deadline or
+    terminated worker. Repeat the race with a connection disable and an
+    actor grant revocation. When the access change wins the lock before
+    dispatch, verify zero requests. When dispatch wins, verify no new
+    send after the change is acknowledged.
 11. **Restore detection.** Run the M4 backup and restore tests with the
-    fixture worker. Then make the external state unreachable and verify
-    that no counted transaction commits, that a pending write is withheld
-    and later recorded as not sent, and that a read response raises the
-    mark.
+    fixture worker. Make external state unreachable before reservation and
+    verify that no mutation commits. Fail the external update after
+    dispatch commit and before finalization, and verify that the request
+    is withheld and that the matching pending head can be recovered.
+    Verify the withheld write is recorded as not sent if the worker
+    survives. Check that reads from divergent snapshots are labeled as
+    unverified during recovery and cannot authorize new runs.
 12. **Runtime upgrade.** Run the upgrade check under a candidate runtime ID
     for which one revision's stored fixture fails. Verify that revision is
     listed and refuses new submissions, that its run queued before the
     switch fails at claim without a call, and that the other revisions still
     run, including one whose connection was disabled during the check and
-    re-enabled afterward.
+    re-enabled afterward. Separately change the decoder so normalized
+    fixtures still pass but a raw contract test fails. Verify that
+    compatibility evidence for that runtime and build combination is
+    insufficient to execute affected revisions.
 
 ## M3 · Execute live tools
 
@@ -256,8 +303,12 @@ connections and zero MCP subprocesses.
       stdio processes in the M0 sandbox, verify tool availability and
       contract fingerprints, call selected nodes and validate their results.
       Implement server build approval, which records a build only after its
-      package contract tests pass and, for a profile that verifies once per
-      process, its fixed-list finding is recorded.
+      package contract tests pass through the active runtime's MCP adapter
+      and, for a profile that verifies once per process, its fixed-list
+      finding is recorded. Rerun affected revisions' stored fixtures before
+      activating the build, recording evidence for the candidate combination
+      and reporting any blocked revisions. Integrate the same contract test
+      runner into the runtime upgrade check.
 - [ ] Apply time, payload and resource limits. Check access and the server's
       verification state again before each dispatch. Restrict destinations
       and reject empty exports.
@@ -284,6 +335,10 @@ connections and zero MCP subprocesses.
 - [ ] Repeat the M2 worker takeover test using actual supervised stdio tool
       processes in the M0 sandbox. Verify no replacement write is dispatched
       before both the old worker and all of its tool processes are gone.
+      Repeat the cancellation and access-change races between dispatch
+      commit and transport send, including a stalled or partially written
+      request. Verify the gate waits for a bounded send-or-withhold decision
+      and acknowledges no cancellation or revocation before that decision.
 - [ ] Inject a fake credential into provider errors and stderr. Check CLI
       output, API responses, logs, persisted diagnostics, recipe exports
       and generated lock files for leakage.
@@ -305,26 +360,35 @@ The supervised takeover test must pass with real tool processes.
       database backups and host snapshots, loss acknowledgment, supervised
       worker shutdown and interrupted-write recovery, including how to
       recover a paused workspace or move it to another host after confirmed
-      shutdown. Document runtime upgrades and server-build patches. Warn
-      that exported files are untrusted input to downstream builds.
+      shutdown. Document pending history reservation recovery and saving
+      and reusing complete request keys across clients. Document runtime
+      upgrades and server-build patches. Warn that exported files are
+      untrusted input to downstream builds.
 - [ ] Run the complete workflow against a test repository and disposable
       export directory. Compare the saved bytes and reported tag. Publish the
       filename edit and verify each revision still targets its own file.
 - [ ] Deny an unapproved write, revoke a queued run's access and interrupt
       a worker after dispatch. Confirm the operator can tell what completed
       and whether manual reconciliation is needed.
-- [ ] Exercise an upgrade. Run the upgrade check for a runtime ID with a
-      newer adapter or LangGraph version. Verify that a revision whose stored
-      fixture fails is reported and blocked while the others still run.
+- [ ] Exercise an upgrade. Run both raw contract tests and stored fixtures for
+      a runtime ID with a newer adapter or LangGraph version. Verify that a
+      revision whose stored fixture fails is reported and blocked while the
+      others still run.
       Disable a connection before the check, re-enable it afterward and
       verify that the check covered its revisions. Remove one revision's
       evidence and verify that submission refuses it and that a run queued
       before the upgrade fails at claim without a call. Rerun its stored
-      fixtures on the new runtime and verify that a new submission runs.
+      fixtures on the new runtime with the active builds and verify that a
+      new submission runs when contract tests also pass.
+      Verify a decoder regression detectable only by the raw contract
+      tests blocks the affected combination.
       Approve a patched Filesystem server build with identical
-      contract fingerprints after its contract tests pass, and verify
-      existing revisions run without republishing. Change a fingerprint and
-      verify dispatch is blocked.
+      contract fingerprints after its contract tests pass through the active
+      runtime and the affected revisions' stored fixtures are rerun.
+      Verify that existing revisions with passing evidence run without
+      republishing and that missing fixture evidence for the new build
+      blocks a revision even if the contract tests pass. Change a
+      fingerprint and verify dispatch is blocked.
 - [ ] Exercise the [backup and restore procedure](design.md#backup-and-restore)
       with complete history. Take a base backup while a write run is
       queued. Execute its write successfully but drop the response, then
@@ -333,9 +397,9 @@ The supervised takeover test must pass with real tool processes.
       pause. Confirm process cleanup, restore the backup and replay the
       retained WAL. Verify that submissions are rejected with a recovery
       diagnostic until the operator resumes, even after restarting the API
-      and supervisor, and that resuming requires the restored history to
-      reach the high-water mark. After resuming, verify the first run is
-      `unknown`, the second remains successful, retries return their
+      and supervisor, and that resuming requires the restored history head
+      to match the external head exactly. After resuming, verify the first
+      run is `unknown`, the second remains successful, retries return their
       original run IDs and the third run completes with zero further calls
       for either earlier write.
 - [ ] Restore the same base backup without setting the pause, once on the
@@ -351,14 +415,36 @@ The supervised takeover test must pass with real tool processes.
       while the API keeps running. Verify that the API detects the restore
       when it reconnects, that the workspace stays paused and that the
       cancelled run never dispatches.
+- [ ] Race restore with an unfinished history finalization. Back up
+      a queued write run at transaction number N. Pause the API after
+      committing the run's cancellation at N+1 but before finalizing its
+      external reservation. Restore the backup while the API stays alive
+      and attempt a claim or unrelated mutation. Verify neither can proceed
+      from N while the reservation exists. Repeat after stopping the API
+      with that reservation still pending, and after letting it finalize
+      the cancellation. In each case resume must fail until the exact
+      cancellation head is recovered from WAL or loss is acknowledged.
+      Verify that the cancelled run cannot dispatch. In an isolated test
+      restore a divergent snapshot at N+1 within the same epoch with a
+      different transaction ID and the run still queued. Verify that equal
+      counters cannot pass the head check. Repeat at a write dispatch
+      commit and verify that any dispatched request is never replayed.
+- [ ] Interrupt a reserved transaction before its database commit, after
+      commit but before external finalization, and during external file
+      replacement. Verify recovery finalizes only a matching reserved head
+      and that ambiguous missing commits leave execution paused. Inject
+      the same failures during loss acknowledgment and verify that an
+      incomplete epoch transition cannot enable dispatch.
 - [ ] Restore the base backup without the later WAL, after also backing up
       the database as it stood. Verify the restored queued run is never
-      claimed and the workspace stays paused. Acknowledge the loss, then
-      fetch a run's status so the CLI receives the new epoch. Verify that
-      the first run becomes `unknown` without any call and that a retry of
+      claimed and the workspace stays paused. Acknowledge the loss and
+      resume, then request the new epoch using a fresh CLI installation.
+      Verify that the first run becomes `unknown` without any call and that a retry of
       its key returns it. Verify that a retry of the second run's key still
-      sends its original epoch and is rejected, and that a deliberate
-      submission with a new key completes. Make changes until the counter
+      encodes its original epoch and is rejected from both the original and
+      fresh installations, even after they receive the new epoch. Reject
+      a bare key without an epoch. Verify that a deliberate submission with
+      a new complete key succeeds. Make changes until the counter
       equals that of the backup taken before this restore, restore it and
       verify that the epoch check keeps the workspace paused.
 - [ ] Repeat the agent exercises using the packaged CLI. Link the passing

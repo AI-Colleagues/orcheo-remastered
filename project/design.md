@@ -131,7 +131,7 @@ validation before dispatch. All of these cases leave the file untouched.
 The only operations specific to an integration are catalog entries.
 `tool("server.tool")` splits at the first dot. The first segment is a
 registered server alias and the remainder is its exact tool name.
-Publishing pins the server, tool contract, connection and package version.
+Publishing pins the tool contract, package version and connection.
 Multiple nodes can use one definition with different argument bindings.
 
 ### State and routing rules
@@ -144,7 +144,8 @@ Multiple nodes can use one definition with different argument bindings.
 - `state` is a symbolic reference local to the graph receiving the declaration.
   `state.pulls.items` means the JSON field named `items`. A literal subscript
   can select a non-identifier key or array index. There is no method dispatch.
-  Plain input types are required. `Input` adds constraints.
+  Every input declares a type, either a plain type such as `str` or an
+  `Input` that adds constraints.
 - A node may read only inputs and results guaranteed available on every
   route to it. A router may additionally read the node that just completed.
   Start with predicates comparing a state path to a literal using `==` or
@@ -229,21 +230,31 @@ still has unused approved invocations.
 
 When any child fails, close the run's shared dispatch gate before sending
 further requests and settle calls already sent, recording their individual
-outcomes. Mark any unresolved dispatched write and the run `unknown`.
-Preserve completed writes and skip dependent steps, including the batch
-digest and notification. Never replay a partial batch automatically.
+outcomes. LangGraph cancels sibling tasks when one fails, so settling relies
+on dispatches that run outside its cancellation scope, as described in
+[worker and failure semantics](#worker-and-failure-semantics). Mark any
+unresolved dispatched write and the run `unknown`. Preserve completed writes
+and skip dependent steps, including the batch digest and notification.
+Never replay a partial batch automatically.
 
 ### Python sandbox for custom nodes
 
-Run each `@node` in a fresh [`micropython-wasm` WASI instance](https://github.com/simonw/micropython-wasm#api)
-using `micropython_wasm.run()`. LangGraph, recipe compilation and MCP
-clients stay on the host. Functions target the [MicroPython language subset](https://docs.micropython.org/en/latest/genrst/index.html).
+Run each `@node` in a fresh [`micropython-wasm` WASI instance](https://github.com/simonw/micropython-wasm#api).
+LangGraph, recipe compilation and MCP clients stay on the host. Functions
+target the [MicroPython language subset](https://docs.micropython.org/en/latest/genrst/index.html).
 Keep the single-file authoring syntax in [pr_triage.py](examples/pr_triage.py).
 
 1. Extract the function definition without its decorator using the AST.
-   Record its typed signature, source hash, runtime versions and WASI
-   artifact digest in the revision. Validation and preview never run the
-   function. Ordinary fixture tests substitute its recorded result.
+   Only the function reaches the guest, so validation rejects references
+   to names other than its parameters, locals and MicroPython builtins, and
+   imports outside an allowlist. Compile it with the pinned MicroPython
+   runtime without calling it, so unsupported syntax fails before
+   publication. Record its typed signature and source hash in the plan,
+   and its runtime versions and WASI artifact digest as provenance.
+   Validation and preview never call the function. Fixture tests call it in
+   the sandbox with its resolved arguments, so the logic that selects a
+   route is tested. A fixture can substitute its result to isolate other
+   steps.
 2. At execution, pass only the selected definition and its bounded JSON
    arguments to a disposable worker. A generated guest wrapper decodes
    the arguments as data and calls the function. Leave host callbacks and
@@ -255,13 +266,21 @@ Keep the single-file authoring syntax in [pr_triage.py](examples/pr_triage.py).
    Report a safe step error for unsupported code, traps and timeouts.
    Never retry the function in host Python.
 
-The [compatibility check](checks/micropython_nodes.py) uses a 16 MiB guest
-memory limit, 20 million units of Wasmtime fuel and a one-second timeout.
-These are test settings. For live runs, enforce worker CPU, memory and
-deadline limits externally and bound stdout and stderr **during capture**.
-The [package security notes](https://github.com/simonw/micropython-wasm#security-notes)
+The [compatibility check](checks/micropython_nodes.py) uses the package
+defaults: a 16 MiB guest memory limit, 20 million units of Wasmtime fuel and
+a one-second timeout. These are test settings. For live runs, enforce worker
+CPU, memory and deadline limits externally and bound stdout and stderr
+**during capture**. `micropython_wasm.run()` collects both streams in memory
+without a limit, which suits the check but not live runs. Use a runner that
+stops capturing at the output budget, and keep the worker memory limit as a
+backstop. The [package security notes](https://github.com/simonw/micropython-wasm#security-notes)
 explain the host limits. The package's `host_result_bytes` controls callback
 responses, so it cannot enforce the guest output budget.
+
+`micropython-wasm` is an experimental alpha release, and its README says it
+is not a complete security boundary by itself. Keep it behind an Orcheo
+interface that takes a definition and JSON arguments and returns a JSON
+result, so the runtime can be replaced without changing recipes.
 
 ### Compilation and execution
 
@@ -278,17 +297,16 @@ responses, so it cannot enforce the guest output budget.
 3. **Record.** Emit a versioned JSON intermediate representation (IR)
    containing the resolved nodes, arguments, state paths, edges and output
    projections. Store the original source, source map, compiler version
-   and tested backend version with the revision. The IR also powers offline
-   preview without starting a graph or contacting an MCP server. Hash the
-   canonical execution plan, including all reviewed pins. Include the
-   qualified tool names, package versions and manifest digests, upstream
-   contract fingerprints, pinned server builds and protocol profiles,
-   step-to-connection binding IDs and their policy versions, compiler and
-   backend versions, and any custom-node source and runtime pins including
-   the WASI artifact digest. Changing any reviewed pin changes the plan
-   digest, including a policy version on an otherwise unchanged binding.
-   Keep source locations and registration order out of the execution plan
-   digest.
+   and tested backend version with the revision as provenance. The IR also
+   powers offline preview without starting a graph or contacting an MCP
+   server. Hash the canonical execution plan, including all reviewed pins:
+   the IR version, qualified tool names, package versions and manifest
+   digests, upstream contract fingerprints, each step's connection ID and
+   policy version, and any custom-node source hashes. Changing any reviewed
+   pin changes the plan digest, including a policy version on an otherwise
+   unchanged binding. Keep source locations, registration order and
+   provenance out of the digest. [Upgrades and patches](#upgrades-and-patches)
+   explains how compiler, runtime and server-build changes are verified.
 4. **Execute.** A trusted adapter constructs a native graph from the IR and
    calls LangGraph's `compile` and `ainvoke`. Both fixture and live runs use
    this adapter with different node executors. Validate actual inputs,
@@ -310,10 +328,18 @@ both ticket routes.
 A separate concurrency test forced out-of-order completion. Five active
 PRs reached ten concurrent reads. The 13-PR run collected results in order,
 created four simulated tickets and sent one simulated digest.
+A later probe against LangGraph 1.2.15 confirmed three behaviors these
+rules rely on. Separate incoming edges from paths of unequal length run
+their destination twice. A join waiting for a skipped node never runs and
+raises no error. A failing task cancels sibling tasks while they await
+replies.
 
 Run `uv run --script project/checks/micropython_nodes.py` from the repository
 root to repeat the custom-node checks on the trusted example. They cover
-classification, rendering, fresh instances and fuel exhaustion. Full grammar
+classification, rendering, fresh instances and fuel exhaustion. The
+[LangGraph check](checks/langgraph_semantics.py) repeats the probe, including
+cancellation of pending `Send` children, with
+`uv run --script project/checks/langgraph_semantics.py`. Full grammar
 validation, production worker isolation, durable recovery and live MCP
 integrations remain implementation work.
 
@@ -345,10 +371,10 @@ Each MVP fixture declares the exact ordered `expectCalls` and either
 `expectTarget` with the qualified tool name, exact package version and
 connection alias after applying defaults, as well as `expectArgs` with the
 exact resolved arguments.
-When testing with a lock file, require the additional `bindingId` field
-inside `expectTarget` and compare it with the pinned connection ID.
+When testing with a lock file, require the additional `connectionId` field
+inside `expectTarget` and compare it with the step's pinned connection ID.
 For a standalone recipe the connection is unresolved and the field is
-absent. Take expected IDs from bindings the author or operator has
+absent. Take expected IDs from connections the author or operator has
 reviewed. Never fill them automatically from the plan under test.
 
 Instrument entry to the fixture executor before looking up the step fixture
@@ -413,26 +439,79 @@ An example response after an agent types `contents` is shown below.
 }
 ```
 
-The second group uses the private service. Assume publication returned
-`r1` and submission returned `run_42`. Clients use the actual IDs returned.
+Source locations use 1-based lines and columns, with columns counted in
+Unicode code points. Python's AST reports 0-based UTF-8 byte offsets, so the
+compiler converts them.
+
+The second group uses the private service. Every publication starts from a
+lock file that the service resolves, so connections are reviewed before any
+revision exists. Assume the first publication returns `r1` and submission
+returns `run_42`. Clients use the actual IDs returned.
 
 ```sh
 orcheo connections list --json
-orcheo publish release.py --base new --json
+orcheo recipes resolve release.py --base new --lock-out release.lock.json --json
+orcheo preview release.py --lock release.lock.json --input input.json --json
+```
+
+Resolve returns a candidate lock, its plan digest and the pins it adds or
+changes. The versioned lock file carries its base or revision ID, source and
+plan digests, compiled IR, compiler and backend versions, exact catalog
+manifests and their digests, and each step's connection ID and policy
+version. Include only public package metadata and authorized connection
+summaries. Omit credentials, secret handles, launch settings and run
+payloads.
+
+After reviewing the connection summaries, copy `success.json` to
+`release.success.json` and add each step's reviewed connection ID to its
+`expectTarget`. For example, if the approved export connection has ID
+`conn_docs_42`, the writer's expected target becomes
+
+```json
+{
+  "tool": "filesystem.write_file",
+  "version": "1.0.0",
+  "connection": "docs",
+  "connectionId": "conn_docs_42"
+}
+```
+
+Use each step's own reviewed ID. Set `reviewed_plan_digest` to the digest
+you reviewed, then test the candidate and publish it with its fixture.
+
+```sh
+orcheo test release.py --lock release.lock.json --input input.json --fixture release.success.json --json
+orcheo publish release.py --base new --lock release.lock.json --accept-pin-changes "$reviewed_plan_digest" --fixture release.success.json --json
+```
+
+Publication requires `--accept-pin-changes` with the exact candidate digest
+whenever it adds or changes pins, which includes every pin of a new recipe.
+Every publication needs at least one fixture. The service reruns the
+submitted fixtures, rejects the publication if any fails and stores them with
+the revision. On success the CLI writes the new revision's lock to the
+source's companion lock path, `release.lock.json` here, or to `--lock-out`.
+
+An operator reviews the published revision offline before authorizing its
+writes. Set `plan_digest` to the digest that preview reports.
+
+```sh
 orcheo recipes history release-notes --json
 orcheo recipes get release-notes@r1 --out review.py --lock-out review.lock.json --json
 orcheo preview review.py --lock review.lock.json --input input.json --json
+orcheo test review.py --lock review.lock.json --input input.json --fixture release.success.json --json
+orcheo run release-notes@r1 --input input.json --allow-write save --accept-plan "$plan_digest" --key build-42 --wait --json
+orcheo runs get run_42 --json
 ```
 
-With `--out`, an agent gets the original recipe in `review.py` and a
+With `--out`, the caller gets the original recipe in `review.py` and a
 companion lock file named `review.lock.json` by default. Use `--lock-out` to
 choose its location. The JSON response on stdout identifies the revision
-and both exported files. The versioned lock file carries the revision ID,
-source and plan digests, compiled IR, compiler and backend versions, exact
-catalog manifests and their digests, and resolved connections, including
-their stable IDs and policy versions. Include only public package metadata
-and authorized binding summaries. Omit credentials, secret handles, launch
-settings and run payloads.
+and both exported files. A run that authorizes writes must name the
+revision's plan digest in `--accept-plan`, so an authorization prepared for
+one revision cannot approve another revision's writes. Submission returns a
+run ID immediately. `--wait` blocks until the run reaches a final state or
+the timeout expires. Without it, inspect the returned state to determine the
+final outcome.
 
 The recipe remains a single Python file. The lock file provides the saved
 resolution context for offline review and editing. With unchanged source,
@@ -443,32 +522,9 @@ Current catalog defaults and current alias mappings never replace these
 pins during an ordinary edit. Offline schema, validation, preview and test
 commands discover the companion lock automatically and accept `--lock` to
 select a different file. Verify the saved plan and manifest digests before
-using the lock. Fail with a diagnostic if required pinned manifests,
-compiler versions or execution runtimes are unavailable or the lock is
-inconsistent. A new standalone recipe can still use the bundled catalog.
-
-After reviewing the pinned binding summaries, copy `success.json` to
-`review.success.json` and add the reviewed binding ID to each
-`expectTarget`. For example, if the approved export connection has ID
-`conn_docs_42`, the writer's expected target becomes
-
-```json
-{
-  "tool": "filesystem.write_file",
-  "version": "1.0.0",
-  "connection": "docs",
-  "bindingId": "conn_docs_42"
-}
-```
-
-Use each step's own reviewed ID. Test the pinned revision before
-authorizing its live execution.
-
-```sh
-orcheo test review.py --lock review.lock.json --input input.json --fixture review.success.json --json
-orcheo run release-notes@r1 --input input.json --allow-write save --key build-42 --json
-orcheo runs get run_42 --json
-```
+using the lock. Fail with a diagnostic if a required pinned manifest is
+unavailable, the IR version is unsupported or the lock is inconsistent. A
+new standalone recipe can still use the bundled catalog.
 
 A filename change requires just this edit.
 
@@ -477,26 +533,27 @@ A filename change requires just this edit.
 +graph.add_node("save", write_file(path="/exports/release.md", content=state.fetch.body))
 ```
 
-Update the expected path in `review.success.json`, repeat the offline
-checks with `--lock review.lock.json` and publish the edit.
+Copy `release.success.json` to `review.success.json`, update its expected
+path, repeat the offline checks with `--lock review.lock.json` and publish
+the edit.
 
 ```sh
-orcheo publish review.py --base r1 --lock review.lock.json --json
+orcheo publish review.py --base r1 --lock review.lock.json --fixture review.success.json --json
 ```
 
-For a new recipe, publication compares the client and server package digests,
-binds allowed connections and returns the resolved revision for review.
-For an existing recipe, publication requires the expected base and a lock
-file associated with that recipe and base. The client sends its resolved
-pins and execution plan digest. The service uses the authoritative base
-revision, verifies the requested pins
-against its catalog and connection records, recompiles the source in that
-context and compares the resulting digest. If an unchanged binding becomes
-unavailable, or its policy version changes, return a conflict. A stale base
-returns the current revision ID for a refetch and merge.
+An argument-only edit keeps every pin, so it needs no accepted digest. Its
+new plan digest still has to be named by any run that authorizes its writes.
+Publishing an edit requires the expected base and a lock file associated
+with that recipe and base. The client sends its resolved pins and execution
+plan digest. The service uses the authoritative base revision, verifies the
+requested pins against its catalog and connection records, recompiles the
+source in that context and compares the resulting digest. If an unchanged
+binding becomes unavailable, or its policy version changes, return a
+conflict. A stale base returns the current revision ID for a refetch and
+merge.
 
-To add a new tool selector or deliberately update a pinned contract,
-connection or runtime, obtain a candidate lock file from the service.
+To add a new tool selector or deliberately update a pinned contract or
+connection, obtain a candidate lock file from the service.
 
 ```sh
 orcheo recipes resolve review.py --base r1 --refresh-pins --lock-out candidate.lock.json --json
@@ -504,30 +561,25 @@ orcheo preview review.py --lock candidate.lock.json --input input.json --json
 ```
 
 The resolve command preserves existing pins by default and fills in new tool
-selectors. `--refresh-pins` explicitly resolves the selected tools against
-current package recommendations, connection bindings and supported runtime
-versions, respecting explicit tool versions and aliases in the source.
-Resolve returns the candidate plan digest and the differences from the
-base, including any changed versions, connection IDs and policies.
-Review those differences and copy the edited fixture to
-`candidate.success.json`. Update expected targets and arguments for the
-changes that have been reviewed. Set `reviewed_plan_digest` to the reviewed
-candidate's plan digest.
+selectors. `--refresh-pins` resolves every tool selector in the source
+against current package recommendations and connection bindings, respecting
+explicit tool versions and aliases in the source. Resolve returns the
+candidate plan digest and the differences from the base, including any
+changed versions, connection IDs and policies. Review those differences and
+copy the edited fixture to `candidate.success.json`. Update expected targets
+and arguments for the changes that have been reviewed. Set
+`reviewed_plan_digest` to the reviewed candidate's plan digest.
 
 ```sh
 orcheo test review.py --lock candidate.lock.json --input input.json --fixture candidate.success.json --json
-orcheo publish review.py --base r1 --lock candidate.lock.json --accept-pin-changes "$reviewed_plan_digest" --json
+orcheo publish review.py --base r1 --lock candidate.lock.json --accept-pin-changes "$reviewed_plan_digest" --fixture candidate.success.json --json
 ```
 
-For edits, publication requires that exact digest in
-`--accept-pin-changes` when adding or changing pins. The server verifies
-the requested bindings, including their current policy versions, and the
-accepted digest in the publication transaction. It rejects any intervening
-change that makes the candidate invalid. A freshly resolved candidate with
-a changed policy version must also require acceptance of its new digest.
-
-Run submission returns a run ID immediately. Inspect the returned state to
-determine the final outcome.
+The server verifies the requested bindings, including their current policy
+versions, and the accepted digest in the publication transaction. It
+rejects any intervening change that makes the candidate invalid. A freshly
+resolved candidate with a changed policy version must also require
+acceptance of its new digest.
 
 ## Components and trust boundaries
 
@@ -537,7 +589,8 @@ API and a supervised sequential worker on one host. The API remains available
 for inspection when worker execution is paused. PostgreSQL holds the durable
 queue and run history. This keeps local checks database-free and avoids a
 second queue service. The tradeoff is that a live installation requires
-PostgreSQL and a trusted host for the selected MCP servers.
+PostgreSQL and a trusted host for the selected MCP servers. The live service
+targets Linux with cgroup v2. Offline commands run wherever Python does.
 
 ```mermaid
 flowchart LR
@@ -563,52 +616,65 @@ Bind the service to loopback by default. Operator-issued credentials grant
 read, publish or execute access independently. Keep credentials outside
 recipes and command arguments. An editing agent can work offline or receive
 read and publish access alone. The server checks authorization on every
-operation. The write flag records intent and grants no permissions.
+operation. The write flag and the accepted plan digest record intent and
+grant no permissions.
 
 | API operation | Responsibility |
 | --- | --- |
-| `GET /connections` | List accessible aliases, package IDs and capabilities. Omit credential references and launch settings. |
-| `POST /recipes/{id}/resolve` | Check publish access and prepare a candidate lock and plan digest against the expected base. Return the proposed pin changes for review. |
-| `POST /recipes/{id}/revisions` | Check base revision, recompile source and bind allowed connections. For new recipes compare client and server package digests. For edits also compare the resolved plan digest and verify explicit acceptance of pin changes. Return revision ID and write set. |
+| `GET /connections` | List accessible aliases, connection IDs, package IDs and capabilities. Omit credential references and launch settings. |
+| `POST /recipes/{id}/resolve` | Check publish access and prepare a candidate lock and plan digest against the expected base, including `new`. Return the proposed pin changes for review. |
+| `POST /recipes/{id}/revisions` | Check base revision, recompile source, compare the resolved plan digest and verify the requested pins against current connection records. Require the accepted digest when pins are added or changed, including every pin of a new recipe. Require at least one fixture, run every submitted fixture, reject the publication if any fails and store them. Return revision ID, plan digest and write set. |
 | `GET /recipes/{id}/revisions` | List revision IDs, parents, timestamps and authors, newest first. |
-| `GET /recipes/{id}/revisions/{revision}` | Return source and the pinned resolution context for offline review, including the IR and safe binding summary. |
-| `POST /runs` | Authorize revision, inputs and exact set of write step IDs. Deduplicate and durably enqueue. |
-| `GET /runs/{id}` | Return state, step history, safe diagnostics and authorized named outputs. |
+| `GET /recipes/{id}/revisions/{revision}` | Return source and the pinned resolution context for offline review, including the IR and safe connection summaries. |
+| `POST /runs` | Authorize revision, plan digest, inputs and exact write set. Deduplicate and durably enqueue. |
+| `GET /runs/{id}` | Return state, step history, safe diagnostics and authorized named outputs. When the run did not succeed, list completed and unresolved writes first. |
+| `POST /runs/{id}/cancel` | Cancel a queued run, or close a running run's dispatch gate. Calls already sent still settle and record their outcomes. |
 
 ## Turning an MCP tool into a node
 
 1. **Curate.** A maintainer starts a pinned, trusted server build with an
    explicit configuration. Discover its supported protocol, enumerate every
-   page of `tools/list` and select tools. Record the server build, protocol,
-   tool names, input and optional output schemas, result decoder, example,
-   effect and restrictions. Review metadata as untrusted input. An annotation
-   alone cannot grant read-only status. Exclude unclassified tools.
+   page of `tools/list` and select tools. Record the server build used for
+   curation, protocol, tool names, input and optional output schemas,
+   result decoder, example, effect and restrictions. Record whether the
+   tool list stays fixed for the launch settings. Review metadata as
+   untrusted input. An annotation alone cannot grant read-only status.
+   Exclude unclassified tools.
 2. **Publish a package.** Ship immutable manifests keyed by server and
    exact version. Hash the canonical manifest and keep a separate
    fingerprint of each upstream contract for drift checks. The curated
    descriptions and examples contain no customer data. A changed schema,
    decoder or bundled restriction needs a new package version. Adopting
-   the change requires a new reviewed recipe revision.
+   the change requires a new reviewed recipe revision. A new server build
+   with unchanged contracts keeps the package version, as described in
+   [upgrades and patches](#upgrades-and-patches).
 3. **Connect.** An operator maps an alias to an approved server profile,
    restricted environment, credential handle and permitted nodes. Start a
    separate [stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio)
    process per connection per run, with fixed arguments,
    minimal filesystem access and no inherited application secrets. Never
    accept launch commands, endpoints or secret values from recipe fields.
-4. **Invoke.** Establish tool-list notification handling before the first
-   verification. Verify all selected tools under their actual connection
-   credentials. Compare their names and schema fingerprints to the revision.
-   Reject drift and missing capabilities.
-   Immediately before every `tools/call`, retrieve the current tool list
-   under the call's credentials, following pagination and bypassing cached
-   lists. Check the affected tool's presence and pinned fingerprint again,
-   along with current access and argument policy. In the adapter's send
-   path, check that no tool-list change notification has been received and
-   no required subscription has ended since the first page of the check was
-   requested. Synchronize this check with sending the request so an already
-   processed invalidation cannot be ignored. Fail the step before sending
-   the request if the check is invalid or the contract has changed.
-   Validate structured results against any declared output
+   Confine each server with a sandbox that the worker starts as a child,
+   such as bubblewrap or nsjail, so the server stays inside the worker's
+   execution group. A container started through a daemon, as with
+   `docker run`, runs outside that group, and cleanup could not confirm
+   that it stopped. Orcheo's client does not advertise the MCP `roots`
+   capability, so a server cannot replace its configured directories with
+   client roots.
+4. **Invoke.** Establish tool-list notification handling, then verify the
+   selected tools once per server process under the connection's
+   credentials. Follow every page of `tools/list`, and restart from the
+   first page if pages repeat or disagree, because pagination has no
+   cross-page consistency guarantee. Compare names and schema fingerprints
+   to the revision. Reject drift and missing capabilities. Before every
+   `tools/call`, check current access and argument policy, and check that
+   the verification still holds: no tool-list change notification has
+   arrived and no required subscription has ended. Synchronize this check
+   with sending the request so an already processed invalidation cannot be
+   ignored. Fail the step before sending the request if the check fails. A
+   profile whose tool list can change without a notification also re-lists
+   before every call, bypassing caches, and compares the affected tool
+   again. Validate structured results against any declared output
    schema, then decode and validate the node output. Stop on protocol
    errors, `isError`, unsupported interaction requests or invalid content.
    Close child processes on exit.
@@ -620,15 +686,23 @@ Select a tested protocol profile for each build. A legacy profile uses its
 and handles its `notifications/tools/list_changed` messages directly.
 For the 2026-07-28 profile with the `tools.listChanged` capability,
 open a [subscription](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions)
-using `subscriptions/listen` with `toolsListChanged: true`. Wait for
-`notifications/subscriptions/acknowledged` with the matching subscription
-ID and requested filter before verifying contracts. Correlate subsequent
-notifications with that ID. A missing acknowledgment, omitted filter or
-interrupted subscription invalidates verification and prevents further tool
-dispatch. A new transport session for this profile must establish its own
-subscription and perform fresh checks. Profiles with no advertised
-notification support use the same uncached pre-call discovery checks
-without a subscription.
+using `subscriptions/listen` with the notification filter
+`toolsListChanged: true`. Wait for `notifications/subscriptions/acknowledged`
+with the matching subscription ID before verifying contracts, and check that
+the filter the server agreed to honor includes tool-list changes. Correlate
+subsequent notifications with that ID. A missing acknowledgment, omitted
+filter or interrupted subscription invalidates verification and prevents
+further tool dispatch. A new transport session for this profile must
+establish its own subscription and perform fresh checks.
+
+A profile without notification support verifies once per process only when
+curation shows that its tool list is fixed for the pinned build and launch
+settings, such as a GitHub server launched with a fixed toolset. Otherwise
+it re-lists before every call. The 2026-07-28 tools contract already forbids
+a list that varies per connection or as a side effect of other requests, so
+a conforming server changes its list only through a new deployment or
+different authorization, and neither happens to a running per-run process.
+The MVP implements only the profiles that its pinned builds need.
 
 Keep these differences inside the adapter. The fingerprint verifies the
 declared contract at the last successful check. MCP discovery and invocation
@@ -644,7 +718,7 @@ Live connections can further restrict access.
 | Node | Bundled contract | Live connection policy |
 | --- | --- | --- |
 | [GitHub](https://github.com/github/github-mcp-server) `get_latest_release` | Pass `owner` and `repo`. Project the [release result](https://pkg.go.dev/github.com/github/github-mcp-server/pkg/github#MinimalRelease) to required string `tag_name` and optional string `body`. | Read only. Restrict access to approved repositories. |
-| [Filesystem](https://github.com/modelcontextprotocol/servers/blob/main/src/filesystem/README.md) `write_file` | Require a literal `path` directly under `/exports` and a nonblank `content` string. May overwrite a file. Return text confirmation. | Allow only approved extensions. Mount only the dedicated export volume as writable. |
+| [Filesystem](https://github.com/modelcontextprotocol/servers/blob/main/src/filesystem/README.md) `write_file` | Require a literal `path` directly under `/exports` and a nonblank `content` string. May overwrite a file. Return text confirmation. | Allow only approved extensions. Mount only the dedicated export volume as writable. Launch with fixed directories that client roots cannot replace. |
 
 Treat the release notes as untrusted data. The example allows them to
 populate file content only. Run the file server without network access or
@@ -652,6 +726,15 @@ GitHub credentials. Keep the export directory separate from source,
 configuration and executable paths. Use a disposable volume for live tests.
 The [MCP security guidance](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices)
 informs server review and credential handling.
+
+The Filesystem server's README describes overwrites as in place and not
+atomic. A
+process stopped mid-write can leave the file holding parts of its old and
+new content, so an `unknown` write outcome includes a possibly damaged
+destination. M0 records the pinned build's behavior, and the operator guide
+covers checking and restoring the file. The exported file is also untrusted
+input to the documentation build. An MDX-based build can run JavaScript
+embedded in it, so build exports as plain Markdown or review them first.
 
 ## Publishing and running
 
@@ -664,9 +747,9 @@ Public, immutable package manifests can be shared.
 
 | Record | Data and invariants |
 | --- | --- |
-| Connection | Stable binding ID, server profile, grant, secret handle, policy version and enabled state. A unique active alias maps to one binding in the workspace. Credential rotation preserves identity. Changing reviewed connection restrictions requires a new, never-reused policy version for that binding. Retargeting maps the alias to a new binding ID. Retain the old binding record for referenced revisions. |
-| Recipe and revisions | Head pointer plus immutable source, compiled IR and plan digest, parent revision, compiler and backend versions, tool selector resolutions, retained package manifests and digests, step-to-connection IDs, policy versions and safe binding summaries, author and time. |
-| Run | ID, revision, actor, request key and payload digest, authorized writes, protected inputs and named results, state and timestamps. |
+| Connection | Stable connection ID, server profile and approved build, grant, secret handle, policy version and enabled state. An active alias names one connection in the workspace. Credential rotation preserves the connection ID. Changing reviewed connection restrictions requires a new, never-reused policy version for that connection. Retargeting points the alias at another connection ID. Retain the old connection record for referenced revisions. |
+| Recipe and revisions | Head pointer plus immutable source, compiled IR and plan digest, parent revision, compiler and backend versions, tool selector resolutions, retained package manifests and digests, each step's connection ID and policy version, safe connection summaries, stored fixtures, author and time. |
+| Run | ID, revision, accepted plan digest, actor, request key, restore epoch and payload digest, authorized write set, protected inputs and named results, runtime versions and server builds used, state and timestamps. |
 | Step run | Run ID, step ID, node, order, dispatch state, timestamps, safe error code and diagnostic path. Unique per run and step in the MVP. |
 
 Before enabling subgraphs and iteration, migrate step runs to a unique
@@ -679,14 +762,14 @@ parallel fixture execution, assert exact invocation identities and required
 precedence without assuming a total order among concurrent calls.
 
 Advance the recipe head and insert a revision in one transaction using the
-expected base, checking the reviewed pin set and plan digest for edits in the
-same transaction. Retain the source text separately from the compiled plan so
+expected base, checking the reviewed pin set and plan digest in the same
+transaction. Retain the source text separately from the compiled plan so
 agents can fetch it without reformatting. Retain immutable package manifests
 while referenced by any revision. Pin the bindings without copying
-credentials. If the connection policy changes or a required build is
-unavailable, block execution and explain what needs review. Re-running an
-older revision uses current credentials and access policy with the pinned
-contracts and binding IDs.
+credentials. If a pinned policy version is no longer current or the
+connection is disabled, block execution and explain what needs review.
+Otherwise, re-running an older revision uses current credentials and access
+grants with its pinned contracts and connection IDs.
 
 Deduplicate submissions with a unique `(workspace_id, actor_id, request_key)`.
 Hash the recipe ID, revision ID, canonical inputs and sorted write set.
@@ -696,19 +779,51 @@ An identical request returns the original run after an access check.
 A different digest conflicts. This prevents duplicate submissions but
 cannot guarantee exactly-once delivery of a remote side effect.
 
+### Upgrades and patches
+
+A revision's plan digest covers what its review established: the plan,
+contracts, connections and policies. The compiler, adapter, LangGraph,
+custom-node runtime and server builds are provenance. The revision records
+the versions that compiled and tested it, and each run records the versions
+that executed it. Changing them is a deployment decision verified against
+stored evidence, not a new review of every revision.
+
+- Execution uses the stored IR, so a compiler upgrade affects only new
+  compilations. The adapter declares the IR versions it can execute and
+  blocks any other.
+- Before enabling a new adapter, LangGraph version or custom-node runtime,
+  rerun every executable revision's stored fixtures on it. Postpone the
+  upgrade, or accept that revisions whose fixtures fail stay blocked until
+  they are republished.
+- A new server build can serve an existing package version once the
+  package's contract tests pass against it. The operator approves it in the
+  server profile without changing the policy version. Runtime fingerprint
+  checks still block any contract drift.
+- A connection policy change blocks revisions pinned to the previous policy
+  version. Before applying it, the service lists the recipe heads and
+  revisions it would block. To restore one, resolve its source with
+  refreshed pins, review the new digest and publish it. Rolling back to an
+  earlier revision after such a change means republishing its source on the
+  current head the same way.
+
 ### Worker and failure semantics
 
 In the MVP, run the workspace worker on one designated host under a local
 process supervisor. Use a host-local exclusive lock to serialize supervisor
 ownership of the workspace. Launch the worker and its tool processes in an
 OS-managed execution group that contains all descendants and can be inspected
-after a supervisor restart. Only the lock-holding supervisor can launch
-workers for the workspace. It must confirm that the group is empty before
-launching a replacement, including after taking over from a failed supervisor.
-If process termination cannot be confirmed, pause execution and require
-operator recovery. Moving execution to a different host requires confirmed
-shutdown of the old worker group and disabling its supervisor for that
-workspace. Automatic cross-host failover is outside the MVP.
+after a supervisor restart, such as a cgroup v2 hierarchy. A systemd unit per
+workspace provides both: it runs at most one instance, keeps every
+descendant in the unit's cgroup and reports when the cgroup is empty. Only
+the lock-holding supervisor can launch workers for the workspace. It must
+confirm that the group is empty before launching a replacement, including
+after taking over from a failed supervisor. To stop a group, kill the worker
+first so that its tool processes see their input close, then wait a bounded
+grace period before killing the rest, so a local write in progress can
+finish. If process termination cannot be confirmed, pause execution and
+require operator recovery. Moving execution to a different host requires
+confirmed shutdown of the old worker group and disabling its supervisor for
+that workspace. Automatic cross-host failover is outside the MVP.
 
 The worker also holds a workspace-specific
 [PostgreSQL advisory lock](https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS)
@@ -736,7 +851,8 @@ acquires the lock, recovers interrupted runs and begins taking queued work.
 3. Keep intermediate graph state in memory. Commit each step outcome before
    returning its state update to LangGraph. On success, store the selected
    outputs and mark the run `succeeded` in one transaction. If output
-   evaluation fails, preserve all completed step records.
+   evaluation fails, mark the run `failed` with an output diagnostic and
+   preserve all completed step records, including successful writes.
 4. On failure, stop the run and mark unstarted steps `skipped`. There is no
    automatic replay or rollback. The operator can inspect the external
    destination before deliberately submitting a new run with a new key.
@@ -746,9 +862,25 @@ acquires the lock, recovers interrupted runs and begins taking queued work.
 | Validation or access fails before dispatch | `failed` | Repair the input, grant or recipe. |
 | A read fails, times out or returns invalid data | `failed` | Inspect the failing step. No subsequent write occurs. |
 | A custom node traps, exceeds a budget or returns invalid data | `failed` | Destroy the guest and block dependent steps. Preserve prior write records. |
-| A write was dispatched and its effect cannot be established, including a lost or invalid reply | `unknown` | Check the external system before deciding whether to repeat it. |
+| A write was dispatched and its effect cannot be established, including a lost or invalid reply | `unknown` | Check the external system before deciding whether to repeat it. For a local file, also check that the destination is intact. |
+| An operator cancels the run | `cancelled`, or `unknown` if a dispatched write stays unresolved | Calls already sent settle and record their outcomes. Unstarted steps are skipped. |
 | Worker restarts with current durable history | Queued work remains queued. An interrupted run with an unresolved write becomes `unknown`, including a committed dispatch record whose request may never have been sent. Other interrupted runs become `failed`. | Recover only after confirming the old worker group's termination. Preserve completed steps, including successful writes. Never silently restart from the beginning. |
-| Database restored from backup | The snapshot may omit both dispatch records and entire runs accepted after the backup. Execution remains paused pending reconciliation. | Use the restore procedure below before allowing claims or new submissions. |
+| Database restored from backup | The snapshot may omit both dispatch records and entire runs accepted after the backup. Execution stays paused until the restored history reaches the high-water mark or an operator acknowledges the loss. | Use the restore procedure below before allowing claims or new submissions. |
+
+A run is `queued`, `running`, `succeeded`, `failed`, `unknown` or
+`cancelled`. `unknown` takes precedence whenever a dispatched write is
+unresolved. A step is `dispatching`, `succeeded`, `failed`, `unknown` or
+`skipped`.
+
+LangGraph cancels the other tasks of a superstep when one task raises. A
+probe with LangGraph 1.2.15 showed a failing task cancelling two sibling
+writes while they awaited their replies. A run deadline or worker shutdown
+that cancels tasks has the same effect. The adapter therefore runs each
+dispatch, its reply and the commit of its outcome in an Orcheo-owned task
+that LangGraph cancellation cannot interrupt, bounded by the call deadline.
+Cancelling a node stops it waiting, not the dispatch. When the graph stops,
+the worker closes the run's dispatch gate and waits for every dispatch to
+settle or reach its deadline before recording the run outcome.
 
 The MVP disables automatic replay and node retries. A [LangGraph retry](https://docs.langchain.com/oss/python/langgraph/fault-tolerance)
 can re-enter a node that already sent a write. If durable [graph checkpoints](https://docs.langchain.com/oss/python/langgraph/persistence)
@@ -773,27 +905,39 @@ durable execution history. A restored snapshot can show a run as queued
 even if its write was dispatched after the snapshot was taken. It may also
 omit accepted request keys, allowing client retries to create duplicate runs.
 
-Use an operator-controlled restore procedure. Before replacing the
-database, durably pause run submission and worker claims using deployment
-state outside the database being restored. Both the API and the supervisor
-must honor the pause, including after a restart. Terminate and reap the old
-worker and tool group before restoring data. Keep the pause in effect
-until the operator completes recovery.
+Keep a small execution state outside the database: the restore pause and a
+high-water mark. Accepting a run and recording a dispatch each increment a
+single-row counter in the same database transaction, so committed records
+are numbered without gaps. After the commit, and before responding to the
+client or sending the request, the API or worker durably raises the mark to
+that number. Every externally visible submission or dispatch is therefore
+covered by the mark. At startup the API and the supervisor honor the pause.
+They also start paused if the database counter is below the mark, or if the
+external state is missing while the database holds execution history, as
+after restoring onto a replacement host. A restore that nobody announced
+therefore fails closed.
 
-Recover the run, claim, dispatch, outcome and request deduplication records
-through the point at which submissions and execution were stopped, for
-example by replaying retained PostgreSQL WAL or reconciling records retained
-before restoration. Retain the referenced revisions and bindings needed to
-interpret those records.
-Preserve confirmed outcomes. Mark a previously dispatched write whose
-effect cannot be established as `unknown`, even when the restored snapshot
-has no dispatch record. Fail other interrupted runs and never automatically
-replay them. Resume only queued runs proven never to have been claimed.
-Restore request key mappings for runs accepted after the backup as well,
-so retries still refer to the original runs. If the necessary history
-cannot be reconstructed, keep execution and new submissions paused.
-Reconcile connection policies and access grants with the operator's current
-configuration before resuming.
+Use an operator-controlled restore procedure. Before replacing the
+database, set the pause, then terminate and reap the old worker and tool
+group. Restore the base backup and replay retained PostgreSQL WAL up to the
+point at which submissions and execution stopped. Retain the referenced
+revisions and bindings needed to interpret those records. Reconcile
+connection policies and access grants with the operator's current
+configuration. Resume only when the restored counter reaches the mark. The
+restored records then include every claim, dispatch, outcome and request
+key, so the normal restart rules apply and retries still refer to their
+original runs.
+
+If the restored counter cannot reach the mark, keep execution and new
+submissions paused until the operator records an audited loss
+acknowledgment. It marks every queued, running or unresolved run in the
+restored data `unknown` without claiming it, even when the snapshot has no
+dispatch record, and starts a new restore epoch. Responses carry the current
+epoch, and the CLI sends the epoch it last received. The service rejects a
+submission from an earlier epoch with a recovery diagnostic, because its
+request key may have been accepted after the backup. A client with no
+recorded epoch could still repeat a lost request, so stop automated
+submitters before acknowledging the loss. Never replay a run automatically.
 
 ## From one workspace to shared SaaS
 
@@ -810,7 +954,7 @@ the following controls before accepting a second independent customer.
 | Database | Add [PostgreSQL row security](https://www.postgresql.org/docs/current/ddl-rowsecurity.html) with transaction-local workspace context, default deny and a non-owner application role without bypass privileges. Verify context reset on pooled connections. |
 | Scheduling | Split API and workers. A dispatcher sees only job routing metadata, leases work under per-workspace quotas and hands out scoped run IDs. Use fencing tokens for state updates. Before enabling replacement dispatch, confirm old execution groups have terminated or use a dispatch mechanism that rejects stale ownership at the tool boundary. Pause dispatch for the affected workspace if neither guarantee is available. Expired leases follow the same uncertain-write rules. |
 | Execution | Use isolated runtimes, scoped secret access, restricted egress and tenant-specific volumes. Never share a local server process or a writable mount across tenants. Disable packages lacking a safe hosted profile. |
-| Operations | Partition caches, logs, artifacts and usage records by workspace. Audit access and policy changes. Enforce retention and support isolated export, deletion and recovery. Scope the restore pause and reconciliation to each affected workspace. |
+| Operations | Partition caches, logs, artifacts and usage records by workspace. Audit access and policy changes. Enforce retention and support isolated export, deletion and recovery. Scope the restore pause, high-water mark and loss acknowledgment to each affected workspace. |
 
 The same connection alias can exist in many workspaces. Moving a recipe
 requires the receiving workspace to bind its own connections and publish

@@ -32,12 +32,17 @@ If a release has no notes, the existing file must remain intact.
 | --- | --- |
 | Node package | A versioned selection of tools from one MCP server, with reviewed descriptions, schemas and examples. |
 | Node definition | A reusable operation, either a registered MCP tool or a custom `@node` function defined in the recipe and run in MicroPython. |
-| Connection | A workspace's configured access to a server, including its permitted tools and any credential reference. |
+| Connection | A workspace's configured access to a server, with a stable connection ID, its permitted tools, a policy version and any credential reference. An alias names one connection at a time. |
+| Policy version | A never-reused version of a connection's reviewed restrictions. |
 | Recipe | One Python source file with input declarations, node definitions, named steps and a root graph. |
 | Step | A named use of a definition with bound arguments. The first argument to `add_node` is its stable ID. |
 | Step invocation | One execution of a step. Repeated child steps have distinct invocation identities within a run. |
+| Binding | The connection ID and policy version that a step uses in a revision. |
 | Route | The execution order, branches and joins declared by the graph's edges. |
-| Revision | An immutable published recipe with its exact node contracts and connection bindings. |
+| Revision | An immutable published recipe with its exact node contracts, bindings and passing fixtures. |
+| Lock file | The pinned resolution context of a revision or candidate revision, used for offline review and editing. |
+| Plan digest | A hash of an execution plan and its reviewed pins. Accepting pin changes and authorizing writes both name it. |
+| Write set | The write steps that a run request authorizes. |
 | Run | One execution of one revision with a particular set of inputs. |
 | Workspace | The boundary for ownership and access. One workspace corresponds to one tenant. |
 
@@ -52,8 +57,8 @@ connections and controls live execution. A person may perform both roles.
 | Authoring | Single-file Python dialect of the LangGraph Graph API, AST compiler, CLI and offline tests | Editor integrations and an optional MCP interface for agents |
 | Integrations | Curated GitHub and Filesystem packages | More popular servers, remote connections and managed authorization |
 | Execution | Manual runs of sequential graphs of MCP calls | Branches, parallel joins, bounded iteration, custom nodes in `micropython-wasm`, schedules and webhooks |
-| Operations | Revision history, run and step inspection through the CLI | Web console, notifications and richer recovery tools |
-| Hosting | One private workspace with scoped data access | Shared SaaS with identity, tenant isolation and quotas |
+| Operations | Revision history, run inspection and cancellation through the CLI | Web console, notifications and richer recovery tools |
+| Hosting | One private workspace on a Linux host with scoped data access | Shared SaaS with identity, tenant isolation and quotas |
 
 A drag-and-drop editor is outside the product scope. The MVP also excludes
 arbitrary scripts, self-installing servers, an open package marketplace,
@@ -75,22 +80,22 @@ recurring billing and autonomous tool selection during a run.
 | ID | Requirement | Acceptance test |
 | --- | --- | --- |
 | R05 | Make errors repairable without guessing or parsing prose. | A misspelled argument produces a stable code, step ID, source location, expected name and a correction. Uncertain output paths are identified for runtime checking. |
-| R06 | Compile, preview and test offline without executing recipe source. | With the network disabled and no credentials, an agent can inspect the route and possible writes and assert exact calls using fixtures, including zero write attempts on expected failures. Changing only the tool or connection fails the original fixture, including a changed binding ID under the same alias when testing with a lock. An unexpected call fails the test even if it produces an error. Missing fixtures and unsupported syntax fail closed. No imports run, servers start or live calls occur. |
-| R07 | Publish an immutable, reviewable revision. | Two changes based on the same revision cannot silently overwrite one another. A run can still select the earlier revision. Each package version remains immutable. After a catalog update or connection alias retarget, the fetched revision previews its pinned plan. An argument-only edit preserves its bindings or reports a conflict. Changed package versions, connection bindings, policy versions or runtimes require explicit review. A change to the policy version alone invalidates the previously accepted plan digest. |
+| R06 | Compile, preview and test offline without executing recipe source on the host. | With the network disabled and no credentials, an agent can inspect the route and possible writes and assert exact calls using fixtures, including zero write attempts on expected failures. Changing only the tool or connection fails the original fixture, including a changed connection ID under the same alias when testing with a lock. An unexpected call fails the test even if it produces an error. Missing fixtures and unsupported syntax fail closed. No imports run, servers start or live calls occur. |
+| R07 | Publish an immutable, reviewable revision. | Two changes based on the same revision cannot silently overwrite one another. A run can still select an earlier revision while its pins remain valid. Each package version remains immutable. After a catalog update or connection alias retarget, the fetched revision previews its pinned plan. An argument-only edit preserves its bindings or reports a conflict. A new recipe and any changed package version, binding or policy version require explicit acceptance of the reviewed plan digest. A change to the policy version alone invalidates the previously accepted plan digest. Publication stores at least one passing fixture. Runtime and server-build upgrades rerun stored fixtures and contract tests without changing any revision's pins. |
 
 ### Operate a workflow
 
 | ID | Requirement | Acceptance test |
 | --- | --- | --- |
-| R08 | Require deliberate live execution. | A manual request names the revision and supplies valid inputs. It must explicitly authorize its write steps. Repeating the same request key and payload returns the same run. Reusing the key for a different payload fails. |
-| R09 | Check current access and tool compatibility. | Pre-dispatch checks detect a disabled connection, missing tool or changed contract and prevent the affected call, including changes between steps. A received tool-list change notification or loss of a required subscription invalidates a pending check. Servers without notification support still require fresh checks. A failed prerequisite prevents subsequent calls. An absent, null, empty or whitespace-only release body never triggers an overwrite. |
-| R10 | Preserve evidence when a run fails or is interrupted. | Inspection shows revision, step order, timing, outcome and safe failure details. After a lost write response, the run reports an unknown outcome and the engine issues no automatic second write. After worker ownership is lost, a replacement cannot dispatch while the previous worker or its tool processes might still dispatch. Restoring an older backup pauses execution until lost run history and request deduplication records are reconciled. A previously dispatched write is never replayed automatically, even if the backup predates its dispatch. |
+| R08 | Require deliberate live execution. | A manual request names the revision and supplies valid inputs. It must explicitly authorize its write set and name the plan digest that was reviewed. A digest from another revision fails. Repeating the same request key and payload returns the same run. Reusing the key for a different payload fails. |
+| R09 | Check current access and tool compatibility. | Each server process is verified against the pinned contracts before its first call. Before every call, a disabled connection, revoked access, a received tool-list change notification or a lost subscription prevents the call, including changes between steps. A server without notification support either has a tool list shown to be fixed for its launch settings or is checked again before each call. A failed prerequisite prevents subsequent calls. An absent, null, empty or whitespace-only release body never triggers an overwrite. |
+| R10 | Preserve evidence when a run fails or is interrupted. | Inspection shows revision, step order, timing, outcome and safe failure details, and lists completed and unresolved writes first when a run did not succeed. After a lost write response, the run reports an unknown outcome and the engine issues no automatic second write. Cancelling a step or run never abandons a dispatched call without recording its outcome. After worker ownership is lost, a replacement cannot dispatch while the previous worker or its tool processes might still dispatch. A restored database starts paused, even if nobody announced the restore, until its history is shown to be complete or an operator acknowledges the loss. A previously dispatched write is never replayed automatically, even if the backup predates its dispatch. |
 | R11 | Keep operational credentials and private data out of authoring and diagnostics. | A test token appears in none of the recipe exports, previews, logs, errors or run summaries. Raw tool payloads are excluded from routine inspection. Only explicitly selected outputs are returned to an authorized caller. |
 | R12 | Own all private state within one workspace. | With two synthetic workspaces using the same names, each can access only its own connections, revisions, jobs, runs and outputs. A recipe cannot select a workspace or launch a server. |
 
 All authoring and operational commands must offer machine-readable results,
 documented exit codes and a non-interactive path. A release candidate passes
-only when an agent can complete the [editing exercise](plan.md#agent-editing-exercise)
+only when an agent passes the [authoring and editing exercises](plan.md#agent-exercises)
 using the shipped interface and an operator can demonstrate the live workflow.
 
 ## Graph extensions after the MVP
@@ -101,16 +106,19 @@ its graph. Concurrent paths require a join before converging on a common step.
 Authorizing a repeated write identifies the graph-qualified step and bounds
 its total invocations per run. A partial batch
 failure preserves completed writes and reports an unknown outcome if any
-dispatched write is unresolved. Dependent writes require successful completion
-of their prerequisites.
+dispatched write is unresolved. Calls already dispatched by other invocations
+settle and record their outcomes. Dependent writes require successful
+completion of their prerequisites.
 
 ## Custom Python nodes after the MVP
 
 Each `@node` invocation runs in a fresh `micropython-wasm` sandbox. The
 function receives only its declared JSON arguments and returns a JSON value.
-Provider access stays in visible MCP steps. An unsupported MicroPython
-feature, invalid result or resource limit must fail the step before any
-dependent tool runs. There is no fallback to host Python.
+Provider access stays in visible MCP steps. Validation rejects references
+outside the function and syntax that MicroPython does not support, without
+calling the function. Fixture tests run the function in the same sandbox. An
+unsupported MicroPython feature, invalid result or resource limit must fail
+the step before any dependent tool runs. There is no fallback to host Python.
 
 ## Conditions for shared hosting
 

@@ -75,16 +75,16 @@ recurring billing and autonomous tool selection during a run.
 | ID | Requirement | Acceptance test |
 | --- | --- | --- |
 | R05 | Make errors repairable without guessing or parsing prose. | A misspelled argument produces a stable code, step ID, source location, expected name and a correction. Uncertain output paths are identified for runtime checking. |
-| R06 | Compile, preview and test offline without executing recipe source. | With the network disabled and no credentials, an agent can inspect the route and possible writes and assert exact calls using fixtures, including zero write attempts on expected failures. An unexpected call fails the test even if it produces an error. Missing fixtures and unsupported syntax fail closed. No imports run, servers start or live calls occur. |
-| R07 | Publish an immutable, reviewable revision. | Two changes based on the same revision cannot silently overwrite one another. A run can still select the earlier revision. Each package version remains immutable. After a catalog update or connection alias retarget, the fetched revision previews its pinned plan. An argument-only edit preserves its bindings or reports a conflict. Changed package versions, connection bindings, policy versions or runtimes require explicit review. |
+| R06 | Compile, preview and test offline without executing recipe source. | With the network disabled and no credentials, an agent can inspect the route and possible writes and assert exact calls using fixtures, including zero write attempts on expected failures. Changing only the tool or connection fails the original fixture, including a changed binding ID under the same alias when testing with a lock. An unexpected call fails the test even if it produces an error. Missing fixtures and unsupported syntax fail closed. No imports run, servers start or live calls occur. |
+| R07 | Publish an immutable, reviewable revision. | Two changes based on the same revision cannot silently overwrite one another. A run can still select the earlier revision. Each package version remains immutable. After a catalog update or connection alias retarget, the fetched revision previews its pinned plan. An argument-only edit preserves its bindings or reports a conflict. Changed package versions, connection bindings, policy versions or runtimes require explicit review. A change to the policy version alone invalidates the previously accepted plan digest. |
 
 ### Operate a workflow
 
 | ID | Requirement | Acceptance test |
 | --- | --- | --- |
 | R08 | Require deliberate live execution. | A manual request names the revision and supplies valid inputs. It must explicitly authorize its write steps. Repeating the same request key and payload returns the same run. Reusing the key for a different payload fails. |
-| R09 | Check current access and tool compatibility. | Pre-dispatch checks detect a disabled connection, missing tool or changed contract and prevent the affected call, including changes between steps. A failed prerequisite prevents subsequent calls. An absent, null, empty or whitespace-only release body never triggers an overwrite. |
-| R10 | Preserve evidence when a run fails or is interrupted. | Inspection shows revision, step order, timing, outcome and safe failure details. After a lost write response, the run reports an unknown outcome and the engine issues no automatic second write. After worker ownership is lost, a replacement cannot dispatch while the previous worker or its tool processes might still dispatch. |
+| R09 | Check current access and tool compatibility. | Pre-dispatch checks detect a disabled connection, missing tool or changed contract and prevent the affected call, including changes between steps. A received tool-list change notification or loss of a required subscription invalidates a pending check. Servers without notification support still require fresh checks. A failed prerequisite prevents subsequent calls. An absent, null, empty or whitespace-only release body never triggers an overwrite. |
+| R10 | Preserve evidence when a run fails or is interrupted. | Inspection shows revision, step order, timing, outcome and safe failure details. After a lost write response, the run reports an unknown outcome and the engine issues no automatic second write. After worker ownership is lost, a replacement cannot dispatch while the previous worker or its tool processes might still dispatch. Restoring an older backup pauses execution until lost run history and request deduplication records are reconciled. A previously dispatched write is never replayed automatically, even if the backup predates its dispatch. |
 | R11 | Keep operational credentials and private data out of authoring and diagnostics. | A test token appears in none of the recipe exports, previews, logs, errors or run summaries. Raw tool payloads are excluded from routine inspection. Only explicitly selected outputs are returned to an authorized caller. |
 | R12 | Own all private state within one workspace. | With two synthetic workspaces using the same names, each can access only its own connections, revisions, jobs, runs and outputs. A recipe cannot select a workspace or launch a server. |
 
@@ -96,8 +96,10 @@ using the shipped interface and an operator can demonstrate the live workflow.
 ## Graph extensions after the MVP
 
 Each child step invocation has its own history and outcome, even when many
-items use the same subgraph. Authorizing a repeated write identifies the
-graph-qualified step and bounds its total invocations per run. A partial batch
+items use the same subgraph. Each step executes at most once per invocation of
+its graph. Concurrent paths require a join before converging on a common step.
+Authorizing a repeated write identifies the graph-qualified step and bounds
+its total invocations per run. A partial batch
 failure preserves completed writes and reports an unknown outcome if any
 dispatched write is unresolved. Dependent writes require successful completion
 of their prerequisites.

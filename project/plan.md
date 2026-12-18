@@ -26,7 +26,8 @@ integration verification. Routine development and CI use synthetic data.
 ## M0 · Prove the integrations
 
 - [ ] Select trusted builds of the GitHub and Filesystem MCP servers. Record
-      their versions, digests, protocol profiles and least-privilege settings.
+      their versions, digests, protocol profiles, notification capabilities
+      and least-privilege settings.
 - [ ] Discover tools, select the two example nodes and capture sanitized
       input schemas, success responses and failures. Check whether the pinned
       GitHub build supplies the required release fields as structured data.
@@ -55,10 +56,14 @@ or select a compatible build before freezing the package contract.
 - [ ] Build catalog search and single-node inspection, then implement
       validation, preview and fixture execution with a shared compiler.
 - [ ] Implement exact ordered fixture call assertions, recording executor
-      entry before fixture lookup or argument matching. Support expected
-      workflow failures with stable code, step and path assertions, and
-      return observed calls even on failure. Verify that fixture errors
-      cannot satisfy an expected workflow failure.
+      entry before fixture lookup or target and argument matching. Assert
+      each tool's qualified name, version and connection alias. Compile
+      recipes changing only the tool, package version or connection while
+      keeping step IDs, arguments and results identical. Verify that the
+      fixture fails on each target mismatch. Support expected workflow
+      failures with stable code, step and path assertions, and return
+      observed calls even on failure. Verify that fixture errors cannot
+      satisfy an expected workflow failure.
 - [ ] Ship the example files and command help. Test stdout envelopes, exit
       codes and the difference between errors and deferred runtime checks.
 - [ ] Test duplicate names, missing steps, literal subscripts, nulls,
@@ -84,7 +89,8 @@ connections and zero MCP subprocesses.
       companion lock for offline review and argument-only edits. Reject
       mismatched pins and execution plan digests on publication.
 - [ ] Implement candidate lock resolution and explicit acceptance of the
-      reviewed plan digest for pin changes. Verify the base, pins and
+      reviewed plan digest for pin changes. Include every reviewed pin in the
+      digest, including policy versions. Verify the base, pins and
       authorization transactionally before advancing the head.
 - [ ] Implement authorized submission, request deduplication, the durable
       queue and step history. The worker invokes one compiled graph per run.
@@ -96,6 +102,10 @@ connections and zero MCP subprocesses.
       session without automatic reconnection. Start two workers and verify
       only one can dispatch. Test recovery before and after each durable
       checkpoint, including a recorded successful write.
+- [ ] Implement the restore pause for submissions and worker claims using
+      deployment state outside the restored database. Verify that API and
+      supervisor restarts preserve the pause, and support reconciliation of
+      execution history and request keys before resuming.
 
 **M2 passes** when these tests succeed.
 
@@ -115,8 +125,16 @@ connections and zero MCP subprocesses.
    identifies the original connection ID. Publication preserves that ID or
    conflicts if the binding is no longer available. Reject missing pinned
    manifests, a mismatched client plan, unaccepted pin changes and a candidate
-   whose connection policy changed after review. Explicitly resolve, review
-   and accept a new binding and verify the old revisions retain their pins.
+   whose connection policy changed after review. In a separate case, hold
+   the other reviewed pins fixed and resolve a candidate using a retargeted
+   alias, changing only the binding ID. Test it offline with the old locked
+   fixture and verify the binding mismatch fails the test. Review the
+   binding, update the expected ID and verify the fixture passes. Record the
+   reviewed candidate's digest.
+   Change only the policy version of that binding and resolve a fresh
+   candidate against the same source and base. Verify its digest differs
+   and publication with the previous digest fails. Review the new candidate,
+   publish with its digest and verify the old revisions retain their pins.
 5. Pause a worker after its write dispatch record commits and before it sends
    the request. Terminate its database session and start a replacement.
    Withhold cleanup and verify that the replacement cannot claim or dispatch
@@ -135,13 +153,22 @@ connections and zero MCP subprocesses.
       dispatch. Fetch the current tool list and recheck the affected contract
       immediately before each call. Restrict destinations and reject empty
       exports.
+- [ ] Implement profile-specific notification handling. For 2026-07-28
+      servers advertising tool-list notifications, establish the subscription
+      and verify its acknowledgment and filter before checking contracts.
+      Verify missing or incomplete acknowledgments prevent dispatch.
+      Test legacy notification handling and a profile without notification
+      support. The latter still checks fresh lists before every call.
 - [ ] Use a controllable MCP test server for pagination, tool removal, schema
       changes, tool-list notifications, invalid results, tool-reported errors
       and lost responses. Change or remove the writer after initial
       verification while the read step runs. Assert zero writer requests,
       including when a changed list is returned even without a notification.
-      Deliver a change notification after the final list check but before
-      dispatch and verify that the request is withheld.
+      Deliver a change notification during pagination and after the final
+      list check but before dispatch. End the subscription between the check
+      and dispatch and verify the request is withheld in each case.
+      Verify a new session requires a fresh subscription and checks before
+      its first call.
 - [ ] Repeat the M2 paused-worker recovery test using actual supervised
       stdio tool processes. Verify no replacement write is dispatched before
       both the old worker and all of its tool processes are gone.
@@ -169,6 +196,21 @@ The supervised takeover test must pass with real tool processes.
 - [ ] Deny an unapproved write, revoke a queued run's access and interrupt
       a worker after dispatch. Confirm the operator can tell what completed
       and whether manual reconciliation is needed.
+- [ ] Exercise the [backup and restore procedure](design.md#backup-and-restore).
+      Take a backup while a write run is queued. Execute its write
+      successfully but drop the response, then submit and complete another
+      write run using a different request key. Stop the supervisor and
+      worker and queue a third run. Set the durable restore pause, confirm
+      process cleanup and restore the backup.
+      Verify the restored queued run is never claimed and submission retries
+      are rejected with a recovery diagnostic, even after restarting the
+      API and supervisor. Attempt recovery without the post-backup history
+      and confirm the workspace stays paused.
+      Reconcile using retained recovery records, verify the first run is
+      `unknown`, the second run remains successful and retries return their
+      original run IDs after recovery and resumption. Verify the previously
+      unclaimed third run can complete with zero further calls for either
+      earlier write.
 - [ ] Repeat the offline exercise using the packaged CLI. Link the passing
       automated checks and sanitized live run records to R01–R12.
 
@@ -192,7 +234,9 @@ Give an agent the bundled CLI, the example files and this instruction.
    stay unchanged. The unchanged fixture should detect the destination change.
 3. Update just the fixture's expected path. Verify one read followed by one
    proposed write using `expectCalls: ["fetch", "save"]`, the expected
-   text and the same tag.
+   targets, text and the same tag. Temporarily change the writer's
+   connection alias to another valid alias while keeping its arguments the
+   same. The fixture must fail. Restore the original alias.
 4. Test missing, null, empty and whitespace-only release bodies using
    the [failure fixtures](design.md#a-complete-recipe). Each case must assert
    `expectCalls: ["fetch"]` and the corresponding workflow diagnostic.
@@ -211,8 +255,13 @@ case. This work can proceed independently of shared hosting.
 
 - [ ] Support forks, list-source joins and `add_conditional_edges` with
       restricted predicates. Verify both reads finish before classification.
-      Reject joins between mutually exclusive paths and reads of a skipped
-      ticket. Both successful paths must return the verdict.
+      Reject joins with a potentially skipped predecessor and reads of a
+      skipped ticket. Both successful paths must return the verdict.
+      Reject concurrent paths of unequal lengths converging through separate
+      incoming edges. Replace those edges with a list-source join and verify
+      the destination runs exactly once after both paths complete. Verify
+      mutually exclusive incoming edges can converge with one invocation
+      on either route.
 - [ ] Compile `each` to indexed LangGraph `Send` tasks, a child graph per PR
       and ordered collection. Reject leaked child state and out-of-scope
       `item` references. Preview the possible per-item writes.
@@ -223,6 +272,8 @@ case. This work can proceed independently of shared hosting.
       Verify two failing PRs produce distinct ticket records and that an
       approval for a different path cannot authorize either ticket. Exhaust
       the approved invocation count and verify no extra write is attempted.
+      Attempt to reserve the same invocation path twice with remaining
+      write allowance and verify no second request is sent.
 - [ ] Simulate slow and fast iterations. Verify independent item and tool
       limits, stable output order and one digest per nonempty batch. Empty
       batches must produce an empty list and no writes.
@@ -256,7 +307,7 @@ tests throughout the transition.
 | S01 · Membership and scoped grants | A revoked service account loses access to new and queued runs. A publisher cannot grant itself execution rights. |
 | S02 · Database and runtime isolation | Two tenants concurrently use identical aliases and recipe IDs. Pooled connections, restarted workers, caches, exports and secret lookups never cross boundaries. |
 | S03 · Dispatch and quotas | Saturate one tenant's allowance. Another tenant can still start work. Expire a paused worker's lease between the dispatch record and request, and verify replacement dispatch is gated by confirmed process termination or tool-boundary fencing. Verify that an unresolved write is never replayed and that usage counts remain tenant-specific. |
-| S04 · Lifecycle operations | Export, restore and delete one tenant's data in a test deployment. Confirm audit evidence and verify that the other tenant's data is unchanged. |
+| S04 · Lifecycle operations | Export, restore and delete one tenant's data in a test deployment. Repeat the M4 restore test for that tenant and confirm isolation of recovery and dispatch from other tenants. Confirm audit evidence and verify that the other tenant's data is unchanged. |
 
 Migrate the private workspace into an explicitly owned tenant and repeat the
 live example before admitting a second customer. Use pilot feedback to rank

@@ -5,7 +5,8 @@
 """LangGraph behaviors that Orcheo's compiler rules and adapter rely on.
 
 Run with uv run --script. If an upgrade changes one of these behaviors, review
-the routing rules and dispatch handling in design.md before adopting it.
+the routing rules, generated names and dispatch handling in design.md before
+adopting it.
 """
 
 import asyncio
@@ -102,21 +103,75 @@ async def send_failure():
 
 
 class LangGraphSemantics(unittest.TestCase):
-    def test_node_id_doubles_as_state_key(self):
+    def test_generated_node_name_doubles_as_state_key(self):
         class State(TypedDict, total=False):
-            owner: str
-            fetch: dict
-            save: str
+            i1: str
+            s1: dict
+            s2: str
 
         graph = StateGraph(State)
-        graph.add_node("fetch", lambda state: {"fetch": {"tag_name": "v1"}})
-        graph.add_node("save", lambda state: {"save": "ok"})
+        graph.add_node("s1", lambda state: {"s1": {"tag_name": "v1"}})
+        graph.add_node("s2", lambda state: {"s2": "ok"})
+        graph.add_edge(START, "s1")
+        graph.add_edge("s1", "s2")
+        graph.add_edge("s2", END)
+        result = graph.compile().invoke({"i1": "acme"})
+        self.assertEqual(result["s1"], {"tag_name": "v1"})
+        self.assertEqual(result["s2"], "ok")
+
+    def test_state_key_spelled_like_trigger_channel_changes_route(self):
+        """Why the adapter never uses an author-chosen name as a state key."""
+        calls = []
+        State = TypedDict(
+            "State", {"branch:to:save": str, "fetch": dict, "save": str}, total=False
+        )
+
+        def fetch(state):
+            calls.append("fetch")
+            return {"fetch": {"body": "notes"}}
+
+        def save(state):
+            calls.append("save after fetch" if "fetch" in state else "save before fetch")
+            return {"save": "ok"}
+
+        graph = StateGraph(State)
+        graph.add_node("fetch", fetch)
+        graph.add_node("save", save)
         graph.add_edge(START, "fetch")
         graph.add_edge("fetch", "save")
         graph.add_edge("save", END)
-        result = graph.compile().invoke({"owner": "acme"})
-        self.assertEqual(result["fetch"], {"tag_name": "v1"})
-        self.assertEqual(result["save"], "ok")
+        graph.compile().invoke({"branch:to:save": "an input value"})
+        self.assertEqual(sorted(calls[:2]), ["fetch", "save before fetch"])
+        self.assertEqual(calls[2:], ["save after fetch"])
+
+    def test_internal_names_never_match_generated_names(self):
+        """Generated names such as i1 and s1 cannot collide with LangGraph's own."""
+
+        class State(TypedDict, total=False):
+            i1: str
+            s1: dict
+            s2: dict
+            s3: dict
+            s4: Annotated[list, operator.add]
+            s5: str
+
+        graph = StateGraph(State)
+        for name in ("s1", "s2", "s3"):
+            graph.add_node(name, lambda state, name=name: {name: {}})
+        graph.add_node("s4", lambda state: {"s4": [state["i1"]]})
+        graph.add_node("s5", lambda state: {"s5": "done"})
+        graph.add_edge(START, "s1")
+        graph.add_edge(START, "s2")
+        graph.add_edge(["s1", "s2"], "s3")
+        graph.add_conditional_edges("s3", lambda state: [Send("s4", {"i1": "x"})], ["s4"])
+        graph.add_conditional_edges("s4", lambda state: True, {True: "s5", False: END})
+        graph.add_edge("s5", END)
+        compiled = graph.compile()
+        internal = (set(compiled.channels) | set(compiled.nodes)) - set(State.__annotations__)
+        self.assertIn("join:s1+s2:s3", internal)
+        for name in internal:
+            self.assertTrue(name.startswith("__") or ":" in name, name)
+        self.assertEqual(compiled.invoke({"i1": "a"})["s5"], "done")
 
     def test_unequal_paths_run_destination_twice(self):
         calls = []

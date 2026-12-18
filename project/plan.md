@@ -29,8 +29,9 @@ M5 and M6 are independent of each other.
 
 - [ ] Select trusted builds of the GitHub and Filesystem MCP servers. Record
       their versions, digests, protocol profiles, notification capabilities
-      and least-privilege settings. Record whether each build's tool list
-      stays fixed for its launch settings, and select only the notification
+      and least-privilege settings. Establish from each build's source and
+      launch settings whether its tool list stays fixed, since the protocol
+      allows lists to change over time, and select only the notification
       profiles these builds need.
 - [ ] Discover tools, select the two example nodes and capture sanitized
       input schemas, success responses and failures. Check whether the pinned
@@ -61,15 +62,24 @@ or select a compatible build before freezing the package contract.
       and types.
 - [ ] Pin a tested LangGraph version. Run
       `uv run --script project/checks/langgraph_semantics.py` in CI and
-      before each LangGraph upgrade. Generate a state schema from inputs
-      and node IDs. Turn the versioned JSON plan into native graph nodes
-      and edges, then compile and invoke it with fixture adapters. Assert
-      that only the declared output projection leaves the graph.
+      before each LangGraph upgrade. Generate the state schema and native
+      node names from the IR, never from author-chosen names. Turn the
+      versioned JSON plan into native graph nodes and edges, then compile
+      and invoke it with fixture adapters. Assert that only the declared
+      output projection leaves the graph.
+- [ ] Add a regression test for name isolation. Reject inputs and step IDs
+      that are not lowercase identifiers, such as `branch:to:save`,
+      `__start__` and `join:fetch:save`, with a stable diagnostic. Then give
+      the adapter an IR that uses those names directly and verify that it
+      builds the graph from generated names only and that `save` runs once,
+      after `fetch` completes.
 - [ ] Build catalog search and single-node inspection, then implement
       validation, preview and fixture execution with a shared compiler.
-- [ ] Implement exact ordered fixture call assertions, recording executor
-      entry before fixture lookup or target and argument matching. Assert
-      each tool's qualified name, version and connection alias. Compile
+- [ ] Read each fixture's workflow inputs and validate them against the
+      input schema. Implement exact ordered fixture call assertions,
+      recording executor entry before fixture lookup or target and argument
+      matching. Assert each tool's qualified name, version and connection
+      alias. Compile
       recipes changing only the tool, package version or connection while
       keeping step IDs, arguments and results identical. Verify that the
       fixture fails on each target mismatch. Support expected workflow
@@ -101,22 +111,22 @@ connections and zero MCP subprocesses.
       connection IDs, policy versions and the saved IR, and write the new
       revision's lock after publication. Discover the companion lock for
       offline review and argument-only edits. Reject mismatched pins and
-      execution plan digests on publication. Rerun submitted fixtures on
-      the service, reject the publication if any fails and store them with
-      the revision.
+      execution plan digests on publication. Validate each submitted
+      fixture's inputs, rerun the fixtures on the service, reject the
+      publication if any fails and store each fixture with its inputs.
 - [ ] Implement candidate lock resolution, including for new recipes, and
       explicit acceptance of the reviewed plan digest whenever pins are
       added or changed. Include every reviewed pin in the digest, including
       policy versions, and keep provenance out of it. Verify the base, pins
       and authorization transactionally before advancing the head. Before
       applying a connection policy change, list the revisions it would block.
-- [ ] Implement submission authorized against the revision's plan digest,
-      request deduplication, the durable queue, cancellation, `--wait` and
-      step history. The worker invokes one compiled graph per run. Record
-      dispatch before a call and commit its outcome before the adapter
-      returns to LangGraph. Run each dispatch and its outcome commit outside
-      LangGraph's cancellation scope. Test with automatic retries and replay
-      disabled.
+- [ ] Implement submission authorized by a write approval for the exact
+      revision, request deduplication, the durable queue, cancellation,
+      `--wait` and step history. The worker invokes one compiled graph per
+      run. Record dispatch before a call and commit its outcome before the
+      adapter returns to LangGraph. Run each dispatch and its outcome commit
+      outside LangGraph's cancellation scope. Test with automatic retries
+      and replay disabled.
 - [ ] Add protected payload storage, retention and safe inspection.
 - [ ] Implement the host supervisor's exclusive workspace execution slot,
       cleanup of the worker and tool execution group after a bounded grace
@@ -124,14 +134,23 @@ connections and zero MCP subprocesses.
       reconnection. Start two workers and verify only one can dispatch. Test
       recovery before and after each durable checkpoint, including a
       recorded successful write.
-- [ ] Implement the external execution state: the restore pause and the
-      high-water mark raised after each accepted run or dispatch record
-      commits. Start paused when the database is behind the mark or the
-      state is missing. Verify that API and supervisor restarts preserve the
-      pause. Implement the audited loss acknowledgment and restore epochs.
-- [ ] Implement the upgrade check, which reruns every executable revision's
-      stored fixtures against a candidate adapter, LangGraph version or
-      custom-node runtime and lists the revisions that would be blocked.
+- [ ] Implement the external execution state: the restore pause, the
+      restore epoch and the high-water mark. Count every committed state
+      change, including claims, step outcomes and cancellations, and raise
+      the mark before any response, request or graph update depends on it.
+      Roll back a counted transaction whose number does not exceed the
+      mark. Compare the epoch and counter at startup and on every new
+      database session. Start paused when the database is behind the mark,
+      has another epoch or the state is missing. Verify that API and
+      supervisor restarts preserve the pause. Implement the audited loss
+      acknowledgment, restore epochs and the CLI's durable record of the
+      epoch in which it first sent each request key.
+- [ ] Implement the upgrade check, which reruns stored fixtures with their
+      stored inputs against a candidate adapter, LangGraph version or
+      custom-node runtime. Cover every revision that is executable or
+      blocked only by a disabled connection, record passing compatibility
+      evidence per runtime and list the revisions that would be blocked.
+      Require evidence for the current runtime at submission and claim.
 
 **M2 passes** when these tests succeed.
 
@@ -140,13 +159,18 @@ connections and zero MCP subprocesses.
    through history.
 2. **Submission.** Submit one request concurrently twice and observe one
    run. Reuse its key with different inputs or a different recipe at the
-   same revision number and expect a conflict. Reject a write authorization
-   that names another revision's plan digest.
+   same revision number and expect a conflict. Publish a revision that
+   differs only in comments and the order of its `add_node` registrations.
+   Verify that its plan digest is unchanged and that the earlier revision's
+   write approval cannot authorize it.
 3. **Workspace isolation.** Use two synthetic workspaces to attempt
    cross-workspace reads, writes and job claims with colliding names and
    known foreign IDs. All must fail without exposing data.
 4. **First publication.** Reject a new recipe published without its
-   accepted candidate digest, without a fixture or with a failing fixture.
+   accepted candidate digest, without a fixture, with a failing fixture or
+   with fixture inputs that fail the input schema. After a successful
+   publication, rerun its stored fixtures from the revision record alone
+   and verify that they pass.
 5. **Pinned versions.** Publish using an omitted package version. Change
    the recommended version. Fetch the earlier revision and preview and test
    it offline using its companion lock. Verify its original plan digest and
@@ -226,10 +250,11 @@ The supervised takeover test must pass with real tool processes.
 
 - [ ] Package the service, database migrations, CLI, pinned manifests and
       sample connection configuration. Document installation on a clean
-      Linux host, credential rotation, WAL archiving, backup, restore, loss
-      acknowledgment, supervised worker shutdown and interrupted-write
-      recovery, including how to recover a paused workspace or move it to
-      another host after confirmed shutdown. Document runtime upgrades and
+      Linux host, credential rotation, WAL archiving, backup, restore,
+      keeping the external execution state out of database backups and host
+      snapshots, loss acknowledgment, supervised worker shutdown and
+      interrupted-write recovery, including how to recover a paused
+      workspace or move it to another host after confirmed shutdown. Document runtime upgrades and
       server-build patches. Warn that exported files are untrusted input to
       downstream builds.
 - [ ] Run the complete workflow against a test repository and disposable
@@ -240,10 +265,15 @@ The supervised takeover test must pass with real tool processes.
       and whether manual reconciliation is needed.
 - [ ] Exercise an upgrade. Run the upgrade check for a newer adapter or
       LangGraph version. Verify that a revision whose stored fixture fails
-      is reported and blocked while the others still run. Approve a patched
-      Filesystem server build with identical contract fingerprints and
-      verify existing revisions run without republishing. Change a
-      fingerprint and verify dispatch is blocked.
+      is reported and blocked while the others still run. Disable a
+      connection before the check, re-enable it afterward and verify that
+      the check covered its revisions. Remove one revision's evidence and
+      verify that submission and claiming both refuse it until its stored
+      fixtures pass on the new runtime, including for a run queued before
+      the upgrade. Approve a patched Filesystem server build with identical
+      contract fingerprints after its contract tests pass, and verify
+      existing revisions run without republishing. Change a fingerprint and
+      verify dispatch is blocked.
 - [ ] Exercise the [backup and restore procedure](design.md#backup-and-restore)
       with complete history. Take a base backup while a write run is
       queued. Execute its write successfully but drop the response, then
@@ -260,11 +290,22 @@ The supervised takeover test must pass with real tool processes.
 - [ ] Restore the same base backup without setting the pause, once on the
       original host and once on a replacement host without the external
       execution state. Verify that both start paused.
-- [ ] Restore the base backup without the later WAL. Verify the restored
-      queued run is never claimed and the workspace stays paused.
-      Acknowledge the loss and verify that the first run becomes `unknown`
-      without any call, that retries carrying the earlier epoch are rejected
-      and that a new submission with the current epoch completes.
+- [ ] Take a base backup while a write run is queued, then cancel that run
+      and change nothing else, so the backup differs from the database only
+      by the cancellation. Restore the backup without setting the pause
+      while the API keeps running. Verify that the API detects the restore
+      when it reconnects, that the workspace stays paused and that the
+      cancelled run never dispatches.
+- [ ] Restore the base backup without the later WAL, after also backing up
+      the database as it stood. Verify the restored queued run is never
+      claimed and the workspace stays paused. Acknowledge the loss, then
+      fetch a run's status so the CLI receives the new epoch. Verify that
+      the first run becomes `unknown` without any call and that a retry of
+      its key returns it. Verify that a retry of the second run's key still
+      sends its original epoch and is rejected, and that a deliberate
+      submission with a new key completes. Make changes until the counter
+      equals that of the backup taken before this restore, restore it and
+      verify that the epoch check keeps the workspace paused.
 - [ ] Repeat the agent exercises using the packaged CLI. Link the passing
       automated checks and sanitized live run records to R01–R12.
 
@@ -330,13 +371,24 @@ Give the agent the example files and this instruction.
 ## M5 · Extend the graph language
 
 Use the [PR triage recipe](examples/pr_triage.py) as a second acceptance
-case. Fixture-level work can start with fixture packages for its issue and
-chat tools.
+case. Fixture-level work can start with fixture packages for its GitHub
+reads and its issue and chat tools.
 
 ### Graph extensions
 
+- [ ] Adapt the GitHub package to the triage reads by the M0 procedure.
+      The current server has no separate checks or reviews tools. Both are
+      methods of `pull_request_read`, which requires `owner`, `repo`,
+      `pullNumber` and a `method` such as `get_check_runs`, `get_status` or
+      `get_reviews`. CI results can arrive as check runs or commit
+      statuses, so the checks contract may need both. Require a literal
+      `method` that selects a reviewed result contract and decoder, and
+      reject unlisted methods. These reads take `page` and `perPage`, so
+      never classify a pull request from a partial page of checks or
+      reviews. Update the example's definitions and inputs, including
+      `owner`, to the curated contracts.
 - [ ] Curate packages for the triage example's issue and chat tools by the
-      M0 procedure, or adapt the example to curated servers.
+      same procedure, or adapt the example to curated servers.
 - [ ] Support forks, list-source joins and `add_conditional_edges` with
       restricted predicates. Verify both reads finish before classification.
       Reject joins with a potentially skipped predecessor and reads of a
@@ -387,7 +439,8 @@ chat tools.
       that consecutive invocations share no guest state.
 - [ ] Reject references to module-level names, disallowed imports and
       unsupported syntax during validation without calling the function.
-- [ ] Run custom nodes in fixture tests. Change `classify` so a failing PR
+- [ ] Run custom nodes in every fixture test and reject a fixture that
+      supplies a custom node's result. Change `classify` so a failing PR
       becomes `pending` and verify the triage fixture fails because the
       ticket call disappears.
 - [ ] Verify a trap, unsupported import, timeout, malformed output or

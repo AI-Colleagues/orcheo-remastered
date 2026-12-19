@@ -57,11 +57,19 @@ connections and controls live execution. A person may perform both roles.
 
 | Capability | MVP | Later |
 | --- | --- | --- |
-| Authoring | Single-file Python dialect of the LangGraph Graph API, AST compiler, CLI and offline tests | Editor integrations and an optional MCP interface for agents |
+| Authoring | Single-file Python dialect of the LangGraph Graph API, AST compiler, CLI and offline tests | Editor integrations |
 | Integrations | Curated GitHub and Filesystem packages | More popular servers, remote connections and managed authorization |
 | Execution | Manual runs of sequential graphs of MCP calls | Branches, parallel joins, bounded iteration, custom nodes in `micropython-wasm`, schedules and webhooks |
-| Operations | Revision history, run inspection and cancellation through the CLI | Web console, notifications and richer recovery tools |
+| Operations | Revision history, run inspection and cancellation through the CLI | Notifications and richer recovery tools |
 | Hosting | One private workspace on a Linux host with scoped data access | Shared SaaS with identity, tenant isolation and quotas |
+
+Since the MVP's acceptance, Orcheo also includes a
+[web console](../README.md#web-console) for operators and an
+[MCP server](../README.md#mcp-server) through which agents author, publish,
+run and administer recipes without the CLI. Both act through the private API
+with the permissions of a grant. People sign in with an operator-issued token
+or a code emailed to the address on their grant, and agents connect with a
+token or with OAuth, approved by a signed-in person.
 
 A drag-and-drop editor is outside the product scope. The MVP also excludes
 arbitrary scripts, self-installing servers, an open package marketplace,

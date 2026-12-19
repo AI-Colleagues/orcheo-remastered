@@ -718,6 +718,73 @@ def test_worker_slot_and_unresolved_dispatch_recovery(tmp_path):
     assert not (exports / "attempts").exists()
 
 
+def test_worker_stays_up_while_paused_and_resumes(tmp_path):
+    import time
+    from threading import Event, Thread
+
+    def pause(value):
+        service.storage.pause(
+            lambda conn: service.authorize(conn, TOKEN, "administer"), value
+        )
+
+    service, _, exports = environment(tmp_path)
+    published = publish(service)
+    compatibility(service)
+    interrupted, _, _ = submit(service, published)
+    previous = Worker(service, synthetic=True)
+    with previous.ownership():
+        claimed, _ = previous.claim()
+        with service.storage.transaction(write=True, session=previous.session) as (
+            conn,
+            _,
+            _,
+        ):
+            claimed["steps"]["save"] = {
+                "step": "save",
+                "effect": "write",
+                "state": "dispatching",
+            }
+            service.update_run(conn, claimed)
+    queued, _, _ = submit(service, published)
+    pause(True)
+    stop, errors = Event(), []
+
+    def serve():
+        try:
+            Worker(service, synthetic=True).serve(stop=stop)
+        except BaseException as exc:
+            errors.append(exc)
+
+    # A worker started during a pause waits instead of exiting, and neither
+    # recovers nor claims anything until execution resumes.
+    thread = Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        time.sleep(1.5)
+        assert thread.is_alive() and not errors
+        assert service.get_run(TOKEN, interrupted["id"])["state"] == "running"
+        assert service.get_run(TOKEN, queued["id"])["state"] == "queued"
+        pause(False)
+        deadline = time.monotonic() + 20
+        while service.get_run(TOKEN, queued["id"])["state"] in ("queued", "running"):
+            assert time.monotonic() < deadline and not errors
+            time.sleep(0.1)
+        assert service.get_run(TOKEN, interrupted["id"])["state"] == "unknown"
+        assert service.get_run(TOKEN, queued["id"])["state"] == "succeeded"
+        # Pausing again leaves the same worker running.
+        pause(True)
+        time.sleep(1)
+        assert thread.is_alive() and not errors
+    finally:
+        stop.set()
+        thread.join(timeout=10)
+    assert not thread.is_alive() and not errors
+    assert (exports / "attempts").read_text().splitlines() == ["write"]
+    # A single claim still reports the pause, as `orcheo worker --once` does.
+    with pytest.raises(Diagnostic, match="WORKSPACE_PAUSED"):
+        Worker(service, synthetic=True).serve(once=True)
+
+
 def test_cancel_dispatched_write_settles_record(tmp_path):
     import time
 
@@ -813,3 +880,129 @@ def test_access_revocation_between_read_and_writer(tmp_path, monkeypatch):
         running.result(timeout=10)
     assert service.get_run(TOKEN, run["id"])["state"] == "failed"
     assert not (exports / "attempts").exists()
+
+
+def test_console_inspection_operations(tmp_path):
+    from orcheo.api import dispatch
+
+    service, _, _ = environment(tmp_path)
+    assert service.workspace_status(TOKEN) == {
+        "workspace": service.workspace,
+        "actor": "operator",
+        "permissions": ["administer", "execute", "publish", "read"],
+        "paused": False,
+        "verified": True,
+    }
+    assert service.recipes(TOKEN) == []
+    assert service.list_runs(TOKEN) == {"runs": [], "next": None}
+
+    published = publish(service)
+    revision = published["revision"]
+    readiness = service.preview_revision(TOKEN, RECIPE, revision)["readiness"]
+    assert readiness["executable"] is False
+    assert readiness["blocked"]["code"] in {
+        "FIXTURE_EVIDENCE_REQUIRED",
+        "CONTRACT_EVIDENCE_REQUIRED",
+    }
+    compatibility(service)
+    reviewed = approval(service.workspace, RECIPE, revision, published["planDigest"])
+    base = service.preview_revision(TOKEN, RECIPE, revision)
+    assert base["readiness"] == {"executable": True} and base["head"] is True
+    assert base["approval"] == reviewed and base["writeSet"] == ["save"]
+    resolved = service.preview_revision(TOKEN, RECIPE, revision, INPUTS)
+    calls = {call["step"]: call["args"] for call in resolved["calls"]}
+    assert calls["fetch"] == INPUTS and calls["save"]["path"] == "/exports/latest.md"
+    with pytest.raises(Diagnostic, match="INVALID_INPUT"):
+        service.preview_revision(TOKEN, RECIPE, revision, {"owner": "", "repo": "x"})
+    with pytest.raises(Diagnostic, match="REVISION_NOT_FOUND"):
+        service.preview_revision(TOKEN, RECIPE, "missing")
+    path = f"/recipes/{RECIPE}/revisions/{revision}/preview"
+    assert dispatch(service, "POST", path, {"inputs": INPUTS}, TOKEN)["approval"] == (
+        reviewed
+    )
+    with pytest.raises(ValueError):
+        dispatch(service, "POST", path, [INPUTS], TOKEN)
+
+    first, _, _ = submit(service, published)
+    work(service)
+    second, _, _ = submit(service, published)
+    service.cancel(TOKEN, second["id"])
+    third, _, _ = submit(service, published)
+    listing = service.list_runs(TOKEN)
+    assert [run["id"] for run in listing["runs"]] == [
+        third["id"],
+        second["id"],
+        first["id"],
+    ]
+    assert [run["state"] for run in listing["runs"]] == [
+        "queued",
+        "cancelled",
+        "succeeded",
+    ]
+    assert listing["next"] is None
+    private = {"inputs", "outputs", "approval", "actor", "requestKey", "writeSet"}
+    assert all(not private & set(run) for run in listing["runs"])
+    page = service.list_runs(TOKEN, limit=2)
+    assert len(page["runs"]) == 2 and page["next"] == second["id"]
+    rest = service.list_runs(TOKEN, limit=2, before=page["next"])
+    assert [run["id"] for run in rest["runs"]] == [first["id"]]
+    assert rest["next"] is None
+    cancelled = service.list_runs(TOKEN, state="cancelled")["runs"]
+    assert [run["id"] for run in cancelled] == [second["id"]]
+    assert service.list_runs(TOKEN, recipe="other-recipe")["runs"] == []
+    succeeded = dispatch(service, "GET", "/runs?state=succeeded&limit=1", None, TOKEN)
+    assert [run["id"] for run in succeeded["runs"]] == [first["id"]]
+    for query in [
+        {"limit": 0},
+        {"limit": 201},
+        {"limit": True},
+        {"state": "paused"},
+        {"recipe": 1},
+    ]:
+        with pytest.raises(Diagnostic, match="INVALID_REQUEST"):
+            service.list_runs(TOKEN, **query)
+    with pytest.raises(Diagnostic, match="RUN_NOT_FOUND"):
+        service.list_runs(TOKEN, before="run_missing")
+
+    [summary] = service.recipes(TOKEN)
+    assert {key: summary[key] for key in ("recipe", "head", "revisions", "steps")} == {
+        "recipe": RECIPE,
+        "head": revision,
+        "revisions": 1,
+        "steps": 2,
+    }
+    assert summary["writeSet"] == ["save"] and summary["author"] == "operator"
+    assert summary["lastRun"]["id"] == third["id"]
+    assert summary["lastRun"]["state"] == "queued"
+
+    viewer = "viewer-credential-for-console-tests"
+    service.change_grant(TOKEN, "viewer", ["read"], viewer)
+    assert service.workspace_status(viewer)["permissions"] == ["read"]
+    assert len(service.list_runs(viewer)["runs"]) == 3
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        service.workspace_status("not-a-granted-token")
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        service.epoch(viewer)
+
+    # A restored snapshot leaves inspection to administrators.
+    with service.storage.transaction() as (conn, _, _):
+        old_head = service.storage.db_head(conn)
+    service.cancel(TOKEN, third["id"])
+    with service.storage.connect() as conn:
+        conn.execute(
+            "UPDATE workspaces SET head=%s WHERE workspace_id=%s",
+            (Jsonb(old_head), service.workspace),
+        )
+    status = service.workspace_status(TOKEN)
+    assert status["verified"] is False
+    assert status["recoveryStatus"] == "unverified_snapshot"
+    assert service.list_runs(TOKEN)["recoveryStatus"] == "unverified_snapshot"
+    for blocked in [
+        lambda: service.workspace_status(viewer),
+        lambda: service.recipes(TOKEN),
+        lambda: service.preview_revision(TOKEN, RECIPE, revision),
+    ]:
+        with pytest.raises(Diagnostic, match="HISTORY_UNVERIFIED"):
+            blocked()
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        service.list_runs(viewer)

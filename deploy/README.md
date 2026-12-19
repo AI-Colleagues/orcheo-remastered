@@ -203,6 +203,107 @@ with `--base "$revision" --lock review.lock.json`. Argument-only changes
 preserve the existing pins. Approve the new revision separately. Older
 revisions retain their original source, route, targets and destination.
 
+## Web console
+
+The API serves an operations console at `/ui/` on its loopback port. From
+another machine, forward the port over SSH and open
+<http://127.0.0.1:8745/ui/> locally.
+
+```sh
+ssh -N -L 8745:127.0.0.1:8745 orcheo-host
+```
+
+The console also works behind the authenticated TLS reverse proxy described
+above, including under a path prefix, because it addresses the API with
+relative URLs. Email sign-in and agent OAuth need the API at the root of its
+origin, so serve it there to use them. Its pages are served with a content security policy that allows
+only the console's own scripts and styles and forbids framing.
+
+Sign in with a code emailed to the address on your grant, or with a token
+issued through a grant. The console keeps the token in the browser tab's
+session storage until you sign out or close the tab, and sends it only to the
+API. It shows only the controls the token's permissions
+allow, and the API enforces the same permissions. Give people who only
+inspect recipes and runs a read-only grant.
+
+```sh
+orcheo grants apply viewer --permission read --token-env VIEWER_TOKEN
+```
+
+Pausing and resuming execution from the console needs nothing on the host. The
+worker keeps running while execution is paused and picks up queued runs once it
+resumes. The console's compatibility check is `orcheo runtime check` and has the
+same requirements: execution paused and the worker service stopped, because the
+check takes the host's execution slot. Stop it with
+`systemctl stop orcheo-worker@<workspace>` and start it again after resuming.
+Publishing, connection and grant changes, server approval and loss
+acknowledgment stay in the CLI.
+
+## Sign-in by email
+
+People can sign in to the console, and approve agents, with a one-time code
+sent to the email address on their grant. Add an address to a grant, with or
+without a token:
+
+```sh
+orcheo grants apply ada --permission read --permission execute --email ada@example.com
+```
+
+Set the `ORCHEO_SMTP_*` variables and `ORCHEO_PUBLIC_URL` in the workspace's
+environment file (see `workspace.env.example`) and restart the API. Without
+`ORCHEO_SMTP_HOST`, the console offers only token sign-in. For local
+development only, `ORCHEO_AUTH_LOG_CODES=1` writes codes to the API's
+standard error instead of sending them.
+
+A code has six digits, expires after 15 minutes, works once and allows five
+tries. The API answers a request for a code the same way whether or not the
+address has a grant, and it limits requests per address and per client
+address. Behind a reverse proxy, set `ORCHEO_TRUST_PROXY=1` so that the limits
+use the `X-Forwarded-For` address the proxy adds. Never set it when clients can
+reach the API without the proxy.
+
+Signing in starts a session: an access token valid for 15 minutes, renewed by
+the console with a refresh token that changes on every use. A session ends
+after 12 hours, when you sign out, when the grant's email or token changes, or
+when history is recovered from a backup. It always acts with the grant's
+current permissions. The database stores only digests of codes and tokens.
+
+## AI agents
+
+Agents connect to the MCP server at the API's `/mcp` endpoint with OAuth, or
+run `orcheo mcp` with a token, as the [README](../README.md#mcp-server)
+describes.
+
+With OAuth, the API is also the authorization server. A client discovers it
+from the `401` answer at `/mcp`, registers itself, and sends a person to the
+console to sign in and approve it with some or all of their permissions. The
+person, or an administrator, disconnects it on the Workspace page or with
+`orcheo agents disconnect <id>` (`orcheo agents list` shows the IDs). Agent
+access tokens last 15 minutes and work only at `/mcp`. Refresh tokens last 30
+days and change on every use; replaying an old one ends the agent's access.
+Set `ORCHEO_PUBLIC_URL` to the address agents and browsers use. Plain HTTP is
+accepted only for loopback, so remote agents need the TLS reverse proxy.
+Approve only clients you are connecting yourself, since a client names itself.
+
+`orcheo mcp` reaches the API at `ORCHEO_URL`, like the CLI, so run it on the
+host or through the same SSH tunnel or proxy. Give each agent its own grant
+with only the permissions its job needs.
+An authoring agent needs read and publish. An agent that also runs recipes
+needs execute, and each of its runs that writes still needs the approval for
+that exact revision. Grant administer only to an agent you trust to pause
+execution and run compatibility checks.
+
+```sh
+orcheo grants apply agent --permission read --permission publish --token-env AGENT_TOKEN
+```
+
+Set the token in the agent's environment, not in a committed configuration
+file. The API checks the grant on every call, so revocation takes effect on
+the agent's next call. The stdio server works out its tool list from the
+grant once, at startup, so restart the agent's MCP server after changing the
+grant to update the list. The HTTP endpoint lists tools from the caller's
+current permissions on each request.
+
 ## Runtime and server updates
 
 Pause execution, stop the worker and confirm its entire cgroup is gone.

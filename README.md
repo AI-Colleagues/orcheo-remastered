@@ -42,6 +42,91 @@ approving a write, and recovering interrupted execution. The API listens on
 loopback and accepts an operator-issued bearer token. Offline authoring needs
 neither the API nor a database.
 
+## Web console
+
+The API serves an operations console at <http://127.0.0.1:8745/ui/>. Sign in
+with a 6-digit code emailed to the address on your grant, or with an
+operator-issued token. An administrator adds the address:
+
+```sh
+uv run orcheo grants apply ada --permission read --permission execute --email ada@example.com
+```
+
+Email sign-in needs a mail server (see the
+[operator guide](deploy/README.md#sign-in-by-email)). The console shows recipes and their revisions
+(plan, source, changes, fixtures and pins), runs and their step outcomes, the
+tool catalog, connections and workspace status. Depending on the token's grant
+it can also review and submit runs, authorize their write steps, cancel runs,
+pause and resume execution and run the compatibility check, and the Workspace
+page lists and disconnects agents connected with OAuth. Publishing and other
+administration stay in the CLI. The [operator guide](deploy/README.md#web-console)
+covers remote access and token handling.
+
+## MCP server
+
+The MCP server gives AI agents Orcheo's authoring and operating steps as MCP
+tools, so an agent can work without the CLI. Agents connect in one of two
+ways.
+
+**Over HTTP with OAuth.** The API serves MCP at `/mcp`, for example
+<http://127.0.0.1:8745/mcp>. Add that URL to an MCP client that supports
+OAuth, such as Claude Code:
+
+```sh
+claude mcp add --transport http orcheo http://127.0.0.1:8745/mcp
+```
+
+The client registers itself and opens the console in a browser. There you
+sign in by email code or token, choose which of your permissions the agent
+gets, and allow it. The agent then acts as you, with at most those
+permissions, until you disconnect it on the Workspace page or your grant's
+email or token changes. Its tokens work only at `/mcp`.
+
+**Over stdio with a token.** `orcheo mcp` runs the server as a local process
+that the client starts. Register it, for example in a project's `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "orcheo": {
+      "command": "uv",
+      "args": ["run", "--directory", "/path/to/orcheo", "orcheo", "mcp"],
+      "env": {
+        "ORCHEO_URL": "http://127.0.0.1:8745",
+        "ORCHEO_TOKEN": "${ORCHEO_AGENT_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+Clients such as Claude Code expand `${ORCHEO_AGENT_TOKEN}` from the
+environment, which keeps the token out of the file. Without a token the
+stdio server offers only the offline tools, which need no API.
+
+Either way, the server lists only the tools the caller may use, and the API
+checks every call:
+
+| Permission | Tools |
+| --- | --- |
+| None | `search_nodes`, `show_node`, `validate_recipe`, `preview_recipe`, `test_recipe` |
+| Any grant | `workspace_status` |
+| read | `list_recipes`, `list_revisions`, `get_revision`, `preview_revision`, `list_runs`, `get_run`, `list_connections` |
+| publish | `resolve_recipe`, `publish_recipe` |
+| execute | `new_request_key`, `submit_run`, `cancel_run` |
+| administer | `pause_execution`, `resume_execution`, `check_runtime` |
+
+Tools take recipe source and fixtures as arguments and never read or write
+files. A lock comes back as a handle such as `lock_3f2a9c0d1e4b5a67`, which
+later calls accept while the server keeps it in memory. Publishing new pins needs
+the reviewed plan digest, as `--accept-pin-changes` does. A run that writes
+needs its write steps and the approval from `preview_revision`, as
+`orcheo run` does. `submit_run` is annotated as destructive so that a client
+can confirm it with the user. Grants, connections, server approval, loss
+acknowledgment and installation stay in the CLI. The server implements MCP
+2026-07-28 and accepts `initialize` from clients of earlier revisions back to
+2024-11-05.
+
 ## Acceptance checks
 
 **Private MVP release acceptance is complete.** See the [acceptance report](project/acceptance.md) for the verified results and release decision.

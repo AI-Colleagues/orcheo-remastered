@@ -75,6 +75,48 @@ CREATE TABLE IF NOT EXISTS packages (
 );
 """
 
+# Sign-in state. These tables sit outside the fenced history: a session or
+# code is not workspace history, and writing one never advances the head.
+# Sessions are bound to the restore epoch, so recovery from a backup ends
+# every session that existed before it.
+AUTH_SCHEMA = """
+ALTER TABLE grants ALTER COLUMN token_hash DROP NOT NULL;
+ALTER TABLE grants ADD COLUMN IF NOT EXISTS email text;
+CREATE UNIQUE INDEX IF NOT EXISTS grants_email ON grants(workspace_id, email);
+CREATE TABLE IF NOT EXISTS auth_challenges (
+    workspace_id text REFERENCES workspaces, id text, email text NOT NULL,
+    code_hash text NOT NULL, attempts integer NOT NULL DEFAULT 0,
+    created timestamptz NOT NULL DEFAULT clock_timestamp(),
+    expires timestamptz NOT NULL, consumed timestamptz,
+    PRIMARY KEY(workspace_id, id)
+);
+CREATE INDEX IF NOT EXISTS auth_challenges_email
+    ON auth_challenges(workspace_id, email, created);
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    workspace_id text REFERENCES workspaces, id text, actor text NOT NULL,
+    epoch text NOT NULL, email text, token_hash text, client_id text,
+    scopes jsonb, access_hash text NOT NULL UNIQUE,
+    access_expires timestamptz NOT NULL, refresh_hash text NOT NULL UNIQUE,
+    previous_refresh_hash text,
+    expires timestamptz NOT NULL,
+    created timestamptz NOT NULL DEFAULT clock_timestamp(), revoked timestamptz,
+    PRIMARY KEY(workspace_id, id),
+    CHECK (email IS NOT NULL OR token_hash IS NOT NULL)
+);
+CREATE TABLE IF NOT EXISTS oauth_clients (
+    workspace_id text REFERENCES workspaces, id text, record jsonb NOT NULL,
+    secret_hash text, created timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(workspace_id, id)
+);
+CREATE TABLE IF NOT EXISTS oauth_requests (
+    workspace_id text REFERENCES workspaces, id text, client_id text NOT NULL,
+    record jsonb NOT NULL, code_hash text UNIQUE, session_id text,
+    expires timestamptz NOT NULL, decided timestamptz, consumed timestamptz,
+    created timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(workspace_id, id)
+);
+"""
+
 
 class Storage:
     def __init__(self, dsn, workspace, state_dir):
@@ -173,8 +215,9 @@ class Storage:
                 "SELECT pg_advisory_xact_lock(hashtextextended('orcheo-schema',0))"
             )
             conn.execute(SCHEMA)
+            conn.execute(AUTH_SCHEMA)
             conn.execute(
-                "INSERT INTO schema_migrations(version) VALUES (1) ON CONFLICT DO NOTHING"
+                "INSERT INTO schema_migrations(version) VALUES (1), (2) ON CONFLICT DO NOTHING"
             )
 
     def initialize(self, actor, token_hash, permissions):

@@ -1,0 +1,1161 @@
+"""MCP server that gives AI agents Orcheo's authoring and operating tools.
+
+Agents connect over stdio with newline-delimited JSON-RPC. Clients of the
+2026-07-28 revision send stateless requests that name their protocol version
+in `_meta`. Older clients open with `initialize`, which selects their revision
+for the life of the process. Offline tools compile, preview and test recipes
+as `orcheo validate`, `preview` and `test` do. Every other tool calls the
+private API with the token in ORCHEO_TOKEN, as the CLI does, so the API
+enforces that token's permissions. The server has no database access, writes
+no files and keeps only lock handles in memory.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+import threading
+import time
+from collections import OrderedDict
+from urllib.parse import quote, urlencode
+
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import best_match
+
+from . import __version__
+from .cli import api, local_catalog
+from .compiler import Compiler, compile_locked, compile_source, preview, write_set
+from .core import MAX_BYTES, Diagnostic, digest, new_id, parse_json
+from .runtime import test_fixtures
+from .service import RUN_STATES
+
+MODERN_VERSIONS = ("2026-07-28",)
+LEGACY_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+SUPPORTED_VERSIONS = MODERN_VERSIONS + LEGACY_VERSIONS
+VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
+SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
+SERVER_INFO = {"name": "orcheo", "title": "Orcheo", "version": __version__}
+
+PARSE_ERROR = -32700
+INVALID_REQUEST = -32600
+METHOD_NOT_FOUND = -32601
+INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
+UNSUPPORTED_VERSION = -32022
+
+# A recipe or fixture set may approach the API's payload limit, and JSON
+# string escaping can enlarge it.
+MAX_LINE = 2 * MAX_BYTES
+LIST_TTL_MS = 3_600_000
+LOCK_LIMIT = 64
+MAX_WAIT_SECONDS = 60
+# Requests run at most this many at a time; more wait their turn, up to a
+# bounded number in progress.
+CONCURRENCY = 8
+MAX_PENDING = 64
+CURRENT = object()
+
+INSTRUCTIONS = """\
+Orcheo runs reviewed, versioned workflows ("recipes") of MCP tool calls. A
+recipe is one Python file in a static LangGraph dialect. Orcheo parses it and
+never executes it.
+
+Author offline with search_nodes and show_node, then validate_recipe,
+preview_recipe and test_recipe with fixtures. To publish a new recipe, call
+resolve_recipe with base "new", review the pin changes, test again with the
+returned lock, then call publish_recipe with that lock and the reviewed plan
+digest. To change a published recipe, start from get_revision and publish with
+base set to that revision and its lock.
+
+To run a revision, call preview_revision with the inputs and show the user its
+write steps and destinations. Only after the user authorizes them, call
+new_request_key and then submit_run with the write steps and the preview's
+approval. Follow the run with get_run. Reuse a request key only to retry the
+identical submission.
+
+Locks are passed by handle (lock_...). A handle lasts as long as this server
+process. Tools that reach the workspace act with the token in ORCHEO_TOKEN and
+only its grant's permissions."""
+
+RECIPE_GUIDE = """\
+A recipe is one Python file:
+
+    from orcheo import END, START, Input, StateGraph, state, tool
+    release = tool("github.get_latest_release", version="1.0.0", connection="source")
+    graph = StateGraph(inputs={"owner": Input(str, min_length=1), "repo": Input(str, min_length=1)})
+    graph.add_node("fetch", release(owner=state.owner, repo=state.repo))
+    graph.add_edge(START, "fetch")
+    graph.add_edge("fetch", END)
+    workflow = graph.compile(name="latest-release", output={"tag": state.fetch.tag_name})
+
+Arguments are literal JSON values or references such as state.<input> and
+state.<step>.<field>. Join a sequence with one edge between each adjacent
+pair of steps. Get each tool's arguments and result shape from show_node."""
+
+FIXTURE_GUIDE = """\
+A fixture lists the calls that should occur, asserts each call's target and
+arguments, and supplies its result:
+
+    {"inputs": {"owner": "acme", "repo": "widget"},
+     "steps": {"fetch": {
+         "expectTarget": {"tool": "github.get_latest_release", "version": "1.0.0", "connection": "source"},
+         "expectArgs": {"owner": "acme", "repo": "widget"},
+         "returns": {"tag_name": "v2.1.0", "body": "Notes"}}},
+     "expectCalls": ["fetch"],
+     "expectOutputs": {"tag": "v2.1.0"}}
+
+For a failure case, list only the calls that should occur and replace
+expectOutputs with expectFailure, for example {"code": "MISSING_STATE_VALUE",
+"step": "save", "path": "/steps/save/args/content"}. With a lock, each
+expectTarget also names its connectionId. Take it from the reviewed
+connection that list_connections shows for that alias, never from the lock
+under test."""
+
+HINTS = {
+    "ACCESS_DENIED": "The token's grant doesn't allow this operation. workspace_status lists its permissions.",
+    "SERVICE_UNAVAILABLE": "The Orcheo API didn't answer. Check that it is running and that ORCHEO_URL points to it.",
+    "WORKSPACE_PAUSED": "Execution is paused. Until an administrator resumes it, new request keys and runs are refused and queued runs wait.",
+    "HISTORY_UNVERIFIED": "The workspace history can't be verified, for example after a database restore. An operator must recover it on the host.",
+    "STALE_BASE": "Another revision was published since your base. Fetch the head with get_revision, reapply the change and publish with that base.",
+    "PIN_ACCEPTANCE_REQUIRED": "This publication adds or changes pins. Review the pin changes from resolve_recipe, then pass its planDigest as accept_plan_digest.",
+    "PIN_RESOLUTION_REQUIRED": "A step's tool selector changed, so its pins must be resolved. Call resolve_recipe and use the lock it returns.",
+    "PIN_CONFLICT": "A connection this revision uses changed or was disabled. Resolve with refresh_policies or refreshed pins, then review and publish a new revision.",
+    "LOCK_BASE_MISMATCH": "The lock doesn't belong to this recipe and base. Use the lock from get_revision for the base revision, or resolve against the base.",
+    "LOCK_NOT_ISSUED_BY_SERVICE": "Pass a lock exactly as resolve_recipe, get_revision or publish_recipe returned it.",
+    "UNKNOWN_LOCK": "Lock handles are kept only for a while in this server's memory. Fetch the lock again with get_revision or resolve_recipe.",
+    "PUBLICATION_FIXTURES_FAILED": "Every fixture must pass, at least one must succeed, and the successful ones together must reach every write step.",
+    "WRITE_APPROVAL_REQUIRED": "Pass the approval object from preview_revision for this exact revision.",
+    "WRITE_SET_NOT_AUTHORIZED": "List exactly the revision's write steps in writes, as expected shows.",
+    "INVALID_REQUEST_KEY": "Create a key with new_request_key.",
+    "REQUEST_EPOCH_LOST": "The workspace's history epoch changed. Create a new key with new_request_key.",
+    "REQUEST_KEY_CONFLICT": "This key was used for a different request. Use a new key for a new request; reuse a key only to retry the identical one.",
+    "FIXTURE_EVIDENCE_REQUIRED": "The revision lacks passing evidence for the active runtime and server builds. An administrator must run check_runtime while execution is paused.",
+    "CONTRACT_EVIDENCE_REQUIRED": "The revision lacks passing evidence for the active runtime and server builds. An administrator must run check_runtime while execution is paused.",
+    "WORKSPACE_PAUSE_REQUIRED": "Pause execution first with pause_execution.",
+    "WORKER_SLOT_HELD": "The check needs the host's execution slot. Stop the worker service on the host first (systemctl stop orcheo-worker@<workspace>) and start it again after resuming.",
+}
+
+
+class ProtocolError(Exception):
+    def __init__(self, code, message, data=None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.data = data
+
+
+def reply(id, result):
+    return {"jsonrpc": "2.0", "id": id, "result": result}
+
+
+def error(id, code, message, data=None):
+    body = {"code": code, "message": message}
+    if data is not None:
+        body["data"] = data
+    return {"jsonrpc": "2.0", "id": id, "error": body}
+
+
+def valid_id(value):
+    return isinstance(value, str) or (
+        isinstance(value, int) and not isinstance(value, bool)
+    )
+
+
+def segment(value):
+    return quote(value, safe="")
+
+
+def tool_result(data, failed=False):
+    if not isinstance(data, dict):
+        # Structured content must be an object.
+        data = {"result": data}
+    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return {
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": data,
+        "isError": failed,
+    }
+
+
+def failure(detail):
+    detail = dict(detail)
+    if "hint" not in detail and detail.get("code") in HINTS:
+        detail["hint"] = HINTS[detail["code"]]
+    return tool_result({"ok": False, "diagnostics": [detail]}, failed=True)
+
+
+def pins(lock):
+    """Summarize each step's pin in route order for review."""
+    plan = lock["plan"]
+    return {
+        step: {
+            "tool": plan["steps"][step]["tool"],
+            "effect": plan["steps"][step]["effect"],
+            **{
+                key: plan["steps"][step]["pin"].get(key)
+                for key in ("version", "connection", "connectionId", "policyVersion")
+            },
+        }
+        for step in plan["route"]
+        if step in plan["steps"]
+    }
+
+
+class Tool:
+    def __init__(
+        self, name, title, permission, description, properties, required, hints
+    ):
+        self.name = name
+        self.title = title
+        self.permission = permission
+        self.description = description
+        self.schema = {
+            "type": "object",
+            "properties": properties,
+            "additionalProperties": False,
+        }
+        if required:
+            self.schema["required"] = list(required)
+        Draft202012Validator.check_schema(self.schema)
+        self.validator = Draft202012Validator(self.schema)
+        self.hints = hints
+        self.handler = None
+
+    def definition(self):
+        return {
+            "name": self.name,
+            "title": self.title,
+            "description": self.description,
+            "inputSchema": self.schema,
+            "annotations": self.hints,
+        }
+
+
+TOOLS = {}
+READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
+
+
+def changes(*, destructive, idempotent, open_world=False):
+    return {
+        "readOnlyHint": False,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
+    }
+
+
+def tool(
+    name,
+    title,
+    permission,
+    description,
+    properties=None,
+    required=(),
+    hints=READ_ONLY,
+):
+    """Register a tool. `permission` is the grant it needs: None for offline
+    tools, "token" for any grant, or a named permission."""
+
+    def register(handler):
+        entry = Tool(
+            name, title, permission, description, properties or {}, required, hints
+        )
+        entry.handler = handler
+        TOOLS[name] = entry
+        return handler
+
+    return register
+
+
+SOURCE = {
+    "type": "string",
+    "minLength": 1,
+    "description": "The complete recipe file as Python source text. It is parsed, never executed.",
+}
+LOCK = {
+    "description": "A lock handle (lock_...) from resolve_recipe, get_revision or publish_recipe, or a complete lock object such as a .lock.json file written by the CLI.",
+    "anyOf": [
+        {"type": "string", "pattern": "^lock_[0-9a-f]{16}$"},
+        {"type": "object"},
+    ],
+}
+INPUTS = {
+    "type": "object",
+    "description": "Recipe input values keyed by input name. validate_recipe reports the input schema.",
+}
+FIXTURES = {
+    "type": "object",
+    "minProperties": 1,
+    "propertyNames": {"pattern": "^[A-Za-z0-9_.-]+\\.json$"},
+    "additionalProperties": {"type": "object"},
+    "description": "Fixtures keyed by file name, such as success.json.",
+}
+RECIPE = {
+    "type": "string",
+    "minLength": 1,
+    "description": "Recipe ID: the name the recipe passes to graph.compile.",
+}
+REVISION = {
+    "type": "string",
+    "minLength": 1,
+    "description": "Revision ID (r_...).",
+}
+BASE = {
+    "type": "string",
+    "minLength": 1,
+    "description": 'The revision the change is based on: "new" for a new recipe, otherwise the recipe\'s current head revision ID.',
+}
+RUN = {"type": "string", "minLength": 1, "description": "Run ID (run_...)."}
+
+
+@tool(
+    "search_nodes",
+    "Search tools",
+    None,
+    "Search the curated MCP tools that recipe steps can call, by keyword or "
+    "qualified name (for example release or filesystem.write_file). Returns "
+    "short matches; inspect one with show_node. Uses the bundled catalog, or "
+    "the snapshot named by ORCHEO_CATALOG.",
+    {
+        "query": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Keyword or qualified tool name.",
+        }
+    },
+    ["query"],
+)
+def search_nodes(server, args, cancelled):
+    return {"matches": server.catalog().search(args["query"])}
+
+
+@tool(
+    "show_node",
+    "Show tool contract",
+    None,
+    "Show one tool's contract: its package version, argument schema, result "
+    "shape, effect (read or write), connection policy and a valid example.",
+    {
+        "tool": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Qualified tool name, package.tool.",
+        },
+        "version": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Package version. Omit for the recommended version.",
+        },
+    },
+    ["tool"],
+)
+def show_node(server, args, cancelled):
+    return server.catalog().show(args["tool"], args.get("version"))
+
+
+@tool(
+    "validate_recipe",
+    "Validate recipe",
+    None,
+    "Compile a recipe statically and report its ID, plan digest, input schema, "
+    "write steps and warnings. An error names a stable code, the step, the "
+    "source location and a correction. Pass a lock to compile against pinned "
+    "bindings.\n\n" + RECIPE_GUIDE,
+    {"source": SOURCE, "lock": LOCK},
+    ["source"],
+)
+def validate_recipe(server, args, cancelled):
+    compiled = server.compile(args["source"], server.lock(args.get("lock")))
+    return {
+        "recipe": compiled.recipe,
+        "planDigest": compiled.digest,
+        "inputs": compiled.plan["inputs"],
+        "writeSet": write_set(compiled.plan),
+        "diagnostics": compiled.diagnostics,
+    }
+
+
+@tool(
+    "preview_recipe",
+    "Preview recipe",
+    None,
+    "Show the calls a recipe makes in route order, with arguments resolved "
+    "from inputs, its plan, write set and source map. Without inputs, "
+    "arguments stay symbolic. With a published lock from get_revision, the "
+    "result also carries that revision's write approval.",
+    {"source": SOURCE, "lock": LOCK, "inputs": INPUTS},
+    ["source"],
+)
+def preview_recipe(server, args, cancelled):
+    lock = server.lock(args.get("lock"))
+    compiled = server.compile(args["source"], lock)
+    return {
+        **preview(compiled, args.get("inputs"), lock),
+        "diagnostics": compiled.diagnostics,
+    }
+
+
+@tool(
+    "test_recipe",
+    "Test recipe",
+    None,
+    "Run fixtures against a recipe offline. No servers start and no live calls "
+    "occur. Publishing requires every fixture to pass, at least one successful "
+    "fixture, and successful fixtures that together reach every write step.\n\n"
+    + FIXTURE_GUIDE,
+    {"source": SOURCE, "fixtures": FIXTURES, "lock": LOCK},
+    ["source", "fixtures"],
+)
+def test_recipe(server, args, cancelled):
+    compiled = server.compile(args["source"], server.lock(args.get("lock")))
+    results = asyncio.run(
+        test_fixtures(compiled.plan, compiled.manifests, args["fixtures"])
+    )
+    return {"ok": all(item["ok"] for item in results), "fixtures": results}
+
+
+@tool(
+    "workspace_status",
+    "Workspace status",
+    "token",
+    "Show the workspace, your actor and permissions, and whether execution is "
+    "paused and its history verified.",
+)
+def workspace_status(server, args, cancelled):
+    return server.api("GET", "/workspace")
+
+
+@tool(
+    "list_recipes",
+    "List recipes",
+    "read",
+    "List the workspace's recipes with their head revision, revision count, "
+    "step count, write steps and most recent run.",
+)
+def list_recipes(server, args, cancelled):
+    return {"recipes": server.api("GET", "/recipes")}
+
+
+@tool(
+    "list_revisions",
+    "List revisions",
+    "read",
+    "List a recipe's immutable revisions, newest first, with their parents, "
+    "authors and times.",
+    {"recipe": RECIPE},
+    ["recipe"],
+)
+def list_revisions(server, args, cancelled):
+    path = f"/recipes/{segment(args['recipe'])}/revisions"
+    return {"recipe": args["recipe"], "revisions": server.api("GET", path)}
+
+
+@tool(
+    "get_revision",
+    "Get revision",
+    "read",
+    "Fetch a published revision: its source, stored fixtures and a lock handle "
+    "with each step's pins. To change the recipe, edit this source and test "
+    "and publish it with this lock and base set to this revision. "
+    "Argument-only edits keep their pins.",
+    {"recipe": RECIPE, "revision": REVISION},
+    ["recipe", "revision"],
+)
+def get_revision(server, args, cancelled):
+    record = server.api(
+        "GET",
+        f"/recipes/{segment(args['recipe'])}/revisions/{segment(args['revision'])}",
+    )
+    lock = record["lock"]
+    return {
+        **{
+            key: record[key]
+            for key in ("recipe", "revision", "parent", "created", "author")
+        },
+        "source": record["source"],
+        "fixtures": record["fixtures"],
+        "lock": server.remember(lock),
+        "planDigest": lock["planDigest"],
+        "pins": pins(lock),
+    }
+
+
+@tool(
+    "preview_revision",
+    "Preview revision",
+    "read",
+    "Preview a published revision with optional inputs: its calls with "
+    "resolved arguments, write set and write approval, whether it is the "
+    "recipe's head and whether it can run now. Show the user its write steps "
+    "and destinations before submit_run.",
+    {"recipe": RECIPE, "revision": REVISION, "inputs": INPUTS},
+    ["recipe", "revision"],
+)
+def preview_revision(server, args, cancelled):
+    path = f"/recipes/{segment(args['recipe'])}/revisions/{segment(args['revision'])}/preview"
+    return server.api(
+        "POST", path, {"inputs": args["inputs"]} if "inputs" in args else {}
+    )
+
+
+@tool(
+    "list_runs",
+    "List runs",
+    "read",
+    "List runs newest first, without inputs or outputs, optionally filtered by "
+    "recipe and state. For the next page, pass the previous result's next as "
+    "before.",
+    {
+        "recipe": RECIPE,
+        "state": {"enum": list(RUN_STATES), "description": "Only runs in this state."},
+        "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "description": "Page size, 50 by default.",
+        },
+        "before": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Run ID that ended the previous page.",
+        },
+    },
+)
+def list_runs(server, args, cancelled):
+    query = {key: args[key] for key in ("recipe", "state", "before") if key in args}
+    if "limit" in args:
+        query["limit"] = str(args["limit"])
+    return server.api("GET", "/runs" + ("?" + urlencode(query) if query else ""))
+
+
+@tool(
+    "get_run",
+    "Get run",
+    "read",
+    "Fetch a run's state, its steps in order, safe diagnostics and selected "
+    "outputs. When a run didn't succeed, completed and unresolved writes come "
+    "first. Set wait_seconds to wait for a queued or running run to finish.",
+    {
+        "run_id": RUN,
+        "wait_seconds": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": MAX_WAIT_SECONDS,
+            "description": f"Wait up to this long, at most {MAX_WAIT_SECONDS} seconds, while the run is queued or running.",
+        },
+    },
+    ["run_id"],
+)
+def get_run(server, args, cancelled):
+    path = f"/runs/{segment(args['run_id'])}"
+    run = server.api("GET", path)
+    deadline = time.monotonic() + args.get("wait_seconds", 0)
+    while run["state"] in ("queued", "running"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or cancelled.wait(min(0.5, remaining)):
+            break
+        run = server.api("GET", path)
+    return run
+
+
+@tool(
+    "list_connections",
+    "List connections",
+    "read",
+    "List connection aliases with their IDs, packages, permitted tools, "
+    "policies and whether each is enabled. Credentials are never included.",
+)
+def list_connections(server, args, cancelled):
+    return {"connections": server.api("GET", "/connections")}
+
+
+@tool(
+    "resolve_recipe",
+    "Resolve pins",
+    "publish",
+    "Resolve a recipe's tool selectors on the server to pinned package "
+    "versions, connections and policy versions, against base. Returns a "
+    "candidate lock handle, its plan digest and the pin changes to review. "
+    "Steps whose selectors are unchanged keep their pins unless refreshed.",
+    {
+        "source": SOURCE,
+        "base": BASE,
+        "refresh_steps": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "minItems": 1,
+            "uniqueItems": True,
+            "description": 'Steps whose pins to resolve again; ["*"] refreshes every pin.',
+        },
+        "refresh_policies": {
+            "type": "boolean",
+            "description": "Refresh only policy versions, keeping every other pin. Use after a connection's policy changed.",
+        },
+    },
+    ["source", "base"],
+)
+def resolve_recipe(server, args, cancelled):
+    source = server.checked(args["source"])
+    compiler = Compiler(source, "recipe.py")
+    compiler.parse()
+    recipe = compiler.root[0]
+    result = server.api(
+        "POST",
+        f"/recipes/{segment(recipe)}/resolve",
+        {
+            "source": source,
+            "base": args["base"],
+            "refresh": args.get("refresh_steps"),
+            "refreshPolicies": args.get("refresh_policies", False),
+        },
+    )
+    lock = result["lock"]
+    return {
+        "recipe": recipe,
+        "base": args["base"],
+        "lock": server.remember(lock),
+        "planDigest": result["planDigest"],
+        "pinChanges": result["pinChanges"],
+        "pins": pins(lock),
+    }
+
+
+@tool(
+    "publish_recipe",
+    "Publish revision",
+    "publish",
+    "Publish the recipe as a new immutable revision. The server recompiles it, "
+    "checks that base is still the head, verifies the lock's pins and runs "
+    "every fixture. When pins are added or changed, as for every new recipe, "
+    "pass the plan digest you reviewed from resolve_recipe as "
+    "accept_plan_digest. Returns the revision, plan digest, write set and the "
+    "published lock's handle.",
+    {
+        "source": SOURCE,
+        "base": BASE,
+        "lock": LOCK,
+        "fixtures": FIXTURES,
+        "accept_plan_digest": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The reviewed plan digest from resolve_recipe.",
+        },
+    },
+    ["source", "base", "lock", "fixtures"],
+    changes(destructive=False, idempotent=False),
+)
+def publish_recipe(server, args, cancelled):
+    lock = server.lock(args["lock"])
+    compiled = server.compile(args["source"], lock)
+    result = server.api(
+        "POST",
+        f"/recipes/{segment(compiled.recipe)}/revisions",
+        {
+            "source": compiled.source,
+            "base": args["base"],
+            "lock": lock,
+            "accepted": args.get("accept_plan_digest"),
+            "fixtures": args["fixtures"],
+            "planDigest": compiled.digest,
+        },
+    )
+    published = result.pop("lock")
+    return {**result, "lock": server.remember(published), "pins": pins(published)}
+
+
+@tool(
+    "new_request_key",
+    "New request key",
+    "execute",
+    "Create a request key for submit_run. Reuse a key only to retry the "
+    "identical submission: the retry returns the original run instead of "
+    "starting another.",
+)
+def new_request_key(server, args, cancelled):
+    return {"key": server.api("GET", "/workspace/epoch")["epoch"] + ":" + new_id()}
+
+
+@tool(
+    "submit_run",
+    "Submit run",
+    "execute",
+    "Queue a run of a published revision. Only call this after the user has "
+    "reviewed the inputs and authorized the write steps that preview_revision "
+    "listed. List those steps in writes and pass the preview's approval; both "
+    "are required for any recipe that writes. Writes aren't undone "
+    "automatically. Retrying with the same key and arguments returns the same "
+    "run.",
+    {
+        "recipe": RECIPE,
+        "revision": REVISION,
+        "inputs": INPUTS,
+        "writes": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "uniqueItems": True,
+            "description": "The revision's write steps, exactly as preview_revision lists them in writeSet. Empty for a recipe that only reads.",
+        },
+        "approval": {
+            "type": "object",
+            "properties": {
+                key: {"type": "string"}
+                for key in ("workspace", "recipe", "revision", "planDigest")
+            },
+            "required": ["workspace", "recipe", "revision", "planDigest"],
+            "additionalProperties": False,
+            "description": "The approval object from preview_revision, unchanged.",
+        },
+        "key": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}:[0-9a-f]{32}$",
+            "description": "A key from new_request_key.",
+        },
+    },
+    ["recipe", "revision", "inputs", "writes", "key"],
+    changes(destructive=True, idempotent=True, open_world=True),
+)
+def submit_run(server, args, cancelled):
+    return server.api(
+        "POST",
+        "/runs",
+        {
+            "recipe": args["recipe"],
+            "revision": args["revision"],
+            "inputs": args["inputs"],
+            "writes": args["writes"],
+            "approval": args.get("approval"),
+            "key": args["key"],
+        },
+    )
+
+
+@tool(
+    "cancel_run",
+    "Cancel run",
+    "execute",
+    "Cancel a queued or running run. Once cancellation is acknowledged, no new "
+    "call is sent for the run. Calls already sent settle and record their "
+    "outcomes.",
+    {"run_id": RUN},
+    ["run_id"],
+    changes(destructive=True, idempotent=True),
+)
+def cancel_run(server, args, cancelled):
+    return server.api("POST", f"/runs/{segment(args['run_id'])}/cancel", {})
+
+
+@tool(
+    "pause_execution",
+    "Pause execution",
+    "administer",
+    "Pause execution in the workspace. The worker stops claiming runs and "
+    "dispatching new calls. A run in progress that still has calls to make "
+    "fails. Queued runs wait and new runs can't be submitted until execution "
+    "resumes. The pause persists across restarts.",
+    hints=changes(destructive=True, idempotent=True),
+)
+def pause_execution(server, args, cancelled):
+    return server.api("POST", "/workspace/pause", {})
+
+
+@tool(
+    "resume_execution",
+    "Resume execution",
+    "administer",
+    "Resume execution so the worker claims queued runs again. Requires "
+    "verified history. Resume only after compatibility checks pass for the "
+    "active runtime and server builds.",
+    hints=changes(destructive=False, idempotent=True),
+)
+def resume_execution(server, args, cancelled):
+    return server.api("POST", "/workspace/resume", {})
+
+
+@tool(
+    "check_runtime",
+    "Check compatibility",
+    "administer",
+    "Rerun raw contract tests and every revision's stored fixtures against "
+    "the active runtime and server builds, record the evidence that runs "
+    "require and report blocked revisions. Needs execution paused and the "
+    "worker service stopped on the host.",
+    hints=changes(destructive=False, idempotent=True),
+)
+def check_runtime(server, args, cancelled):
+    return server.api("POST", "/runtime/check", {})
+
+
+def listing(granted):
+    """The tools a grant may use. None lists them all."""
+    return [
+        entry
+        for entry in TOOLS.values()
+        if entry.permission is None or granted is None or entry.permission in granted
+    ]
+
+
+class Server:
+    instructions = INSTRUCTIONS
+
+    def __init__(self):
+        self.legacy = None
+        self.writer = None
+        self.closed = False
+        self.locks = OrderedDict()
+        self.inflight = {}
+        self.guard = threading.Lock()
+        self.write_guard = threading.Lock()
+        self.listing_guard = threading.Lock()
+        self.listing = None
+        self.cached_catalog = None
+        self.slots = threading.Semaphore(CONCURRENCY)
+
+    # Tool support
+
+    def catalog(self):
+        with self.guard:
+            if self.cached_catalog is None:
+                self.cached_catalog = local_catalog()
+            return self.cached_catalog
+
+    @staticmethod
+    def checked(source):
+        if len(source.encode()) > MAX_BYTES:
+            raise Diagnostic("PAYLOAD_LIMIT")
+        return source
+
+    def compile(self, source, lock):
+        source = self.checked(source)
+        if lock is not None:
+            return compile_locked(source, "recipe.py", lock)
+        return compile_source(source, "recipe.py", self.catalog())
+
+    def lock(self, value):
+        if not isinstance(value, str):
+            return value
+        with self.guard:
+            lock = self.locks.get(value)
+        if lock is None:
+            raise Diagnostic("UNKNOWN_LOCK", lock=value)
+        return lock
+
+    def remember(self, lock):
+        handle = "lock_" + digest(lock)[:16]
+        with self.guard:
+            self.locks[handle] = lock
+            self.locks.move_to_end(handle)
+            while len(self.locks) > LOCK_LIMIT:
+                self.locks.popitem(last=False)
+        return handle
+
+    def visible(self):
+        """Tools the token may use, fixed for the life of the process.
+
+        Without a token only offline tools are listed. If the grant can't be
+        read, every tool is listed and the API rejects what it doesn't allow.
+        """
+        with self.listing_guard:
+            if self.listing is None:
+                if not os.environ.get("ORCHEO_TOKEN"):
+                    granted = set()
+                else:
+                    try:
+                        status = self.api("GET", "/workspace", timeout=5)
+                        granted = {"token", *status["permissions"]}
+                    except Exception:
+                        granted = None
+                self.listing = listing(granted)
+            return self.listing
+
+    def api(self, method, path, body=None, *, timeout=120):
+        return api(method, path, body, timeout=timeout)
+
+    # Protocol
+
+    def era(self, params, legacy, lenient=False):
+        """Return whether a request uses the stateless 2026-07-28 revision.
+
+        `legacy` is the version `initialize` selected before the request
+        arrived, if any.
+        """
+        meta = params.get("_meta")
+        if isinstance(meta, dict) and VERSION_KEY in meta:
+            version = meta[VERSION_KEY]
+            if not isinstance(version, str):
+                raise ProtocolError(INVALID_PARAMS, f"{VERSION_KEY} must be a string")
+            if version not in SUPPORTED_VERSIONS:
+                raise ProtocolError(
+                    UNSUPPORTED_VERSION,
+                    "Unsupported protocol version",
+                    {"supported": list(SUPPORTED_VERSIONS), "requested": version},
+                )
+            if not isinstance(meta.get(CAPABILITIES_KEY), dict):
+                raise ProtocolError(INVALID_PARAMS, f"Missing {CAPABILITIES_KEY}")
+            return version in MODERN_VERSIONS
+        if legacy is not None:
+            return False
+        if lenient:
+            return True
+        raise ProtocolError(
+            INVALID_PARAMS, f"Missing {VERSION_KEY}. Send it in _meta or initialize."
+        )
+
+    @staticmethod
+    def shape(body, modern):
+        if not modern:
+            return body
+        return {
+            "resultType": "complete",
+            **body,
+            "_meta": {SERVER_INFO_KEY: SERVER_INFO},
+        }
+
+    def initialize(self, params):
+        requested = params.get("protocolVersion")
+        version = requested if requested in LEGACY_VERSIONS else LEGACY_VERSIONS[0]
+        self.legacy = version
+        return {
+            "protocolVersion": version,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": SERVER_INFO,
+            "instructions": self.instructions,
+        }
+
+    def discover(self):
+        return {
+            "supportedVersions": list(SUPPORTED_VERSIONS),
+            "capabilities": {"tools": {}},
+            "instructions": self.instructions,
+            "ttlMs": LIST_TTL_MS,
+            "cacheScope": "public",
+        }
+
+    def list_tools(self, params, modern):
+        if params.get("cursor") is not None:
+            raise ProtocolError(INVALID_PARAMS, "Invalid cursor")
+        body = {"tools": [entry.definition() for entry in self.visible()]}
+        if modern:
+            # The list depends on the token's grant.
+            body.update(ttlMs=LIST_TTL_MS, cacheScope="private")
+        return body
+
+    def call_tool(self, params, cancelled):
+        name = params.get("name")
+        arguments = params.get("arguments")
+        if arguments is None:
+            arguments = {}
+        if not isinstance(name, str) or not isinstance(arguments, dict):
+            raise ProtocolError(
+                INVALID_PARAMS, "tools/call needs a tool name and an arguments object"
+            )
+        entry = TOOLS.get(name)
+        if entry is None or entry not in self.visible():
+            raise ProtocolError(INVALID_PARAMS, f"Unknown tool: {name}")
+        problem = best_match(entry.validator.iter_errors(arguments))
+        if problem is not None:
+            path = "".join(f"/{part}" for part in problem.absolute_path)
+            return failure(
+                {
+                    "code": "INVALID_ARGUMENTS",
+                    "path": "/arguments" + path,
+                    "message": problem.message[:300],
+                }
+            )
+        try:
+            return tool_result(entry.handler(self, arguments, cancelled))
+        except Diagnostic as exc:
+            return failure(exc.data)
+        except (KeyError, TypeError, ValueError):
+            return failure({"code": "INVALID_OR_UNAVAILABLE_DATA"})
+        except Exception:
+            return failure({"code": "OPERATIONAL_FAILURE"})
+
+    def request(self, id, method, params, cancelled, legacy):
+        if method == "ping":
+            return reply(id, {})
+        if method == "initialize":
+            return reply(id, self.initialize(params))
+        if method not in ("server/discover", "tools/list", "tools/call"):
+            raise ProtocolError(METHOD_NOT_FOUND, f"Method not found: {method}")
+        modern = self.era(params, legacy, lenient=method == "server/discover")
+        if method == "server/discover":
+            body = self.discover()
+        elif method == "tools/list":
+            body = self.list_tools(params, modern)
+        else:
+            body = self.call_tool(params, cancelled)
+        return reply(id, self.shape(body, modern))
+
+    def notify(self, method, params):
+        if method == "notifications/cancelled" and isinstance(params, dict):
+            target = params.get("requestId")
+            if valid_id(target):
+                with self.guard:
+                    event = self.inflight.get(target)
+                if event is not None:
+                    event.set()
+
+    def process(self, message, cancelled=None, legacy=CURRENT):
+        """Answer one parsed message. None means that nothing is sent back.
+
+        `legacy` is the session state when the message arrived, so a request
+        never observes an `initialize` that the client sent after it.
+        """
+        if legacy is CURRENT:
+            legacy = self.legacy
+        if isinstance(message, list):
+            return error(None, INVALID_REQUEST, "Batches are not supported")
+        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+            return error(None, INVALID_REQUEST, "Invalid request")
+        if "method" not in message:
+            # A response; this server sends no requests.
+            return None
+        method = message["method"]
+        id = message.get("id")
+        if not isinstance(method, str) or ("id" in message and not valid_id(id)):
+            return error(
+                id if valid_id(id) else None, INVALID_REQUEST, "Invalid request"
+            )
+        params = message.get("params")
+        if params is None:
+            params = {}
+        if "id" not in message:
+            self.notify(method, params)
+            return None
+        if not isinstance(params, dict):
+            return error(id, INVALID_PARAMS, "params must be an object")
+        try:
+            return self.request(
+                id, method, params, cancelled or threading.Event(), legacy
+            )
+        except ProtocolError as exc:
+            return error(id, exc.code, exc.message, exc.data)
+        except Exception:
+            return error(id, INTERNAL_ERROR, "Internal error")
+
+    def handle(self, line):
+        """Answer one message line synchronously."""
+        try:
+            message = parse_json(line)
+        except Exception:
+            # Includes input nested too deeply to parse.
+            return error(None, PARSE_ERROR, "Parse error")
+        return self.process(message)
+
+    # Transport
+
+    def send(self, message):
+        try:
+            data = json.dumps(
+                message, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            )
+        except (TypeError, ValueError):
+            data = json.dumps(
+                error(message.get("id"), INTERNAL_ERROR, "Internal error")
+            )
+        data = data.encode()
+        with self.write_guard:
+            if self.closed:
+                return
+            try:
+                self.writer.write(data + b"\n")
+                self.writer.flush()
+            except OSError:
+                self.closed = True
+
+    def respond(self, message, cancelled, legacy):
+        response = None
+        try:
+            with self.slots:
+                if not cancelled.is_set():
+                    response = self.process(message, cancelled, legacy)
+        finally:
+            with self.guard:
+                self.inflight.pop(message["id"], None)
+        if response is not None and not cancelled.is_set():
+            self.send(response)
+
+    def serve(self, reader, writer):
+        """Serve until the client closes stdin or stops reading.
+
+        Requests run concurrently, so a long wait doesn't hold up others, and
+        the reader never blocks on them, so cancellations always arrive.
+        """
+        self.writer = writer
+        threads = []
+        while not self.closed:
+            line = reader.readline(MAX_LINE + 1)
+            if not line:
+                break
+            if len(line) > MAX_LINE and not line.endswith(b"\n"):
+                while line and not line.endswith(b"\n"):
+                    line = reader.readline(MAX_LINE + 1)
+                self.send(error(None, INVALID_REQUEST, "Message too large"))
+                continue
+            if not line.strip():
+                continue
+            try:
+                message = parse_json(line)
+            except Exception:
+                # Includes input nested too deeply to parse.
+                self.send(error(None, PARSE_ERROR, "Parse error"))
+                continue
+            concurrent = (
+                isinstance(message, dict)
+                and message.get("jsonrpc") == "2.0"
+                and isinstance(message.get("method"), str)
+                and message["method"] not in ("initialize", "ping")
+                and valid_id(message.get("id"))
+            )
+            if not concurrent:
+                response = self.process(message)
+                if response is not None:
+                    self.send(response)
+                continue
+            cancelled = threading.Event()
+            with self.guard:
+                if message["id"] in self.inflight:
+                    problem = (INVALID_REQUEST, "Request ID already in use")
+                elif len(self.inflight) >= MAX_PENDING:
+                    problem = (INTERNAL_ERROR, "Too many requests in progress")
+                else:
+                    problem = None
+                    self.inflight[message["id"]] = cancelled
+            if problem:
+                self.send(error(message["id"], *problem))
+                continue
+            thread = threading.Thread(
+                target=self.respond,
+                args=(message, cancelled, self.legacy),
+                daemon=True,
+            )
+            thread.start()
+            threads = [item for item in threads if item.is_alive()] + [thread]
+        # The client has gone. Abandon outstanding work promptly.
+        with self.guard:
+            for event in self.inflight.values():
+                event.set()
+        deadline = time.monotonic() + 2
+        for thread in threads:
+            thread.join(max(0, deadline - time.monotonic()))
+
+
+def serve_stdio():
+    """Serve MCP on this process's stdin and stdout until stdin closes."""
+    # Protocol messages own stdout. Anything else that writes there, in this
+    # process or a child, goes to stderr instead.
+    sys.stdout.flush()
+    out = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    sys.stdout = sys.stderr
+    try:
+        Server().serve(sys.stdin.buffer, out)
+    finally:
+        try:
+            out.close()
+        except OSError:
+            pass
+    return 0

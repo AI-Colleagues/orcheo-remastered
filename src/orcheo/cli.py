@@ -111,6 +111,9 @@ def parser():
   orcheo test recipe.py --fixture fixtures --json
 For fixture syntax use orcheo test --help; for recipe syntax use orcheo validate --help.
 These commands work with the bundled catalog in a clean directory, with no server.
+
+AI agents can use the same authoring and operating steps as MCP tools:
+  orcheo mcp                                    Serve them over stdio
 """,
     )
     root.add_argument("--version", action="version", version=f"orcheo {__version__}")
@@ -218,11 +221,20 @@ These commands work with the bundled catalog in a clean directory, with no serve
     grant = sub(
         grants,
         "apply",
-        "Set permissions and optionally read a token from an environment variable",
+        "Set permissions, a token read from an environment variable, an email "
+        "address for emailed sign-in codes, or both",
     )
     grant.add_argument("actor")
     grant.add_argument("--permission", action="append", default=[])
     grant.add_argument("--token-env")
+    grant.add_argument(
+        "--email", help="Let this address sign in to the console with emailed codes"
+    )
+    agents = sub(
+        commands, "agents", "List or disconnect agents connected with OAuth"
+    ).add_subparsers(dest="operation", required=True)
+    sub(agents, "list", "List your connected agents, or every actor's as administrator")
+    sub(agents, "disconnect", "End an agent's access").add_argument("session")
     sub(
         commands, "migrate", "Apply database schema migrations from the installed build"
     )
@@ -240,6 +252,16 @@ These commands work with the bundled catalog in a clean directory, with no serve
     )
     build = sub(commands, "build-digest", "Hash reviewed server build artifacts")
     build.add_argument("profile")
+    mcp = sub(
+        commands,
+        "mcp",
+        "Serve authoring and operating tools to an AI agent over MCP stdio",
+    )
+    mcp.epilog = (
+        "Offline tools need nothing else. Tools that reach the workspace use "
+        "ORCHEO_URL and ORCHEO_TOKEN like other commands, and the server lists "
+        "only those the token's grant allows."
+    )
     return root
 
 
@@ -297,7 +319,7 @@ def revision_parts(value):
     return recipe, revision
 
 
-def api(method, path, body=None):
+def api(method, path, body=None, *, timeout=120):
     token = os.environ.get("ORCHEO_TOKEN")
     if not token:
         raise Diagnostic("CREDENTIAL_REQUIRED", exit_code=3)
@@ -312,7 +334,7 @@ def api(method, path, body=None):
         },
     )
     try:
-        with urlopen(req, timeout=120) as response:
+        with urlopen(req, timeout=timeout) as response:
             result = parse_json(response.read())
     except HTTPError as exc:
         result = parse_json(exc.read())
@@ -611,8 +633,17 @@ def command(args):
                     "credential": os.environ.get(args.token_env)
                     if args.token_env
                     else None,
+                    "email": args.email,
                 },
             ),
+            [],
+            0,
+        )
+    if name == "agents":
+        if args.operation == "list":
+            return {"agents": api("GET", "/auth/agents")}, [], 0
+        return (
+            api("POST", f"/auth/agents/{quote(args.session, safe='')}/disconnect", {}),
             [],
             0,
         )
@@ -624,7 +655,7 @@ def command(args):
     service = local_service()
     if name == "migrate":
         service.storage.migrate()
-        return {"schemaVersion": 1}, [], 0
+        return {"schemaVersion": 2}, [], 0
     if name == "init":
         from .service import token_hash
 
@@ -650,6 +681,11 @@ def main():
     argv = [arg for arg in sys.argv[1:] if arg != "--json"]
     try:
         args = parser().parse_args(argv)
+        if args.command == "mcp":
+            # The protocol owns stdout, so no result envelope follows.
+            from .mcp_server import serve_stdio
+
+            return serve_stdio()
         data, diagnostics, code = command(args)
         response = envelope(data, diagnostics, ok=code == 0)
     except Diagnostic as exc:

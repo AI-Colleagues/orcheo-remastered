@@ -674,6 +674,53 @@ rejects any intervening change that makes the candidate invalid. A freshly
 resolved candidate with a changed policy version must also require
 acceptance of its new digest.
 
+### MCP server
+
+The MCP server offers the same steps to agents as MCP tools, for clients that
+work through tools rather than a shell. It is a thin layer over the CLI's
+code. Offline tools call the shared compiler and fixture executor, and every
+other tool makes one API operation call, so the API authorizes every call as
+it does for the CLI. It has two transports:
+
+- `orcheo mcp` runs over stdio and calls the API with the token in
+  `ORCHEO_TOKEN`. It has no database access and keeps no state beyond lock
+  handles.
+- The API serves it at `/mcp` over stateless Streamable HTTP: each POST
+  carries one message and gets one JSON answer, with no event stream. Callers
+  authorize with OAuth or a grant token, and each tool call runs the API
+  operation in process as the caller. Requests from another browser origin
+  are refused. Lock handles are kept in memory for each actor.
+
+| Tools | Equivalent |
+| --- | --- |
+| `search_nodes`, `show_node` | `orcheo nodes search`, `orcheo nodes show` |
+| `validate_recipe`, `preview_recipe`, `test_recipe` | `orcheo validate`, `orcheo preview`, `orcheo test` |
+| `workspace_status`, `list_connections` | `GET /workspace`, `GET /connections` |
+| `list_recipes`, `list_revisions`, `get_revision`, `preview_revision` | `GET /recipes`, `GET /recipes/{id}/revisions`, `GET /recipes/{id}/revisions/{revision}`, its `POST .../preview` |
+| `list_runs`, `get_run`, `cancel_run` | `GET /runs`, `GET /runs/{id}` with an optional wait of up to 60 seconds, `POST /runs/{id}/cancel` |
+| `resolve_recipe`, `publish_recipe` | `orcheo recipes resolve`, `orcheo publish` |
+| `new_request_key`, `submit_run` | `orcheo runs new-key`, `orcheo run` |
+| `pause_execution`, `resume_execution`, `check_runtime` | `orcheo workspace pause`, `orcheo workspace resume`, `orcheo runtime check` |
+
+Tools exchange content instead of paths. Recipe source and fixtures travel
+in the arguments. A lock returned by resolve, get or publish becomes a handle
+derived from its digest, which later calls accept in place of the lock file
+for as long as the server runs. The complete lock is accepted too. Errors are
+tool results that carry the CLI's diagnostic codes, each with a hint toward
+the next step. The tool list follows the caller's permissions, so a
+read-only agent never sees publish or execute tools. The stdio server computes
+it once at startup, and the endpoint on each request. Fixture guidance tells
+agents to take expected connection IDs from the reviewed connections, never
+from the lock under test. Grant and connection changes, server approval, loss
+acknowledgment, installation and migration stay in the CLI.
+
+The server implements the stateless 2026-07-28 revision of the protocol,
+including `server/discover`, and serves clients of earlier revisions after
+`initialize`. Over HTTP, a client of an earlier revision names it in the
+`MCP-Protocol-Version` header. Requests run concurrently, a cancellation
+notification ends a run wait without a reply, and the stdio process exits
+when its client closes stdin.
+
 ## Components and trust boundaries
 
 Use a shared Python AST compiler for local and service-side validation.
@@ -688,9 +735,12 @@ targets Linux with cgroup v2. Offline commands run wherever Python does.
 ```mermaid
 flowchart LR
     A[Agent or maintainer] --> B[CLI]
+    A --> Q[MCP server]
     B --> C[Local compiler and catalog]
+    Q --> C
     C --> D[Preview or fixture test]
     B -->|Authenticated requests| E[Private API]
+    Q -->|Authenticated requests| E
     E --> F[(PostgreSQL)]
     P[Local supervisor] -->|Manages worker and tool processes| G
     F -->|Queued run| G[Worker]
@@ -719,10 +769,69 @@ write approval record intent and grant no permissions.
 | `POST /recipes/{id}/revisions` | Check base revision and that the source's name matches the recipe, recompile source, compare the resolved plan digest and verify the requested pins against current connection records. Require the accepted digest when pins are added or changed, including every pin of a new recipe. Require at least one successful fixture, with the successful fixtures together reaching every write step. Validate each fixture's inputs, run every fixture, reject the publication if any fails and store each fixture with its inputs. Return revision ID, plan digest and write set. |
 | `GET /recipes/{id}/revisions` | List revision IDs, parents, timestamps and authors, newest first. |
 | `GET /recipes/{id}/revisions/{revision}` | Return source, the stored fixtures with their inputs and the pinned resolution context for offline review, including the IR and safe connection summaries. |
+| `GET /recipes` | List each recipe with its head revision, revision count, head author and time, step count, write set and most recent run. |
+| `POST /recipes/{id}/revisions/{revision}/preview` | Preview a published revision from its stored source and lock as `orcheo preview` would, with optional inputs. Return the calls with resolved arguments, the write set and the revision's approval, whether it is the recipe head and whether it is currently executable or what blocks it. |
 | `GET /workspace/epoch` | With execute access and verified, unpaused history, return the current restore epoch for creating request keys. |
+| `GET /workspace` | Return the caller's actor and permissions and whether execution is paused and history verified. While history is unverified, only administer access may read it, as a snapshot. |
 | `POST /runs` | With verified, unpaused history, look up the complete request key before checking revision executability. An identical request returns its run after an access check, even if the revision has since been blocked, and a different payload conflicts. Otherwise check the epoch encoded in the key, check that the write approval names the workspace, recipe and revision being run and that revision's plan digest, and check that the revision is executable with compatibility evidence for the active runtime and server builds. Authorize inputs and the exact write set, then durably enqueue. |
 | `GET /runs/{id}` | Return state, step history, safe diagnostics and authorized named outputs. When the run did not succeed, list completed and unresolved writes first. |
+| `GET /runs` | List safe run summaries newest first, without inputs or outputs, optionally filtered by recipe and state. Page with `limit` (1 to 200, default 50) and `before`, the last run ID of the previous page. While history is unverified, only administer access may read it, as a snapshot. |
 | `POST /runs/{id}/cancel` | Cancel a queued run, or durably record the cancellation of a running run under the same lock used for dispatch and transport send. Acknowledgment guarantees that no new request will be sent for the run. Calls already sent still settle and record their outcomes. |
+
+The API also serves a web console at `/ui/` for operators. It is a set of
+static JavaScript modules with no build step or third-party code, served with
+a restrictive content security policy. People sign in with an emailed code or
+a grant token. It calls the operations above with that token or the session's
+access token, which it keeps in the browser tab's session storage and renews
+before it expires, and shows only the controls the grant allows. It hosts the
+consent page for agents and lists and disconnects connected agents. It inspects recipes, revisions,
+runs, the catalog and connections. It submits runs after their write steps
+are authorized, cancels runs, pauses and resumes execution and runs the
+compatibility check. Publishing,
+connection and grant changes, server approval and loss acknowledgment remain
+CLI operations.
+
+### Sign-in and agent authorization
+
+A grant identifies its actor by a token, an email address, or both. People
+can sign in to the console with a one-time code sent to the grant's address,
+and agents can be authorized with OAuth 2.1 to use the MCP endpoint as a
+person. Both are implemented in the API with the standard library and the
+existing database, and follow the same rules.
+
+- Codes and tokens are random, and the database keeps only their digests. A
+  code has six digits, expires after 15 minutes, works once and allows five
+  tries. Requests for codes are limited per address and per client address,
+  and their answer doesn't reveal whether an address has a grant.
+- A session pairs a 15-minute access token with a refresh token that changes
+  on every use. Replaying a used refresh token ends the session. Console
+  sessions last 12 hours and agent sessions 30 days.
+- A session belongs to an actor and acts with the grant's current
+  permissions. It ends when it is signed out or disconnected, when the grant's
+  email or token changes, or when the restore epoch changes. Sessions sit
+  outside the fenced history, so signing in never advances the history head.
+- The API is the agents' protected resource and authorization server. It
+  publishes RFC 9728 and RFC 8414 metadata, registers clients dynamically,
+  requires PKCE with S256, and accepts only `/mcp` as the resource. A
+  redirect must use HTTPS, loopback HTTP or a private-use scheme. A person
+  approves each authorization on the console's consent page. They can grant
+  only scopes that the client requested and their own grant includes, so an
+  agent's permissions are the intersection of the two. The scopes are the
+  four permissions.
+- Tokens issued to agents work only at `/mcp`, and only first-party sign-ins,
+  never an agent's token, can approve agents or list and disconnect them.
+  A reused authorization code ends the session it started.
+- `ORCHEO_PUBLIC_URL` names the origin that browsers and agents use. Plain
+  HTTP is accepted only for loopback.
+
+| API operation | Responsibility |
+| --- | --- |
+| `POST /auth/email/start`, `POST /auth/email/verify` | Email a code to an address that has a grant; exchange the code for a session. |
+| `POST /auth/refresh`, `POST /auth/logout` | Rotate a console session's tokens; end the session. |
+| `GET /auth/agents`, `POST /auth/agents/{id}/disconnect` | List and end agent sessions: the caller's own, or any for administer access. |
+| `GET /oauth/requests/{id}`, `POST /oauth/requests/{id}/decision` | Describe a pending authorization and approve it with chosen scopes, or deny it. |
+| `/oauth/register`, `/oauth/authorize`, `/oauth/token`, `/oauth/revoke` | The OAuth 2.1 endpoints, in their RFC formats. |
+| `POST /mcp` | The MCP server over stateless Streamable HTTP. |
 
 ### Administration
 
@@ -735,7 +844,7 @@ operation.
 | Change connections | `orcheo connections apply connections.toml --dry-run` | Create connections, change secret handles, retarget aliases, enable or disable connections and issue policy versions from a reviewed file that holds no secrets. The dry run lists each change and the recipe heads and revisions it would block, with an impact digest. Applying a change that blocks anything requires `--accept-impact` with that digest, and the service rejects it if the impact has changed since. |
 | Approve a server build | `orcheo servers approve <profile> --build <digest>` | Requires passing package contract tests with the active runtime against the candidate build and, for a profile that verifies once per process, a recorded fixed-list finding for that build. Rerun affected revisions' stored fixtures and report any that would be blocked before activation. |
 | Check a runtime | `orcheo runtime check` | Run from a candidate installation. Reruns stored fixtures and package contract tests with its runtime and the selected server builds, records passing evidence for that combination and lists the revisions that would be blocked. |
-| Pause or resume execution | `orcheo workspace pause`, `orcheo workspace resume` | Pause closes dispatch under the send lock and remains set across restarts. Resuming requires the database's history head to match the external state exactly, with no pending transaction. |
+| Pause or resume execution | `orcheo workspace pause`, `orcheo workspace resume` | Pause closes dispatch under the send lock and remains set across restarts. The worker keeps running while paused, without claiming runs or recovering interrupted ones, and resumes claiming when execution resumes, so neither operation needs a restart. Unverified history still stops the worker. Resuming requires the database's history head to match the external state exactly, with no pending transaction. |
 | Acknowledge a loss | `orcheo workspace acknowledge-loss --reason <text>` | Allowed only while paused with incomplete history, as [backup and restore](#backup-and-restore) describes. |
 
 Cancelling a run with `orcheo runs cancel run_42` needs execute access, not

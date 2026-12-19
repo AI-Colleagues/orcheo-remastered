@@ -285,6 +285,7 @@ class Worker:
         self.service = service
         self.synthetic = synthetic
         self.session = None
+        self.recovered = False
 
     @contextmanager
     def ownership(self):
@@ -298,12 +299,30 @@ class Worker:
                 if not acquired:
                     raise conflict("WORKER_SESSION_HELD")
                 self.session = conn
+                self.recovered = False
                 try:
-                    self.recover()
-                    self.service.expire_payloads(session=self.session)
+                    self.prepare()
                     yield
                 finally:
                     self.session = None
+
+    def prepare(self):
+        """Recover interrupted runs once, before the first claim.
+
+        Recovery belongs to execution, so while the workspace is paused it
+        waits for execution to resume and the worker stays up. Returns whether
+        claims may begin. History that cannot be verified still raises.
+        """
+        if not self.recovered:
+            try:
+                self.recover()
+            except Diagnostic as exc:
+                if exc.data["code"] != "WORKSPACE_PAUSED":
+                    raise
+                return False
+            self.recovered = True
+            self.service.expire_payloads(session=self.session)
+        return True
 
     def recover(self):
         with self.service.storage.transaction(
@@ -436,15 +455,30 @@ class Worker:
             self.service.update_run(conn, run)
         return True
 
-    def serve(self, once=False):
+    def serve(self, once=False, stop=None):
+        """Claim and execute queued runs until `stop` is set.
+
+        A pause closes dispatch without stopping the worker: it keeps polling
+        and claims again once execution resumes, so resuming needs nothing on
+        the host. Unverified history still stops it, because recovery needs an
+        operator and the execution slot. With `once`, a pause is reported.
+        """
+        stop = stop or threading.Event()
         with self.ownership():
             last_cleanup = time.monotonic()
-            while True:
+            while not stop.is_set():
                 if time.monotonic() - last_cleanup >= 3600:
                     self.service.expire_payloads(session=self.session)
                     last_cleanup = time.monotonic()
-                worked = self.run_once()
+                try:
+                    if not self.prepare():
+                        raise conflict("WORKSPACE_PAUSED")
+                    worked = self.run_once()
+                except Diagnostic as exc:
+                    if once or exc.data["code"] != "WORKSPACE_PAUSED":
+                        raise
+                    worked = False
                 if once:
                     return
                 if not worked:
-                    time.sleep(0.5)
+                    stop.wait(0.5)

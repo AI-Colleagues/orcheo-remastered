@@ -20,12 +20,25 @@ from .compiler import (
     check_lock,
     compile_locked,
     compile_source,
+    preview,
     validate_value,
     write_set,
 )
 from .core import Diagnostic, canonical, conflict, digest, new_id, source_digest
 from .runtime import test_fixtures
 from .storage import Storage
+
+
+RUN_STATES = ("queued", "running", "succeeded", "failed", "cancelled", "unknown")
+PERMISSIONS = ("read", "publish", "execute", "administer")
+
+
+class MCPToken(str):
+    """A bearer token presented at the MCP endpoint.
+
+    Tokens issued to OAuth clients are accepted only there, so the MCP
+    endpoint marks the tokens it forwards to service operations.
+    """
 
 
 def now():
@@ -97,12 +110,55 @@ class Service:
         if retention_seconds < 0 or not 1 <= run_timeout <= 3600:
             raise ValueError("Invalid retention period or run deadline")
 
-    def authorize(self, conn, token, permission):
+    def caller(self, conn, token):
+        """Return the actor and permissions behind a grant or session token.
+
+        A session acts with its grant's current permissions, narrowed to the
+        scopes an OAuth client was granted. It ends when the grant's email
+        or token changes, when the restore epoch changes, or when it expires
+        or is revoked.
+        """
+        hashed = token_hash(token)
         row = conn.execute(
             "SELECT actor,permissions FROM grants WHERE workspace_id=%s AND token_hash=%s",
-            (self.workspace, token_hash(token)),
+            (self.workspace, hashed),
         ).fetchone()
-        if not row or permission not in row["permissions"]:
+        if row:
+            return row
+        session = conn.execute(
+            """
+            SELECT g.actor, g.permissions, s.scopes, s.client_id
+            FROM auth_sessions s
+            JOIN grants g ON g.workspace_id=s.workspace_id AND g.actor=s.actor
+            JOIN workspaces w ON w.workspace_id=s.workspace_id
+            WHERE s.workspace_id=%s AND s.access_hash=%s AND s.revoked IS NULL
+              AND s.access_expires > clock_timestamp()
+              AND s.expires > clock_timestamp()
+              AND s.epoch = w.head->>'epoch'
+              AND (g.email = s.email OR g.token_hash = s.token_hash)
+            """,
+            (self.workspace, hashed),
+        ).fetchone()
+        if not session or (session["client_id"] and not isinstance(token, MCPToken)):
+            raise conflict("ACCESS_DENIED")
+        permissions = session["permissions"]
+        if session["scopes"] is not None:
+            permissions = [p for p in permissions if p in session["scopes"]]
+        return {"actor": session["actor"], "permissions": permissions}
+
+    def identify(self, token):
+        """Return the caller's actor and permissions, even while history is
+        unverified, so that a client can learn what it may do."""
+        with self.storage.transaction(snapshot=True) as (conn, _, _):
+            grant = self.caller(conn, token)
+            return {
+                "actor": grant["actor"],
+                "permissions": sorted(grant["permissions"]),
+            }
+
+    def authorize(self, conn, token, permission):
+        row = self.caller(conn, token)
+        if permission not in row["permissions"]:
             raise conflict("ACCESS_DENIED")
         return row["actor"]
 
@@ -280,6 +336,63 @@ class Service:
         with self.storage.transaction() as (conn, _, _):
             self.authorize(conn, token, "read")
             return self.revision(conn, recipe, revision)
+
+    def recipes(self, token):
+        with self.storage.transaction() as (conn, _, _):
+            self.authorize(conn, token, "read")
+            rows = conn.execute(
+                """
+                SELECT r.id, r.head, h.record->>'created' AS created,
+                    h.record->>'author' AS author, h.record->'lock'->'plan' AS plan,
+                    (SELECT count(*) FROM revisions v
+                        WHERE v.workspace_id=r.workspace_id AND v.recipe=r.id) AS revisions,
+                    (SELECT jsonb_build_object('id', u.id, 'revision', u.revision,
+                            'state', u.record->>'state', 'created', u.record->>'created')
+                        FROM runs u WHERE u.workspace_id=r.workspace_id AND u.recipe=r.id
+                        ORDER BY u.created DESC, u.id DESC LIMIT 1) AS last_run
+                FROM recipes r JOIN revisions h
+                    ON h.workspace_id=r.workspace_id AND h.recipe=r.id AND h.id=r.head
+                WHERE r.workspace_id=%s ORDER BY r.id
+                """,
+                (self.workspace,),
+            ).fetchall()
+            return [
+                {
+                    "recipe": row["id"],
+                    "head": row["head"],
+                    "revisions": row["revisions"],
+                    "updated": row["created"],
+                    "author": row["author"],
+                    "steps": len(row["plan"]["route"]),
+                    "writeSet": write_set(row["plan"]),
+                    "lastRun": row["last_run"],
+                }
+                for row in rows
+            ]
+
+    def preview_revision(self, token, recipe, revision, inputs=None):
+        """Preview a published revision exactly as `orcheo preview` would.
+
+        The approval is derived from the stored source and published lock, so
+        it names only this revision. Readiness reports whether the revision
+        currently has the evidence and bindings that a submission requires.
+        """
+        with self.storage.transaction() as (conn, _, _):
+            self.authorize(conn, token, "read")
+            record = self.revision(conn, recipe, revision)
+            try:
+                self.executable(conn, record)
+                readiness = {"executable": True}
+            except Diagnostic as exc:
+                readiness = {"executable": False, "blocked": exc.data}
+            head = self.head(conn, recipe)
+        compiled = compile_locked(record["source"], "recipe.py", record["lock"])
+        return {
+            **preview(compiled, inputs, record["lock"]),
+            "revision": revision,
+            "head": head == revision,
+            "readiness": readiness,
+        }
 
     def verify_base(self, conn, recipe, base):
         head = self.head(conn, recipe)
@@ -607,6 +720,27 @@ class Service:
             self.authorize(conn, token, "execute")
             return {"epoch": state["committed"]["epoch"]}
 
+    def workspace_status(self, token):
+        """Describe the caller's grant and the workspace's execution state.
+
+        Like run inspection, a restored snapshot with unverified history is
+        visible only to administrators.
+        """
+        with self.storage.transaction(snapshot=True) as (conn, state, verified):
+            grant = self.caller(conn, token)
+            if not verified and "administer" not in grant["permissions"]:
+                raise conflict("HISTORY_UNVERIFIED")
+            result = {
+                "workspace": self.workspace,
+                "actor": grant["actor"],
+                "permissions": sorted(grant["permissions"]),
+                "paused": state["paused"],
+                "verified": verified,
+            }
+            if not verified:
+                result["recoveryStatus"] = "unverified_snapshot"
+            return result
+
     def submit(self, token, recipe, revision, inputs, writes, reviewed, key):
         if not isinstance(key, str) or not re.fullmatch(
             r"[0-9a-f]{32}:[0-9a-f]{32}", key
@@ -735,6 +869,52 @@ class Service:
                 result["recoveryStatus"] = "unverified_snapshot"
             return result
 
+    def list_runs(self, token, recipe=None, state=None, limit=50, before=None):
+        """List safe run summaries, newest first, without inputs or outputs.
+
+        `before` is the ID of the last run of the previous page.
+        """
+        if (
+            type(limit) is not int
+            or not 1 <= limit <= 200
+            or (state is not None and state not in RUN_STATES)
+            or not all(
+                value is None or isinstance(value, str) for value in (recipe, before)
+            )
+        ):
+            raise Diagnostic("INVALID_REQUEST")
+        with self.storage.transaction(snapshot=True) as (conn, _, verified):
+            self.authorize(conn, token, "read" if verified else "administer")
+            conditions, params = ["workspace_id=%s"], [self.workspace]
+            if recipe is not None:
+                conditions.append("recipe=%s")
+                params.append(recipe)
+            if state is not None:
+                conditions.append("record->>'state'=%s")
+                params.append(state)
+            if before is not None:
+                anchor = conn.execute(
+                    "SELECT created FROM runs WHERE workspace_id=%s AND id=%s",
+                    (self.workspace, before),
+                ).fetchone()
+                if not anchor:
+                    raise conflict("RUN_NOT_FOUND")
+                conditions.append("(created, id) < (%s, %s)")
+                params.extend([anchor["created"], before])
+            rows = conn.execute(
+                "SELECT record FROM runs WHERE "
+                + " AND ".join(conditions)
+                + " ORDER BY created DESC, id DESC LIMIT %s",
+                (*params, limit + 1),
+            ).fetchall()
+            result = {
+                "runs": [self.safe_run(row["record"]) for row in rows[:limit]],
+                "next": rows[limit - 1]["record"]["id"] if len(rows) > limit else None,
+            }
+            if not verified:
+                result["recoveryStatus"] = "unverified_snapshot"
+            return result
+
     def cancel(self, token, id):
         with self.storage.transaction(write=True) as (conn, _, _):
             self.authorize(conn, token, "execute")
@@ -780,30 +960,58 @@ class Service:
                         self.update_run(conn, run)
             return len(expired)
 
-    def change_grant(self, token, actor, permissions, credential=None):
-        allowed = {"read", "publish", "execute", "administer"}
-        if not set(permissions) <= allowed:
+    def change_grant(self, token, actor, permissions, credential=None, email=None):
+        """Create or change an actor's grant.
+
+        A grant needs a token, an email address for emailed sign-in codes,
+        or both. Omitted ones keep their current values.
+        """
+        from .auth import normalize_email
+
+        if (
+            not isinstance(actor, str)
+            or not actor
+            or not isinstance(permissions, list)
+            or not set(permissions) <= set(PERMISSIONS)
+        ):
             raise Diagnostic("INVALID_PERMISSIONS")
+        if email is not None:
+            email = normalize_email(email)
         with self.storage.transaction(write=True) as (conn, _, _):
             admin = self.authorize(conn, token, "administer")
             row = conn.execute(
-                "SELECT token_hash FROM grants WHERE workspace_id=%s AND actor=%s",
+                "SELECT token_hash, email FROM grants WHERE workspace_id=%s AND actor=%s",
                 (self.workspace, actor),
             ).fetchone()
-            if credential:
-                hashed = token_hash(credential)
-            elif row:
-                hashed = row["token_hash"]
-            else:
+            hashed = token_hash(credential) if credential else row and row["token_hash"]
+            email = email or (row and row["email"])
+            if not hashed and not email:
                 raise Diagnostic("CREDENTIAL_REQUIRED")
+            taken = conn.execute(
+                "SELECT 1 FROM grants WHERE workspace_id=%s AND actor<>%s AND (token_hash=%s OR email=%s)",
+                (self.workspace, actor, hashed, email),
+            ).fetchone()
+            if taken:
+                raise conflict("CREDENTIAL_IN_USE")
             conn.execute(
-                "INSERT INTO grants VALUES (%s,%s,%s,%s) ON CONFLICT(workspace_id,actor) DO UPDATE SET token_hash=excluded.token_hash,permissions=excluded.permissions",
-                (self.workspace, actor, hashed, Jsonb(permissions)),
+                """
+                INSERT INTO grants(workspace_id, actor, token_hash, permissions, email)
+                VALUES (%s,%s,%s,%s,%s)
+                ON CONFLICT(workspace_id,actor) DO UPDATE SET
+                    token_hash=excluded.token_hash,
+                    permissions=excluded.permissions, email=excluded.email
+                """,
+                (self.workspace, actor, hashed, Jsonb(permissions), email),
             )
             self.storage.audit(
-                conn, admin, "grant", target=actor, permissions=permissions
+                conn,
+                admin,
+                "grant",
+                target=actor,
+                permissions=permissions,
+                email=email,
             )
-            return {"actor": actor, "permissions": permissions}
+            return {"actor": actor, "permissions": permissions, "email": email}
 
     def connections_apply(self, token, records, dry_run, impact=None):
         if not isinstance(records, list) or not records:

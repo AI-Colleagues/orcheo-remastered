@@ -1,0 +1,655 @@
+"""Sign-in by emailed code and OAuth 2.1 for the MCP endpoint."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import threading
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+import pytest
+
+from orcheo.api import create_server
+from orcheo.auth import (
+    Auth,
+    OAuthError,
+    RateLimiter,
+    RateLimited,
+    form_fields,
+    normalize_email,
+    pkce_matches,
+    public_origin,
+    redirect_matches,
+    redirect_uri_problem,
+    scope_list,
+)
+from orcheo.core import Diagnostic
+from orcheo.mcp_http import REMOTE_INSTRUCTIONS
+
+needs_db = pytest.mark.skipif(
+    not os.environ.get("ORCHEO_TEST_DSN"), reason="requires disposable PostgreSQL"
+)
+MODERN = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+}
+
+
+# Pure rules
+
+
+def test_email_and_origin_rules():
+    assert normalize_email("  Ada@Example.COM ") == "ada@example.com"
+    for bad in ("", "ada", "ada@", "@example.com", "a b@example.com", 7, "a@-x.com"):
+        with pytest.raises(Diagnostic):
+            normalize_email(bad)
+    assert public_origin("https://Orcheo.example.com/") == "https://orcheo.example.com"
+    assert public_origin("http://127.0.0.1:8745") == "http://127.0.0.1:8745"
+    assert public_origin("http://localhost:9") == "http://localhost:9"
+    for bad in (
+        "http://orcheo.example.com",
+        "https://orcheo.example.com/prefix",
+        "ftp://host",
+        "https://user:pw@host",
+    ):
+        with pytest.raises(ValueError):
+            public_origin(bad)
+
+
+def test_redirect_uri_rules():
+    for good in (
+        "https://client.example/callback",
+        "http://127.0.0.1:33418/callback",
+        "http://localhost/cb",
+        "http://[::1]:5000/cb",
+        "com.example.app:/oauth",
+        "cursor://anysphere.cursor-retrieval/oauth/callback",
+    ):
+        assert redirect_uri_problem(good) is None, good
+    for bad in (
+        "",
+        "http://client.example/callback",
+        "https://client.example/cb#frag",
+        "javascript:alert(1)",
+        "data:text/html,x",
+        "file:///etc/passwd",
+        "/relative",
+        "myapp:",
+    ):
+        assert redirect_uri_problem(bad), bad
+    assert redirect_matches("http://127.0.0.1/cb", "http://127.0.0.1:5123/cb")
+    assert not redirect_matches("http://127.0.0.1/cb", "http://127.0.0.1:5123/other")
+    assert not redirect_matches("https://a.example/cb", "https://a.example:444/cb")
+
+
+def test_pkce_scopes_forms_and_limits():
+    verifier = secrets.token_urlsafe(48)
+    challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+        .rstrip(b"=")
+        .decode()
+    )
+    assert pkce_matches(challenge, verifier)
+    assert not pkce_matches(challenge, verifier + "x")
+    assert not pkce_matches(challenge, "short")
+    assert scope_list(None) == ["read", "publish", "execute", "administer"]
+    assert scope_list("execute read") == ["read", "execute"]
+    with pytest.raises(OAuthError):
+        scope_list("read admin")
+    assert form_fields(b"a=1&b=two+words") == {"a": "1", "b": "two words"}
+    assert form_fields(b"") == {}
+    with pytest.raises(OAuthError):
+        form_fields(b"a=1&a=2")
+    limiter = RateLimiter()
+    limiter.check("k", 2, 60)
+    limiter.check("k", 2, 60)
+    with pytest.raises(RateLimited) as caught:
+        limiter.check("k", 2, 60)
+    assert 1 <= caught.value.retry_after <= 60
+
+
+def test_remote_instructions_describe_oauth_callers():
+    assert "ORCHEO_TOKEN" not in REMOTE_INSTRUCTIONS
+    assert "authorized this client" in REMOTE_INSTRUCTIONS
+
+
+# Against a running API
+
+
+class Mailbox:
+    def __init__(self):
+        self.messages = []
+        self.arrived = threading.Condition()
+
+    def send(self, to, subject, body):
+        with self.arrived:
+            self.messages.append((to, subject, body))
+            self.arrived.notify_all()
+
+    def code(self, to, count):
+        with self.arrived:
+            assert self.arrived.wait_for(lambda: len(self.messages) >= count, 10)
+            sent_to, subject, body = self.messages[count - 1]
+        assert sent_to == to
+        return re.search(r"\b([0-9]{6})\b", body)[1]
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class Client:
+    def __init__(self, base):
+        self.base = base
+        self.opener = build_opener(NoRedirect)
+
+    def raw(self, method, path, body=None, *, token=None, form=False, headers=None):
+        headers = dict(headers or {})
+        data = None
+        if body is not None:
+            if form:
+                data = urlencode(body).encode()
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+            else:
+                data = json.dumps(body).encode()
+                headers["Content-Type"] = "application/json"
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        request = Request(self.base + path, data=data, method=method, headers=headers)
+        try:
+            with self.opener.open(request, timeout=30) as response:
+                status, text, info = response.status, response.read(), response.headers
+        except HTTPError as exc:
+            status, text, info = exc.code, exc.read(), exc.headers
+        return status, (json.loads(text) if text else None), info
+
+    def call(self, method, path, body=None, token=None):
+        """Call an envelope route; return data or raise its diagnostic."""
+        status, envelope, _ = self.raw(method, path, body, token=token)
+        if not envelope["ok"]:
+            raise Diagnostic(envelope["diagnostics"][0]["code"], exit_code=status)
+        return envelope["data"]
+
+    def mcp(self, token, method, params=None, id=1, headers=None):
+        message = {
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": {"_meta": MODERN, **(params or {})},
+        }
+        if id is not None:
+            message["id"] = id
+        return self.raw("POST", "/mcp", message, token=token, headers=headers)
+
+
+@pytest.fixture
+def api(tmp_path):
+    from test_service import TOKEN, environment
+
+    service, _, _ = environment(tmp_path)
+    mailbox = Mailbox()
+    auth = Auth(service, "http://127.0.0.1", mailbox)
+    instance = create_server(service, port=0, synthetic=True, auth=auth)
+    # The origin names the port the server bound.
+    auth.origin = f"http://127.0.0.1:{instance.server_port}"
+    auth.resource = auth.origin + "/mcp"
+    thread = threading.Thread(target=instance.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield service, Client(auth.origin), mailbox, TOKEN, auth
+    finally:
+        instance.shutdown()
+        instance.server_close()
+
+
+def sign_in(client, mailbox, email, count):
+    started = client.call("POST", "/auth/email/start", {"email": email})
+    code = mailbox.code(email, count)
+    return client.call(
+        "POST", "/auth/email/verify", {"challenge": started["challenge"], "code": code}
+    )
+
+
+@needs_db
+def test_email_sign_in_sessions(api):
+    service, client, mailbox, token, _ = api
+    assert client.call("GET", "/auth/options") == {"email": True}
+    service.change_grant(token, "ada", ["read", "execute"], email="Ada@Example.com")
+    with pytest.raises(Diagnostic) as caught:
+        service.change_grant(token, "bob", ["read"], email="ada@example.com")
+    assert caught.value.data["code"] == "CREDENTIAL_IN_USE"
+
+    # An unknown address gets the same answer, and no email.
+    unknown = client.call("POST", "/auth/email/start", {"email": "nobody@example.com"})
+    assert set(unknown) == {"challenge", "expiresIn"}
+    with pytest.raises(Diagnostic) as caught:
+        client.call(
+            "POST",
+            "/auth/email/verify",
+            {"challenge": unknown["challenge"], "code": "123456"},
+        )
+    assert caught.value.data["code"] == "INVALID_CODE"
+    assert mailbox.messages == []
+
+    # Wrong codes count against the challenge; the fifth locks it.
+    started = client.call("POST", "/auth/email/start", {"email": "ada@example.com"})
+    code = mailbox.code("ada@example.com", 1)
+    wrong = f"{(int(code) + 1) % 1_000_000:06d}"
+    status, envelope, _ = client.raw(
+        "POST", "/auth/email/verify", {"challenge": started["challenge"], "code": wrong}
+    )
+    assert status == 409 and envelope["diagnostics"][0] == {
+        "code": "INVALID_CODE",
+        "attemptsLeft": 4,
+    }
+    for _ in range(4):
+        client.raw(
+            "POST",
+            "/auth/email/verify",
+            {"challenge": started["challenge"], "code": wrong},
+        )
+    with pytest.raises(Diagnostic):
+        client.call(
+            "POST",
+            "/auth/email/verify",
+            {"challenge": started["challenge"], "code": code},
+        )
+
+    session = sign_in(client, mailbox, "ada@example.com", 2)
+    assert session["expiresIn"] == 900
+    status = client.call("GET", "/workspace", token=session["accessToken"])
+    assert status["actor"] == "ada" and status["permissions"] == ["execute", "read"]
+    # A code works once.
+    with pytest.raises(Diagnostic):
+        client.call(
+            "POST",
+            "/auth/email/verify",
+            {
+                "challenge": started["challenge"],
+                "code": mailbox.code("ada@example.com", 2),
+            },
+        )
+
+    # Refresh rotates both tokens.
+    renewed = client.call(
+        "POST", "/auth/refresh", {"refreshToken": session["refreshToken"]}
+    )
+    assert renewed["accessToken"] != session["accessToken"]
+    with pytest.raises(Diagnostic):
+        client.call("GET", "/workspace", token=session["accessToken"])
+    assert (
+        client.call("GET", "/workspace", token=renewed["accessToken"])["actor"] == "ada"
+    )
+    # Replaying the old refresh token ends the session.
+    with pytest.raises(Diagnostic):
+        client.call("POST", "/auth/refresh", {"refreshToken": session["refreshToken"]})
+    with pytest.raises(Diagnostic):
+        client.call("GET", "/workspace", token=renewed["accessToken"])
+
+    # Permission changes apply at once; an email change ends sessions.
+    session = sign_in(client, mailbox, "ada@example.com", 3)
+    service.change_grant(token, "ada", ["read"])
+    status = client.call("GET", "/workspace", token=session["accessToken"])
+    assert status["permissions"] == ["read"]
+    service.change_grant(token, "ada", ["read"], email="ada@new.example.com")
+    with pytest.raises(Diagnostic):
+        client.call("GET", "/workspace", token=session["accessToken"])
+
+    session = sign_in(client, mailbox, "ada@new.example.com", 4)
+    client.call("POST", "/auth/logout", {}, token=session["accessToken"])
+    with pytest.raises(Diagnostic):
+        client.call("GET", "/workspace", token=session["accessToken"])
+    with pytest.raises(Diagnostic):
+        client.call("POST", "/auth/refresh", {"refreshToken": session["refreshToken"]})
+
+
+@needs_db
+def test_email_sign_in_is_rate_limited(api):
+    _, client, _, _, _ = api
+    for _ in range(5):
+        client.call("POST", "/auth/email/start", {"email": "flood@example.com"})
+    status, envelope, headers = client.raw(
+        "POST", "/auth/email/start", {"email": "flood@example.com"}
+    )
+    assert status == 429 and envelope["diagnostics"][0]["code"] == "RATE_LIMITED"
+    assert int(headers["Retry-After"]) >= 1
+
+
+def pkce():
+    verifier = secrets.token_urlsafe(48)
+    challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+        .rstrip(b"=")
+        .decode()
+    )
+    return verifier, challenge
+
+
+def authorize(
+    client, client_id, challenge, *, scope=None, redirect="http://127.0.0.1:41000/cb"
+):
+    query = {
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": redirect,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "state": "xyz",
+        "resource": client.base + "/mcp",
+    }
+    if scope:
+        query["scope"] = scope
+    status, _, headers = client.raw("GET", "/oauth/authorize?" + urlencode(query))
+    assert status == 302
+    return headers["Location"]
+
+
+def consent_request(location):
+    fragment = urlsplit(location).fragment
+    assert fragment.startswith("/oauth/consent?")
+    return parse_qs(fragment.split("?", 1)[1])["request"][0]
+
+
+@needs_db
+def test_agent_authorizes_with_oauth(api):
+    service, client, mailbox, token, auth = api
+    service.change_grant(token, "ada", ["read", "execute"], email="ada@example.com")
+
+    # Discovery starts from a 401 at the MCP endpoint.
+    status, body, headers = client.mcp(None, "tools/list")
+    assert status == 401
+    metadata_url = re.search(
+        r'resource_metadata="([^"]+)"', headers["WWW-Authenticate"]
+    )[1]
+    status, resource, _ = client.raw("GET", urlsplit(metadata_url).path)
+    assert resource["resource"] == client.base + "/mcp"
+    status, server, _ = client.raw("GET", "/.well-known/oauth-authorization-server")
+    assert server["issuer"] == client.base == resource["authorization_servers"][0]
+    assert server["code_challenge_methods_supported"] == ["S256"]
+
+    status, registered, _ = client.raw(
+        "POST",
+        "/oauth/register",
+        {
+            "client_name": "Test agent",
+            "redirect_uris": ["http://127.0.0.1/cb"],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "token_endpoint_auth_method": "none",
+        },
+    )
+    assert status == 201 and "client_secret" not in registered
+    client_id = registered["client_id"]
+    for bad in (
+        {"redirect_uris": ["http://evil.example/cb"]},
+        {"redirect_uris": ["https://ok.example/cb"], "grant_types": ["implicit"]},
+        {"redirect_uris": ["https://ok.example/cb"], "scope": "everything"},
+    ):
+        status, problem, _ = client.raw("POST", "/oauth/register", bad)
+        assert status == 400 and problem["error"].startswith("invalid_")
+
+    # Without PKCE the error goes back to the client.
+    status, _, headers = client.raw(
+        "GET",
+        "/oauth/authorize?"
+        + urlencode(
+            {
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": "http://127.0.0.1:41000/cb",
+                "state": "s",
+            }
+        ),
+    )
+    assert status == 302 and "error=invalid_request" in headers["Location"]
+    # An unregistered redirect is never followed.
+    status, problem, _ = client.raw(
+        "GET",
+        "/oauth/authorize?"
+        + urlencode(
+            {
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": "https://evil.example/cb",
+            }
+        ),
+    )
+    assert status == 400 and problem["error"] == "invalid_request"
+
+    verifier, challenge = pkce()
+    request_id = consent_request(authorize(client, client_id, challenge))
+    person = sign_in(client, mailbox, "ada@example.com", 1)["accessToken"]
+    described = client.call("GET", f"/oauth/requests/{request_id}", token=person)
+    assert described["client"]["name"] == "Test agent"
+    assert described["requested"] == ["read", "publish", "execute", "administer"]
+    assert described["grantable"] == ["read", "execute"]
+    with pytest.raises(Diagnostic):
+        client.call("GET", f"/oauth/requests/{request_id}")
+    with pytest.raises(Diagnostic) as caught:
+        client.call(
+            "POST",
+            f"/oauth/requests/{request_id}/decision",
+            {"approve": True, "scopes": ["publish"]},
+            token=person,
+        )
+    assert caught.value.data["code"] == "SCOPE_NOT_GRANTABLE"
+    decision = client.call(
+        "POST",
+        f"/oauth/requests/{request_id}/decision",
+        {"approve": True, "scopes": ["read"]},
+        token=person,
+    )
+    redirect = urlsplit(decision["redirect"])
+    assert redirect.netloc == "127.0.0.1:41000"
+    returned = parse_qs(redirect.query)
+    assert returned["state"] == ["xyz"] and returned["iss"] == [client.base]
+    code = returned["code"][0]
+    # A decided request can't be decided again.
+    with pytest.raises(Diagnostic):
+        client.call(
+            "POST",
+            f"/oauth/requests/{request_id}/decision",
+            {"approve": True},
+            token=person,
+        )
+
+    exchange = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": "http://127.0.0.1:41000/cb",
+        "client_id": client_id,
+        "code_verifier": verifier,
+    }
+    status, problem, _ = client.raw(
+        "POST", "/oauth/token", {**exchange, "code_verifier": pkce()[0]}, form=True
+    )
+    assert status == 400 and problem["error"] == "invalid_grant"
+    status, tokens, headers = client.raw("POST", "/oauth/token", exchange, form=True)
+    assert status == 200, tokens
+    assert tokens["token_type"] == "Bearer" and tokens["scope"] == "read"
+    assert headers["Cache-Control"] == "no-store"
+    agent = tokens["access_token"]
+
+    # The agent sees only what the approved scope allows.
+    status, listed, _ = client.mcp(agent, "tools/list")
+    names = {tool["name"] for tool in listed["result"]["tools"]}
+    assert "list_recipes" in names and "workspace_status" in names
+    assert "submit_run" not in names and "pause_execution" not in names
+    status, called, _ = client.mcp(
+        agent, "tools/call", {"name": "workspace_status", "arguments": {}}
+    )
+    assert called["result"]["structuredContent"]["permissions"] == ["read"]
+    status, called, _ = client.mcp(
+        agent, "tools/call", {"name": "list_recipes", "arguments": {}}
+    )
+    assert not called["result"]["isError"]
+    status, called, _ = client.mcp(
+        agent, "tools/call", {"name": "new_request_key", "arguments": {}}
+    )
+    assert called["error"]["code"] == -32602
+    # Notifications are accepted without an answer.
+    status, body, _ = client.mcp(agent, "notifications/initialized", id=None)
+    assert status == 202 and body is None
+    # A browser on another origin is refused.
+    status, _, _ = client.mcp(
+        agent, "tools/list", headers={"Origin": "https://evil.example"}
+    )
+    assert status == 403
+    # Legacy clients name their revision in a header.
+    status, legacy, _ = client.raw(
+        "POST",
+        "/mcp",
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        token=agent,
+        headers={"MCP-Protocol-Version": "2025-06-18"},
+    )
+    assert status == 200 and "resultType" not in legacy["result"]
+
+    # Client tokens work only at the MCP endpoint and can't approve clients.
+    with pytest.raises(Diagnostic):
+        client.call("GET", "/workspace", token=agent)
+    verifier2, challenge2 = pkce()
+    second = consent_request(authorize(client, client_id, challenge2, scope="read"))
+    with pytest.raises(Diagnostic):
+        client.call("GET", f"/oauth/requests/{second}", token=agent)
+
+    # Replaying the code fails and ends the session it started.
+    status, problem, _ = client.raw("POST", "/oauth/token", exchange, form=True)
+    assert status == 400 and problem["error"] == "invalid_grant"
+    assert client.mcp(agent, "tools/list")[0] == 401
+
+    # The grant token also approves, and refresh can narrow but not widen.
+    decision = client.call(
+        "POST", f"/oauth/requests/{second}/decision", {"approve": True}, token=token
+    )
+    code = parse_qs(urlsplit(decision["redirect"]).query)["code"][0]
+    status, tokens, _ = client.raw(
+        "POST",
+        "/oauth/token",
+        {**exchange, "code": code, "code_verifier": verifier2},
+        form=True,
+    )
+    assert status == 200 and tokens["scope"] == "read"
+    refresh = {
+        "grant_type": "refresh_token",
+        "refresh_token": tokens["refresh_token"],
+        "client_id": client_id,
+    }
+    status, problem, _ = client.raw(
+        "POST", "/oauth/token", {**refresh, "scope": "read execute"}, form=True
+    )
+    assert status == 400
+    status, renewed, _ = client.raw("POST", "/oauth/token", refresh, form=True)
+    assert status == 200 and renewed["refresh_token"] != tokens["refresh_token"]
+    assert client.mcp(tokens["access_token"], "tools/list")[0] == 401
+    assert client.mcp(renewed["access_token"], "tools/list")[0] == 200
+
+    # Revocation ends the session and always answers 200.
+    status, _, _ = client.raw(
+        "POST",
+        "/oauth/revoke",
+        {"token": renewed["refresh_token"], "client_id": client_id},
+        form=True,
+    )
+    assert status == 200
+    assert client.mcp(renewed["access_token"], "tools/list")[0] == 401
+    status, _, _ = client.raw(
+        "POST", "/oauth/revoke", {"token": "unknown", "client_id": client_id}, form=True
+    )
+    assert status == 200
+
+    # People see and disconnect their agents; administrators see everyone's.
+    status, again, _ = client.raw("POST", "/oauth/token", refresh, form=True)
+    assert status == 400  # that refresh token was revoked above
+    fourth_verifier, fourth_challenge = pkce()
+    fourth = consent_request(authorize(client, client_id, fourth_challenge))
+    decision = client.call(
+        "POST",
+        f"/oauth/requests/{fourth}/decision",
+        {"approve": True, "scopes": ["read"]},
+        token=person,
+    )
+    code = parse_qs(urlsplit(decision["redirect"]).query)["code"][0]
+    status, connected, _ = client.raw(
+        "POST",
+        "/oauth/token",
+        {**exchange, "code": code, "code_verifier": fourth_verifier},
+        form=True,
+    )
+    assert status == 200
+    mine = client.call("GET", "/auth/agents", token=person)
+    assert [(a["actor"], a["client"]["name"], a["scopes"]) for a in mine] == [
+        ("ada", "Test agent", ["read"])
+    ]
+    assert client.call("GET", "/auth/agents", token=token)[0]["id"] == mine[0]["id"]
+    service.change_grant(token, "eve", ["read"], email="eve@example.com")
+    eve = sign_in(client, mailbox, "eve@example.com", 2)["accessToken"]
+    assert client.call("GET", "/auth/agents", token=eve) == []
+    with pytest.raises(Diagnostic) as caught:
+        client.call("POST", f"/auth/agents/{mine[0]['id']}/disconnect", {}, token=eve)
+    assert caught.value.data["code"] == "AGENT_NOT_FOUND"
+    with pytest.raises(Diagnostic):
+        client.call("GET", "/auth/agents", token=connected["access_token"])
+    client.call("POST", f"/auth/agents/{mine[0]['id']}/disconnect", {}, token=person)
+    assert client.mcp(connected["access_token"], "tools/list")[0] == 401
+    assert client.call("GET", "/auth/agents", token=person) == []
+
+    # Denying sends access_denied back to the client.
+    third = consent_request(authorize(client, client_id, pkce()[1]))
+    decision = client.call(
+        "POST", f"/oauth/requests/{third}/decision", {"approve": False}, token=person
+    )
+    assert parse_qs(urlsplit(decision["redirect"]).query)["error"] == ["access_denied"]
+
+
+@needs_db
+def test_confidential_clients_authenticate(api):
+    service, client, _, token, _ = api
+    status, registered, _ = client.raw(
+        "POST",
+        "/oauth/register",
+        {
+            "redirect_uris": ["https://agent.example/cb"],
+            "token_endpoint_auth_method": "client_secret_basic",
+            "scope": "read",
+        },
+    )
+    assert status == 201 and registered["client_secret"]
+    client_id, secret = registered["client_id"], registered["client_secret"]
+    verifier, challenge = pkce()
+    request_id = consent_request(
+        authorize(client, client_id, challenge, redirect="https://agent.example/cb")
+    )
+    decision = client.call(
+        "POST", f"/oauth/requests/{request_id}/decision", {"approve": True}, token=token
+    )
+    code = parse_qs(urlsplit(decision["redirect"]).query)["code"][0]
+    exchange = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": "https://agent.example/cb",
+        "code_verifier": verifier,
+    }
+    wrong = base64.b64encode(f"{client_id}:nope".encode()).decode()
+    status, problem, headers = client.raw(
+        "POST",
+        "/oauth/token",
+        exchange,
+        form=True,
+        headers={"Authorization": f"Basic {wrong}"},
+    )
+    assert status == 401 and problem["error"] == "invalid_client"
+    right = base64.b64encode(f"{client_id}:{secret}".encode()).decode()
+    status, tokens, _ = client.raw(
+        "POST",
+        "/oauth/token",
+        exchange,
+        form=True,
+        headers={"Authorization": f"Basic {right}"},
+    )
+    assert status == 200 and "refresh_token" not in tokens and tokens["scope"] == "read"

@@ -1,0 +1,234 @@
+// Client for the Orcheo private API.
+//
+// The console authenticates every request with a bearer token: an
+// operator-issued grant token, exactly like the CLI, or a short-lived session
+// token from signing in with an emailed code. Session tokens are renewed with
+// their refresh token shortly before they expire. Both are kept in this tab's
+// session storage only and are sent only to the API that served the console.
+
+const TOKEN_KEY = "orcheo.console.token";
+const SESSION_KEY = "orcheo.console.session";
+// Renew a session token this long before it expires.
+const RENEW_MARGIN = 60_000;
+// The console lives at <api>/ui/, so the API root is its parent directory.
+const API_ROOT = new URL("../", import.meta.url);
+
+export class ApiError extends Error {
+  constructor(code, { status = 0, details = {}, exitCode = null } = {}) {
+    super(code);
+    this.name = "ApiError";
+    this.code = code;
+    this.status = status;
+    this.details = details;
+    this.exitCode = exitCode;
+  }
+}
+
+function storage() {
+  try {
+    return window.sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+function readSession() {
+  try {
+    const value = JSON.parse(storage()?.getItem(SESSION_KEY) || "null");
+    return value && typeof value.access === "string" && typeof value.refresh === "string" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getToken() {
+  return readSession()?.access || storage()?.getItem(TOKEN_KEY) || "";
+}
+
+// Sign in with an operator-issued grant token.
+export function setToken(token) {
+  storage()?.removeItem(SESSION_KEY);
+  storage()?.setItem(TOKEN_KEY, token);
+}
+
+// Sign in with the tokens from an emailed code.
+export function setSession(tokens) {
+  storage()?.removeItem(TOKEN_KEY);
+  storage()?.setItem(
+    SESSION_KEY,
+    JSON.stringify({
+      access: tokens.accessToken,
+      refresh: tokens.refreshToken,
+      expiresAt: Date.now() + tokens.expiresIn * 1000,
+    }),
+  );
+}
+
+export function isSession() {
+  return readSession() !== null;
+}
+
+export function clearToken() {
+  try {
+    storage()?.removeItem(TOKEN_KEY);
+    storage()?.removeItem(SESSION_KEY);
+  } catch {
+    // Storage may be unavailable; nothing to clear.
+  }
+}
+
+let renewing = null;
+
+// Exchange the refresh token for new tokens. Concurrent callers share one
+// exchange, since each refresh token works once.
+function renewSession(stale) {
+  if (!renewing) {
+    renewing = (async () => {
+      const current = readSession();
+      if (!current) throw new ApiError("ACCESS_DENIED");
+      if (current.access !== stale) return current.access;
+      try {
+        const tokens = await send("POST", "/auth/refresh", { body: { refreshToken: current.refresh }, token: null });
+        setSession(tokens);
+        return tokens.accessToken;
+      } catch (error) {
+        if (error.code === "ACCESS_DENIED") clearToken();
+        throw error;
+      }
+    })().finally(() => {
+      renewing = null;
+    });
+  }
+  return renewing;
+}
+
+export async function request(method, path, options = {}) {
+  if (options.token !== undefined) return send(method, path, options);
+  let session = readSession();
+  if (session && session.expiresAt - Date.now() < RENEW_MARGIN) {
+    await renewSession(session.access);
+    session = readSession();
+  }
+  const token = getToken();
+  try {
+    return await send(method, path, { ...options, token });
+  } catch (error) {
+    // The session may have expired in the meantime: renew once and retry.
+    if (error.code !== "ACCESS_DENIED" || !session) throw error;
+    const renewed = await renewSession(token);
+    return send(method, path, { ...options, token: renewed });
+  }
+}
+
+async function send(method, path, options = {}) {
+  const { body, signal, token, timeout = 30_000 } = options;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  const forwardAbort = () => controller.abort();
+  signal?.addEventListener("abort", forwardAbort, { once: true });
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  try {
+    let response;
+    try {
+      response = await fetch(new URL(path.replace(/^\//, ""), API_ROOT), {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        cache: "no-store",
+        credentials: "omit",
+        redirect: "error",
+        signal: controller.signal,
+      });
+    } catch {
+      throw abortError(signal, controller) ?? new ApiError("SERVICE_UNAVAILABLE");
+    }
+    let envelope;
+    try {
+      envelope = await response.json();
+    } catch {
+      throw (
+        abortError(signal, controller) ??
+        new ApiError("INVALID_RESPONSE", { status: response.status })
+      );
+    }
+    if (!envelope || envelope.version !== 1 || typeof envelope.ok !== "boolean") {
+      throw new ApiError("INVALID_RESPONSE", { status: response.status });
+    }
+    if (!envelope.ok) {
+      const [first] = Array.isArray(envelope.diagnostics) ? envelope.diagnostics : [];
+      const { code = "OPERATIONAL_FAILURE", ...details } = first || {};
+      throw new ApiError(code, {
+        status: response.status,
+        details,
+        exitCode: envelope.exitCode ?? null,
+      });
+    }
+    return envelope.data;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", forwardAbort);
+  }
+}
+
+function abortError(signal, controller) {
+  if (signal?.aborted) return new ApiError("ABORTED");
+  if (controller.signal.aborted) return new ApiError("REQUEST_TIMEOUT");
+  return null;
+}
+
+const segment = encodeURIComponent;
+
+function query(params = {}) {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== "") search.set(key, String(value));
+  }
+  const text = search.toString();
+  return text ? `?${text}` : "";
+}
+
+export const api = {
+  authOptions: (options) => send("GET", "/auth/options", options),
+  startEmail: (email, options) => send("POST", "/auth/email/start", { ...options, body: { email } }),
+  verifyEmail: (challenge, code, options) =>
+    send("POST", "/auth/email/verify", { ...options, body: { challenge, code } }),
+  logout: (options) => send("POST", "/auth/logout", { token: getToken(), ...options, body: {} }),
+  agents: (options) => request("GET", "/auth/agents", options),
+  disconnectAgent: (id, options) =>
+    request("POST", `/auth/agents/${segment(id)}/disconnect`, { ...options, body: {} }),
+  consent: (id, options) => request("GET", `/oauth/requests/${segment(id)}`, options),
+  decide: (id, decision, options) =>
+    request("POST", `/oauth/requests/${segment(id)}/decision`, { ...options, body: decision }),
+  workspace: (options) => request("GET", "/workspace", options),
+  epoch: (options) => request("GET", "/workspace/epoch", options),
+  pause: (options) => request("POST", "/workspace/pause", { ...options, body: {} }),
+  resume: (options) => request("POST", "/workspace/resume", { ...options, body: {} }),
+  runtimeCheck: (options) =>
+    request("POST", "/runtime/check", { timeout: 15 * 60_000, ...options, body: {} }),
+  packages: (options) => request("GET", "/packages", options),
+  connections: (options) => request("GET", "/connections", options),
+  recipes: (options) => request("GET", "/recipes", options),
+  history: (recipe, options) =>
+    request("GET", `/recipes/${segment(recipe)}/revisions`, options),
+  revision: (recipe, revision, options) =>
+    request("GET", `/recipes/${segment(recipe)}/revisions/${segment(revision)}`, options),
+  preview: (recipe, revision, inputs, options) =>
+    request("POST", `/recipes/${segment(recipe)}/revisions/${segment(revision)}/preview`, {
+      ...options,
+      body: inputs === undefined ? {} : { inputs },
+    }),
+  runs: (params, options) => request("GET", `/runs${query(params)}`, options),
+  run: (id, options) => request("GET", `/runs/${segment(id)}`, options),
+  submit: (payload, options) => request("POST", "/runs", { ...options, body: payload }),
+  cancel: (id, options) => request("POST", `/runs/${segment(id)}/cancel`, { ...options, body: {} }),
+};
+
+// A request key is bound to the current restore epoch. Retrying a submission
+// with the same key and payload returns the original run.
+export async function newRequestKey(options) {
+  const { epoch } = await api.epoch(options);
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const random = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${epoch}:${random}`;
+}

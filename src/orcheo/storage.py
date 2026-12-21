@@ -14,6 +14,10 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from .core import Diagnostic, canonical, conflict, new_id, parse_json
+from .events import SCHEMA as EVENTS_SCHEMA
+from .events import record_event, run_finished
+from .triggers import SCHEMA as TRIGGERS_SCHEMA
+from .triggers import pause_all as pause_triggers
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -229,8 +233,10 @@ class Storage:
             )
             conn.execute(SCHEMA)
             conn.execute(AUTH_SCHEMA)
+            conn.execute(EVENTS_SCHEMA)
+            conn.execute(TRIGGERS_SCHEMA)
             conn.execute(
-                "INSERT INTO schema_migrations(version) VALUES (1), (2) ON CONFLICT DO NOTHING"
+                "INSERT INTO schema_migrations(version) VALUES (1), (2), (3), (4) ON CONFLICT DO NOTHING"
             )
 
     def initialize(self, actor, token_hash, permissions):
@@ -356,11 +362,14 @@ class Storage:
             rows = conn.execute(
                 "SELECT id,record FROM runs WHERE workspace_id=%s", (self.workspace,)
             ).fetchall()
+            from datetime import datetime, timezone
+
+            finished = []
             for row in rows:
                 run = row["record"]
                 if run["state"] in ("queued", "running", "unknown"):
-                    from datetime import datetime, timezone
-
+                    if run["state"] != "unknown":
+                        finished.append(run)
                     run["state"] = "unknown"
                     run["finished"] = datetime.now(timezone.utc).isoformat()
                     run["diagnostics"].append({"code": "HISTORY_LOSS"})
@@ -376,6 +385,12 @@ class Storage:
                 "UPDATE workspaces SET head=%s WHERE workspace_id=%s",
                 (Jsonb(head), self.workspace),
             )
+            # Events follow the new head, so they belong to the new epoch.
+            for run in finished:
+                record_event(conn, self.workspace, run_finished(run, run["finished"]))
+            # A sender may redeliver a webhook whose run the restore lost, and
+            # the new epoch would give it a new request key.
+            pause_triggers(conn, self.workspace, "HISTORY_LOSS")
             self.save_state(
                 {"committed": state["committed"], "pending": head, "paused": True}
             )

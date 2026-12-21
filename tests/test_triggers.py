@@ -1,0 +1,850 @@
+"""Schedules and webhooks.
+
+Set ORCHEO_TEST_DSN to a disposable database, as for the service tests.
+"""
+
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import threading
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+import pytest
+from psycopg.types.json import Jsonb
+
+from orcheo.api import create_server
+from orcheo.compiler import approval
+from orcheo.core import Diagnostic, new_id
+from orcheo.service import MCPToken
+from orcheo.triggers import Cron, evaluate, resolve_pointer
+from test_service import (
+    INPUTS,
+    RECIPE,
+    SOURCE,
+    TOKEN,
+    compatibility,
+    environment,
+    fixtures,
+    publish,
+    work,
+)
+
+needs_database = pytest.mark.skipif(
+    not os.environ.get("ORCHEO_TEST_DSN"), reason="requires disposable PostgreSQL"
+)
+UTC = timezone.utc
+AMSTERDAM = ZoneInfo("Europe/Amsterdam")
+
+
+def at(text):
+    return datetime.fromisoformat(text).astimezone(UTC)
+
+
+def test_cron_fields_and_day_matching():
+    cron = Cron("*/15 9-17 * * mon-fri")
+    assert cron.minutes == [0, 15, 30, 45] and cron.hours == list(range(9, 18))
+    # Friday 17:45 is followed by Monday 09:00.
+    assert cron.next_after(at("2026-12-18T17:45:00+00:00"), UTC) == at(
+        "2026-12-21T09:00:00+00:00"
+    )
+    # Both day fields restricted: either matches.
+    either = Cron("0 0 1 * sun")
+    assert either.next_after(at("2026-12-01T00:00:00+00:00"), UTC) == at(
+        "2026-12-06T00:00:00+00:00"
+    )
+    assert Cron("0 0 * * 7").weekdays == {0}
+    assert Cron("0 12 1 jan,jul *").next_after(at("2026-02-01T00:00:00+00:00"), UTC) == at(
+        "2026-07-01T12:00:00+00:00"
+    )
+    for bad in ("* * * *", "60 * * * *", "* * 0 * *", "5-1 * * * *", "*/0 * * * *", 5):
+        with pytest.raises(Diagnostic, match="INVALID_SCHEDULE"):
+            Cron(bad)
+    with pytest.raises(Diagnostic, match="INVALID_SCHEDULE"):
+        Cron("0 0 30 feb *").next_after(at("2026-01-01T00:00:00+00:00"), UTC)
+
+
+def test_skipped_local_times_are_not_fired_and_repeated_ones_fire_once():
+    daily = Cron("30 2 * * *")
+    # Clocks go forward at 02:00 on 29 March 2026: 02:30 doesn't exist.
+    before_spring = at("2026-03-28T03:00:00+01:00")
+    assert daily.next_after(before_spring, AMSTERDAM) == at("2026-03-30T02:30:00+02:00")
+    # Clocks go back at 03:00 on 25 October 2026: 02:30 happens twice.
+    first = daily.next_after(at("2026-10-25T00:00:00+02:00"), AMSTERDAM)
+    assert first == at("2026-10-25T02:30:00+02:00")
+    assert daily.next_after(first, AMSTERDAM) == at("2026-10-26T02:30:00+01:00")
+    hourly = Cron("0 * * * *")
+    # Hourly firings skip the repeated hour rather than firing 02:00 twice.
+    assert hourly.next_after(at("2026-10-25T02:00:00+02:00"), AMSTERDAM) == at(
+        "2026-10-25T03:00:00+01:00"
+    )
+
+
+def test_pointers_and_conditions():
+    delivery = {"action": "published", "repository": {"name": "widget", "a/b": [1]}}
+    assert resolve_pointer(delivery, "/repository/name") == "widget"
+    assert resolve_pointer(delivery, "/repository/a~1b/0") == 1
+    with pytest.raises(KeyError):
+        resolve_pointer(delivery, "/missing")
+    webhook = {
+        "inputs": {"repo": "/repository/name"},
+        "conditions": {"/action": "published", "/draft": False},
+    }
+    matched, conditions, inputs, problem = evaluate(webhook, {"owner": "acme"}, delivery)
+    assert not matched and inputs == {"owner": "acme", "repo": "widget"}
+    assert [item["matched"] for item in conditions] == [True, False]
+    assert problem is None
+
+
+class Clock:
+    def __init__(self, text):
+        self.moment = at(text)
+
+    def __call__(self):
+        return self.moment
+
+
+def setup(tmp_path):
+    service, _, _ = environment(tmp_path)
+    published = publish(service)
+    compatibility(service)
+    reviewed = approval(
+        service.workspace, RECIPE, published["revision"], published["planDigest"]
+    )
+    return service, published, reviewed
+
+
+def schedule(service, published, reviewed, cron="0 9 * * *", zone="UTC", **extra):
+    return service.triggers.create(
+        TOKEN,
+        {
+            "recipe": RECIPE,
+            "revision": published["revision"],
+            "approval": reviewed,
+            "inputs": INPUTS,
+            "schedule": {"cron": cron, "timezone": zone},
+            **extra,
+        },
+    )
+
+
+def events(service):
+    return [
+        event for event in service.list_events(TOKEN)["events"] if event["type"] == "trigger.paused"
+    ]
+
+
+@needs_database
+def test_a_schedule_fires_its_revision_once_per_due_time(tmp_path):
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    with pytest.raises(Diagnostic, match="WRITE_APPROVAL_REQUIRED"):
+        schedule(service, published, None)
+    other = dict(reviewed, planDigest="0" * 64)
+    with pytest.raises(Diagnostic, match="WRITE_APPROVAL_REQUIRED"):
+        schedule(service, published, other)
+    with pytest.raises(Diagnostic, match="INVALID_INPUT"):
+        schedule(service, published, reviewed, inputs={"owner": "acme"})
+    trigger = schedule(service, published, reviewed)
+    assert trigger["schedule"]["next"] == "2026-12-21T09:00:00+00:00"
+    assert trigger["owner"] == "operator" and trigger["writes"] == ["save"]
+    assert "secret" not in json.dumps(trigger)
+
+    assert service.triggers.fire_due(at("2026-12-21T08:59:00+00:00")) == []
+    clock.moment = at("2026-12-21T09:00:02+00:00")
+    [firing] = service.triggers.fire_due(clock.moment)
+    assert firing["outcome"] == "started" and firing["due"] == "2026-12-21T09:00:00+00:00"
+    run = service.get_run(TOKEN, firing["run"])
+    assert run["trigger"] == trigger["id"] and run["state"] == "queued"
+    # A second scheduler, or a restarted one, finds nothing more to fire.
+    assert service.triggers.fire_due(clock.moment) == []
+    assert service.triggers.get(TOKEN, trigger["id"])["schedule"]["next"] == (
+        "2026-12-22T09:00:00+00:00"
+    )
+
+    # The next due time is skipped while that run is unfinished.
+    clock.moment = at("2026-12-22T09:00:10+00:00")
+    [skipped] = service.triggers.fire_due(clock.moment)
+    assert (skipped["outcome"], skipped["code"]) == ("skipped", "PREVIOUS_RUN_UNFINISHED")
+    work(service)
+    assert service.get_run(TOKEN, firing["run"])["state"] == "succeeded"
+
+    # A firing found long after its due time, as after downtime, is missed.
+    clock.moment = at("2026-12-24T12:00:00+00:00")
+    [missed] = service.triggers.fire_due(clock.moment)
+    assert (missed["outcome"], missed["code"], missed["due"]) == (
+        "skipped",
+        "MISSED",
+        "2026-12-23T09:00:00+00:00",
+    )
+    assert service.triggers.get(TOKEN, trigger["id"])["schedule"]["next"] == (
+        "2026-12-25T09:00:00+00:00"
+    )
+
+    # While execution is paused, a due firing is skipped.
+    admin = lambda conn: service.authorize(conn, TOKEN, "administer")  # noqa: E731
+    service.storage.pause(admin, True)
+    clock.moment = at("2026-12-25T09:00:01+00:00")
+    [paused] = service.triggers.fire_due(clock.moment)
+    assert (paused["outcome"], paused["code"]) == ("skipped", "WORKSPACE_PAUSED")
+    service.storage.pause(admin, False)
+
+    listed = service.triggers.firings(TOKEN, trigger["id"])["firings"]
+    assert [item["outcome"] for item in listed] == [
+        "skipped",
+        "skipped",
+        "skipped",
+        "started",
+    ]
+    page = service.triggers.firings(TOKEN, trigger["id"], limit=2)
+    assert len(page["firings"]) == 2 and page["next"]
+    rest = service.triggers.firings(TOKEN, trigger["id"], before=page["next"])
+    assert len(rest["firings"]) == 2
+
+
+@needs_database
+def test_failures_pause_a_trigger_and_cancellations_do_not(tmp_path):
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    trigger = schedule(service, published, reviewed, cron="* * * * *")
+    clock.moment = at("2026-12-21T08:01:00+00:00")
+    [firing] = service.triggers.fire_due(clock.moment)
+    service.cancel(TOKEN, firing["run"])
+    assert service.triggers.get(TOKEN, trigger["id"])["state"] == "active"
+    assert events(service) == []
+
+    service.triggers.update(
+        TOKEN, trigger["id"], {"inputs": {"owner": "acme", "repo": "empty"}}
+    )
+    clock.moment = at("2026-12-21T08:02:00+00:00")
+    [firing] = service.triggers.fire_due(clock.moment)
+    work(service)
+    assert service.get_run(TOKEN, firing["run"])["state"] == "failed"
+    paused = service.triggers.get(TOKEN, trigger["id"])
+    assert paused["state"] == "paused" and paused["pausedReason"]
+    [event] = events(service)
+    assert event["trigger"] == trigger["id"] and event["run"] == firing["run"]
+    assert event["code"] == paused["pausedReason"]
+    # A paused schedule doesn't fire.
+    clock.moment = at("2026-12-21T08:03:00+00:00")
+    assert service.triggers.fire_due(clock.moment) == []
+
+    # Resuming needs execute access, and missed firings aren't made up.
+    reader = "reader-token-" + new_id()
+    service.change_grant(TOKEN, "reader", ["read"], reader)
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        service.triggers.update(reader, trigger["id"], {"paused": False})
+    clock.moment = at("2026-12-21T09:30:20+00:00")
+    resumed = service.triggers.update(
+        TOKEN, trigger["id"], {"paused": False, "inputs": INPUTS}
+    )
+    assert resumed["state"] == "active" and "pausedReason" not in resumed
+    assert resumed["schedule"]["next"] == "2026-12-21T09:31:00+00:00"
+
+    # Pausing by hand records no event.
+    service.triggers.update(TOKEN, trigger["id"], {"paused": True})
+    assert service.triggers.get(TOKEN, trigger["id"])["pausedReason"] == (
+        "PAUSED_BY_CALLER"
+    )
+    assert len(events(service)) == 1
+
+
+@needs_database
+def test_an_owner_without_execute_access_pauses_the_trigger(tmp_path):
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    runner = "runner-token-" + new_id()
+    service.change_grant(TOKEN, "runner", ["read", "execute"], runner)
+    trigger = service.triggers.create(
+        runner,
+        {
+            "recipe": RECIPE,
+            "revision": published["revision"],
+            "approval": reviewed,
+            "inputs": INPUTS,
+            "schedule": {"cron": "* * * * *", "timezone": "Europe/Amsterdam"},
+        },
+    )
+    assert trigger["owner"] == "runner"
+    service.change_grant(TOKEN, "runner", ["read"])
+    clock.moment = at("2026-12-21T08:01:00+00:00")
+    [firing] = service.triggers.fire_due(clock.moment)
+    assert (firing["outcome"], firing["code"]) == ("refused", "ACCESS_REVOKED")
+    assert service.triggers.get(TOKEN, trigger["id"])["pausedReason"] == "ACCESS_REVOKED"
+    [event] = events(service)
+    assert event["code"] == "ACCESS_REVOKED" and event["run"] is None
+
+
+@needs_database
+def test_repointing_needs_the_new_revisions_approval(tmp_path):
+    service, published, reviewed = setup(tmp_path)
+    service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    trigger = schedule(service, published, reviewed)
+    data = fixtures(published["lock"])
+    data["success.json"]["steps"]["save"]["expectArgs"]["path"] = "/exports/release.md"
+    revised = publish(
+        service,
+        SOURCE.replace("/exports/latest.md", "/exports/release.md"),
+        published["revision"],
+        published["lock"],
+        data,
+        accepted=False,
+    )
+    # Publishing a new revision never moves the trigger.
+    assert service.triggers.get(TOKEN, trigger["id"])["revision"] == published["revision"]
+    with pytest.raises(Diagnostic, match="WRITE_APPROVAL_REQUIRED"):
+        service.triggers.update(
+            TOKEN, trigger["id"], {"revision": revised["revision"], "approval": reviewed}
+        )
+    with pytest.raises(Diagnostic, match="INVALID_REQUEST"):
+        service.triggers.update(TOKEN, trigger["id"], {"approval": reviewed})
+    service.triggers.update(TOKEN, trigger["id"], {"paused": True})
+    runner = "runner-token-" + new_id()
+    service.change_grant(TOKEN, "runner", ["read", "execute"], runner)
+    moved = service.triggers.update(
+        runner,
+        trigger["id"],
+        {
+            "revision": revised["revision"],
+            "approval": approval(
+                service.workspace, RECIPE, revised["revision"], revised["planDigest"]
+            ),
+        },
+    )
+    assert moved["revision"] == revised["revision"]
+    assert moved["owner"] == "runner" and moved["state"] == "active"
+    assert service.triggers.delete(TOKEN, trigger["id"]) == {"deleted": trigger["id"]}
+    with pytest.raises(Diagnostic, match="TRIGGER_NOT_FOUND"):
+        service.triggers.get(TOKEN, trigger["id"])
+
+
+@needs_database
+def test_acknowledging_a_loss_pauses_every_trigger(tmp_path):
+    service, published, reviewed = setup(tmp_path)
+    service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    first = schedule(service, published, reviewed)
+    second = schedule(service, published, reviewed, cron="0 10 * * *")
+    service.triggers.update(TOKEN, second["id"], {"paused": True})
+    with service.storage.transaction() as (conn, _, _):
+        old_head = service.storage.db_head(conn)
+    third = schedule(service, published, reviewed, cron="0 11 * * *")
+    with service.storage.connect() as conn:
+        conn.execute(
+            "UPDATE workspaces SET head=%s WHERE workspace_id=%s",
+            (Jsonb(old_head), service.workspace),
+        )
+    admin = lambda conn: service.authorize(conn, TOKEN, "administer")  # noqa: E731
+    service.storage.acknowledge_loss(admin, "restored for the trigger test")
+    service.storage.pause(admin, False)
+    states = {
+        item["id"]: (item["state"], item.get("pausedReason"))
+        for item in service.triggers.list(TOKEN)["triggers"]
+    }
+    assert states == {
+        first["id"]: ("paused", "HISTORY_LOSS"),
+        second["id"]: ("paused", "PAUSED_BY_CALLER"),
+        third["id"]: ("paused", "HISTORY_LOSS"),
+    }
+    assert sorted(event["trigger"] for event in events(service)) == sorted(
+        [first["id"], third["id"]]
+    )
+
+
+@needs_database
+def test_firings_are_kept_thirty_days(tmp_path):
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    trigger = schedule(service, published, reviewed, cron="* * * * *")
+    for minute in (1, 2):
+        clock.moment = at(f"2026-12-21T08:0{minute}:00+00:00")
+        service.triggers.fire_due(clock.moment)
+    with service.storage.connect() as conn:
+        conn.execute(
+            "UPDATE firings SET created = created - interval '31 days' WHERE workspace_id=%s AND key=%s",
+            (service.workspace, "at:2026-12-21T08:01:00+00:00"),
+        )
+    service.expire_payloads()
+    assert [
+        item["key"] for item in service.triggers.firings(TOKEN, trigger["id"])["firings"]
+    ] == ["at:2026-12-21T08:02:00+00:00"]
+
+
+GITHUB = {
+    "scheme": "hmac",
+    "signatureHeader": "X-Hub-Signature-256",
+    "signaturePrefix": "sha256=",
+    "deliveryHeader": "X-GitHub-Delivery",
+    "inputs": {"repo": "/repository/name"},
+    "conditions": {"/action": "published"},
+}
+
+
+def webhook(service, published, reviewed, config=GITHUB, token=TOKEN, **extra):
+    return service.triggers.create(
+        token,
+        {
+            "recipe": RECIPE,
+            "revision": published["revision"],
+            "approval": reviewed,
+            "inputs": {"owner": "acme"},
+            "webhook": config,
+            **extra,
+        },
+    )
+
+
+@pytest.fixture
+def hooks(tmp_path):
+    service, published, reviewed = setup(tmp_path)
+    server = create_server(service, port=0, synthetic=True)
+    server.api.scheduling = False
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield service, published, reviewed, server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)
+
+
+def deliver(server, trigger_id, payload, secret=None, delivery=None, headers=None):
+    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    sent = {"Content-Type": "application/json", **(headers or {})}
+    if secret is not None:
+        signature = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+        sent["X-Hub-Signature-256"] = "sha256=" + signature
+    if delivery is not None:
+        sent["X-GitHub-Delivery"] = delivery
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=20)
+    connection.request("POST", f"/hooks/{trigger_id}", body, sent)
+    response = connection.getresponse()
+    data = json.loads(response.read() or b"{}")
+    connection.close()
+    return response.status, data
+
+
+RELEASE = {"action": "published", "repository": {"name": "widget"}}
+
+
+@needs_database
+def test_webhook_deliveries_start_at_most_one_run_each(hooks):
+    service, published, reviewed, server = hooks
+    with pytest.raises(Diagnostic, match="WEBHOOK_REQUIRES_CONSOLE"):
+        webhook(service, published, reviewed, token=MCPToken(TOKEN))
+    with pytest.raises(Diagnostic, match="INVALID_INPUT"):
+        webhook(service, published, reviewed, inputs={"owner": "acme", "repo": "x"})
+    trigger = webhook(service, published, reviewed)
+    secret = trigger.pop("secret")
+    assert trigger["webhook"]["path"] == f"/hooks/{trigger['id']}"
+    assert "secret" not in service.triggers.get(TOKEN, trigger["id"])["webhook"]
+
+    status, data = deliver(server, trigger["id"], RELEASE, secret, "d-1")
+    assert status == 202 and data["outcome"] == "started"
+    run = service.get_run(TOKEN, data["run"])
+    assert run["trigger"] == trigger["id"]
+    # A repeated delivery finds the same run.
+    assert deliver(server, trigger["id"], RELEASE, secret, "d-1") == (200, data)
+    # Without a delivery header, the body's digest identifies the delivery.
+    unnamed = deliver(server, trigger["id"], RELEASE, secret)
+    assert unnamed[0] == 202 and unnamed[1]["run"] != data["run"]
+    assert deliver(server, trigger["id"], RELEASE, secret) == (200, unnamed[1])
+
+    status, data = deliver(
+        server, trigger["id"], {**RELEASE, "action": "created"}, secret, "d-2"
+    )
+    assert (status, data["outcome"]) == (202, "not-matching") and "run" not in data
+    status, data = deliver(server, trigger["id"], {"action": "published"}, secret, "d-3")
+    assert (status, data["code"]) == (422, "DELIVERY_FIELD_MISSING")
+    status, data = deliver(
+        server,
+        trigger["id"],
+        {"action": "published", "repository": {"name": 7}},
+        secret,
+        "d-4",
+    )
+    assert (status, data["code"]) == (422, "INVALID_INPUT")
+    assert deliver(server, trigger["id"], b"not json", secret, "d-5")[0] == 400
+
+    # Unverified deliveries are refused and counted against the address.
+    assert deliver(server, trigger["id"], RELEASE, "wrong-secret", "d-6") == (
+        401,
+        {"error": "invalid_signature"},
+    )
+    assert deliver(server, trigger["id"], RELEASE, None, "d-6")[0] == 401
+    assert deliver(server, "trg_" + "0" * 32, RELEASE, secret)[0] == 404
+    assert deliver(server, "nope", RELEASE, secret)[0] == 404
+
+    outcomes = [
+        item["outcome"] for item in service.triggers.firings(TOKEN, trigger["id"])["firings"]
+    ]
+    assert sorted(outcomes) == sorted(
+        ["started", "started", "not-matching", "rejected", "rejected", "rejected"]
+    )
+
+
+@needs_database
+def test_webhook_queue_limit_pause_and_failed_checks(hooks, monkeypatch):
+    service, published, reviewed, server = hooks
+    trigger = webhook(service, published, reviewed, config={**GITHUB, "queueLimit": 2})
+    secret = trigger["secret"]
+    for number in (1, 2):
+        assert deliver(server, trigger["id"], RELEASE, secret, f"q-{number}")[0] == 202
+    status, data = deliver(server, trigger["id"], RELEASE, secret, "q-3")
+    assert (status, data["code"]) == (429, "QUEUE_FULL")
+
+    admin = lambda conn: service.authorize(conn, TOKEN, "administer")  # noqa: E731
+    service.storage.pause(admin, True)
+    assert deliver(server, trigger["id"], RELEASE, secret, "q-4")[0] == 503
+    service.storage.pause(admin, False)
+
+    service.triggers.update(TOKEN, trigger["id"], {"paused": True})
+    status, data = deliver(server, trigger["id"], RELEASE, secret, "q-5")
+    assert (status, data["outcome"]) == (503, "paused")
+    service.triggers.update(TOKEN, trigger["id"], {"paused": False})
+
+    # A rotated secret replaces the old one, which then fails.
+    rotated = service.triggers.rotate_secret(TOKEN, trigger["id"])["secret"]
+    with pytest.raises(Diagnostic, match="WEBHOOK_REQUIRES_CONSOLE"):
+        service.triggers.rotate_secret(MCPToken(TOKEN), trigger["id"])
+    assert deliver(server, trigger["id"], RELEASE, secret, "q-6")[0] == 401
+    for run in service.list_runs(TOKEN)["runs"]:
+        service.cancel(TOKEN, run["id"])
+    assert deliver(server, trigger["id"], RELEASE, rotated, "q-6")[0] == 202
+
+    monkeypatch.setattr(server.api.auth, "DENIALS", (3, 300))
+    for _ in range(3):
+        deliver(server, trigger["id"], RELEASE, "wrong", "q-7")
+    assert deliver(server, trigger["id"], RELEASE, rotated, "q-7")[0] == 429
+
+
+@needs_database
+def test_bearer_webhooks_and_delivery_previews(hooks):
+    service, published, reviewed, server = hooks
+    chosen = "a-secret-from-the-environment"
+    trigger = webhook(
+        service,
+        published,
+        reviewed,
+        config={"scheme": "bearer", "inputs": {"repo": "/repo"}},
+        secret=chosen,
+    )
+    assert "secret" not in trigger
+    assert deliver(server, trigger["id"], {"repo": "widget"})[0] == 401
+    status, data = deliver(
+        server,
+        trigger["id"],
+        {"repo": "widget"},
+        headers={"Authorization": f"Bearer {chosen}"},
+    )
+    assert (status, data["outcome"]) == (202, "started")
+
+    sample = service.triggers.map(
+        TOKEN, trigger["id"], {"delivery": {"repo": "widget"}}
+    )
+    assert sample["matched"] and sample["inputs"] == {"owner": "acme", "repo": "widget"}
+    assert sample["outcome"] == "started" and sample["diagnostics"] == []
+    rejected = service.triggers.map(TOKEN, trigger["id"], {"delivery": {"repo": 1}})
+    assert rejected["outcome"] == "rejected" and rejected["inputs"] is None
+    # A preview starts nothing.
+    assert len(service.list_runs(TOKEN)["runs"]) == 1
+
+
+def tool(server, name, arguments, id=1):
+    body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                },
+                "name": name,
+                "arguments": arguments,
+            },
+        }
+    )
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=20)
+    connection.request(
+        "POST",
+        "/mcp",
+        body,
+        {
+            "Authorization": f"Bearer {TOKEN}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": "2026-07-28",
+        },
+    )
+    response = connection.getresponse()
+    result = json.loads(response.read())["result"]
+    connection.close()
+    return result["isError"], result["structuredContent"]
+
+
+@needs_database
+def test_agents_manage_schedules_but_never_see_secrets(hooks):
+    service, published, reviewed, server = hooks
+    failed, created = tool(
+        server,
+        "create_schedule",
+        {
+            "recipe": RECIPE,
+            "revision": published["revision"],
+            "approval": reviewed,
+            "inputs": INPUTS,
+            "cron": "0 9 * * mon-fri",
+            "timezone": "Europe/Amsterdam",
+        },
+    )
+    assert not failed and created["kind"] == "schedule"
+    trigger_id = created["id"]
+    failed, data = tool(server, "create_schedule", {
+        "recipe": RECIPE,
+        "revision": published["revision"],
+        "inputs": INPUTS,
+        "cron": "0 9 * * *",
+    })
+    assert failed and data["diagnostics"][0]["code"] == "WRITE_APPROVAL_REQUIRED"
+    assert data["diagnostics"][0]["hint"]
+
+    hook = webhook(service, published, reviewed)
+    failed, listed = tool(server, "list_triggers", {})
+    assert [item["id"] for item in listed["triggers"]] == [trigger_id, hook["id"]]
+    assert hook["secret"] not in json.dumps(listed)
+
+    failed, updated = tool(
+        server, "update_trigger", {"trigger_id": trigger_id, "paused": True, "cron": "0 8 * * *"}
+    )
+    assert not failed
+    assert updated["state"] == "paused"
+    assert updated["schedule"]["cron"] == "0 8 * * *"
+    assert updated["schedule"]["timezone"] == "Europe/Amsterdam"
+    failed, data = tool(server, "update_trigger", {"trigger_id": hook["id"], "cron": "0 8 * * *"})
+    assert failed and data["diagnostics"][0]["code"] == "INVALID_TRIGGER"
+    failed, _ = tool(server, "update_trigger", {"trigger_id": hook["id"], "paused": True})
+    assert not failed
+    assert service.triggers.get(TOKEN, hook["id"])["state"] == "paused"
+
+    failed, data = tool(server, "delete_trigger", {"trigger_id": trigger_id})
+    assert not failed and data == {"deleted": trigger_id}
+    failed, data = tool(server, "delete_trigger", {"trigger_id": trigger_id})
+    assert failed and data["diagnostics"][0]["code"] == "TRIGGER_NOT_FOUND"
+
+
+@needs_database
+def test_the_cli_manages_triggers(hooks, tmp_path):
+    import subprocess
+    import sys
+
+    service, published, reviewed, server = hooks
+    env = {
+        **os.environ,
+        "ORCHEO_URL": f"http://127.0.0.1:{server.server_port}",
+        "ORCHEO_TOKEN": TOKEN,
+        "HOOK_SECRET": "a-secret-from-the-environment",
+    }
+
+    def cli(*args):
+        process = subprocess.run(
+            [sys.executable, "-m", "orcheo.cli", "triggers", *map(str, args), "--json"],
+            env=env,
+            capture_output=True,
+        )
+        return process.returncode, json.loads(process.stdout)
+
+    reviewed_file = tmp_path / "approval.json"
+    reviewed_file.write_text(json.dumps(reviewed))
+    inputs = tmp_path / "inputs.json"
+    inputs.write_text(json.dumps({"owner": "acme"}))
+    settings = tmp_path / "webhook.json"
+    settings.write_text(json.dumps(GITHUB))
+    target = f"{RECIPE}@{published['revision']}"
+    code, result = cli(
+        "create", target, "--input", inputs, "--approval-file", reviewed_file,
+        "--webhook", settings,
+    )
+    assert code == 2 and result["diagnostics"][0]["code"] == "CREDENTIAL_REQUIRED"
+    code, result = cli(
+        "create", target, "--input", inputs, "--approval-file", reviewed_file,
+        "--webhook", settings, "--secret-env", "HOOK_SECRET",
+    )
+    assert code == 0 and "secret" not in result["data"]
+    hook = result["data"]["id"]
+    status, data = deliver(
+        server, hook, RELEASE, "a-secret-from-the-environment", "cli-1"
+    )
+    assert (status, data["outcome"]) == (202, "started")
+
+    sample = tmp_path / "delivery.json"
+    sample.write_text(json.dumps(RELEASE))
+    code, result = cli("map", hook, "--delivery", sample, "--header", "X-GitHub-Delivery: x")
+    assert code == 0 and result["data"]["outcome"] == "started"
+    assert result["data"]["deliveryId"] == "x"
+    code, result = cli("firings", hook)
+    assert [item["run"] for item in result["data"]["firings"]] == [data["run"]]
+
+    full = tmp_path / "full.json"
+    full.write_text(json.dumps(INPUTS))
+    code, result = cli(
+        "create", target, "--input", full, "--approval-file", reviewed_file,
+        "--schedule", "0 6 * * *", "--timezone", "Europe/Amsterdam",
+    )
+    assert code == 0
+    schedule_id = result["data"]["id"]
+    code, result = cli("update", schedule_id, "--pause", "--schedule", "30 6 * * *")
+    assert code == 0 and result["data"]["state"] == "paused"
+    assert result["data"]["schedule"] == {
+        **result["data"]["schedule"],
+        "cron": "30 6 * * *",
+        "timezone": "Europe/Amsterdam",
+    }
+    code, result = cli("update", schedule_id, "--resume")
+    assert result["data"]["state"] == "active"
+    code, result = cli("list")
+    assert [item["id"] for item in result["data"]["triggers"]] == [hook, schedule_id]
+    assert cli("rotate-secret", hook, "--secret-env", "HOOK_SECRET")[1]["data"] == {
+        "trigger": hook
+    }
+    assert cli("delete", schedule_id)[0] == 0
+    code, result = cli("get", schedule_id)
+    assert code == 3 and result["diagnostics"][0]["code"] == "TRIGGER_NOT_FOUND"
+
+
+@needs_database
+def test_two_schedulers_start_one_run_per_due_time(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from orcheo.triggers import Scheduler
+
+    service, published, reviewed = setup(tmp_path)
+    service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    trigger = schedule(service, published, reviewed, cron="* * * * *")
+    moment = at("2026-12-21T08:01:00+00:00")
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(lambda _: service.triggers.fire_due(moment), range(4)))
+    started = [firing for result in results for firing in result if firing["outcome"] == "started"]
+    assert len(started) == 1
+    assert len(service.list_runs(TOKEN)["runs"]) == 1
+
+    # Only one API process holds the scheduler lock; another takes over when
+    # its connection ends.
+    first, second = Scheduler(service), Scheduler(service)
+    try:
+        assert first.leader() and not second.leader()
+        first.close()
+        assert second.leader()
+    finally:
+        first.close()
+        second.close()
+    assert service.triggers.get(TOKEN, trigger["id"])["lastRun"] == started[0]["run"]
+
+
+@needs_database
+def test_an_owner_revoked_before_the_claim_pauses_the_trigger(tmp_path):
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    runner = "runner-token-" + new_id()
+    service.change_grant(TOKEN, "runner", ["read", "execute"], runner)
+    trigger = service.triggers.create(
+        runner,
+        {
+            "recipe": RECIPE,
+            "revision": published["revision"],
+            "approval": reviewed,
+            "inputs": INPUTS,
+            "schedule": {"cron": "* * * * *", "timezone": "UTC"},
+        },
+    )
+    clock.moment = at("2026-12-21T08:01:00+00:00")
+    [firing] = service.triggers.fire_due(clock.moment)
+    service.change_grant(TOKEN, "runner", ["read"])
+    work(service)
+    run = service.get_run(TOKEN, firing["run"])
+    assert run["state"] == "failed"
+    assert run["diagnostics"][-1]["code"] == "ACCESS_REVOKED"
+    paused = service.triggers.get(TOKEN, trigger["id"])
+    assert paused["pausedReason"] == "ACCESS_REVOKED"
+    [event] = events(service)
+    assert event["run"] == firing["run"]
+
+
+@needs_database
+def test_redeliveries_after_repointing_and_secrets_stay_hidden(hooks, caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG)
+    service, published, reviewed, server = hooks
+    trigger = webhook(service, published, reviewed)
+    secret = trigger["secret"]
+    sample = service.triggers.map(
+        TOKEN,
+        trigger["id"],
+        {"delivery": RELEASE, "headers": {"x-github-delivery": "g-1"}},
+    )
+    status, first = deliver(server, trigger["id"], RELEASE, secret, "g-1")
+    assert status == 202 and sample["outcome"] == first["outcome"] == "started"
+    assert sample["deliveryId"] == first["delivery"] == "g-1"
+    # The run received exactly the inputs the preview showed.
+    with service.storage.connect() as conn:
+        record = service.run_record(conn, first["run"])
+    assert service.decrypt(record["inputs"]) == sample["inputs"] == INPUTS
+
+    data = fixtures(published["lock"])
+    data["success.json"]["steps"]["save"]["expectArgs"]["path"] = "/exports/release.md"
+    revised = publish(
+        service,
+        SOURCE.replace("/exports/latest.md", "/exports/release.md"),
+        published["revision"],
+        published["lock"],
+        data,
+        accepted=False,
+    )
+    service.triggers.update(
+        TOKEN,
+        trigger["id"],
+        {
+            "revision": revised["revision"],
+            "approval": approval(
+                service.workspace, RECIPE, revised["revision"], revised["planDigest"]
+            ),
+        },
+    )
+    # The sender retries the same delivery: it finds the first run.
+    assert deliver(server, trigger["id"], RELEASE, secret, "g-1") == (200, first)
+    assert len(service.list_runs(TOKEN)["runs"]) == 1
+
+    rotated = service.triggers.rotate_secret(TOKEN, trigger["id"])["secret"]
+    seen = json.dumps(
+        [
+            service.triggers.list(TOKEN),
+            service.triggers.get(TOKEN, trigger["id"]),
+            service.triggers.firings(TOKEN, trigger["id"]),
+            service.list_events(TOKEN),
+            service.list_audit(TOKEN),
+            service.list_runs(TOKEN),
+            service.get_run(TOKEN, first["run"]),
+            tool(server, "list_triggers", {}),
+        ]
+    ) + caplog.text
+    for value in (secret, rotated):
+        assert value not in seen
+    with service.storage.connect() as conn:
+        stored = json.dumps(
+            [
+                row["record"]
+                for row in conn.execute(
+                    "SELECT record FROM audit WHERE workspace_id=%s UNION ALL "
+                    "SELECT record FROM events WHERE workspace_id=%s UNION ALL "
+                    "SELECT record FROM firings WHERE workspace_id=%s UNION ALL "
+                    "SELECT record FROM triggers WHERE workspace_id=%s",
+                    (service.workspace,) * 4,
+                ).fetchall()
+            ]
+        )
+    for value in (secret, rotated):
+        assert value not in stored

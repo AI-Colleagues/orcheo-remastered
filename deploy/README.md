@@ -89,11 +89,105 @@ cleanup cannot be confirmed it refuses execution. Inspect the cgroup with
 A move to another host requires disabling the old supervisor and independently
 confirming its entire execution group has terminated.
 
+### Public access through a reverse proxy
+
+The API binds only to loopback. To use the console, the CLI and agents from
+anywhere, put a TLS reverse proxy on the same host in front of it, at the
+root of its own hostname. The proxy adds no login of its own: Orcheo's
+sign-in is the only access control, and agents connecting with OAuth
+couldn't pass a second one. Every route except sign-in, OAuth, discovery
+metadata, webhook deliveries and the console's static files requires a
+valid token.
+
+With [Caddy](https://caddyserver.com/), which obtains the certificate and
+sets `X-Forwarded-For` itself:
+
+```caddy
+orcheo.example.com {
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	request_body {
+		max_size 5MB
+	}
+	reverse_proxy 127.0.0.1:8745 {
+		# Send event streams to the client as they are written.
+		flush_interval -1
+		transport http {
+			read_timeout 70m
+		}
+	}
+}
+```
+
+With nginx, in the `http` block:
+
+```nginx
+limit_conn_zone $binary_remote_addr zone=orcheo_clients:10m;
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name orcheo.example.com;
+    ssl_certificate     /etc/letsencrypt/live/orcheo.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/orcheo.example.com/privkey.pem;
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+    client_max_body_size 5m;
+    client_header_timeout 30s;
+    client_body_timeout 30s;
+    limit_conn orcheo_clients 20;
+
+    location / {
+        proxy_pass http://127.0.0.1:8745;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # Event streams and MCP subscriptions must not be buffered, and stay
+        # open for up to an hour.
+        proxy_buffering off;
+        proxy_read_timeout 70m;
+    }
+}
+```
+
+Then set, in the workspace's environment file, and restart the API:
+
+```sh
+ORCHEO_PUBLIC_URL=https://orcheo.example.com
+ORCHEO_TRUST_PROXY=1
+```
+
+`ORCHEO_TRUST_PROXY=1` makes rate limits count the address the proxy saw;
+the API accepts it only from a connection on loopback, so set it only when
+clients can't reach the API except through the proxy. Plain HTTP public
+addresses are refused except on loopback, such as an SSH tunnel, which
+remains an alternative to a proxy for CLI access.
+
+The API cuts off slow, oversized and excess requests itself, so one client
+can't starve signed-in ones. Each limit has a setting in the environment
+file; the API refuses to start if one isn't a positive whole number, and
+`orcheo doctor` reports the values in force under `public access`.
+
+| Setting | Limit | Default |
+| --- | --- | --- |
+| `ORCHEO_MAX_BODY_BYTES` | Request body; twice this at `/mcp`. Larger bodies get `413` and the connection closes. | 2097152 |
+| `ORCHEO_READ_TIMEOUT` | Seconds to send headers, and then the body. Slower headers close the connection; a slower body gets `408`. | 30 |
+| `ORCHEO_KEEPALIVE_TIMEOUT` | Seconds an idle connection stays open | 5 |
+| `ORCHEO_MAX_CONNECTIONS` | Open connections; others get `503` and `Retry-After` | 200 |
+| `ORCHEO_MAX_STREAMS_PER_ACTOR`, `ORCHEO_MAX_STREAMS` | Open event streams per actor and in total; others get `429` | 5, 100 |
+| `ORCHEO_STREAM_LIFETIME` | Seconds an event stream stays open before the client reconnects with its cursor | 3600 |
+| `ORCHEO_API_THREADS` | Operations served at once | 32 |
+
+Failed token checks and webhook deliveries that fail verification are
+limited to 60 per client address in five minutes, after which the API
+answers `429`. Run one API process per workspace: rate limits and event
+fan-out are kept in its memory.
+
 ### Remote access and grants
 
-Use an SSH tunnel or an authenticated TLS reverse proxy for remote CLI access.
-The API itself binds only to loopback. A client sets `ORCHEO_URL` and
-`ORCHEO_TOKEN`. To create separate read/publish and execute identities, keep
+A client sets `ORCHEO_URL` to the public address, or to the API on
+loopback, and `ORCHEO_TOKEN`. To create separate read/publish and execute identities, keep
 their generated credentials in appropriately restricted environment variables
 and apply grants through the operator credential.
 
@@ -279,18 +373,18 @@ revisions retain their original source, route, targets and destination.
 
 ## Web console
 
-The API serves an operations console at `/ui/` on its loopback port. From
-another machine, forward the port over SSH and open
+The API serves an operations console at `/ui/`, at
+`https://orcheo.example.com/ui/` behind the [reverse proxy](#public-access-through-a-reverse-proxy).
+Without a proxy, forward the port over SSH and open
 <http://127.0.0.1:8745/ui/> locally.
 
 ```sh
 ssh -N -L 8745:127.0.0.1:8745 orcheo-host
 ```
 
-The console also works behind the authenticated TLS reverse proxy described
-above, including under a path prefix, because it addresses the API with
-relative URLs. Email sign-in and agent OAuth need the API at the root of its
-origin, so serve it there to use them. Its pages are served with a content security policy that allows
+The console addresses the API with relative URLs, but email sign-in, agent
+OAuth and webhook URLs need the API at the root of its origin, so serve it
+there. Its pages are served with a content security policy that allows
 only the console's own scripts and styles and forbids framing.
 
 Sign in with a code emailed to the address on your grant, or with a token
@@ -378,6 +472,79 @@ the agent's next call. The stdio server works out its tool list from the
 grant once, at startup, so restart the agent's MCP server after changing the
 grant to update the list. The HTTP endpoint lists tools from the caller's
 current permissions on each request.
+
+### Notifications
+
+When a run reaches a final state, or a trigger pauses itself, Orcheo records
+an event in the same transaction: the recipe, revision, run and trigger IDs,
+the state, and for a run that didn't succeed the failed step and its
+diagnostic code. Events never hold inputs, outputs or credentials, reach only
+callers with read access, and are kept for 30 days. An agent maintaining
+recipes reacts to them:
+
+- Over HTTP, a client that speaks MCP 2026-07-28 subscribes to the resource
+  `orcheo://events` with `subscriptions/listen` and is notified within five
+  seconds. It then calls `list_events` with the cursor it last saw.
+- In Claude Code, `orcheo mcp --channel` also forwards each event into the
+  running session as a channel message. Channels are a research preview, so
+  start the session with
+  `MCP_PROTOCOL_NEGOTIATION=legacy claude --dangerously-load-development-channels server:orcheo`.
+- Any client calls `list_events` with its cursor, waiting up to 60 seconds
+  for the next event, and catches up after reconnecting.
+
+Scripts read the same events with `GET /events?after=<cursor>&wait=30` or
+follow `GET /events/stream`, a server-sent event stream that resumes from
+`Last-Event-ID`. After a restore, a cursor from before it fails with
+`EVENT_CURSOR_STALE` and the first cursor of the new history, so a client
+rereads instead of skipping events.
+
+## Schedules and webhooks
+
+A trigger runs one published revision on a cron schedule or on each verified
+webhook delivery, acting as the person who created it. It stores that
+revision's write approval, so creating one needs execute access and the
+approval from `orcheo recipes preview --approval-out`; publishing a new
+revision never moves it.
+
+```sh
+orcheo triggers create release-notes@<revision> --input inputs.json \
+  --approval-file approval.json --schedule "0 9 * * mon-fri" --timezone Europe/Amsterdam
+```
+
+A webhook verifies each delivery with an HMAC-SHA256 signature of the body,
+as GitHub sends, or with the secret as a bearer token. Create webhooks in
+the console's Triggers page, which generates the secret and shows it once
+with the payload URL, `https://orcheo.example.com/hooks/<trigger>`. The CLI
+reads a secret you generated from an environment variable instead:
+
+```sh
+cat > webhook.json <<'JSON'
+{"scheme": "hmac", "signatureHeader": "X-Hub-Signature-256",
+ "signaturePrefix": "sha256=", "deliveryHeader": "X-GitHub-Delivery",
+ "inputs": {"repo": "/repository/name"}, "conditions": {"/action": "published"}}
+JSON
+orcheo triggers create release-notes@<revision> --input owner.json \
+  --approval-file approval.json --webhook webhook.json --secret-env HOOK_SECRET
+orcheo triggers map <trigger> --delivery sample.json
+```
+
+`inputs` takes recipe inputs from JSON pointers into each delivery, merged
+with the fixed inputs; take destinations and other consequential values from
+fixed inputs, since anyone who can make the sender emit a delivery chooses
+the mapped values. `conditions` select which deliveries run. `map` shows
+what a sample delivery would produce without starting a run. Each delivery
+ID starts at most one run, so a sender's retries are safe.
+
+A trigger pauses itself, and records a `trigger.paused` event, when one of
+its runs fails or ends with an unknown outcome, when its revision can no
+longer run, when its owner loses execute access and when a loss is
+acknowledged. Read the run before resuming with
+`orcheo triggers update <trigger> --resume`: a run with an unknown outcome
+may have written. Point a trigger at a fixed revision with
+`--revision <revision> --approval-file approval.json`, which also resumes
+it. `orcheo triggers firings <trigger>` lists what each firing did; firing
+records are kept for 30 days. Agents can create schedules and pause, resume,
+re-point and delete any trigger, but never see a webhook secret.
 
 ## Runtime and server updates
 

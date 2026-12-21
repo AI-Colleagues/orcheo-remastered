@@ -8,6 +8,7 @@ import hmac
 import importlib.metadata
 import platform
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,8 +26,21 @@ from .compiler import (
     write_set,
 )
 from .core import Diagnostic, canonical, conflict, digest, new_id, source_digest
+from .events import (
+    FINAL_STATES,
+    Poller,
+    check_query,
+    expired as events_expired,
+    prune as prune_events,
+    read_events,
+    record_event,
+    run_finished,
+)
 from .runtime import test_fixtures
 from .storage import Storage
+from .triggers import Triggers, pause_for_run
+from .triggers import expired as firings_expired
+from .triggers import prune as prune_firings
 
 
 RUN_STATES = ("queued", "running", "succeeded", "failed", "cancelled", "unknown")
@@ -106,6 +120,10 @@ class Service:
         self.profiles = profiles or {}
         self.runtime = runtime or runtime_id()
         self.retention_seconds = retention_seconds
+        # The API replaces this with its notifier, which wakes waiters as
+        # soon as an event commits.
+        self.events_waiter = Poller()
+        self.triggers = Triggers(self)
         self.run_timeout = run_timeout
         if retention_seconds < 0 or not 1 <= run_timeout <= 3600:
             raise ValueError("Invalid retention period or run deadline")
@@ -758,6 +776,27 @@ class Service:
             or len(writes) != len(set(writes))
         ):
             raise Diagnostic("INVALID_WRITE_SET")
+        with self.storage.transaction(write=True, execution=True) as (conn, state, _):
+            actor = self.authorize(conn, token, "execute")
+            return self.queue_run(
+                conn, state, actor, recipe, revision, inputs, writes, reviewed, key
+            )
+
+    def queue_run(
+        self,
+        conn,
+        state,
+        actor,
+        recipe,
+        revision,
+        inputs,
+        writes,
+        reviewed,
+        key,
+        origin=None,
+    ):
+        """Accept a run for actor in the caller's write transaction. A
+        trigger's firing passes its origin, which the run records."""
         payload = digest(
             {
                 "recipe": recipe,
@@ -767,51 +806,51 @@ class Service:
                 "approval": reviewed,
             }
         )
-        with self.storage.transaction(write=True, execution=True) as (conn, state, _):
-            actor = self.authorize(conn, token, "execute")
-            old = conn.execute(
-                "SELECT record FROM runs WHERE workspace_id=%s AND actor=%s AND request_key=%s",
-                (self.workspace, actor, key),
-            ).fetchone()
-            if old:
-                if old["record"]["payloadDigest"] != payload:
-                    raise conflict("REQUEST_KEY_CONFLICT")
-                return self.safe_run(old["record"], include_outputs=True)
-            if key.split(":")[0] != state["committed"]["epoch"]:
-                raise conflict("REQUEST_EPOCH_LOST")
-            record = self.revision(conn, recipe, revision)
-            builds = self.executable(conn, record)
-            plan = record["lock"]["plan"]
-            validate_value(inputs, plan["inputs"], "INVALID_INPUT", "/inputs")
-            if sorted(writes) != sorted(write_set(plan)):
-                raise conflict("WRITE_SET_NOT_AUTHORIZED", expected=write_set(plan))
-            if writes and reviewed != approval(
-                self.workspace, recipe, revision, record["lock"]["planDigest"]
-            ):
-                raise conflict("WRITE_APPROVAL_REQUIRED")
-            run = {
-                "id": "run_" + new_id(),
-                "recipe": recipe,
-                "revision": revision,
-                "actor": actor,
-                "requestKey": key,
-                "payloadDigest": payload,
-                "state": "queued",
-                "created": now(),
-                "writeSet": writes,
-                "approval": reviewed,
-                "inputs": self.encrypt(inputs),
-                "runtime": self.runtime,
-                "builds": builds,
-                "steps": {},
-                "diagnostics": [],
-                "order": plan["route"],
-            }
-            conn.execute(
-                "INSERT INTO runs(workspace_id,id,recipe,revision,actor,request_key,record) VALUES (%s,%s,%s,%s,%s,%s,%s)",
-                (self.workspace, run["id"], recipe, revision, actor, key, Jsonb(run)),
-            )
-            return self.safe_run(run)
+        old = conn.execute(
+            "SELECT record FROM runs WHERE workspace_id=%s AND actor=%s AND request_key=%s",
+            (self.workspace, actor, key),
+        ).fetchone()
+        if old:
+            if old["record"]["payloadDigest"] != payload:
+                raise conflict("REQUEST_KEY_CONFLICT")
+            return self.safe_run(old["record"], include_outputs=True)
+        if key.split(":")[0] != state["committed"]["epoch"]:
+            raise conflict("REQUEST_EPOCH_LOST")
+        record = self.revision(conn, recipe, revision)
+        builds = self.executable(conn, record)
+        plan = record["lock"]["plan"]
+        validate_value(inputs, plan["inputs"], "INVALID_INPUT", "/inputs")
+        if sorted(writes) != sorted(write_set(plan)):
+            raise conflict("WRITE_SET_NOT_AUTHORIZED", expected=write_set(plan))
+        if writes and reviewed != approval(
+            self.workspace, recipe, revision, record["lock"]["planDigest"]
+        ):
+            raise conflict("WRITE_APPROVAL_REQUIRED")
+        run = {
+            "id": "run_" + new_id(),
+            "recipe": recipe,
+            "revision": revision,
+            "actor": actor,
+            "requestKey": key,
+            "payloadDigest": payload,
+            "state": "queued",
+            "created": now(),
+            "writeSet": writes,
+            "approval": reviewed,
+            "inputs": self.encrypt(inputs),
+            "runtime": self.runtime,
+            "builds": builds,
+            "steps": {},
+            "diagnostics": [],
+            "order": plan["route"],
+        }
+        if origin:
+            run.update(origin)
+        conn.execute(
+            "INSERT INTO runs(workspace_id,id,recipe,revision,actor,request_key,record) VALUES (%s,%s,%s,%s,%s,%s,%s)",
+            (self.workspace, run["id"], recipe, revision, actor, key, Jsonb(run)),
+        )
+        return self.safe_run(run)
 
     def run_record(self, conn, id):
         row = conn.execute(
@@ -823,10 +862,52 @@ class Service:
         return row["record"]
 
     def update_run(self, conn, run):
-        conn.execute(
-            "UPDATE runs SET record=%s WHERE workspace_id=%s AND id=%s",
+        """Store a run. Reaching a final state also records its event, in
+        the same transaction."""
+        row = conn.execute(
+            """
+            UPDATE runs r SET record=%s FROM runs previous
+            WHERE r.workspace_id=%s AND r.id=%s
+              AND previous.workspace_id=r.workspace_id AND previous.id=r.id
+            RETURNING previous.record->>'state' AS state
+            """,
             (Jsonb(run), self.workspace, run["id"]),
-        )
+        ).fetchone()
+        if (
+            row
+            and row["state"] not in FINAL_STATES
+            and run["state"] in FINAL_STATES
+        ):
+            record_event(conn, self.workspace, run_finished(run, run["finished"]))
+            pause_for_run(conn, self.workspace, run)
+
+    def list_events(self, token, after=None, recipe=None, limit=50, wait=0):
+        """Events after a cursor, oldest first, waiting up to `wait` seconds
+        for the next one. Like run inspection, a restored snapshot with
+        unverified history is visible only to administrators."""
+        check_query(after, recipe, limit, wait)
+        deadline = time.monotonic() + wait
+        waiter = self.events_waiter
+        while True:
+            generation = waiter.generation
+            with self.storage.transaction(snapshot=True) as (conn, _, verified):
+                grant = self.caller(conn, token)
+                if "read" not in grant["permissions"]:
+                    raise conflict("ACCESS_DENIED")
+                if not verified and "administer" not in grant["permissions"]:
+                    raise conflict("HISTORY_UNVERIFIED")
+                epoch = self.storage.db_head(conn)["epoch"]
+                events, cursor = read_events(
+                    conn, self.workspace, epoch, after, recipe, limit
+                )
+            remaining = deadline - time.monotonic()
+            if events or remaining <= 0:
+                result = {"events": events, "cursor": cursor}
+                if not verified:
+                    result["recoveryStatus"] = "unverified_snapshot"
+                return result
+            after = cursor
+            waiter.wait(generation, remaining)
 
     def safe_run(self, run, include_outputs=False):
         fields = (
@@ -842,6 +923,8 @@ class Service:
             "diagnostics",
             "cancelRequested",
             "payloadExpired",
+            "trigger",
+            "firing",
         )
         result = {key: run[key] for key in fields if key in run}
 
@@ -949,7 +1032,9 @@ class Service:
                     if datetime.fromisoformat(row["record"]["finished"]).timestamp()
                     <= cutoff
                 ]
-            if expired:
+                old_events = events_expired(conn, self.workspace)
+                old_firings = firings_expired(conn, self.workspace)
+            if expired or old_events or old_firings:
                 with self.storage.transaction(
                     write=True, session=session, locked=True
                 ) as (conn, _, _):
@@ -958,6 +1043,8 @@ class Service:
                         run.pop("outputs", None)
                         run["payloadExpired"] = True
                         self.update_run(conn, run)
+                    prune_events(conn, self.workspace)
+                    prune_firings(conn, self.workspace)
             return len(expired)
 
     def list_grants(self, token):

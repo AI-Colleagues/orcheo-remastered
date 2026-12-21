@@ -48,8 +48,12 @@ READ = [
     "preview_revision",
     "list_runs",
     "get_run",
+    "list_events",
     "list_connections",
 ]
+# Registered after the run tools, so listed after them.
+TRIGGERS_READ = ["list_triggers"]
+TRIGGERS_EXECUTE = ["create_schedule", "update_trigger", "delete_trigger"]
 STUB_TOKEN = "mcp-stub-token"
 
 
@@ -102,7 +106,10 @@ def test_negotiates_stateless_and_legacy_revisions(offline):
     discovered = ask(offline, "server/discover")["result"]
     assert discovered["resultType"] == "complete"
     assert discovered["supportedVersions"] == list(MODERN_VERSIONS + LEGACY_VERSIONS)
-    assert discovered["capabilities"] == {"tools": {}}
+    assert discovered["capabilities"] == {
+        "tools": {},
+        "resources": {"subscribe": True},
+    }
     assert discovered["_meta"][SERVER_INFO]["name"] == "orcheo"
     assert discovered["cacheScope"] == "public" and discovered["ttlMs"] > 0
     assert "submit_run" in discovered["instructions"]
@@ -143,7 +150,10 @@ def test_negotiates_stateless_and_legacy_revisions(offline):
         meta=False,
     )["result"]
     assert initialized["protocolVersion"] == "2025-06-18"
-    assert initialized["capabilities"] == {"tools": {"listChanged": False}}
+    assert initialized["capabilities"] == {
+        "tools": {"listChanged": False},
+        "resources": {"subscribe": False, "listChanged": False},
+    }
     assert initialized["serverInfo"]["name"] == "orcheo"
     legacy = ask(offline, "tools/list", meta=False)["result"]
     assert "resultType" not in legacy and "ttlMs" not in legacy
@@ -165,7 +175,7 @@ def test_rejects_malformed_messages(offline):
     batch = offline.process([message("tools/list")])
     assert batch["id"] is None and batch["error"]["code"] == -32600
     assert offline.process({"id": 1, "method": "tools/list"})["error"]["code"] == -32600
-    assert ask(offline, "resources/list")["error"]["code"] == -32601
+    assert ask(offline, "prompts/list")["error"]["code"] == -32601
     assert ask(offline, "ping", meta=False) == {"jsonrpc": "2.0", "id": 1, "result": {}}
     assert (
         offline.process(
@@ -307,7 +317,7 @@ def stub(monkeypatch):
 
 def test_lists_only_tools_the_grant_allows(stub):
     reader = Server()
-    assert names(reader) == OFFLINE + READ
+    assert names(reader) == OFFLINE + READ + TRIGGERS_READ
     assert ask(reader, "tools/call", {"name": "submit_run"})["error"]["code"] == -32602
     assert data(reader, "workspace_status")["permissions"] == ["read"]
 
@@ -317,6 +327,8 @@ def test_lists_only_tools_the_grant_allows(stub):
         "new_request_key",
         "submit_run",
         "cancel_run",
+        *TRIGGERS_READ,
+        *TRIGGERS_EXECUTE,
     ]
     # The list is fixed for the life of the server.
     stub.permissions = ["read"]
@@ -542,7 +554,7 @@ def test_agent_publishes_runs_and_administers(tmp_path, monkeypatch):
 
         monkeypatch.setenv("ORCHEO_TOKEN", "reviewer-token-for-tests")
         reviewer = Server()
-        assert names(reviewer) == OFFLINE + READ
+        assert names(reviewer) == OFFLINE + READ + TRIGGERS_READ
         assert (
             ask(reviewer, "tools/call", {"name": "submit_run", "arguments": request})[
                 "error"

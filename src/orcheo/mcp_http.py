@@ -1,7 +1,8 @@
 """The MCP server over Streamable HTTP at the API's `/mcp` endpoint.
 
 The endpoint is stateless: each POST carries one JSON-RPC message and gets
-one JSON answer, and the server offers no event stream. Agents authorize
+one JSON answer. The one exception is subscriptions/listen, whose answer is
+an event stream that web.py serves. Agents authorize
 with OAuth 2.1 (see auth.py), or send a grant token as the stdio server
 does. Tools run in the API process and act as the caller, with only the
 permissions the caller's grant and approved scopes allow.
@@ -14,8 +15,12 @@ from collections import OrderedDict
 
 from .core import MAX_BYTES, Diagnostic, parse_json
 from .mcp_server import (
+    EVENTS_URI,
     INSTRUCTIONS,
+    INVALID_PARAMS,
     INVALID_REQUEST,
+    METHOD_NOT_FOUND,
+    ProtocolError,
     LEGACY_VERSIONS,
     MODERN_VERSIONS,
     PARSE_ERROR,
@@ -42,6 +47,43 @@ REMOTE_TERMS = (
 )
 assert LOCAL_TERMS in INSTRUCTIONS
 REMOTE_INSTRUCTIONS = INSTRUCTIONS.replace(LOCAL_TERMS, REMOTE_TERMS)
+
+
+class Subscription:
+    """An accepted subscriptions/listen request: what web.py streams."""
+
+    def __init__(self, id, actor, token, honored):
+        self.id = id
+        self.actor = actor
+        self.token = token
+        self.honored = honored
+
+
+def listen(server, message, caller, token, legacy):
+    """Validate subscriptions/listen. Returns a Subscription, or an error
+    response. Only events are offered, and only to callers with read
+    access; the acknowledgment names what is honored."""
+    id = message.get("id")
+    if not valid_id(id):
+        return error(None, INVALID_REQUEST, "Invalid request")
+    params = message.get("params")
+    if not isinstance(params, dict):
+        return error(id, INVALID_PARAMS, "params must be an object")
+    try:
+        if not server.era(params, legacy):
+            raise ProtocolError(METHOD_NOT_FOUND, "Method not found: subscriptions/listen")
+    except ProtocolError as exc:
+        return error(id, exc.code, exc.message, exc.data)
+    wanted = params.get("notifications")
+    if not isinstance(wanted, dict):
+        return error(id, INVALID_PARAMS, "notifications must be an object")
+    uris = wanted.get("resourceSubscriptions", [])
+    if not isinstance(uris, list) or not all(isinstance(uri, str) for uri in uris):
+        return error(id, INVALID_PARAMS, "resourceSubscriptions must list URIs")
+    honored = {}
+    if EVENTS_URI in uris and "read" in caller["permissions"]:
+        honored["resourceSubscriptions"] = [EVENTS_URI]
+    return Subscription(id, caller["actor"], token, honored)
 
 
 class RemoteServer(Server):
@@ -136,6 +178,9 @@ class Endpoint:
         server = self.server(caller["actor"])
         server.caller.token = token
         server.caller.permissions = caller["permissions"]
+        if isinstance(message, dict) and message.get("method") == "subscriptions/listen":
+            result = listen(server, message, caller, token, legacy)
+            return 200, JSON, result, []
         id = message.get("id") if isinstance(message, dict) else None
         tracked = (
             isinstance(message, dict)

@@ -1,0 +1,1051 @@
+"""Schedules and webhooks: triggers that start runs of one revision.
+
+A trigger carries the write approval for exactly one revision, acts as its
+owner and pauses itself instead of repeating a failure. Each firing goes
+through the same acceptance path as POST /runs, inside one fenced
+transaction that also records the firing, so a scheduler restart, a second
+scheduler or a repeated delivery finds the existing run.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import re
+import secrets
+from datetime import datetime, timedelta, timezone
+from datetime import time as wall_time
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from psycopg.types.json import Jsonb
+
+from .compiler import approval as approval_for
+from .compiler import validate_value, write_set
+from .core import Diagnostic, canonical, conflict, new_id, parse_json
+from .events import record_event, run_finished, trigger_paused
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS triggers (
+    workspace_id text REFERENCES workspaces, id text, record jsonb NOT NULL,
+    created timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(workspace_id, id)
+);
+CREATE TABLE IF NOT EXISTS firings (
+    workspace_id text REFERENCES workspaces, trigger_id text NOT NULL,
+    key text NOT NULL, record jsonb NOT NULL,
+    created timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(workspace_id, trigger_id, key)
+);
+CREATE INDEX IF NOT EXISTS firings_created ON firings(workspace_id, trigger_id, created);
+"""
+
+QUEUE_LIMIT = 10
+RETENTION_DAYS = 30
+# A firing found this late, for example after the service was down, is
+# recorded as missed rather than run.
+GRACE = timedelta(seconds=60)
+UNFINISHED = ("queued", "running")
+TRIGGER_ID = re.compile(r"trg_[0-9a-f]{32}")
+HEADER = re.compile(r"[A-Za-z0-9-]{1,64}")
+PREFIX = re.compile(r"[ -~]{0,32}")
+INPUT_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
+SECRET_ENV = re.compile(r"[ -~]{16,256}")
+MAX_CONDITIONS = 16
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def iso(moment):
+    return moment.astimezone(timezone.utc).isoformat()
+
+
+# Schedules
+
+MONTHS = {
+    name: number
+    for number, name in enumerate(
+        "jan feb mar apr may jun jul aug sep oct nov dec".split(), 1
+    )
+}
+WEEKDAYS = {
+    name: number for number, name in enumerate("sun mon tue wed thu fri sat".split())
+}
+
+
+def invalid_schedule(reason):
+    return Diagnostic("INVALID_SCHEDULE", reason=reason)
+
+
+def parse_field(text, low, high, names):
+    values = set()
+    for item in text.split(","):
+        base, _, step_text = item.partition("/")
+        if step_text:
+            if not step_text.isdigit() or int(step_text) < 1:
+                raise invalid_schedule(f"Invalid step in {text!r}")
+            step = int(step_text)
+        else:
+            step = 1
+
+        def value(part):
+            part = part.lower()
+            if part in names:
+                return names[part]
+            if not part.isdigit():
+                raise invalid_schedule(f"Invalid value {part!r}")
+            number = int(part)
+            if not low <= number <= high:
+                raise invalid_schedule(f"{number} is outside {low}-{high}")
+            return number
+
+        if base == "*":
+            start, end = low, high
+        elif "-" in base:
+            first, last = base.split("-", 1)
+            start, end = value(first), value(last)
+            if start > end:
+                raise invalid_schedule(f"Invalid range {base!r}")
+        else:
+            start = value(base)
+            end = high if step_text else start
+        values.update(range(start, end + 1, step))
+    return values
+
+
+class Cron:
+    """A five-field cron expression: minute, hour, day of month, month and
+    day of week. When both day fields are restricted, either may match, as
+    in Vixie cron."""
+
+    def __init__(self, expression):
+        if not isinstance(expression, str):
+            raise invalid_schedule("The schedule must be a cron expression")
+        parts = expression.split()
+        if len(parts) != 5:
+            raise invalid_schedule("A cron expression has five fields")
+        self.expression = " ".join(parts)
+        self.minutes = sorted(parse_field(parts[0], 0, 59, {}))
+        self.hours = sorted(parse_field(parts[1], 0, 23, {}))
+        self.days = parse_field(parts[2], 1, 31, {})
+        self.months = parse_field(parts[3], 1, 12, MONTHS)
+        self.weekdays = {day % 7 for day in parse_field(parts[4], 0, 7, WEEKDAYS)}
+        self.any_day = parts[2] == "*"
+        self.any_weekday = parts[4] == "*"
+
+    def matches(self, day):
+        if day.month not in self.months:
+            return False
+        in_month = day.day in self.days
+        in_week = day.isoweekday() % 7 in self.weekdays
+        if self.any_day and self.any_weekday:
+            return True
+        if self.any_day:
+            return in_week
+        if self.any_weekday:
+            return in_month
+        return in_month or in_week
+
+    def next_after(self, after, tz):
+        """The first due time strictly after `after`, in UTC.
+
+        Due times are local wall times. One that the clock skips is not
+        fired, and one that it repeats fires once, at its first occurrence.
+        """
+        local = after.astimezone(tz).replace(tzinfo=None, second=0, microsecond=0)
+        day = local.date()
+        for _ in range(366 * 5):
+            if self.matches(day):
+                for hour in self.hours:
+                    for minute in self.minutes:
+                        wall = datetime.combine(day, wall_time(hour, minute))
+                        if wall < local:
+                            continue
+                        moment = wall.replace(tzinfo=tz).astimezone(timezone.utc)
+                        if moment.astimezone(tz).replace(tzinfo=None) != wall:
+                            continue  # The clock skips this local time.
+                        if moment > after:
+                            return moment
+            day += timedelta(days=1)
+        raise invalid_schedule("The schedule never fires")
+
+
+def zone(name):
+    if not isinstance(name, str) or not name or len(name) > 64:
+        raise invalid_schedule("Name an IANA timezone, such as Europe/Amsterdam")
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise invalid_schedule(f"Unknown timezone {name!r}") from None
+
+
+# Webhook deliveries
+
+
+def resolve_pointer(document, pointer):
+    """Resolve an RFC 6901 JSON pointer. Raises KeyError when absent."""
+    if pointer == "":
+        return document
+    if not pointer.startswith("/"):
+        raise KeyError(pointer)
+    value = document
+    for raw in pointer[1:].split("/"):
+        part = raw.replace("~1", "/").replace("~0", "~")
+        if isinstance(value, dict):
+            value = value[part]
+        elif isinstance(value, list) and re.fullmatch(r"0|[1-9][0-9]*", part):
+            value = value[int(part)]
+        else:
+            raise KeyError(pointer)
+    return value
+
+
+def valid_pointer(value):
+    return isinstance(value, str) and (value == "" or value.startswith("/")) and len(
+        value
+    ) <= 256
+
+
+def check_webhook(config):
+    if not isinstance(config, dict):
+        raise Diagnostic("INVALID_WEBHOOK", path="/webhook")
+    allowed = {
+        "scheme",
+        "signatureHeader",
+        "signaturePrefix",
+        "deliveryHeader",
+        "inputs",
+        "conditions",
+        "queueLimit",
+    }
+    if set(config) - allowed:
+        raise Diagnostic("INVALID_WEBHOOK", path="/webhook")
+    scheme = config.get("scheme")
+    if scheme not in ("hmac", "bearer"):
+        raise Diagnostic("INVALID_WEBHOOK", path="/webhook/scheme")
+    result = {"scheme": scheme}
+    if scheme == "hmac":
+        header = config.get("signatureHeader")
+        if not isinstance(header, str) or not HEADER.fullmatch(header):
+            raise Diagnostic("INVALID_WEBHOOK", path="/webhook/signatureHeader")
+        prefix = config.get("signaturePrefix", "")
+        if not isinstance(prefix, str) or not PREFIX.fullmatch(prefix):
+            raise Diagnostic("INVALID_WEBHOOK", path="/webhook/signaturePrefix")
+        result.update(signatureHeader=header, signaturePrefix=prefix)
+    elif "signatureHeader" in config or "signaturePrefix" in config:
+        raise Diagnostic("INVALID_WEBHOOK", path="/webhook/signatureHeader")
+    delivery = config.get("deliveryHeader")
+    if delivery is not None and (
+        not isinstance(delivery, str) or not HEADER.fullmatch(delivery)
+    ):
+        raise Diagnostic("INVALID_WEBHOOK", path="/webhook/deliveryHeader")
+    result["deliveryHeader"] = delivery
+    inputs = config.get("inputs", {})
+    if not isinstance(inputs, dict) or not all(
+        isinstance(name, str) and INPUT_NAME.fullmatch(name) and valid_pointer(value)
+        for name, value in inputs.items()
+    ):
+        raise Diagnostic("INVALID_WEBHOOK", path="/webhook/inputs")
+    conditions = config.get("conditions", {})
+    if (
+        not isinstance(conditions, dict)
+        or len(conditions) > MAX_CONDITIONS
+        or not all(valid_pointer(pointer) for pointer in conditions)
+    ):
+        raise Diagnostic("INVALID_WEBHOOK", path="/webhook/conditions")
+    canonical(conditions)
+    limit = config.get("queueLimit", QUEUE_LIMIT)
+    if type(limit) is not int or not 1 <= limit <= QUEUE_LIMIT:
+        raise Diagnostic("INVALID_WEBHOOK", path="/webhook/queueLimit")
+    result.update(inputs=inputs, conditions=conditions, queueLimit=limit)
+    return result
+
+
+def evaluate(webhook, fixed, delivery):
+    """The condition results and inputs a delivery yields, without running.
+    Returns (matched, conditions, inputs, problem)."""
+    conditions = []
+    for pointer, expected in webhook["conditions"].items():
+        try:
+            actual = resolve_pointer(delivery, pointer)
+            present = True
+        except (KeyError, IndexError, TypeError):
+            actual, present = None, False
+        conditions.append(
+            {
+                "pointer": pointer,
+                "expected": expected,
+                "present": present,
+                "matched": present and canonical(actual) == canonical(expected),
+            }
+        )
+    matched = all(item["matched"] for item in conditions)
+    inputs = dict(fixed)
+    problem = None
+    for name, pointer in webhook["inputs"].items():
+        try:
+            inputs[name] = resolve_pointer(delivery, pointer)
+        except (KeyError, IndexError, TypeError):
+            problem = {"code": "DELIVERY_FIELD_MISSING", "input": name, "pointer": pointer}
+            break
+    return matched, conditions, inputs, problem
+
+
+def header(headers, name):
+    value = headers.get(name)
+    return value if isinstance(value, str) else None
+
+
+def verified(webhook, secret, headers, body):
+    if webhook["scheme"] == "bearer":
+        given = header(headers, "Authorization") or ""
+        if not given.startswith("Bearer "):
+            return False
+        return hmac.compare_digest(given[7:].encode(), secret.encode())
+    given = header(headers, webhook["signatureHeader"]) or ""
+    prefix = webhook["signaturePrefix"]
+    if not given.startswith(prefix):
+        return False
+    expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(given[len(prefix) :].strip().lower().encode(), expected.encode())
+
+
+def delivery_id(webhook, headers, body):
+    if webhook["deliveryHeader"]:
+        value = header(headers, webhook["deliveryHeader"])
+        if value and len(value) <= 128 and value.isprintable():
+            return value
+    return hashlib.sha256(body).hexdigest()
+
+
+# Pausing
+
+
+def save(conn, workspace, trigger):
+    trigger["updated"] = iso(now_utc())
+    conn.execute(
+        "UPDATE triggers SET record=%s WHERE workspace_id=%s AND id=%s",
+        (Jsonb(trigger), workspace, trigger["id"]),
+    )
+
+
+def pause(conn, workspace, trigger, reason, run=None, event=True):
+    """Pause a trigger in the caller's transaction. A pause the trigger
+    makes itself records a trigger.paused event."""
+    if trigger["state"] == "paused":
+        return
+    moment = iso(now_utc())
+    trigger.update(state="paused", pausedReason=reason, pausedAt=moment)
+    save(conn, workspace, trigger)
+    if event:
+        record_event(conn, workspace, trigger_paused(trigger, reason, moment, run))
+
+
+def load(conn, workspace, trigger_id, lock=False):
+    row = conn.execute(
+        "SELECT record FROM triggers WHERE workspace_id=%s AND id=%s"
+        + (" FOR UPDATE" if lock else ""),
+        (workspace, trigger_id),
+    ).fetchone()
+    return row["record"] if row else None
+
+
+def pause_for_run(conn, workspace, run):
+    """Called when a run reaches a final state. A triggered run that fails
+    pauses its trigger, and one that ends unknown always does, so a write
+    whose outcome is unknown isn't repeated. A cancelled run doesn't."""
+    trigger_id = run.get("trigger")
+    if not trigger_id or run["state"] not in ("failed", "unknown"):
+        return
+    trigger = load(conn, workspace, trigger_id, lock=True)
+    if trigger is None or trigger["state"] != "active":
+        return
+    if run["state"] == "failed" and run["revision"] != trigger["revision"]:
+        return
+    code = run_finished(run, "")["code"] or "RUN_FAILED"
+    pause(conn, workspace, trigger, code, run=run["id"])
+
+
+def pause_all(conn, workspace, reason):
+    """Pause every active trigger, as acknowledging a loss does."""
+    rows = conn.execute(
+        "SELECT record FROM triggers WHERE workspace_id=%s AND record->>'state'='active' ORDER BY id",
+        (workspace,),
+    ).fetchall()
+    for row in rows:
+        pause(conn, workspace, row["record"], reason)
+
+
+def prune(conn, workspace):
+    return conn.execute(
+        "DELETE FROM firings WHERE workspace_id=%s AND created < clock_timestamp() - %s * interval '1 day'",
+        (workspace, RETENTION_DAYS),
+    ).rowcount
+
+
+def expired(conn, workspace):
+    return bool(
+        conn.execute(
+            "SELECT 1 FROM firings WHERE workspace_id=%s AND created < clock_timestamp() - %s * interval '1 day' LIMIT 1",
+            (workspace, RETENTION_DAYS),
+        ).fetchone()
+    )
+
+
+def view(trigger):
+    """A trigger as callers see it: never its secret."""
+    result = {
+        key: trigger[key]
+        for key in (
+            "id",
+            "recipe",
+            "revision",
+            "kind",
+            "owner",
+            "state",
+            "pausedReason",
+            "pausedAt",
+            "inputs",
+            "writes",
+            "approval",
+            "lastRun",
+            "created",
+            "updated",
+        )
+        if key in trigger
+    }
+    if trigger["kind"] == "schedule":
+        result["schedule"] = dict(trigger["schedule"])
+    else:
+        result["webhook"] = {
+            key: value
+            for key, value in trigger["webhook"].items()
+            if key != "secret"
+        }
+        result["webhook"]["path"] = f"/hooks/{trigger['id']}"
+    return result
+
+
+class Triggers:
+    """Trigger operations for one workspace's service."""
+
+    def __init__(self, service, clock=now_utc):
+        self.service = service
+        self.clock = clock
+
+    @property
+    def workspace(self):
+        return self.service.workspace
+
+    @property
+    def storage(self):
+        return self.service.storage
+
+    # Validation
+
+    def target(self, conn, recipe, revision, reviewed):
+        """The revision's record and write set, checking its approval as
+        POST /runs does."""
+        record = self.service.revision(conn, recipe, revision)
+        plan = record["lock"]["plan"]
+        writes = write_set(plan)
+        expected = approval_for(
+            self.workspace, recipe, revision, record["lock"]["planDigest"]
+        )
+        if reviewed is not None and reviewed != expected:
+            raise conflict("WRITE_APPROVAL_REQUIRED")
+        if writes and reviewed is None:
+            raise conflict("WRITE_APPROVAL_REQUIRED")
+        return record, writes
+
+    @staticmethod
+    def check_inputs(plan, kind, inputs, webhook=None):
+        if not isinstance(inputs, dict):
+            raise Diagnostic("INVALID_INPUT", path="/inputs")
+        if kind == "schedule":
+            validate_value(inputs, plan["inputs"], "INVALID_INPUT", "/inputs")
+            return
+        properties = plan["inputs"].get("properties", {})
+        for name in webhook["inputs"]:
+            if name not in properties:
+                raise Diagnostic("INVALID_INPUT", path=f"/webhook/inputs/{name}")
+            if name in inputs:
+                raise Diagnostic("INVALID_INPUT", path=f"/inputs/{name}")
+        for name in inputs:
+            if name not in properties:
+                raise Diagnostic("INVALID_INPUT", path=f"/inputs/{name}")
+
+    def schedule(self, config, after):
+        if not isinstance(config, dict) or set(config) - {"cron", "timezone"}:
+            raise invalid_schedule("A schedule has cron and timezone")
+        cron = Cron(config.get("cron"))
+        tz = zone(config.get("timezone", "UTC"))
+        return {
+            "cron": cron.expression,
+            "timezone": tz.key,
+            "next": iso(cron.next_after(after, tz)),
+        }
+
+    @staticmethod
+    def mcp_caller(token):
+        from .service import MCPToken
+
+        return isinstance(token, MCPToken)
+
+    def readable(self, conn, token, verified):
+        grant = self.service.caller(conn, token)
+        if "read" not in grant["permissions"]:
+            raise conflict("ACCESS_DENIED")
+        if not verified and "administer" not in grant["permissions"]:
+            raise conflict("HISTORY_UNVERIFIED")
+        return grant
+
+    # Operations
+
+    def list(self, token):
+        with self.storage.transaction(snapshot=True) as (conn, _, verified):
+            self.readable(conn, token, verified)
+            rows = conn.execute(
+                "SELECT record FROM triggers WHERE workspace_id=%s ORDER BY created, id",
+                (self.workspace,),
+            ).fetchall()
+            result = {"triggers": [view(row["record"]) for row in rows]}
+            if not verified:
+                result["recoveryStatus"] = "unverified_snapshot"
+            return result
+
+    def get(self, token, trigger_id):
+        with self.storage.transaction(snapshot=True) as (conn, _, verified):
+            self.readable(conn, token, verified)
+            trigger = load(conn, self.workspace, trigger_id)
+            if trigger is None:
+                raise conflict("TRIGGER_NOT_FOUND")
+            return view(trigger)
+
+    def create(self, token, body):
+        if not isinstance(body, dict):
+            raise Diagnostic("INVALID_REQUEST")
+        kind = "webhook" if "webhook" in body else "schedule"
+        allowed = {"recipe", "revision", "approval", "inputs", kind, "secret"}
+        if set(body) - allowed or ("schedule" in body and "webhook" in body):
+            raise Diagnostic("INVALID_TRIGGER")
+        if kind == "webhook" and self.mcp_caller(token):
+            # A webhook's secret is shown once to a person; agents never see one.
+            raise conflict("WEBHOOK_REQUIRES_CONSOLE")
+        if "secret" in body and (
+            kind != "webhook"
+            or not isinstance(body["secret"], str)
+            or not SECRET_ENV.fullmatch(body["secret"])
+        ):
+            raise Diagnostic("INVALID_WEBHOOK_SECRET")
+        inputs = body.get("inputs", {})
+        with self.storage.transaction(write=True) as (conn, _, _):
+            actor = self.service.authorize(conn, token, "execute")
+            record, writes = self.target(
+                conn, body.get("recipe"), body.get("revision"), body.get("approval")
+            )
+            plan = record["lock"]["plan"]
+            trigger = {
+                "id": "trg_" + new_id(),
+                "recipe": body["recipe"],
+                "revision": body["revision"],
+                "kind": kind,
+                "owner": actor,
+                "state": "active",
+                "inputs": inputs,
+                "writes": writes,
+                "approval": body.get("approval") if writes else None,
+                "lastRun": None,
+                "created": iso(self.clock()),
+            }
+            secret = None
+            if kind == "schedule":
+                self.check_inputs(plan, kind, inputs)
+                trigger["schedule"] = self.schedule(body.get("schedule"), self.clock())
+            else:
+                webhook = check_webhook(body["webhook"])
+                self.check_inputs(plan, kind, inputs, webhook)
+                secret = body.get("secret") or secrets.token_urlsafe(32)
+                webhook["secret"] = self.service.encrypt(secret)
+                trigger["webhook"] = webhook
+            conn.execute(
+                "INSERT INTO triggers(workspace_id,id,record) VALUES (%s,%s,%s)",
+                (self.workspace, trigger["id"], Jsonb(trigger)),
+            )
+            self.storage.audit(
+                conn, actor, "trigger-create", trigger=trigger["id"], kind=kind
+            )
+            result = view(trigger)
+            if secret is not None and "secret" not in body:
+                # Shown this once; only its encryption is stored.
+                result["secret"] = secret
+            return result
+
+    def update(self, token, trigger_id, body):
+        if not isinstance(body, dict) or not body or set(body) - {
+            "paused",
+            "revision",
+            "approval",
+            "inputs",
+            "schedule",
+            "webhook",
+        }:
+            raise Diagnostic("INVALID_REQUEST")
+        if "paused" in body and not isinstance(body["paused"], bool):
+            raise Diagnostic("INVALID_REQUEST")
+        with self.storage.transaction(write=True) as (conn, _, _):
+            actor = self.service.authorize(conn, token, "execute")
+            trigger = load(conn, self.workspace, trigger_id, lock=True)
+            if trigger is None:
+                raise conflict("TRIGGER_NOT_FOUND")
+            changes = sorted(body)
+            repoint = "revision" in body
+            if "approval" in body and not repoint:
+                raise Diagnostic("INVALID_REQUEST")
+            revision = body.get("revision", trigger["revision"])
+            if repoint:
+                # Another revision needs its own approval, and the caller who
+                # obtained it becomes the owner.
+                record, writes = self.target(
+                    conn, trigger["recipe"], revision, body.get("approval")
+                )
+                trigger.update(
+                    revision=revision,
+                    writes=writes,
+                    approval=body.get("approval") if writes else None,
+                    owner=actor,
+                )
+            else:
+                record = self.service.revision(conn, trigger["recipe"], revision)
+            plan = record["lock"]["plan"]
+            if "webhook" in body:
+                if trigger["kind"] != "webhook":
+                    raise Diagnostic("INVALID_TRIGGER")
+                secret = trigger["webhook"]["secret"]
+                trigger["webhook"] = {**check_webhook(body["webhook"]), "secret": secret}
+            if "schedule" in body:
+                if trigger["kind"] != "schedule":
+                    raise Diagnostic("INVALID_TRIGGER")
+                trigger["schedule"] = self.schedule(body["schedule"], self.clock())
+            if "inputs" in body:
+                trigger["inputs"] = body["inputs"]
+            self.check_inputs(
+                plan, trigger["kind"], trigger["inputs"], trigger.get("webhook")
+            )
+            resume = repoint or body.get("paused") is False
+            if body.get("paused") is True:
+                pause(conn, self.workspace, trigger, "PAUSED_BY_CALLER", event=False)
+            elif resume and trigger["state"] == "paused":
+                trigger["state"] = "active"
+                trigger.pop("pausedReason", None)
+                trigger.pop("pausedAt", None)
+                if trigger["kind"] == "schedule":
+                    # Firings missed while paused are not made up.
+                    trigger["schedule"] = self.schedule(
+                        {
+                            key: trigger["schedule"][key]
+                            for key in ("cron", "timezone")
+                        },
+                        self.clock(),
+                    )
+            save(conn, self.workspace, trigger)
+            self.storage.audit(
+                conn, actor, "trigger-update", trigger=trigger_id, changes=changes
+            )
+            return view(trigger)
+
+    def delete(self, token, trigger_id):
+        with self.storage.transaction(write=True) as (conn, _, _):
+            actor = self.service.authorize(conn, token, "execute")
+            if load(conn, self.workspace, trigger_id) is None:
+                raise conflict("TRIGGER_NOT_FOUND")
+            conn.execute(
+                "DELETE FROM firings WHERE workspace_id=%s AND trigger_id=%s",
+                (self.workspace, trigger_id),
+            )
+            conn.execute(
+                "DELETE FROM triggers WHERE workspace_id=%s AND id=%s",
+                (self.workspace, trigger_id),
+            )
+            self.storage.audit(conn, actor, "trigger-delete", trigger=trigger_id)
+            return {"deleted": trigger_id}
+
+    def rotate_secret(self, token, trigger_id, secret=None):
+        if self.mcp_caller(token):
+            raise conflict("WEBHOOK_REQUIRES_CONSOLE")
+        if secret is not None and (
+            not isinstance(secret, str) or not SECRET_ENV.fullmatch(secret)
+        ):
+            raise Diagnostic("INVALID_WEBHOOK_SECRET")
+        with self.storage.transaction(write=True) as (conn, _, _):
+            actor = self.service.authorize(conn, token, "execute")
+            trigger = load(conn, self.workspace, trigger_id, lock=True)
+            if trigger is None:
+                raise conflict("TRIGGER_NOT_FOUND")
+            if trigger["kind"] != "webhook":
+                raise Diagnostic("INVALID_TRIGGER")
+            chosen = secret or secrets.token_urlsafe(32)
+            trigger["webhook"]["secret"] = self.service.encrypt(chosen)
+            save(conn, self.workspace, trigger)
+            self.storage.audit(conn, actor, "trigger-secret", trigger=trigger_id)
+            return {"trigger": trigger_id, **({} if secret else {"secret": chosen})}
+
+    def map(self, token, trigger_id, body):
+        """What a sample delivery would do, without starting a run."""
+        if not isinstance(body, dict) or "delivery" not in body:
+            raise Diagnostic("INVALID_REQUEST")
+        with self.storage.transaction(snapshot=True) as (conn, _, verified):
+            self.readable(conn, token, verified)
+            trigger = load(conn, self.workspace, trigger_id)
+            if trigger is None:
+                raise conflict("TRIGGER_NOT_FOUND")
+            if trigger["kind"] != "webhook":
+                raise Diagnostic("INVALID_TRIGGER")
+            record = self.service.revision(conn, trigger["recipe"], trigger["revision"])
+        headers = body.get("headers") or {}
+        if not isinstance(headers, dict):
+            raise Diagnostic("INVALID_REQUEST")
+        webhook = trigger["webhook"]
+        matched, conditions, inputs, problem = evaluate(
+            webhook, trigger["inputs"], body["delivery"]
+        )
+        if problem is None:
+            try:
+                validate_value(
+                    inputs, record["lock"]["plan"]["inputs"], "INVALID_INPUT", "/inputs"
+                )
+            except Diagnostic as exc:
+                problem = exc.data
+        lowered = {key.lower(): value for key, value in headers.items()}
+        named = webhook["deliveryHeader"]
+        return {
+            "matched": matched,
+            "conditions": conditions,
+            "inputs": inputs if problem is None else None,
+            "diagnostics": [problem] if problem else [],
+            "outcome": "not-matching"
+            if not matched
+            else "rejected"
+            if problem
+            else "started",
+            # Without the named header, a delivery is identified by the
+            # digest of its raw body, which a parsed sample doesn't have.
+            "deliveryId": lowered.get(named.lower()) if named else None,
+        }
+
+    def firings(self, token, trigger_id, limit=50, before=None):
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise Diagnostic("INVALID_REQUEST")
+        with self.storage.transaction(snapshot=True) as (conn, _, verified):
+            self.readable(conn, token, verified)
+            if load(conn, self.workspace, trigger_id) is None:
+                raise conflict("TRIGGER_NOT_FOUND")
+            conditions = ["workspace_id=%s", "trigger_id=%s"]
+            params = [self.workspace, trigger_id]
+            if before is not None:
+                anchor = conn.execute(
+                    "SELECT created FROM firings WHERE workspace_id=%s AND trigger_id=%s AND key=%s",
+                    (self.workspace, trigger_id, before),
+                ).fetchone()
+                if not anchor:
+                    raise conflict("FIRING_NOT_FOUND")
+                conditions.append("(created, key) < (%s, %s)")
+                params.extend([anchor["created"], before])
+            rows = conn.execute(
+                "SELECT record FROM firings WHERE "
+                + " AND ".join(conditions)
+                + " ORDER BY created DESC, key DESC LIMIT %s",
+                (*params, limit + 1),
+            ).fetchall()
+            return {
+                "firings": [row["record"] for row in rows[:limit]],
+                "next": rows[limit - 1]["record"]["key"] if len(rows) > limit else None,
+            }
+
+    # Firing
+
+    def record(self, conn, trigger, key, outcome, code=None, run=None, **details):
+        """Record a firing's outcome. A firing that started a run is final:
+        a repeat returns it unchanged."""
+        row = conn.execute(
+            "SELECT record FROM firings WHERE workspace_id=%s AND trigger_id=%s AND key=%s FOR UPDATE",
+            (self.workspace, trigger["id"], key),
+        ).fetchone()
+        if row and row["record"].get("run"):
+            return row["record"]
+        record = {
+            "trigger": trigger["id"],
+            "key": key,
+            "kind": trigger["kind"],
+            "received": iso(self.clock()),
+            "revision": trigger["revision"],
+            "outcome": outcome,
+            "code": code,
+            "run": run,
+            "attempts": (row["record"].get("attempts", 1) + 1) if row else 1,
+            **details,
+        }
+        conn.execute(
+            """
+            INSERT INTO firings(workspace_id,trigger_id,key,record) VALUES (%s,%s,%s,%s)
+            ON CONFLICT (workspace_id,trigger_id,key)
+            DO UPDATE SET record=excluded.record, created=clock_timestamp()
+            """,
+            (self.workspace, trigger["id"], key, Jsonb(record)),
+        )
+        return record
+
+    def existing(self, conn, trigger, key):
+        row = conn.execute(
+            "SELECT record FROM firings WHERE workspace_id=%s AND trigger_id=%s AND key=%s",
+            (self.workspace, trigger["id"], key),
+        ).fetchone()
+        return row["record"] if row and row["record"].get("run") else None
+
+    def request_key(self, state, trigger, key):
+        derived = hashlib.sha256(f"{trigger['id']}\n{key}".encode()).hexdigest()[:32]
+        return state["committed"]["epoch"] + ":" + derived
+
+    def start(self, conn, state, trigger, key, inputs, details):
+        """Start the firing's run as the owner. Returns the firing record."""
+        service = self.service
+        if not service.grant_valid(conn, trigger["owner"]):
+            pause(conn, self.workspace, trigger, "ACCESS_REVOKED")
+            return self.record(
+                conn, trigger, key, "refused", "ACCESS_REVOKED", **details
+            )
+        record = service.revision(conn, trigger["recipe"], trigger["revision"])
+        try:
+            service.executable(conn, record)
+        except Diagnostic as exc:
+            pause(conn, self.workspace, trigger, exc.data["code"])
+            return self.record(conn, trigger, key, "refused", exc.data["code"], **details)
+        try:
+            validate_value(
+                inputs, record["lock"]["plan"]["inputs"], "INVALID_INPUT", "/inputs"
+            )
+        except Diagnostic as exc:
+            return self.record(
+                conn,
+                trigger,
+                key,
+                "rejected",
+                exc.data["code"],
+                path=exc.data.get("path"),
+                **details,
+            )
+        run = service.queue_run(
+            conn,
+            state,
+            trigger["owner"],
+            trigger["recipe"],
+            trigger["revision"],
+            inputs,
+            trigger["writes"],
+            trigger["approval"],
+            self.request_key(state, trigger, key),
+            origin={"trigger": trigger["id"], "firing": key},
+        )
+        trigger["lastRun"] = run["id"]
+        save(conn, self.workspace, trigger)
+        return self.record(conn, trigger, key, "started", run=run["id"], **details)
+
+    def unfinished(self, conn, trigger):
+        return conn.execute(
+            "SELECT count(*) AS n FROM runs WHERE workspace_id=%s AND record->>'trigger'=%s AND record->>'state' IN ('queued','running')",
+            (self.workspace, trigger["id"]),
+        ).fetchone()["n"]
+
+    def due(self, conn, moment):
+        rows = conn.execute(
+            """
+            SELECT id FROM triggers WHERE workspace_id=%s
+              AND record->>'kind'='schedule' AND record->>'state'='active'
+              AND (record->'schedule'->>'next')::timestamptz <= %s
+            ORDER BY (record->'schedule'->>'next')::timestamptz, id
+            """,
+            (self.workspace, moment),
+        ).fetchall()
+        return [row["id"] for row in rows]
+
+    def fire_due(self, moment=None, conn=None):
+        """Fire every schedule due at `moment`. Returns the firings."""
+        moment = moment or self.clock()
+        if conn is None:
+            with self.storage.connect() as own:
+                ids = self.due(own, moment)
+        else:
+            ids = self.due(conn, moment)
+        fired = []
+        for trigger_id in ids:
+            try:
+                firing = self.fire_schedule(trigger_id, moment)
+            except Diagnostic as exc:
+                if exc.data["code"] == "HISTORY_UNVERIFIED":
+                    # Nothing is recorded until history is recovered. The
+                    # due time will then have passed and count as missed.
+                    break
+                raise
+            if firing is not None:
+                fired.append(firing)
+        return fired
+
+    def fire_schedule(self, trigger_id, moment):
+        with self.storage.transaction(write=True) as (conn, state, _):
+            trigger = load(conn, self.workspace, trigger_id, lock=True)
+            if trigger is None or trigger["state"] != "active":
+                return None
+            schedule = trigger["schedule"]
+            due = datetime.fromisoformat(schedule["next"])
+            if due > moment:
+                return None
+            cron, tz = Cron(schedule["cron"]), zone(schedule["timezone"])
+            schedule["next"] = iso(cron.next_after(max(due, moment), tz))
+            key = "at:" + iso(due)
+            details = {"due": iso(due)}
+            existing = self.existing(conn, trigger, key)
+            if existing:
+                firing = existing
+            elif moment - due > GRACE:
+                firing = self.record(conn, trigger, key, "skipped", "MISSED", **details)
+            elif state["paused"]:
+                firing = self.record(
+                    conn, trigger, key, "skipped", "WORKSPACE_PAUSED", **details
+                )
+            elif self.unfinished(conn, trigger):
+                firing = self.record(
+                    conn, trigger, key, "skipped", "PREVIOUS_RUN_UNFINISHED", **details
+                )
+            else:
+                firing = self.start(
+                    conn, state, trigger, key, dict(trigger["inputs"]), details
+                )
+            save(conn, self.workspace, trigger)
+            return firing
+
+    def deliver(self, trigger_id, headers, body):
+        """Handle POST /hooks/{trigger_id}. Returns (status, data). Raises
+        HookRefused when the delivery isn't verified."""
+        if not isinstance(trigger_id, str) or not TRIGGER_ID.fullmatch(trigger_id):
+            raise HookRefused(404)
+        with self.storage.connect() as conn:
+            row = conn.execute(
+                "SELECT record FROM triggers WHERE workspace_id=%s AND id=%s",
+                (self.workspace, trigger_id),
+            ).fetchone()
+        if row is None or row["record"]["kind"] != "webhook":
+            raise HookRefused(404)
+        webhook = row["record"]["webhook"]
+        secret = self.service.decrypt(webhook["secret"])
+        if not verified(webhook, secret, headers, body):
+            raise HookRefused(401)
+        try:
+            delivery = parse_json(body)
+        except ValueError:
+            delivery = None
+        identifier = delivery_id(webhook, headers, body)
+        key = "delivery:" + identifier
+        details = {"delivery": identifier}
+        try:
+            with self.storage.transaction(write=True) as (conn, state, _):
+                trigger = load(conn, self.workspace, trigger_id, lock=True)
+                if trigger is None:
+                    raise HookRefused(404)
+                existing = self.existing(conn, trigger, key)
+                if existing:
+                    return 200, existing
+                if delivery is None:
+                    firing = self.record(
+                        conn, trigger, key, "rejected", "INVALID_DELIVERY", **details
+                    )
+                    return 400, firing
+                if state["paused"]:
+                    self.record(
+                        conn, trigger, key, "refused", "WORKSPACE_PAUSED", **details
+                    )
+                    return 503, None
+                if trigger["state"] != "active":
+                    firing = self.record(
+                        conn, trigger, key, "paused", trigger.get("pausedReason"), **details
+                    )
+                    return 503, firing
+                matched, _, inputs, problem = evaluate(
+                    trigger["webhook"], trigger["inputs"], delivery
+                )
+                if not matched:
+                    firing = self.record(conn, trigger, key, "not-matching", **details)
+                    return 202, firing
+                if problem is not None:
+                    firing = self.record(
+                        conn,
+                        trigger,
+                        key,
+                        "rejected",
+                        problem["code"],
+                        pointer=problem["pointer"],
+                        **details,
+                    )
+                    return 422, firing
+                if self.unfinished(conn, trigger) >= trigger["webhook"]["queueLimit"]:
+                    firing = self.record(
+                        conn, trigger, key, "refused", "QUEUE_FULL", **details
+                    )
+                    return 429, firing
+                firing = self.start(conn, state, trigger, key, inputs, details)
+                status = {"started": 202, "rejected": 422}.get(firing["outcome"], 503)
+                return status, firing
+        except Diagnostic as exc:
+            if exc.data["code"] == "HISTORY_UNVERIFIED":
+                return 503, None
+            raise
+
+
+class HookRefused(Exception):
+    def __init__(self, status):
+        super().__init__(status)
+        self.status = status
+
+
+class Scheduler:
+    """Fires due schedules while it holds the workspace's scheduler lock, a
+    PostgreSQL advisory lock held on its own connection, so that only one
+    API process fires. Another instance waits and takes over if this one's
+    connection ends."""
+
+    def __init__(self, service, clock=None):
+        self.service = service
+        self.clock = clock or now_utc
+        self.conn = None
+
+    def leader(self):
+        if self.conn is not None:
+            try:
+                self.conn.execute("SELECT 1")
+                return True
+            except Exception:
+                self.close()
+        conn = self.service.storage.connect()
+        conn.autocommit = True
+        held = conn.execute(
+            "SELECT pg_try_advisory_lock(hashtextextended(%s,0)) AS held",
+            ("orcheo-scheduler:" + self.service.workspace,),
+        ).fetchone()["held"]
+        if not held:
+            conn.close()
+            return False
+        self.conn = conn
+        return True
+
+    def tick(self):
+        if not self.leader():
+            return []
+        return self.service.triggers.fire_due(self.clock(), conn=self.conn)
+
+    def close(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            self.conn = None

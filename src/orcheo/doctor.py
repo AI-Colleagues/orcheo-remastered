@@ -31,7 +31,7 @@ USERNS_SYSCTLS = {
         "sys/kernel/apparmor_restrict_unprivileged_userns"
     ),
 }
-SCHEMA_VERSIONS = {1, 2}
+SCHEMA_VERSIONS = {1, 2, 3, 4}
 MIN_POSTGRESQL = 170000
 # Repairs for the worker's own profile diagnostics, raised by launch().
 PROFILE_HINTS = {
@@ -250,6 +250,45 @@ def check_configuration(report, env):
             **({"invalid": invalid} if invalid else {}),
         )
     return report.add("configuration", "pass", workspace=workspace)
+
+
+def check_public_access(report, env):
+    """Report the address agents and browsers use and the request limits in
+    force, as the API reads them from the environment."""
+    from .auth import public_origin
+    from .web import Limits
+
+    try:
+        limits = Limits.from_env(env).report()
+    except Diagnostic as exc:
+        return report.add(
+            "public access",
+            "fail",
+            "SERVICE_CONFIGURATION_REQUIRED",
+            f"{exc.data['setting']} must be a positive whole number.",
+            invalid=[exc.data["setting"]],
+        )
+    port = env.get("ORCHEO_PORT", "8745")
+    raw = env.get("ORCHEO_PUBLIC_URL", f"http://localhost:{port}")
+    try:
+        origin = public_origin(raw)
+    except ValueError as exc:
+        return report.add(
+            "public access", "fail", "SERVICE_CONFIGURATION_REQUIRED", str(exc)
+        )
+    trust = env.get("ORCHEO_TRUST_PROXY") == "1"
+    detail = {"publicUrl": origin, "trustProxy": trust, "limits": limits}
+    if origin.startswith("https://") and not trust:
+        return report.add(
+            "public access",
+            "warn",
+            "PROXY_NOT_TRUSTED",
+            "ORCHEO_PUBLIC_URL is served through a proxy, but ORCHEO_TRUST_PROXY "
+            "isn't 1, so rate limits count every client as the proxy's address. "
+            "Set it once the API is reachable only through the proxy.",
+            **detail,
+        )
+    return report.add("public access", "pass", **detail)
 
 
 def check_payload_key(report, env):
@@ -845,6 +884,7 @@ def diagnose(env=None, *, root=Path("/")):
     linux = check_platform(report, root)
     configured = check_configuration(report, env)
     key_valid = configured and check_payload_key(report, env)
+    check_public_access(report, env)
     profiles = load_profiles(report, env)
     if profiles is not None:
         check_profiles(report, env, profiles, linux)

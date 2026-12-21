@@ -942,6 +942,18 @@ a.plain-link:hover .pill {
   gap: 10px;
 }
 
+.row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* A webhook secret, shown once. */
+.secret {
+  word-break: break-all;
+  user-select: all;
+}
+
 /* Callouts and feedback ------------------------------------------------------ */
 
 .callout {

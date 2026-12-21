@@ -796,16 +796,19 @@ state and, for a run that did not succeed, the step and safe diagnostic
 code, such as `TOOL_CONTRACT_CHANGED`, `SIGN_IN_REQUIRED` or
 `WRITE_OUTCOME_UNKNOWN`. When a [trigger](#schedules-and-webhooks) pauses,
 the same transaction inserts a `trigger.paused` event with the trigger,
-recipe and revision IDs and the reason. The code tells an agent whether
+recipe and revision IDs, the run that caused the pause if any, and the
+reason as its code. The code tells an agent whether
 it can repair the recipe itself or must ask a person, for example to sign
 in again or to reconcile a write. Events never hold inputs, outputs,
 arguments, provider text or credentials. Their only author-chosen text is
-the recipe ID, a lowercase identifier, so they carry nothing that could
-instruct an agent. They are kept for 30 days.
+the recipe ID and step name, both lowercase identifiers, so they carry
+nothing that could instruct an agent. They are kept for 30 days.
 
 `GET /events` returns events after a cursor, oldest first, to callers with
 read access, optionally filtered by recipe and waiting up to 60 seconds for
-the next one. A cursor combines the restore epoch and a sequence number. A
+the next one. Without a cursor it returns the most recent page, and
+`after=latest` returns no events with the cursor of the newest, so a client
+can start from now. A cursor combines the restore epoch and a sequence number. A
 cursor from an earlier epoch fails with `EVENT_CURSOR_STALE` and the first
 cursor of the current epoch, so an agent that missed a restore rereads
 rather than skipping events. `GET /events/stream` sends the same events as a
@@ -820,11 +823,16 @@ Agents receive events in three ways, all of them reading the same records:
   server sends `notifications/resources/updated` for that URI within five
   seconds of a commit, coalescing bursts to at most one a second. The
   client then calls `list_events` with its cursor.
-- **Claude Code channel.** `orcheo mcp` follows `GET /events/stream` and,
-  when its client accepts the `claude/channel` capability, forwards each
-  event as a `notifications/claude/channel` message so that it reaches a
-  running Claude Code session's context. Channels are a Claude Code research
-  preview, enabled when the session starts.
+- **Claude Code channel.** `orcheo mcp --channel` declares the
+  experimental `claude/channel` capability, follows `GET /events/stream`
+  and forwards each event as a `notifications/claude/channel` message, with
+  IDs, state and code as metadata, so that it reaches a running Claude Code
+  session's context. No client capability signals that a client accepts
+  them, so channel mode is opt-in. Channels are a Claude Code research
+  preview: the session starts with
+  `--dangerously-load-development-channels server:orcheo`, and because a
+  session that negotiates 2026-07-28 can't deliver channel messages, with
+  `MCP_PROTOCOL_NEGOTIATION=legacy`. Channels work only over stdio.
 - **Catch-up.** Any client calls `list_events` with the cursor it last
   saw, including after reconnecting or from a client of an earlier protocol
   revision without subscriptions.
@@ -1271,10 +1279,15 @@ failure.
   current execute access when it submits the run, and the worker checks it
   again when it claims the run.
 - **Schedule.** A five-field cron expression and an IANA timezone. A local
-  time that the clock skips is not fired and a repeated one fires once. A
+  time that the clock skips is not fired and a repeated one fires once, at
+  its first occurrence, so an hourly schedule skips the repeated hour. When
+  both day fields are restricted, either may match, as in Vixie cron. A
   firing is skipped while the trigger's previous run is unfinished, while
   execution is paused or history unverified, and while the service is down.
-  Missed firings are never made up; the next due time runs.
+  The scheduler looks for due schedules every five seconds; a firing found
+  more than a minute after its due time is recorded as missed. Missed
+  firings are never made up; the next due time runs. Resuming a paused
+  schedule starts from the next due time after now.
 - **Webhook.** `POST /hooks/{trigger_id}` accepts a JSON delivery verified
   by the trigger's scheme: an HMAC-SHA256 of the raw body in a named header,
   with an optional prefix such as GitHub's `sha256=`, or the secret as a
@@ -1288,16 +1301,21 @@ failure.
   most one run. Each accepted delivery queues its own run, up to ten
   unfinished runs per trigger, after which the API answers `429`. While
   execution is paused or history unverified the API answers `503`, so the
-  sender retries later.
+  sender retries later. A started run or a non-matching delivery answers
+  `202`, a repeated delivery `200` with its first outcome, a missing field
+  or invalid input `422`, a body that isn't JSON `400`, a failed
+  verification `401` and an unknown trigger `404`. The answer names the
+  outcome, any code and the run, never the inputs.
 - **Request keys.** A firing submits through the same path as `POST /runs`
   with a key the service derives from the restore epoch and the trigger ID
   with either the scheduled time or the delivery ID. A scheduler restart or
   a repeated delivery therefore finds the existing run instead of starting
   another.
 - **Pause.** A trigger pauses itself, and the transaction records a
-  `trigger.paused` event with the reason, when one of its runs fails or ends
-  `unknown`, when a firing finds its revision not executable, when its
-  owner lacks execute access and when a loss is acknowledged. A run that a
+  `trigger.paused` event with the reason, when one of its runs of its
+  current revision fails, when any of its runs ends `unknown`, when a firing
+  finds its revision not executable, when its owner lacks execute access and
+  when a loss is acknowledged. Pausing by hand records no event. A run that a
   person cancels doesn't pause it. Pausing stops a broken recipe from
   failing on every firing, and it keeps a write whose outcome is unknown
   from being repeated before someone reconciles it. Resuming, and pointing
@@ -1737,16 +1755,18 @@ are kept in memory. More processes would first need those moved to the
 database.
 
 **Limits.** Each limit has a documented default and an environment
-setting, and `orcheo doctor` reports the values in force.
+setting, and `orcheo doctor` reports the values in force. The API refuses to
+start when a setting isn't a positive whole number.
 
-| Limit | Where | Default |
-| --- | --- | --- |
-| Request body | API, as today; the proxy rejects anything larger first | 2 MiB, 4 MiB at `/mcp` |
-| Reading headers and body | Proxy and API | 30 seconds |
-| Idle keep-alive connections | Uvicorn | 5 seconds |
-| Concurrent connections, beyond which the API answers `503` | Uvicorn | 200 |
-| Open event streams | API, per actor and in total | 5 and 100 |
-| Lifetime of one event stream, after which the client reconnects with its cursor | API | 1 hour |
+| Limit | Where | Setting | Default |
+| --- | --- | --- | --- |
+| Request body | API; the proxy rejects anything larger first | `ORCHEO_MAX_BODY_BYTES` | 2 MiB, twice that at `/mcp` |
+| Reading headers and body | Proxy and API | `ORCHEO_READ_TIMEOUT` | 30 seconds |
+| Idle keep-alive connections | Uvicorn | `ORCHEO_KEEPALIVE_TIMEOUT` | 5 seconds |
+| Concurrent connections, beyond which the API answers `503` | Uvicorn | `ORCHEO_MAX_CONNECTIONS` | 200 |
+| Open event streams | API, per actor and in total | `ORCHEO_MAX_STREAMS_PER_ACTOR`, `ORCHEO_MAX_STREAMS` | 5 and 100 |
+| Lifetime of one event stream, after which the client reconnects with its cursor | API | `ORCHEO_STREAM_LIFETIME` | 1 hour |
+| Threads for synchronous operations | API | `ORCHEO_API_THREADS` | 32 |
 
 **Proxy.** Terminate TLS with HSTS. Pass `X-Forwarded-For` and
 `X-Forwarded-Proto`, cap request bodies and connections per client, and
@@ -1760,14 +1780,15 @@ origin.
 **Public routes.** Without a token, the API serves only the console's
 static files, the OAuth discovery metadata at `/.well-known/`, the client
 metadata document, `/oauth/register`, `/oauth/authorize`, `/oauth/token`,
-`/oauth/revoke`, `/auth/email/start`, `/auth/email/verify`,
+`/oauth/revoke`, `GET /auth/options`, `/auth/email/start`, `/auth/email/verify`,
 `/auth/refresh`, `/connections/oauth/callback` and `POST /hooks/{trigger_id}`,
 which verifies its own secret. `/mcp` answers a request
 without a token with `401` and its resource metadata. Every other route
 requires a token and checks its permissions. Requests for codes, code
 checks, client registrations, token exchanges, failed bearer-token
 checks and webhook deliveries that fail verification are limited per
-client address. Anyone can register an OAuth client,
+client address; denied tokens and failed verifications together allow 60
+per address in five minutes, after which the API answers `429`. Anyone can register an OAuth client,
 so the consent page shows the client's redirect host and warns that a
 client chooses its own name.
 

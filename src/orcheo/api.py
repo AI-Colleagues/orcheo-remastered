@@ -1,6 +1,7 @@
-"""Private loopback HTTP API, its browser console and its MCP endpoint.
+"""The HTTP API's operations, its browser console and its MCP endpoint.
 
-The client and service exchange versioned JSON. The console is a static,
+The server itself is in web.py. The client and service exchange versioned
+JSON. The console is a static,
 dependency-free page served from the installed package. It sends a bearer
 token with every API request: an operator-issued grant token, as the CLI
 does, or a session token from signing in with an emailed code. Agents reach
@@ -11,13 +12,11 @@ from __future__ import annotations
 
 import hashlib
 import re
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from .auth import MCP_PATH, Auth, OAuthError, form_fields
 from .compatibility import runtime_check
-from .core import Diagnostic, MAX_BYTES, canonical, envelope, parse_json
+from .core import Diagnostic
 from .worker import execution_slot
 
 CONSOLE_PATH = "/ui/"
@@ -78,422 +77,421 @@ def fields(body):
     return body
 
 
-def dispatch(service, method, path, body, token, synthetic=False):
-    url = urlsplit(path)
-    parts = [unquote(part) for part in url.path.split("/") if part]
-    if parts == ["packages"]:
-        if method == "POST":
-            return service.register_package(
-                token, body["manifest"], body.get("recommend", False)
-            )
-        if method == "GET":
-            with service.storage.transaction() as (conn, _, _):
-                service.authorize(conn, token, "read")
-                catalog = service.catalog(conn)
-                return {
-                    "manifests": list(catalog.manifests.values()),
-                    "recommended": catalog.recommended,
-                }
-    if parts == ["connections", "new-id"] and method == "GET":
-        from .core import new_id
+class Routes:
+    """A table of operations by method and path template. A template part in
+    braces matches any one path segment and is passed by name."""
 
-        with service.storage.transaction() as (conn, state, _):
-            service.authorize(conn, token, "administer")
-            return {"id": "conn_" + state["committed"]["epoch"] + "_" + new_id()}
-    if parts == ["connections"]:
-        if method == "GET":
-            return service.connections(token)
-        if method == "POST":
-            return service.connections_apply(
-                token,
-                body["connections"],
-                body.get("dryRun", False),
-                body.get("acceptImpact"),
-            )
-    if parts == ["recipes"] and method == "GET":
-        return service.recipes(token)
-    if parts and parts[0] == "recipes" and len(parts) >= 3:
-        recipe = parts[1]
-        if parts[2:] == ["resolve"] and method == "POST":
-            return service.resolve(
-                token,
-                recipe,
-                body["source"],
-                body["base"],
-                body.get("refresh"),
-                body.get("refreshPolicies", False),
-            )
-        if parts[2:] == ["revisions"]:
-            if method == "GET":
-                return service.history(token, recipe)
-            if method == "POST":
-                return service.publish(
-                    token,
-                    recipe,
-                    body["source"],
-                    body["base"],
-                    body["lock"],
-                    body.get("accepted"),
-                    body["fixtures"],
-                    body["planDigest"],
-                )
-        if len(parts) == 4 and parts[2] == "revisions" and method == "GET":
-            return service.get_revision(token, recipe, parts[3])
-        if (
-            len(parts) == 5
-            and parts[2] == "revisions"
-            and parts[4] == "preview"
-            and method == "POST"
-        ):
-            return service.preview_revision(
-                token, recipe, parts[3], fields(body).get("inputs")
-            )
-    if parts == ["workspace"] and method == "GET":
-        return service.workspace_status(token)
-    if parts == ["workspace", "epoch"] and method == "GET":
-        return service.epoch(token)
-    if parts in (["workspace", "pause"], ["workspace", "resume"]) and method == "POST":
+    def __init__(self):
+        self.table = []
+
+    def __call__(self, method, template):
+        parts = tuple(part for part in template.split("/") if part)
+
+        def register(function):
+            self.table.append((method, template, parts, function))
+            return function
+
+        return register
+
+    def find(self, method, path):
+        url = urlsplit(path)
+        parts = [unquote(part) for part in url.path.split("/") if part]
+        for route_method, _, template, function in self.table:
+            if route_method != method or len(template) != len(parts):
+                continue
+            params = {}
+            for expected, actual in zip(template, parts):
+                if expected.startswith("{"):
+                    params[expected[1:-1]] = actual
+                elif expected != actual:
+                    break
+            else:
+                return function, params, url.query
+        raise Diagnostic("UNKNOWN_API_OPERATION")
+
+    def routes(self):
+        return [(method, template) for method, template, _, _ in self.table]
+
+
+# Every operation below requires a bearer token and checks its permissions.
+API = Routes()
+
+
+class Call:
+    """One API call: the service, the caller's token, the JSON body, the
+    path parameters and query string, and whether the worker is synthetic."""
+
+    def __init__(self, service, token, body, params, query, synthetic):
+        self.service = service
+        self.token = token
+        self.body = body
+        self.params = params
+        self.query = query
+        self.synthetic = synthetic
+
+    def __getitem__(self, name):
+        return self.params[name]
+
+
+@API("POST", "/packages")
+def _register_package(call):
+    return call.service.register_package(
+        call.token, call.body["manifest"], call.body.get("recommend", False)
+    )
+
+
+@API("GET", "/packages")
+def _packages(call):
+    service = call.service
+    with service.storage.transaction() as (conn, _, _):
+        service.authorize(conn, call.token, "read")
+        catalog = service.catalog(conn)
+        return {
+            "manifests": list(catalog.manifests.values()),
+            "recommended": catalog.recommended,
+        }
+
+
+@API("GET", "/connections/new-id")
+def _new_connection_id(call):
+    from .core import new_id
+
+    service = call.service
+    with service.storage.transaction() as (conn, state, _):
+        service.authorize(conn, call.token, "administer")
+        return {"id": "conn_" + state["committed"]["epoch"] + "_" + new_id()}
+
+
+@API("GET", "/connections")
+def _connections(call):
+    return call.service.connections(call.token)
+
+
+@API("POST", "/connections")
+def _apply_connections(call):
+    body = call.body
+    return call.service.connections_apply(
+        call.token,
+        body["connections"],
+        body.get("dryRun", False),
+        body.get("acceptImpact"),
+    )
+
+
+@API("GET", "/recipes")
+def _recipes(call):
+    return call.service.recipes(call.token)
+
+
+@API("POST", "/recipes/{recipe}/resolve")
+def _resolve(call):
+    body = call.body
+    return call.service.resolve(
+        call.token,
+        call["recipe"],
+        body["source"],
+        body["base"],
+        body.get("refresh"),
+        body.get("refreshPolicies", False),
+    )
+
+
+@API("GET", "/recipes/{recipe}/revisions")
+def _history(call):
+    return call.service.history(call.token, call["recipe"])
+
+
+@API("POST", "/recipes/{recipe}/revisions")
+def _publish(call):
+    body = call.body
+    return call.service.publish(
+        call.token,
+        call["recipe"],
+        body["source"],
+        body["base"],
+        body["lock"],
+        body.get("accepted"),
+        body["fixtures"],
+        body["planDigest"],
+    )
+
+
+@API("GET", "/recipes/{recipe}/revisions/{revision}")
+def _revision(call):
+    return call.service.get_revision(call.token, call["recipe"], call["revision"])
+
+
+@API("POST", "/recipes/{recipe}/revisions/{revision}/preview")
+def _preview_revision(call):
+    return call.service.preview_revision(
+        call.token, call["recipe"], call["revision"], fields(call.body).get("inputs")
+    )
+
+
+@API("GET", "/workspace")
+def _workspace(call):
+    return call.service.workspace_status(call.token)
+
+
+@API("GET", "/workspace/epoch")
+def _epoch(call):
+    return call.service.epoch(call.token)
+
+
+def _pause(paused):
+    def operation(call):
+        service = call.service
         return service.storage.pause(
-            lambda conn: service.authorize(conn, token, "administer"),
-            parts[1] == "pause",
+            lambda conn: service.authorize(conn, call.token, "administer"), paused
         )
-    if parts == ["workspace", "acknowledge-loss"] and method == "POST":
-        with execution_slot(service.storage, synthetic=synthetic):
-            return service.storage.acknowledge_loss(
-                lambda conn: service.authorize(conn, token, "administer"),
-                body["reason"],
-            )
-    if parts == ["runtime", "check"] and method == "POST":
-        return runtime_check(service, token, synthetic=synthetic)
-    if (
-        len(parts) == 3
-        and parts[0] == "servers"
-        and parts[2] == "approve"
-        and method == "POST"
-    ):
-        return runtime_check(
-            service,
-            token,
-            synthetic=synthetic,
-            profile_name=parts[1],
-            candidate_build=body["build"],
+
+    return operation
+
+
+API("POST", "/workspace/pause")(_pause(True))
+API("POST", "/workspace/resume")(_pause(False))
+
+
+@API("POST", "/workspace/acknowledge-loss")
+def _acknowledge_loss(call):
+    service = call.service
+    # Authorize before taking the execution slot, whose state is not for
+    # callers without administer access.
+    with service.storage.transaction(snapshot=True) as (conn, _, _):
+        service.authorize(conn, call.token, "administer")
+    with execution_slot(service.storage, synthetic=call.synthetic):
+        return service.storage.acknowledge_loss(
+            lambda conn: service.authorize(conn, call.token, "administer"),
+            call.body["reason"],
         )
-    if parts == ["grants"] and method == "GET":
-        return service.list_grants(token)
-    if parts == ["audit"] and method == "GET":
-        query = query_params(url.query, {"action", "limit", "before"})
-        return service.list_audit(
-            token,
-            action=query.get("action"),
-            limit=count(query.get("limit"), 50),
-            before=query.get("before"),
-        )
-    if parts == ["grants"] and method == "POST":
-        return service.change_grant(
-            token,
-            body["actor"],
-            body["permissions"],
-            body.get("credential"),
-            body.get("email"),
-        )
-    if parts == ["runs"] and method == "GET":
-        query = query_params(url.query, {"recipe", "state", "limit", "before"})
-        return service.list_runs(
-            token,
-            recipe=query.get("recipe"),
-            state=query.get("state"),
-            limit=count(query.get("limit"), 50),
-            before=query.get("before"),
-        )
-    if parts == ["runs"] and method == "POST":
-        return service.submit(
-            token,
-            body["recipe"],
-            body["revision"],
-            body["inputs"],
-            body["writes"],
-            body.get("approval"),
-            body["key"],
-        )
-    if len(parts) == 2 and parts[0] == "runs" and method == "GET":
-        return service.get_run(token, parts[1])
-    if (
-        len(parts) == 3
-        and parts[0] == "runs"
-        and parts[2] == "cancel"
-        and method == "POST"
-    ):
-        return service.cancel(token, parts[1])
-    raise Diagnostic("UNKNOWN_API_OPERATION")
+
+
+@API("POST", "/runtime/check")
+def _runtime_check(call):
+    return runtime_check(call.service, call.token, synthetic=call.synthetic)
+
+
+@API("POST", "/servers/{profile}/approve")
+def _approve_server(call):
+    return runtime_check(
+        call.service,
+        call.token,
+        synthetic=call.synthetic,
+        profile_name=call["profile"],
+        candidate_build=call.body["build"],
+    )
+
+
+@API("GET", "/grants")
+def _grants(call):
+    return call.service.list_grants(call.token)
+
+
+@API("POST", "/grants")
+def _change_grant(call):
+    body = call.body
+    return call.service.change_grant(
+        call.token,
+        body["actor"],
+        body["permissions"],
+        body.get("credential"),
+        body.get("email"),
+    )
+
+
+@API("GET", "/audit")
+def _audit(call):
+    query = query_params(call.query, {"action", "limit", "before"})
+    return call.service.list_audit(
+        call.token,
+        action=query.get("action"),
+        limit=count(query.get("limit"), 50),
+        before=query.get("before"),
+    )
+
+
+@API("GET", "/runs")
+def _runs(call):
+    query = query_params(call.query, {"recipe", "state", "limit", "before"})
+    return call.service.list_runs(
+        call.token,
+        recipe=query.get("recipe"),
+        state=query.get("state"),
+        limit=count(query.get("limit"), 50),
+        before=query.get("before"),
+    )
+
+
+@API("POST", "/runs")
+def _submit(call):
+    body = call.body
+    return call.service.submit(
+        call.token,
+        body["recipe"],
+        body["revision"],
+        body["inputs"],
+        body["writes"],
+        body.get("approval"),
+        body["key"],
+    )
+
+
+@API("GET", "/events")
+def _events(call):
+    query = query_params(call.query, {"after", "recipe", "limit", "wait"})
+    return call.service.list_events(
+        call.token,
+        after=query.get("after"),
+        recipe=query.get("recipe"),
+        limit=count(query.get("limit"), 50),
+        wait=count(query.get("wait"), 0),
+    )
+
+
+@API("GET", "/triggers")
+def _triggers(call):
+    query_params(call.query, set())
+    return call.service.triggers.list(call.token)
+
+
+@API("POST", "/triggers")
+def _create_trigger(call):
+    return call.service.triggers.create(call.token, fields(call.body))
+
+
+@API("GET", "/triggers/{trigger}")
+def _trigger(call):
+    return call.service.triggers.get(call.token, call["trigger"])
+
+
+@API("PATCH", "/triggers/{trigger}")
+def _update_trigger(call):
+    return call.service.triggers.update(call.token, call["trigger"], fields(call.body))
+
+
+@API("DELETE", "/triggers/{trigger}")
+def _delete_trigger(call):
+    return call.service.triggers.delete(call.token, call["trigger"])
+
+
+@API("POST", "/triggers/{trigger}/secret")
+def _rotate_secret(call):
+    body = fields(call.body)
+    if set(body) - {"secret"}:
+        raise ValueError("Unsupported field")
+    return call.service.triggers.rotate_secret(
+        call.token, call["trigger"], body.get("secret")
+    )
+
+
+@API("POST", "/triggers/{trigger}/map")
+def _map_delivery(call):
+    return call.service.triggers.map(call.token, call["trigger"], fields(call.body))
+
+
+@API("GET", "/triggers/{trigger}/firings")
+def _firings(call):
+    query = query_params(call.query, {"limit", "before"})
+    return call.service.triggers.firings(
+        call.token,
+        call["trigger"],
+        limit=count(query.get("limit"), 50),
+        before=query.get("before"),
+    )
+
+
+@API("GET", "/runs/{run}")
+def _run(call):
+    return call.service.get_run(call.token, call["run"])
+
+
+@API("POST", "/runs/{run}/cancel")
+def _cancel(call):
+    return call.service.cancel(call.token, call["run"])
+
+
+def dispatch(service, method, path, body, token, synthetic=False):
+    function, params, query = API.find(method, path)
+    try:
+        return function(Call(service, token, body, params, query, synthetic))
+    except (KeyError, TypeError, ValueError):
+        check_caller(service, token)
+        raise
+    except Diagnostic as exc:
+        if exc.exit_code == 2:
+            check_caller(service, token)
+        raise
+
+
+def check_caller(service, token):
+    """Operations read their arguments before they authorize, so a
+    malformed request is checked for a valid caller before it is reported
+    as malformed."""
+    if not token:
+        raise Diagnostic("ACCESS_DENIED", exit_code=3) from None
+    identify = getattr(service, "identify", None)
+    if identify is not None:
+        identify(token)
+
+
+# Console sign-in and OAuth consent. These routes authenticate themselves:
+# the public ones need no token, and the others check a session token.
+SIGN_IN = Routes()
+PUBLIC_SIGN_IN = {
+    ("GET", "/auth/options"),
+    ("POST", "/auth/email/start"),
+    ("POST", "/auth/email/verify"),
+    ("POST", "/auth/refresh"),
+}
+
+
+class SignInCall:
+    def __init__(self, auth, token, body, params, ip):
+        self.auth = auth
+        self.token = token
+        self.body = body
+        self.params = params
+        self.ip = ip
+
+    def __getitem__(self, name):
+        return self.params[name]
+
+
+SIGN_IN("GET", "/auth/options")(lambda call: call.auth.options())
+SIGN_IN("POST", "/auth/email/start")(
+    lambda call: call.auth.start_email(fields(call.body), call.ip)
+)
+SIGN_IN("POST", "/auth/email/verify")(
+    lambda call: call.auth.verify_email(fields(call.body), call.ip)
+)
+SIGN_IN("POST", "/auth/refresh")(
+    lambda call: call.auth.refresh(fields(call.body), call.ip)
+)
+SIGN_IN("POST", "/auth/logout")(lambda call: call.auth.logout(call.token))
+SIGN_IN("GET", "/auth/agents")(lambda call: call.auth.agents(call.token))
+SIGN_IN("POST", "/auth/agents/{session}/disconnect")(
+    lambda call: call.auth.disconnect(call.token, call["session"])
+)
+SIGN_IN("GET", "/oauth/requests/{request}")(
+    lambda call: call.auth.describe_request(call.token, call["request"])
+)
+SIGN_IN("POST", "/oauth/requests/{request}/decision")(
+    lambda call: call.auth.decide(call.token, call["request"], fields(call.body))
+)
 
 
 def sign_in(auth, method, path, body, token, ip):
-    """Console sign-in and OAuth consent. These routes authenticate
-    themselves; the rest of the API needs a bearer token."""
-    parts = [unquote(part) for part in urlsplit(path).path.split("/") if part]
-    if parts == ["auth", "options"] and method == "GET":
-        return auth.options()
-    if parts == ["auth", "email", "start"] and method == "POST":
-        return auth.start_email(fields(body), ip)
-    if parts == ["auth", "email", "verify"] and method == "POST":
-        return auth.verify_email(fields(body), ip)
-    if parts == ["auth", "refresh"] and method == "POST":
-        return auth.refresh(fields(body), ip)
-    if parts == ["auth", "logout"] and method == "POST":
-        return auth.logout(token)
-    if parts == ["auth", "agents"] and method == "GET":
-        return auth.agents(token)
-    if (
-        len(parts) == 4
-        and parts[:2] == ["auth", "agents"]
-        and parts[3] == "disconnect"
-        and method == "POST"
-    ):
-        return auth.disconnect(token, parts[2])
-    if len(parts) == 3 and parts[:2] == ["oauth", "requests"] and method == "GET":
-        return auth.describe_request(token, parts[2])
-    if (
-        len(parts) == 4
-        and parts[:2] == ["oauth", "requests"]
-        and parts[3] == "decision"
-        and method == "POST"
-    ):
-        return auth.decide(token, parts[2], fields(body))
-    raise Diagnostic("UNKNOWN_API_OPERATION")
+    function, params, _ = SIGN_IN.find(method, path)
+    return function(SignInCall(auth, token, body, params, ip))
 
 
 def create_server(service, host="127.0.0.1", port=8745, synthetic=False, auth=None):
-    from .mcp_http import Endpoint
+    from .web import create_server
 
-    assets = console_assets()
-    auth = auth or Auth.from_env(service, host, port)
-    mcp = Endpoint(service, auth, dispatch, synthetic)
-
-    class Handler(BaseHTTPRequestHandler):
-        def setup(self):
-            super().setup()
-            self.connection.settimeout(30)
-
-        def log_message(self, *_):
-            pass
-
-        def reply(self, status, data, content_type, headers=()):
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(data)))
-            for name, value in (*SECURITY_HEADERS, *headers):
-                self.send_header(name, value)
-            self.end_headers()
-            self.wfile.write(data)
-
-        def console(self):
-            """Serve the console without credentials. False for API paths."""
-            path = urlsplit(self.path).path
-            if path in ("/", CONSOLE_PATH.rstrip("/")):
-                # Relative, so the redirect also works behind a path prefix.
-                self.reply(302, b"", "text/plain", [("Location", "ui/")])
-                return True
-            if path.startswith(CONSOLE_PATH):
-                asset = assets.get(path[len(CONSOLE_PATH) :] or "index.html")
-            elif path == "/favicon.ico":
-                asset = None
-            else:
-                return False
-            if asset is None:
-                missing = envelope(diagnostics=[{"code": "NOT_FOUND"}], ok=False)
-                self.reply(
-                    404,
-                    canonical(missing),
-                    "application/json",
-                    [
-                        ("Content-Security-Policy", API_POLICY),
-                        ("Cache-Control", "no-store"),
-                    ],
-                )
-                return True
-            data, content_type, tag = asset
-            headers = [
-                ("Content-Security-Policy", CONSOLE_POLICY),
-                ("Cache-Control", "no-cache"),
-                ("ETag", tag),
-            ]
-            match = self.headers.get("If-None-Match", "")
-            if tag in (value.strip() for value in match.split(",")):
-                # A 304 carries no content, so it has no Content-Length.
-                self.send_response(304)
-                for name, value in (*SECURITY_HEADERS, *headers):
-                    self.send_header(name, value)
-                self.end_headers()
-            else:
-                self.reply(200, data, content_type, headers)
-            return True
-
-        def body(self, limit=MAX_BYTES):
-            length = int(self.headers.get("Content-Length", "0"))
-            if not 0 <= length <= limit:
-                raise Diagnostic("PAYLOAD_LIMIT")
-            return self.rfile.read(length) if length else b""
-
-        def ip(self):
-            return auth.client_ip(self.client_address[0], self.headers)
-
-        def send_json(self, status, value, headers=()):
-            self.reply(
-                status,
-                b"" if value is None else canonical(value),
-                "application/json",
-                [
-                    ("Content-Security-Policy", API_POLICY),
-                    ("Cache-Control", "no-store"),
-                    *headers,
-                ],
-            )
-
-        def oauth(self, path):
-            """The OAuth 2.1 authorization server and its metadata. False
-            for other paths."""
-            method = self.command
-            try:
-                if (
-                    path
-                    in (
-                        "/.well-known/oauth-protected-resource",
-                        "/.well-known/oauth-protected-resource" + MCP_PATH,
-                    )
-                    and method == "GET"
-                ):
-                    self.send_json(200, auth.protected_resource())
-                elif (
-                    path == "/.well-known/oauth-authorization-server"
-                    and method == "GET"
-                ):
-                    self.send_json(200, auth.authorization_server())
-                elif path == "/oauth/authorize" and method == "GET":
-                    location, problem = auth.authorize(urlsplit(self.path).query)
-                    if problem:
-                        raise problem
-                    self.reply(
-                        302,
-                        b"",
-                        "text/plain",
-                        [("Location", location), ("Cache-Control", "no-store")],
-                    )
-                elif path == "/oauth/register" and method == "POST":
-                    try:
-                        metadata = parse_json(self.body())
-                    except (Diagnostic, ValueError):
-                        raise OAuthError("invalid_client_metadata") from None
-                    self.send_json(201, auth.register(metadata, self.ip()))
-                elif path in ("/oauth/token", "/oauth/revoke") and method == "POST":
-                    try:
-                        form = form_fields(self.body())
-                    except Diagnostic:
-                        raise OAuthError("invalid_request") from None
-                    authorization = self.headers.get("Authorization", "")
-                    if path == "/oauth/token":
-                        self.send_json(
-                            200,
-                            auth.token(form, authorization, self.ip()),
-                            [("Pragma", "no-cache")],
-                        )
-                    else:
-                        self.send_json(200, auth.revoke(form, authorization))
-                elif path.startswith(
-                    ("/.well-known/", "/oauth/")
-                ) and not path.startswith("/oauth/requests/"):
-                    self.send_json(404, {"error": "not_found"})
-                else:
-                    return False
-            except OAuthError as exc:
-                headers = [("Retry-After", "60")] if exc.status == 429 else []
-                if exc.status == 401:
-                    headers.append(("WWW-Authenticate", 'Basic realm="orcheo"'))
-                self.send_json(exc.status, exc.body(), headers)
-            except Diagnostic as exc:
-                self.send_json(
-                    409 if exc.exit_code == 3 else 400,
-                    {"error": "server_error", "error_description": exc.data["code"]},
-                )
-            except Exception:
-                self.send_json(500, {"error": "server_error"})
-            return True
-
-        def mcp(self):
-            try:
-                status, _, value, headers = mcp.respond(
-                    self.command, self.headers, self.body
-                )
-            except Diagnostic as exc:
-                status, value, headers = (
-                    400 if exc.exit_code == 2 else 503,
-                    {"error": exc.data["code"]},
-                    [],
-                )
-            except Exception:
-                status, value, headers = 500, {"error": "server_error"}, []
-            self.send_json(status, value, headers)
-
-        def handle_request(self):
-            if self.command == "GET" and self.console():
-                return
-            path = urlsplit(self.path).path
-            if path == MCP_PATH:
-                self.mcp()
-                return
-            if self.oauth(path):
-                return
-            headers = []
-            try:
-                authorization = self.headers.get("Authorization", "")
-                token = (
-                    authorization[7:] if authorization.startswith("Bearer ") else None
-                )
-                data = self.body()
-                body = parse_json(data) if data else {}
-                if path.startswith(("/auth/", "/oauth/requests/")):
-                    data = sign_in(
-                        auth, self.command, self.path, body, token, self.ip()
-                    )
-                elif not token:
-                    raise Diagnostic("ACCESS_DENIED", exit_code=3)
-                else:
-                    data = dispatch(
-                        service, self.command, self.path, body, token, synthetic
-                    )
-                response = envelope(data)
-                status = 200
-            except Diagnostic as exc:
-                response = {
-                    **envelope(diagnostics=[exc.data], ok=False),
-                    "exitCode": exc.exit_code,
-                }
-                status = (
-                    409 if exc.exit_code == 3 else 400 if exc.exit_code == 2 else 500
-                )
-                if exc.data["code"] == "RATE_LIMITED":
-                    status = 429
-                    headers.append(("Retry-After", str(exc.data["retryAfter"])))
-            except (KeyError, TypeError, ValueError):
-                response = {
-                    **envelope(diagnostics=[{"code": "INVALID_REQUEST"}], ok=False),
-                    "exitCode": 2,
-                }
-                status = 400
-            except Exception:
-                response = {
-                    **envelope(diagnostics=[{"code": "OPERATIONAL_FAILURE"}], ok=False),
-                    "exitCode": 1,
-                }
-                status = 500
-            self.send_json(status, response, headers)
-
-        do_GET = handle_request
-        do_POST = handle_request
-        do_DELETE = handle_request
-
-    return ThreadingHTTPServer((host, port), Handler)
+    return create_server(service, host, port, synthetic, auth)
 
 
 def serve(service, host="127.0.0.1", port=8745, synthetic=False):
-    with create_server(service, host, port, synthetic) as server:
-        server.serve_forever()
+    from .web import serve
+
+    serve(service, host, port, synthetic)

@@ -12,12 +12,14 @@ import * as recipes from "./page-recipes.js";
 import * as run from "./page-run.js";
 import * as runs from "./page-runs.js";
 import * as signin from "./page-signin.js";
+import * as triggers from "./page-triggers.js";
 import * as workspace from "./page-workspace.js";
 
 const NAV = [
   { id: "overview", label: "Overview", href: "#/", icon: "overview" },
   { id: "recipes", label: "Recipes", href: "#/recipes", icon: "recipes" },
   { id: "runs", label: "Runs", href: "#/runs", icon: "runs" },
+  { id: "triggers", label: "Triggers", href: "#/triggers", icon: "clock" },
   { id: "catalog", label: "Catalog", href: "#/catalog", icon: "catalog" },
   { id: "connections", label: "Connections", href: "#/connections", icon: "connections" },
   { id: "workspace", label: "Workspace", href: "#/workspace", icon: "workspace" },
@@ -33,6 +35,7 @@ const ROUTES = [
   ["/recipes/:recipe/revisions/:revision/run", launch, "recipes"],
   ["/runs", runs, "runs"],
   ["/runs/:id", run, "runs"],
+  ["/triggers", triggers, "triggers"],
   ["/catalog", catalog, "catalog"],
   ["/catalog/:tool", catalog, "catalog"],
   ["/connections", connections, "connections"],

@@ -56,6 +56,10 @@ def runtime_check(
     service, token, *, synthetic=False, profile_name=None, candidate_build=None
 ):
     storage = service.storage
+    # Authorize before taking the execution slot, whose state is not for
+    # callers without administer access.
+    with storage.transaction(snapshot=True) as (conn, _, _):
+        service.authorize(conn, token, "administer")
     with execution_slot(storage, synthetic=synthetic):
         with storage.transaction() as (conn, state, _):
             actor = service.authorize(conn, token, "administer")

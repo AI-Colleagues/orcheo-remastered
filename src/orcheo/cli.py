@@ -226,6 +226,71 @@ AI agents can use the same authoring and operating steps as MCP tools:
     )
     for name in ("get", "cancel"):
         sub(runs, name, "Run " + name).add_argument("id")
+    triggers = sub(
+        commands, "triggers", "Run revisions on schedules and webhooks"
+    ).add_subparsers(dest="operation", required=True)
+    sub(triggers, "list", "List schedules and webhooks, without secrets")
+    sub(triggers, "get", "Show one trigger").add_argument("id")
+    create = sub(
+        triggers,
+        "create",
+        "Run one revision on a cron schedule or on verified webhook deliveries",
+    )
+    create.add_argument("revision", help="recipe@revision")
+    create.add_argument("--input", help="JSON file of fixed inputs")
+    trigger_approval(create)
+    kind = create.add_mutually_exclusive_group(required=True)
+    kind.add_argument("--schedule", metavar="CRON", help="Five-field cron expression")
+    kind.add_argument(
+        "--webhook",
+        metavar="JSON_FILE",
+        help="Webhook settings: scheme, signatureHeader, signaturePrefix, "
+        "deliveryHeader, inputs, conditions and queueLimit",
+    )
+    create.add_argument("--timezone", default="UTC", help="IANA timezone (default UTC)")
+    create.add_argument(
+        "--secret-env",
+        metavar="VARIABLE",
+        help="Environment variable holding the webhook secret; required with --webhook",
+    )
+    update = sub(
+        triggers,
+        "update",
+        "Pause, resume, re-point or change a trigger's inputs or settings",
+    )
+    update.add_argument("id")
+    state = update.add_mutually_exclusive_group()
+    state.add_argument("--pause", action="store_true")
+    state.add_argument("--resume", action="store_true")
+    update.add_argument(
+        "--revision", help="Point the trigger at this revision of its recipe"
+    )
+    trigger_approval(update)
+    update.add_argument("--input", help="JSON file of fixed inputs")
+    update.add_argument("--schedule", metavar="CRON")
+    update.add_argument("--timezone")
+    update.add_argument("--webhook", metavar="JSON_FILE")
+    sub(triggers, "delete", "Delete a trigger and its firing records").add_argument(
+        "id"
+    )
+    rotate = sub(triggers, "rotate-secret", "Replace a webhook's secret")
+    rotate.add_argument("id")
+    rotate.add_argument("--secret-env", metavar="VARIABLE", required=True)
+    mapping = sub(
+        triggers,
+        "map",
+        "Show the inputs and condition results a sample delivery would "
+        "produce, without starting a run",
+    )
+    mapping.add_argument("id")
+    mapping.add_argument("--delivery", metavar="JSON_FILE", required=True)
+    mapping.add_argument(
+        "--header", action="append", default=[], metavar="NAME:VALUE"
+    )
+    firings = sub(triggers, "firings", "List a trigger's firings, newest first")
+    firings.add_argument("id")
+    firings.add_argument("--limit", type=int, default=50, help="1 to 200 (default 50)")
+    firings.add_argument("--before", help="Continue after this firing key")
     connections = sub(
         commands, "connections", "Review or configure connections"
     ).add_subparsers(dest="operation", required=True)
@@ -327,10 +392,17 @@ AI agents can use the same authoring and operating steps as MCP tools:
         "mcp",
         "Serve authoring and operating tools to an AI agent over MCP stdio",
     )
+    mcp.add_argument(
+        "--channel",
+        action="store_true",
+        help="Forward workspace events to a Claude Code session as channel messages",
+    )
     mcp.epilog = (
         "Offline tools need nothing else. Tools that reach the workspace use "
         "ORCHEO_URL and ORCHEO_TOKEN like other commands, and the server lists "
-        "only those the token's grant allows."
+        "only those the token's grant allows. With --channel, the server "
+        "declares the claude/channel capability to clients that use "
+        "initialize and forwards each event it receives."
     )
     return root
 
@@ -380,6 +452,106 @@ def fixture_files(paths):
                 raise Diagnostic("DUPLICATE_FIXTURE_NAME")
             result[file.name] = read_json(file)
     return result
+
+
+def trigger_approval(parser):
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--approval", help="The write approval as JSON text")
+    group.add_argument(
+        "--approval-file",
+        metavar="JSON_FILE",
+        help="The write approval from orcheo recipes preview --approval-out",
+    )
+
+
+def approval_argument(args):
+    if args.approval_file:
+        try:
+            return read_json(args.approval_file)
+        except Diagnostic:
+            raise Diagnostic("INVALID_WRITE_APPROVAL") from None
+    try:
+        return parse_json(args.approval) if args.approval else None
+    except ValueError:
+        raise Diagnostic("INVALID_WRITE_APPROVAL") from None
+
+
+def secret_from(variable):
+    secret = os.environ.get(variable)
+    if not secret:
+        raise Diagnostic("CREDENTIAL_REQUIRED", variable=variable)
+    return secret
+
+
+def triggers_command(args):
+    path = "/triggers"
+    if args.operation == "list":
+        return api("GET", path)
+    if args.operation == "create":
+        recipe, revision = revision_parts(args.revision)
+        body = {
+            "recipe": recipe,
+            "revision": revision,
+            "inputs": read_json(args.input) if args.input else {},
+        }
+        reviewed = approval_argument(args)
+        if reviewed is not None:
+            body["approval"] = reviewed
+        if args.schedule:
+            if args.secret_env:
+                raise Diagnostic("INVALID_TRIGGER")
+            body["schedule"] = {"cron": args.schedule, "timezone": args.timezone}
+        else:
+            if not args.secret_env:
+                raise Diagnostic("CREDENTIAL_REQUIRED", variable="--secret-env")
+            body["webhook"] = read_json(args.webhook)
+            body["secret"] = secret_from(args.secret_env)
+        return api("POST", path, body)
+    path += "/" + quote(args.id, safe="")
+    if args.operation == "get":
+        return api("GET", path)
+    if args.operation == "delete":
+        return api("DELETE", path)
+    if args.operation == "rotate-secret":
+        return api("POST", path + "/secret", {"secret": secret_from(args.secret_env)})
+    if args.operation == "firings":
+        query = {"limit": str(args.limit)}
+        if args.before:
+            query["before"] = args.before
+        return api("GET", path + "/firings?" + urlencode(query))
+    if args.operation == "map":
+        headers = {}
+        for item in args.header:
+            name, separator, value = item.partition(":")
+            if not separator or not name.strip():
+                raise Diagnostic("INVALID_HEADER", header=item)
+            headers[name.strip()] = value.strip()
+        return api(
+            "POST",
+            path + "/map",
+            {"delivery": read_json(args.delivery), "headers": headers},
+        )
+    body = {}
+    if args.pause or args.resume:
+        body["paused"] = bool(args.pause)
+    if args.revision:
+        body["revision"] = args.revision
+    reviewed = approval_argument(args)
+    if reviewed is not None:
+        body["approval"] = reviewed
+    if args.input:
+        body["inputs"] = read_json(args.input)
+    if args.webhook:
+        body["webhook"] = read_json(args.webhook)
+    if args.schedule or args.timezone:
+        current = api("GET", path).get("schedule")
+        if current is None:
+            raise Diagnostic("INVALID_TRIGGER")
+        body["schedule"] = {
+            "cron": args.schedule or current["cron"],
+            "timezone": args.timezone or current["timezone"],
+        }
+    return api("PATCH", path, body)
 
 
 def revision_parts(value):
@@ -650,6 +822,8 @@ def command(args):
                 result["state"]
             ],
         )
+    if name == "triggers":
+        return triggers_command(args), [], 0
     if name == "connections":
         if args.operation == "list":
             return api("GET", "/connections"), [], 0
@@ -777,7 +951,7 @@ def command(args):
     service = local_service()
     if name == "migrate":
         service.storage.migrate()
-        return {"schemaVersion": 2}, [], 0
+        return {"schemaVersion": 4}, [], 0
     if name == "init":
         from .service import token_hash
 
@@ -817,7 +991,7 @@ def main():
             # The protocol owns stdout, so no result envelope follows.
             from .mcp_server import serve_stdio
 
-            return serve_stdio()
+            return serve_stdio(channel=args.channel)
         data, diagnostics, code = command(args)
         response = envelope(data, diagnostics, ok=code == 0)
     except Diagnostic as exc:

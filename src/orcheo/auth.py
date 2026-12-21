@@ -121,10 +121,31 @@ class RateLimiter:
             if len(events) >= limit:
                 raise RateLimited(events[0] + window - now)
             events.append(now)
-            if len(self.events) > 50_000:
-                # Forget idle keys so the table stays bounded.
-                for stale in [k for k, v in self.events.items() if not v]:
-                    del self.events[stale]
+            self.forget_idle()
+
+    def blocked(self, key, limit, window):
+        """Seconds until key may act again, without counting an attempt."""
+        now = time.monotonic()
+        with self.guard:
+            events = self.events.get(key)
+            if not events:
+                return None
+            while events and events[0] <= now - window:
+                events.popleft()
+            if len(events) >= limit:
+                return events[0] + window - now
+            return None
+
+    def record(self, key):
+        with self.guard:
+            self.events[key].append(time.monotonic())
+            self.forget_idle()
+
+    def forget_idle(self):
+        if len(self.events) > 50_000:
+            # Forget idle keys so the table stays bounded.
+            for stale in [k for k, v in self.events.items() if not v]:
+                del self.events[stale]
 
 
 class SmtpMailer:
@@ -305,7 +326,9 @@ class Auth:
         return row["epoch"]
 
     def client_ip(self, address, headers):
-        if self.trust_forwarded:
+        # Only a proxy on this host may name the client; a forwarded address
+        # from anywhere else is ignored.
+        if self.trust_forwarded and is_loopback(address):
             forwarded = [
                 part.strip()
                 for part in headers.get("X-Forwarded-For", "").split(",")
@@ -315,6 +338,19 @@ class Auth:
                 # The trusted proxy appends the address it saw.
                 return forwarded[-1]
         return address
+
+    # Failed bearer-token checks per client address.
+    DENIALS = (60, 300)
+
+    def check_denials(self, ip):
+        retry = self.limits.blocked(("denied-ip", ip), *self.DENIALS)
+        if retry is not None:
+            raise Diagnostic(
+                "RATE_LIMITED", exit_code=3, retryAfter=RateLimited(retry).retry_after
+            )
+
+    def note_denial(self, ip):
+        self.limits.record(("denied-ip", ip))
 
     def limit(self, key, limit, window):
         try:
@@ -410,7 +446,7 @@ class Auth:
 
     def end_session(self, conn, token, client_id=None):
         hashed = token_hash(token)
-        conn.execute(
+        return conn.execute(
             """
             UPDATE auth_sessions SET revoked=clock_timestamp()
             WHERE workspace_id=%s AND (access_hash=%s OR refresh_hash=%s)
@@ -570,9 +606,11 @@ class Auth:
         return self.tokens(*rotated[1:])
 
     def logout(self, token):
-        if token:
-            with self.db() as conn:
-                self.end_session(conn, token)
+        if not token:
+            raise conflict("ACCESS_DENIED")
+        with self.db() as conn:
+            if not self.end_session(conn, token).rowcount:
+                raise conflict("ACCESS_DENIED")
         return {"signedOut": True}
 
     # Consent (API envelope, first-party callers only)

@@ -631,19 +631,19 @@ development and CI use it. M6 verifies a real provider.
 
 ### Schedules and webhooks
 
-- [ ] Store [triggers](design.md#schedules-and-webhooks) with their
+- [x] Store [triggers](design.md#schedules-and-webhooks) with their
       revision, approval and owner, and manage them through the API,
       `orcheo triggers`, the console and the MCP server, which creates only
       schedules and never returns a secret. Verify that creating or
       re-pointing a trigger with another revision's approval fails, and that
       publishing a new revision leaves the trigger on its own revision.
-- [ ] Run the scheduler in the API process under an advisory lock, with
+- [x] Run the scheduler in the API process under an advisory lock, with
       cron expressions, timezones and derived request keys. With a
       controllable clock, verify that firings during an unfinished run,
       while paused and while the service is down are skipped and recorded,
       never made up, that two scheduler instances start one run per due
       time, and that clock changes for daylight saving fire as designed.
-- [ ] Accept webhooks with HMAC header schemes, including GitHub's, and the
+- [x] Accept webhooks with HMAC header schemes, including GitHub's, and the
       bearer scheme, with JSON pointer inputs, equality conditions,
       delivery IDs, the queue limit and `503` while paused. Verify that a
       bad signature is refused and rate-limited, that a repeated delivery
@@ -658,16 +658,17 @@ development and CI use it. M6 verifies a real provider.
       verify one failed run, one paused trigger, both events, and no
       further runs at later firings until the trigger is re-pointed or
       resumed.
-- [ ] Generate, encrypt, show once and rotate webhook secrets. Scan MCP
+      *Remaining: the synthetic server's tool change, once remote servers exist. The other pause causes are verified in `tests/test_triggers.py`.*
+- [x] Generate, encrypt, show once and rotate webhook secrets. Scan MCP
       responses, logs, events and audit records for them.
 
 ### Notifications
 
-- [ ] Insert an event in the transaction that records each run's final
+- [x] Insert an event in the transaction that records each run's final
       state, keep events 30 days, and serve `GET /events` with cursors and
       waits and `GET /events/stream`, fed by `LISTEN`/`NOTIFY` with a
       two-second poll as backstop.
-- [ ] Expose `orcheo://events`, answer `subscriptions/listen` with a stream
+- [x] Expose `orcheo://events`, answer `subscriptions/listen` with a stream
       and send coalesced `notifications/resources/updated`. Add
       `list_events`, and make `orcheo mcp` follow the event stream and
       forward events as `claude/channel` notifications.
@@ -677,14 +678,15 @@ development and CI use it. M6 verifies a real provider.
       old cursors fail with `EVENT_CURSOR_STALE`, that a caller without
       read access receives nothing, and that events hold no inputs,
       outputs or tokens.
+      *Remaining: the changed-tool failure, once remote servers exist. Catch-up, stale cursors, access and contents are verified in `tests/test_events.py`.*
 
 ### Production server
 
-- [ ] Serve the API as a Starlette application on a single Uvicorn
+- [x] Serve the API as a Starlette application on a single Uvicorn
       process, with event streams that hold no thread or database
       connection while idle. The existing API, console and MCP tests pass
       unchanged against it.
-- [ ] Enforce the [limits and public routes](design.md#serving-the-public-internet).
+- [x] Enforce the [limits and public routes](design.md#serving-the-public-internet).
       Verify that slow headers and bodies are cut off, oversized bodies are
       refused, connections beyond the limit get `503` while signed-in
       requests are still answered, forwarded addresses from anything but
@@ -693,6 +695,7 @@ development and CI use it. M6 verifies a real provider.
 - [ ] Add an example proxy configuration, the new environment settings and
       remote connections to the operator guide, and extend `orcheo doctor`
       for the credential key, the public URL and the limits in force.
+      *Remaining: remote connections in the operator guide and the credential key in `orcheo doctor`, with the remote servers stream.*
 
 **M5 passes** when these checks pass against the synthetic server, and the
 remote recipe runs end to end through the production server behind a

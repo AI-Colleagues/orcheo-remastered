@@ -453,3 +453,30 @@ def test_doctor_command_reports_through_the_envelope(monkeypatch):
     assert response["data"]["summary"]["fail"] == len(
         [item for item in response["diagnostics"] if item["severity"] == "error"]
     )
+
+
+def test_public_access_reports_the_address_and_limits_in_force():
+    from orcheo.doctor import Report, check_public_access
+
+    report = Report()
+    check_public_access(
+        report,
+        {"ORCHEO_PUBLIC_URL": "https://orcheo.example.com/", "ORCHEO_MAX_BODY_BYTES": "1048576"},
+    )
+    check_public_access(
+        report,
+        {"ORCHEO_PUBLIC_URL": "https://orcheo.example.com", "ORCHEO_TRUST_PROXY": "1"},
+    )
+    check_public_access(report, {"ORCHEO_PUBLIC_URL": "http://orcheo.example.com"})
+    check_public_access(report, {"ORCHEO_MAX_STREAMS": "0"})
+    check_public_access(report, {})
+    proxied, trusted, plain, invalid, local = report.checks
+    assert (proxied["status"], proxied["code"]) == ("warn", "PROXY_NOT_TRUSTED")
+    assert proxied["detail"]["publicUrl"] == "https://orcheo.example.com"
+    assert proxied["detail"]["limits"]["ORCHEO_MAX_BODY_BYTES"] == 1048576
+    assert proxied["detail"]["limits"]["ORCHEO_MAX_CONNECTIONS"] == 200
+    assert trusted["status"] == "pass" and trusted["detail"]["trustProxy"]
+    assert (plain["status"], plain["code"]) == ("fail", "SERVICE_CONFIGURATION_REQUIRED")
+    assert invalid["detail"] == {"invalid": ["ORCHEO_MAX_STREAMS"]}
+    assert local["status"] == "pass"
+    assert local["detail"]["publicUrl"] == "http://localhost:8745"

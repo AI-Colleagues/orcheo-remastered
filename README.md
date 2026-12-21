@@ -133,7 +133,7 @@ acknowledgment and installation stay in the CLI. The server implements MCP
 
 ## Acceptance checks
 
-**Private MVP release acceptance is complete.** See the [acceptance report](project/acceptance.md) for the verified results and release decision.
+**M0–M4 verification is complete; the MVP is not yet released.** Remote MCP servers, schedules and webhooks, agent notifications and public access come next, then the release on the production host. See the [acceptance report](project/acceptance.md) for the verified results and the [delivery plan](project/plan.md) for what remains.
 
 ```sh
 uv run --locked python project/checks/langgraph_semantics.py

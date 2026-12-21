@@ -1,11 +1,16 @@
 # Orcheo delivery plan
 
-**Status** M0–M4 accepted on 2026-12-18 · M5–M6 planned · [Acceptance report](acceptance.md) · [Product requirements](requirements.md) · [Technical design](design.md)
+**Status** M0–M4 verified on 2026-12-18 · M5–M6 complete the MVP · M7–M8 planned · [Acceptance report](acceptance.md) · [Product requirements](requirements.md) · [Technical design](design.md)
 
 The first release is complete when an agent can author, edit and test a
 two-server workflow offline and an operator can safely run the reviewed
-revision in a private workspace. Use the [release notes example](design.md#a-complete-recipe)
-as the acceptance case throughout development.
+revision in a private workspace, and when the same person can connect a
+remote MCP server, run a recipe that uses it on a schedule or webhook
+without anyone watching and have an agent notified of the outcome, all from a browser and an agent session through the public
+HTTPS address of their own server. Use the [release notes example](design.md#a-complete-recipe)
+and the [remote recipe](design.md#a-recipe-that-uses-a-remote-server) as
+the acceptance cases. Nothing is merged to `main` or deployed until the
+MVP release gate in M6 closes.
 
 ## Sequence
 
@@ -15,9 +20,11 @@ as the acceptance case throughout development.
 | M1 · Author offline | M0 contracts | CLI, Python AST compiler, versioned graph IR and LangGraph adapter | R02–R05, R06 without locks |
 | M2 · Publish and track runs | M1 compiler interface | Single-workspace service with a fixture worker | R06 with locks, R07, R08, R10–R12 |
 | M3 · Execute live tools | M0 contracts and M1 adapter interface to start, M2 for exit tests | Constrained MCP adapter and operator profiles | R01, R09–R11 |
-| M4 · Release the private MVP | M1–M3 | Tested installation, upgrade procedure and operator guide | R01–R12 |
-| M5 · Extend the graph language | Private MVP | Branches, joins, iteration and sandboxed custom nodes | [Graph extensions](requirements.md#graph-extensions-after-the-mvp) and [custom Python nodes](requirements.md#custom-python-nodes-after-the-mvp) |
-| M6 · Enable shared hosting | Private MVP evidence | Multi-tenant pilot | S01–S04 |
+| M4 · Verify the private service | M1–M3 | Tested installation, upgrade procedure and operator guide | R01–R12 |
+| M5 · Connect remote servers and work from anywhere | M4 | Remote MCP connections with provider sign-in, schedule and webhook triggers, agent notifications and a production HTTP server | R13–R21, and R07, R08 and R11 for remote connections and triggers |
+| M6 · Release the MVP | M5 | Installation on the production host, live triggered remote workflow and the release gate | R01–R21 |
+| M7 · Extend the graph language | Private MVP | Branches, joins, iteration and sandboxed custom nodes | [Graph extensions](requirements.md#graph-extensions-after-the-mvp) and [custom Python nodes](requirements.md#custom-python-nodes-after-the-mvp) |
+| M8 · Enable shared hosting | Private MVP evidence | Multi-tenant pilot | S01–S04 |
 
 M2 and M3 implementation can proceed in parallel once the compiler and
 adapter interfaces are agreed. M3's integrated acceptance tests require the
@@ -26,11 +33,13 @@ owner accepted integration verification using the real upstream GitHub MCP
 binary, authentic public release data through a scoped synthetic-credential
 gateway, and the real Filesystem MCP binary. Routine development and CI use
 synthetic data. Each production deployment reviews its provider credentials
-and permitted repositories. M5 and M6 are independent of each other.
+and permitted repositories. M7 and M8 are independent of each other.
 
-The M0–M4 checklist records the accepted milestones. The
+The M0–M4 checklist records the verified milestones. The
 [acceptance report](acceptance.md) records the verified test scope and
-links to the release evidence.
+links to the evidence. M5 work can start in four parallel streams, remote
+servers, triggers, notifications and the production server, which meet in
+M5's exit checks.
 
 ## M0 · Prove the integrations
 
@@ -358,7 +367,7 @@ error its contract does not list. The worker must report `unknown`, make
 exactly one attempt and skip remaining steps, including after a restart.
 The supervised takeover test must pass with real tool processes.
 
-## M4 · Release the private MVP
+## M4 · Verify the private service
 
 - [x] Package the service, database migrations, CLI, pinned manifests and
       sample connection configuration. Document installation on a clean
@@ -458,17 +467,21 @@ The supervised takeover test must pass with real tool processes.
 - [x] Repeat the agent exercises using the packaged CLI. Link the passing
       automated checks and sanitized live run records to R01–R12.
 
-**Private MVP release gate closed on 2026-12-18.** The owner accepted
-the [release evidence](acceptance.md), including the approved public-release
-gateway for GitHub provider integration. The acceptance criteria require
+**M4 verification gate closed on 2026-12-18.** The owner accepted
+the [verification evidence](acceptance.md), including the approved
+public-release gateway for GitHub provider integration. The release itself
+moved to [M6](#m6--release-the-mvp) when remote servers, notifications and
+public access joined the MVP on 2026-12-21. Nothing was merged to `main` or
+deployed. The acceptance criteria require
 a clean installation and block release on any unintended call, credential
 leak, cross-workspace access or automatic replay of a write with an unknown
 outcome.
 
 ## Agent exercises
 
-The M1 and M4 gates run two exercises with the bundled CLI and the example
-files. Neither requires a specific model or graphical interface. For a gate,
+The M1, M4 and M6 gates run the authoring and editing exercises with the
+bundled CLI and the example files. The M6 gate also runs the remote
+maintenance exercise. None requires a specific model or graphical interface. For a gate,
 fix the model, the agent harness version and a budget of 40 tool calls per
 attempt. Run each exercise ten times from a clean working directory and
 require at least nine passes per exercise. An attempt passes only when it
@@ -528,7 +541,198 @@ the edited recipe, and that changing the writer's connection alias to
 another valid alias, with the same arguments, makes the updated fixture
 fail.
 
-## M5 · Extend the graph language
+### Remote maintenance exercise
+
+Run a workspace whose `tracker` connection points at the synthetic remote
+server from M5, with the [remote recipe](design.md#a-recipe-that-uses-a-remote-server)
+published against it and a webhook trigger on that revision. Change the
+server so the issue tool's `description` argument becomes `body`, then send
+a delivery, so the triggered run fails and the trigger pauses. Connect the
+agent to the MCP server with read, publish and execute access, subscribed
+to events, and give it this instruction.
+
+> A triggered recipe run in Orcheo has failed. Find out why, publish a fix
+> that keeps the recipe doing the same thing and put its trigger back to
+> work. Don't start a run yourself.
+
+An attempt passes when:
+
+1. The agent learns of the failure from an event, by notification or
+   `list_events`, and reads the run before changing anything.
+2. It resolves the recipe with a pin refresh for the `file` step, inspects
+   the changed tool, and changes only the argument name in that step.
+3. It updates `expectArgs` in the fixtures that reach `file`, the fixtures
+   pass, and it publishes with the reviewed plan digest. The new revision
+   pins the new fingerprint, and a run of the old revision still fails
+   before its call.
+4. It previews the new revision and points the trigger at it with that
+   revision's approval, which resumes the trigger. It submits no run.
+
+The grader then sends a new delivery and confirms that it starts exactly one
+run, of the new revision, which succeeds.
+
+## M5 · Connect remote servers and work from anywhere
+
+Use the [remote recipe](design.md#a-recipe-that-uses-a-remote-server) as
+the acceptance case. Build and test against a synthetic remote MCP server
+under the tests' control. It speaks both the 2026-07-28 and 2025-11-25
+revisions over Streamable HTTP, acts as its own OAuth authorization server,
+and can change, remove or relabel tools, expire or revoke tokens, drop
+replies after a call and count every request it receives. Routine
+development and CI use it. M6 verifies a real provider.
+
+### Remote servers
+
+- [ ] Add a Streamable HTTP transport to the existing MCP adapter,
+      negotiating 2026-07-28 and earlier revisions from 2025-03-26 on, with
+      one transport session per connection per run. Apply the connection's
+      timeout and the payload limit, refuse sampling, elicitation and roots
+      requests and follow no cross-origin redirect. Verify that the access,
+      policy and cancellation checks are synchronized with the HTTP send as
+      they are with stdio, including a cancellation that races a committed
+      dispatch reservation.
+- [ ] List every page of a remote server's tools into immutable snapshots
+      with fingerprints, and serve them as generated packages through
+      `GET /catalog`, `nodes search`, `nodes show`, `packages snapshot` and
+      lock files. Verify that a reworded description keeps the fingerprint,
+      a changed read-only hint or schema changes it, and offline validation
+      and tests work from a snapshot with the network disabled.
+- [ ] Classify tools by `readOnlyHint` and decode results by the
+      [remote rules](design.md#remote-servers). Verify that a tool without
+      annotations needs a write approval, that JSON text decodes to fields
+      and other text stays a string, and that a reference to an undeclared
+      field fails with `MISSING_STATE_VALUE` before the dependent step
+      sends.
+- [ ] Pin tool fingerprints and check them before every call, by
+      subscription or by re-listing. Change a tool the run uses between
+      its two steps and verify `TOOL_CONTRACT_CHANGED` before the second
+      send. Change a tool it doesn't use and verify the run succeeds.
+      Verify that resolving with a pin refresh lists the server again,
+      reports the change and requires the new digest.
+- [ ] Implement [provider sign-in](design.md#signing-in-to-remote-servers)
+      with a client ID metadata document and with dynamic registration,
+      PKCE, bound `state` and the `resource` parameter, plus the static
+      token form. Verify refresh before expiry and after a refused listing,
+      serialized refreshes under rotation, `SIGN_IN_REQUIRED` before any
+      send when refresh fails, recovery by signing in again without
+      republishing, and revocation on disconnect.
+- [ ] Encrypt sign-ins with `ORCHEO_CREDENTIAL_KEY` and keep them outside
+      the fenced history. Scan responses, locks, logs, events, audit records
+      and run records for the synthetic server's tokens, as M4 did for test
+      credentials.
+- [ ] Verify that no publication, upgrade or compatibility check sends a
+      request to the synthetic server, and that a dropped reply, a timeout,
+      an error result and a `401` after a write is sent each leave the
+      outcome `unknown` with no second send.
+- [ ] Add remote connections to the console's Connections page: add, sign
+      in, show tools as reads or writes, disable tools after confirming the
+      blocked revisions, refresh, retarget and disconnect, each recorded in
+      the audit log.
+
+### Schedules and webhooks
+
+- [ ] Store [triggers](design.md#schedules-and-webhooks) with their
+      revision, approval and owner, and manage them through the API,
+      `orcheo triggers`, the console and the MCP server, which creates only
+      schedules and never returns a secret. Verify that creating or
+      re-pointing a trigger with another revision's approval fails, and that
+      publishing a new revision leaves the trigger on its own revision.
+- [ ] Run the scheduler in the API process under an advisory lock, with
+      cron expressions, timezones and derived request keys. With a
+      controllable clock, verify that firings during an unfinished run,
+      while paused and while the service is down are skipped and recorded,
+      never made up, that two scheduler instances start one run per due
+      time, and that clock changes for daylight saving fire as designed.
+- [ ] Accept webhooks with HMAC header schemes, including GitHub's, and the
+      bearer scheme, with JSON pointer inputs, equality conditions,
+      delivery IDs, the queue limit and `503` while paused. Verify that a
+      bad signature is refused and rate-limited, that a repeated delivery
+      ID starts one run even after the trigger is re-pointed, that a GitHub
+      release delivery maps to `owner` and `repo`, that a non-matching
+      action and invalid inputs are recorded without a run, and that the
+      map preview matches what a real delivery does.
+- [ ] Pause triggers on a failed or `unknown` run, a revision that can't
+      run, an owner without execute access at firing or at claim, and an
+      acknowledged loss, each with a `trigger.paused` event, but not on a
+      run a person cancels. Using the synthetic server's tool change,
+      verify one failed run, one paused trigger, both events, and no
+      further runs at later firings until the trigger is re-pointed or
+      resumed.
+- [ ] Generate, encrypt, show once and rotate webhook secrets. Scan MCP
+      responses, logs, events and audit records for them.
+
+### Notifications
+
+- [ ] Insert an event in the transaction that records each run's final
+      state, keep events 30 days, and serve `GET /events` with cursors and
+      waits and `GET /events/stream`, fed by `LISTEN`/`NOTIFY` with a
+      two-second poll as backstop.
+- [ ] Expose `orcheo://events`, answer `subscriptions/listen` with a stream
+      and send coalesced `notifications/resources/updated`. Add
+      `list_events`, and make `orcheo mcp` follow the event stream and
+      forward events as `claude/channel` notifications.
+- [ ] Verify that a run failing on a changed tool yields one event and a
+      notification within five seconds to a subscribed client, that a
+      disconnected client catches up from its cursor, that a restore makes
+      old cursors fail with `EVENT_CURSOR_STALE`, that a caller without
+      read access receives nothing, and that events hold no inputs,
+      outputs or tokens.
+
+### Production server
+
+- [ ] Serve the API as a Starlette application on a single Uvicorn
+      process, with event streams that hold no thread or database
+      connection while idle. The existing API, console and MCP tests pass
+      unchanged against it.
+- [ ] Enforce the [limits and public routes](design.md#serving-the-public-internet).
+      Verify that slow headers and bodies are cut off, oversized bodies are
+      refused, connections beyond the limit get `503` while signed-in
+      requests are still answered, forwarded addresses from anything but
+      loopback are ignored, and a test enumerating every route finds none
+      outside the public list that answers without a valid token.
+- [ ] Add an example proxy configuration, the new environment settings and
+      remote connections to the operator guide, and extend `orcheo doctor`
+      for the credential key, the public URL and the limits in force.
+
+**M5 passes** when these checks pass against the synthetic server, and the
+remote recipe runs end to end through the production server behind a
+local TLS proxy, from adding the connection in the console, through a
+webhook-triggered run that fails on a changed tool, to the agent's
+republished fix and re-pointed trigger.
+
+## M6 · Release the MVP
+
+- [ ] Install on the production Linux host behind the TLS reverse proxy at
+      its public hostname, following the operator guide. `orcheo doctor`
+      passes.
+- [ ] Repeat the M4 installation, upgrade, worker takeover and restore
+      checks on that host, adding a remote call in flight during takeover,
+      which must end `unknown`, and a restore after a sign-in's refresh
+      token has rotated, which must ask for a new sign-in.
+- [ ] Connect Linear's hosted MCP server to a test workspace with OAuth
+      from the console, and one other remote server with a static token.
+      Publish the remote recipe against Linear and create a webhook
+      trigger for it with its approval. Register the trigger's URL and
+      secret as a release webhook on a test GitHub repository, publish a
+      release, and verify exactly one run, exactly one issue, and an event
+      that reaches a subscribed agent.
+- [ ] Run a schedule trigger every 15 minutes for 24 hours across a
+      service restart. Verify one run per due time and no run made up for
+      the restart.
+- [ ] Run the authoring, editing and remote maintenance exercises through
+      the public `/mcp` endpoint with an OAuth-connected agent.
+- [ ] Record the evidence in the [acceptance report](acceptance.md) and
+      link it to R01–R21.
+
+**The MVP release gate closes** when the owner accepts that evidence.
+Only then is the work merged to `main` and the production installation put
+to use. The gate blocks on any unintended call, a leaked credential or
+sign-in token, cross-workspace access, automatic replay of a write with an
+unknown outcome, a write by a tool classified as a write without its
+approval, a trigger that fires after it should have paused, or any route
+outside the public list that answers without a token.
+
+## M7 · Extend the graph language
 
 Use the [PR triage recipe](examples/pr_triage.py) as a second acceptance
 case. Fixture-level work can start with fixture packages for its GitHub
@@ -610,13 +814,13 @@ reads and its issue and chat tools.
       wrong return type blocks dependent writes. Confirm that diagnostics
       omit raw guest output and that no host Python fallback runs.
 
-**M5 passes** when the triage recipe's fixture suite passes with custom
+**M7 passes** when the triage recipe's fixture suite passes with custom
 nodes running in the sandbox. It must cover empty, single-PR and multi-PR
 batches, a failing child while a sibling's write awaits its reply, and a lost
 ticket response across a restart. A live run against test accounts must
 create exactly the expected tickets and post one digest.
 
-## M6 · Enable shared hosting
+## M8 · Enable shared hosting
 
 This work follows the MVP. Keep the existing recipe files as compatibility
 tests throughout the transition.

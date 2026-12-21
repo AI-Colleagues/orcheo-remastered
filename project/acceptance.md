@@ -1,6 +1,6 @@
 # MVP implementation and release verification
 
-**Release status** Accepted on 2026-12-18. All private MVP release gates are closed.
+**Status** M0–M4 verification accepted on 2026-12-18. The MVP is not yet released: remote servers, schedules and webhooks, agent notifications and public access ([M5](plan.md#m5--connect-remote-servers-and-work-from-anywhere)) and the release on the production host ([M6](plan.md#m6--release-the-mvp)) remain. This report records the M0–M4 evidence; M6 adds the release evidence.
 
 The final package was installed from its wheel on a disposable Ubuntu 24.04
 arm64 machine. Verification used Python 3.12.3, the locked LangGraph 1.2.15
@@ -111,7 +111,7 @@ only the infrastructure-interrupted trials.
 | R11 | Safe provider diagnostics and run evidence, selected outputs, encrypted payload expiry with deduplication preserved. The retained evidence was scanned for the synthetic provider/test secrets and common credential prefixes. |
 | R12 | Foreign revision and run IDs are inaccessible across synthetic workspace boundaries. |
 
-## Release decision
+## Verification decision
 
 On 2026-12-18, the project owner explicitly accepted the scoped
 public-release gateway as sufficient GitHub provider integration evidence
@@ -122,4 +122,6 @@ workflow. Production GitHub connections require repository-scoped read-only
 credentials and reviewed repository permissions during deployment.
 
 Milestones M0 through M4 are accepted. The recorded evidence closes the
-private MVP release gate.
+M4 verification gate. On 2026-12-21 the owner added remote servers, schedules
+and webhooks, agent notifications and public access to the MVP, so the release gate now closes
+in M6. Nothing has been merged to `main` or deployed.

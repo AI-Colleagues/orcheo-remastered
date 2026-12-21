@@ -125,7 +125,7 @@ the actual installed Linux files. Install the Filesystem dependencies with the c
 and the server in its artifact list. Avoid commands that install packages or
 start containers through a daemon when the worker runs.
 
-The [private MVP release gate](../project/acceptance.md) is closed. The
+The [M4 verification gate](../project/acceptance.md) is closed; the MVP release is pending. The
 project owner accepted the verification of these upstream binaries with
 authentic public release data through a route-scoped synthetic-credential
 gateway and a disposable export volume. For each production installation,

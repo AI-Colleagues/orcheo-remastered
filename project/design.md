@@ -572,6 +572,15 @@ orcheo run release-notes@r1 --input input.json --allow-write save --approval "$a
 orcheo runs get run_42 --json
 ```
 
+Running a revision that was already reviewed needs no local copy.
+`orcheo recipes preview release-notes@r1 --input input.json --approval-out
+approval.json` calls the API's revision preview, as the console and MCP
+server do, and writes the revision's approval for
+`orcheo run ... --approval-file approval.json`. It exits with code `3` and
+the blocking diagnostic when the revision can't run now. The approval names
+the revision, not its inputs, so one approval serves every run of that
+revision.
+
 Set `request_key` to the complete key returned in `data.key` by
 `runs new-key` and save it with the submission before invoking
 `orcheo run`. Reuse that exact key for retries, including from another machine.
@@ -774,7 +783,7 @@ write approval record intent and grant no permissions.
 | `GET /workspace/epoch` | With execute access and verified, unpaused history, return the current restore epoch for creating request keys. |
 | `GET /workspace` | Return the caller's actor and permissions and whether execution is paused and history verified. While history is unverified, only administer access may read it, as a snapshot. |
 | `POST /runs` | With verified, unpaused history, look up the complete request key before checking revision executability. An identical request returns its run after an access check, even if the revision has since been blocked, and a different payload conflicts. Otherwise check the epoch encoded in the key, check that the write approval names the workspace, recipe and revision being run and that revision's plan digest, and check that the revision is executable with compatibility evidence for the active runtime and server builds. Authorize inputs and the exact write set, then durably enqueue. |
-| `GET /runs/{id}` | Return state, step history, safe diagnostics and authorized named outputs. When the run did not succeed, list completed and unresolved writes first. |
+| `GET /runs/{id}` | Return state, step history, safe diagnostics and authorized named outputs. Each settled step records whether its call began sending, so a step that failed before dispatch reads as not sent. When the run did not succeed, list completed and unresolved writes first. |
 | `GET /runs` | List safe run summaries newest first, without inputs or outputs, optionally filtered by recipe and state. Page with `limit` (1 to 200, default 50) and `before`, the last run ID of the previous page. While history is unverified, only administer access may read it, as a snapshot. |
 | `POST /runs/{id}/cancel` | Cancel a queued run, or durably record the cancellation of a running run under the same lock used for dispatch and transport send. Acknowledgment guarantees that no new request will be sent for the run. Calls already sent still settle and record their outcomes. |
 
@@ -848,7 +857,33 @@ operation.
 | Acknowledge a loss | `orcheo workspace acknowledge-loss --reason <text>` | Allowed only while paused with incomplete history, as [backup and restore](#backup-and-restore) describes. |
 
 Cancelling a run with `orcheo runs cancel run_42` needs execute access, not
-administer access.
+administer access. `orcheo runs list` and `orcheo recipes list` page through
+`GET /runs` and list `GET /recipes` with read access.
+
+Administrators can also review access and past administrative actions.
+`GET /grants` (`orcheo grants list`) lists each actor's permissions, email
+address and whether it has a token, never a token or its digest.
+`GET /audit` (`orcheo audit list`) lists recorded administrative actions
+newest first with their actor, time and details, filtered by action and paged
+like `GET /runs`. Both read a marked snapshot while history is unverified.
+The console shows both on its Workspace page.
+
+`orcheo doctor` is a host preflight for manual installation and upgrades.
+Run on the service host as the service account with the workspace's
+environment file loaded, it checks what the API and worker need before they
+start: Linux with systemd and cgroup v2, a bubblewrap sandbox that this user
+can create, the configuration, PostgreSQL 17 or later with UTF8 encoding,
+fsync and full page writes, the schema version, the workspace and its
+history against the state volume, that volume's independence and
+permissions, that the payload key matches the newest published lock and run
+inputs, each server profile's command, artifacts, mounts and export
+directories, each enabled connection's approved build and credential, the
+API port and which recipe heads can run now. It reads only: it takes no
+lock, writes no state, runs no migration and never repairs or pauses
+history, so it is safe beside running services. It sends no credential to
+whatever holds the port. Each check passes, warns, fails or is skipped; a
+failure carries the diagnostic code the services would raise later and a
+repair hint, and any failure exits with code `1`.
 
 ## Turning an MCP tool into a node
 
@@ -1075,6 +1110,10 @@ every revision.
   block any contract drift.
 - A compatible new server build can serve the existing package version
   without changing its pins or policy version.
+- Before resuming after an upgrade, `orcheo doctor` reports a connection
+  whose installed server artifacts differ from its approved build as
+  `SERVER_BUILD_MISMATCH`, and lists the recipe heads still missing
+  evidence for the installed runtime and builds.
 - A connection policy change blocks revisions pinned to the previous policy
   version. Its dry run lists the recipe heads and revisions it would block,
   and applying it requires that list's impact digest, as

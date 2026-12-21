@@ -227,6 +227,7 @@ class LiveExecutor(Executor):
                         "step": step,
                         "path": exc.data.get("path", path),
                     },
+                    sent=sending,
                 )
                 if outcome == "unknown":
                     raise Diagnostic(
@@ -255,22 +256,25 @@ class LiveExecutor(Executor):
                     if item and item["state"] == "dispatching":
                         item.update(
                             state="failed",
+                            sent=False,
                             finished=now(),
                             diagnostic={"code": "DISPATCH_WITHHELD", "step": step},
                         )
                         self.service.update_run(conn, run)
                 raise Diagnostic("DISPATCH_WITHHELD", step=step, path=path) from None
             raise
-        self.outcome(step, "succeeded")
+        self.outcome(step, "succeeded", sent=True)
         return result
 
-    def outcome(self, step, state, diagnostic=None):
+    def outcome(self, step, state, diagnostic=None, *, sent):
+        # `sent` records whether the request began sending, so inspection can
+        # tell a call that never left Orcheo from one the server answered.
         with self.service.storage.transaction(
             write=True, session=self.worker.session
         ) as (conn, _, _):
             run = self.service.run_record(conn, self.run_id)
             item = run["steps"][step]
-            item.update(state=state, finished=now())
+            item.update(state=state, sent=sent, finished=now())
             if diagnostic:
                 item["diagnostic"] = diagnostic
             self.service.update_run(conn, run)
@@ -424,9 +428,12 @@ class Worker:
                 and diagnostic["step"] not in run["steps"]
             ):
                 step = diagnostic["step"]
+                # The step failed before its call was reserved, so nothing
+                # was sent.
                 run["steps"][step] = {
                     "step": step,
                     "state": "failed",
+                    "sent": False,
                     "diagnostic": diagnostic,
                     "finished": now(),
                 }

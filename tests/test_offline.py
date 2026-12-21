@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -269,3 +270,143 @@ def test_adapter_generated_node_names_ignore_ir_channel_names():
     assert asyncio.run(run_fixtures(plan, compiled.manifests, {"success": fixture}))[0][
         "ok"
     ]
+
+
+@pytest.mark.parametrize(
+    "source,code,name,hint",
+    [
+        (
+            SOURCE.replace(
+                'graph.add_edge("fetch", "save")',
+                'graph.add_conditional_edges("fetch", lambda s: "save")',
+            ),
+            "UNSUPPORTED_SYNTAX",
+            "add_conditional_edges",
+            "Connect the steps in one sequence with add_edge",
+        ),
+        (
+            SOURCE.replace("state, tool", "state, tool, node"),
+            "UNSUPPORTED_IMPORT",
+            "node",
+            "Custom @node functions are planned",
+        ),
+        (
+            (ROOT / "project/examples/pr_triage.py").read_text(),
+            "UNSUPPORTED_IMPORT",
+            "each",
+            "Iterating with each and item is planned",
+        ),
+        (
+            SOURCE.replace("state, tool", "state as s, tool"),
+            "UNSUPPORTED_IMPORT",
+            "state",
+            "without renaming",
+        ),
+        ("import os\n" + SOURCE, "UNSUPPORTED_SYNTAX", None, "can't import modules"),
+        (
+            SOURCE + "\nif True:\n    pass\n",
+            "UNSUPPORTED_SYNTAX",
+            None,
+            "Branches, conditional edges",
+        ),
+        (
+            SOURCE
+            + '\ngraph.add_node("late", write_file(path="/exports/x.md", content="x"))',
+            "UNSUPPORTED_SYNTAX",
+            None,
+            "before workflow = graph.compile",
+        ),
+        (
+            SOURCE.replace(
+                'graph.add_edge(START, "fetch")', 'graph.add_edge(START, "save")'
+            ),
+            "UNSUPPORTED_GRAPH_SHAPE",
+            None,
+            "single sequence from START to END",
+        ),
+        (
+            SOURCE.replace("Input(str, min_length=1)", "Input(str, minlength=1)", 1),
+            "UNSUPPORTED_SYNTAX",
+            "minlength",
+            "Input(...) accepts the keywords",
+        ),
+        (
+            SOURCE.replace('"/exports/latest.md"', 'f"/exports/{state.repo}.md"'),
+            "UNSUPPORTED_SYNTAX",
+            None,
+            "literal JSON values",
+        ),
+        (
+            SOURCE.replace("workflow = graph.compile", "workflow = graph.compile("),
+            "SYNTAX_ERROR",
+            None,
+            "",
+        ),
+    ],
+)
+def test_unsupported_syntax_explains_the_dialect(source, code, name, hint):
+    with pytest.raises(Diagnostic) as err:
+        compile_source(source)
+    data = err.value.data
+    assert data["code"] == code
+    assert hint in data["hint"] and data["hint"]
+    assert data.get("name") == name
+
+
+def test_list_commands_parse_and_require_a_token():
+    env_free = {
+        key: value for key, value in os.environ.items() if key != "ORCHEO_TOKEN"
+    }
+    for args in (
+        ["runs", "list", "--state", "failed", "--limit", "5"],
+        ["recipes", "list"],
+        ["grants", "list"],
+        ["audit", "list", "--action", "grant"],
+    ):
+        result = subprocess.run(
+            [sys.executable, "-m", "orcheo.cli", *args, "--json"],
+            capture_output=True,
+            env=env_free,
+            check=False,
+        )
+        response = json.loads(result.stdout)
+        assert result.returncode == 3, (args, response)
+        assert response["diagnostics"][0]["code"] == "CREDENTIAL_REQUIRED"
+
+
+def test_database_must_use_utf8(monkeypatch, tmp_path):
+    from orcheo import storage as storage_module
+
+    class Info:
+        def __init__(self, encoding):
+            self.encoding = encoding
+
+        def parameter_status(self, name):
+            assert name == "server_encoding"
+            return self.encoding
+
+    class Connection:
+        def __init__(self, encoding):
+            self.info = Info(encoding)
+            self.closed = False
+            self.isolation_level = None
+
+        def close(self):
+            self.closed = True
+
+    opened = []
+
+    def connect(dsn, **options):
+        assert "client_encoding=UTF8" in options["options"]
+        opened.append(Connection(encoding))
+        return opened[-1]
+
+    monkeypatch.setattr(storage_module.psycopg, "connect", connect)
+    store = storage_module.Storage("postgresql://unused", "default", tmp_path)
+    encoding = "SQL_ASCII"
+    with pytest.raises(Diagnostic) as err:
+        store.connect()
+    assert err.value.data["code"] == "DATABASE_ENCODING_UNSUPPORTED"
+    assert err.value.data["found"] == "SQL_ASCII" and opened[-1].closed
+    encoding = "UTF8"
+    assert store.connect() is opened[-1] and not opened[-1].closed

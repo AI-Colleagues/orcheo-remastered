@@ -48,7 +48,7 @@ def tool_schema(package):
     }
 
 
-def environment(tmp_path, *, mode="normal", external_dir=None):
+def environment(tmp_path, *, mode="normal", external_dir=None, key=None):
     tmp_path.mkdir(parents=True, exist_ok=True)
     storage = Storage(
         os.environ["ORCHEO_TEST_DSN"],
@@ -118,7 +118,9 @@ def environment(tmp_path, *, mode="normal", external_dir=None):
                 "enabled": True,
             }
         )
-    service = Service(storage, Fernet.generate_key(), profiles, runtime="test-runtime")
+    service = Service(
+        storage, key or Fernet.generate_key(), profiles, runtime="test-runtime"
+    )
     service.connections_apply(TOKEN, connections, False)
     return service, connections, exports
 
@@ -372,7 +374,11 @@ def test_missing_release_and_cancelled_queue(tmp_path):
     compatibility(service)
     run, _, _ = submit(service, publication, inputs={"owner": "acme", "repo": "empty"})
     work(service)
-    assert service.get_run(TOKEN, run["id"])["state"] == "failed"
+    failed = service.get_run(TOKEN, run["id"])
+    assert failed["state"] == "failed"
+    # The read was sent; the write failed its argument check and never left.
+    sent = {step["step"]: step["sent"] for step in failed["steps"]}
+    assert sent == {"fetch": True, "save": False}
     queued, _, _ = submit(service, publication)
     assert service.cancel(TOKEN, queued["id"])["state"] == "cancelled"
     with Worker(service, synthetic=True).ownership() as _:
@@ -662,6 +668,25 @@ def test_http_cli_end_to_end(tmp_path):
         inputs = tmp_path / "inputs.json"
         inputs.write_text(json.dumps(INPUTS))
         plan = cli("preview", review, "--input", inputs)
+        # The server previews the stored revision and hands back the same
+        # approval as an offline review of its exported copy.
+        approval_file = tmp_path / "approval.json"
+        served = cli(
+            "recipes",
+            "preview",
+            f"release-notes@{published['revision']}",
+            "--input",
+            inputs,
+            "--approval-out",
+            approval_file,
+        )
+        assert served["approval"] == plan["approval"] == read_json(approval_file)
+        assert served["writeSet"] == ["save"] and served["readiness"] == {
+            "executable": True
+        }
+        assert [call["args"] for call in served["calls"]] == [
+            call["args"] for call in plan["calls"]
+        ]
         key = cli("runs", "new-key")["key"]
         args = [
             "run",
@@ -670,16 +695,44 @@ def test_http_cli_end_to_end(tmp_path):
             inputs,
             "--allow-write",
             "save",
-            "--approval",
-            json.dumps(plan["approval"]),
+            "--approval-file",
+            approval_file,
             "--key",
             key,
         ]
         queued = cli(*args)
+        # The same approval as JSON text is the same request.
+        inline = [
+            *args[: args.index("--approval-file")],
+            "--approval",
+            json.dumps(plan["approval"]),
+            *args[args.index("--key") :],
+        ]
+        assert cli(*inline)["id"] == queued["id"]
         work(service)
         result = cli(*args, "--wait")
         assert result["id"] == queued["id"] and result["state"] == "succeeded"
-        assert cli("runs", "get", result["id"])["outputs"] == {"tag": "v2.1.0"}
+        fetched = cli("runs", "get", result["id"])
+        assert fetched["outputs"] == {"tag": "v2.1.0"}
+        assert [step["sent"] for step in fetched["steps"]] == [True, True]
+        listed = cli("runs", "list", "--recipe", RECIPE, "--state", "succeeded")
+        assert [item["id"] for item in listed["runs"]] == [result["id"]]
+        assert cli("runs", "list", "--state", "failed")["runs"] == []
+        recipes = cli("recipes", "list")
+        assert [(item["recipe"], item["head"]) for item in recipes] == [
+            (RECIPE, published["revision"])
+        ]
+        grants = cli("grants", "list")["grants"]
+        assert grants == [
+            {
+                "actor": "operator",
+                "permissions": ["read", "publish", "execute", "administer"],
+                "email": None,
+                "token": True,
+            }
+        ]
+        actions = [event["action"] for event in cli("audit", "list")["events"]]
+        assert actions[0] == "resume" and "connections-apply" in actions
         assert (exports / "latest.md").read_text() == "Improved search."
     finally:
         server.shutdown()
@@ -1006,3 +1059,48 @@ def test_console_inspection_operations(tmp_path):
             blocked()
     with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
         service.list_runs(viewer)
+
+
+def test_grants_and_audit_are_visible_only_to_administrators(tmp_path):
+    service, _, _ = environment(tmp_path)
+    viewer_token = "viewer-token-for-isolated-tests"
+    service.change_grant(TOKEN, "viewer", ["read"], viewer_token, "viewer@example.test")
+    service.change_grant(
+        TOKEN, "mailer", ["execute", "read"], None, "Mail@Example.test"
+    )
+    grants = service.list_grants(TOKEN)["grants"]
+    assert [grant["actor"] for grant in grants] == ["mailer", "operator", "viewer"]
+    assert grants[0] == {
+        "actor": "mailer",
+        "permissions": ["read", "execute"],
+        "email": "mail@example.test",
+        "token": False,
+    }
+    assert grants[2]["token"] is True and grants[2]["email"] == "viewer@example.test"
+    assert all("token_hash" not in grant for grant in grants)
+    for operation in (service.list_grants, service.list_audit):
+        with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+            operation(viewer_token)
+
+    events = service.list_audit(TOKEN)["events"]
+    assert [event["action"] for event in events] == [
+        "grant",
+        "grant",
+        "connections-apply",
+    ]
+    assert events[0]["actor"] == "operator"
+    assert events[0]["details"]["target"] == "mailer"
+    assert events[0]["details"]["permissions"] == ["execute", "read"]
+    first = service.list_audit(TOKEN, limit=2)
+    assert [event["id"] for event in first["events"]] == [
+        event["id"] for event in events[:2]
+    ]
+    rest = service.list_audit(TOKEN, limit=2, before=first["next"])
+    assert [event["id"] for event in rest["events"]] == [events[2]["id"]]
+    assert rest["next"] is None
+    only = service.list_audit(TOKEN, action="connections-apply")["events"]
+    assert [event["id"] for event in only] == [events[2]["id"]]
+    with pytest.raises(Diagnostic, match="INVALID_REQUEST"):
+        service.list_audit(TOKEN, limit=0)
+    with pytest.raises(Diagnostic, match="AUDIT_EVENT_NOT_FOUND"):
+        service.list_audit(TOKEN, before="missing")

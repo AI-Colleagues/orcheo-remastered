@@ -136,8 +136,21 @@ class Storage:
             self.dsn,
             row_factory=dict_row,
             connect_timeout=5,
-            options="-c synchronous_commit=on -c statement_timeout=15000 -c lock_timeout=15000",
+            options="-c synchronous_commit=on -c statement_timeout=15000 -c lock_timeout=15000 -c client_encoding=UTF8",
         )
+        # Text from a database that isn't UTF-8, such as SQL_ASCII, arrives
+        # undecoded and would fail far from its cause. The server reports its
+        # encoding when the session starts, so this check costs no round trip.
+        encoding = conn.info.parameter_status("server_encoding")
+        if encoding != "UTF8":
+            conn.close()
+            raise Diagnostic(
+                "DATABASE_ENCODING_UNSUPPORTED",
+                exit_code=1,
+                expected="UTF8",
+                found=encoding,
+                hint="Create the Orcheo database with UTF8 encoding, for example createdb -E UTF8 -T template0.",
+            )
         conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
         return conn
 

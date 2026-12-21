@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from threading import Thread
@@ -14,9 +15,11 @@ from urllib.request import Request, urlopen
 
 import psycopg
 import pytest
+from cryptography.fernet import Fernet
 
 from orcheo.api import create_server
 from orcheo.core import Diagnostic, new_id
+from orcheo.doctor import diagnose
 from orcheo.storage import Storage
 from orcheo.worker import Worker
 from test_service import (
@@ -41,16 +44,24 @@ class PhysicalCluster:
         self.path = path
         self.path.mkdir()
         self.data = path / "data"
+        self.port = 55437
         self.socket = path / "socket"
+        # A Unix socket path is limited to about 100 bytes (103 on macOS), which
+        # a deep temporary directory can exceed.
+        self.short_socket = len(str(self.socket / f".s.PGSQL.{self.port}")) > 100
+        if self.short_socket:
+            self.socket = Path(tempfile.mkdtemp(prefix="orcheo-pg-", dir="/tmp"))
+        else:
+            self.socket.mkdir()
         self.archive = path / "archive"
-        self.socket.mkdir()
         self.archive.mkdir()
         self.log = path / "postgres.log"
+        # ORCHEO_PG_BINDIR selects a server version when several are installed.
         self.bin = Path(
-            subprocess.check_output(["pg_config", "--bindir"], text=True).strip()
+            os.environ.get("ORCHEO_PG_BINDIR")
+            or subprocess.check_output(["pg_config", "--bindir"], text=True).strip()
         )
         self.user = subprocess.check_output(["id", "-un"], text=True).strip()
-        self.port = 55437
         self.dsn = (
             f"host={self.socket} port={self.port} user={self.user} dbname=postgres"
         )
@@ -79,6 +90,8 @@ full_page_writes = on
             capture_output=True,
             text=True,
             timeout=90,
+            # PostgreSQL refuses to start on macOS without a valid locale.
+            env={**os.environ, "LC_ALL": os.environ.get("LC_ALL") or "C"},
         )
         if process.returncode:
             raise RuntimeError(
@@ -163,6 +176,8 @@ def cluster(tmp_path, monkeypatch):
         yield cluster
     finally:
         cluster.stop()
+        if cluster.short_socket:
+            shutil.rmtree(cluster.socket, ignore_errors=True)
 
 
 def workspace(tmp_path, mode="normal"):
@@ -293,6 +308,23 @@ def test_base_only_lost_history_marks_runs_unknown_and_rejects_lost_epoch_keys(
     later = cluster.backup("complete-history")
     later_head = service.storage.state()["committed"]
     cluster.restore(base)
+    # The preflight sees the restored database disagree with the state
+    # volume, and leaves the volume exactly as it found it.
+    state = service.storage.state_path.read_bytes()
+    checks = {
+        item["check"]: item
+        for item in diagnose(
+            {
+                "ORCHEO_DSN": cluster.dsn,
+                "ORCHEO_WORKSPACE": service.workspace,
+                "ORCHEO_STATE_DIR": str(service.storage.directory),
+                "ORCHEO_PAYLOAD_KEY": Fernet.generate_key().decode(),
+            }
+        )[0]["checks"]
+    }
+    assert checks["database"]["status"] == "pass"
+    assert checks["history"]["code"] == "HISTORY_UNVERIFIED"
+    assert service.storage.state_path.read_bytes() == state
     assert_paused(service, "HISTORY_UNVERIFIED")
     service.storage.acknowledge_loss(
         lambda conn: service.authorize(conn, TOKEN, "administer"),

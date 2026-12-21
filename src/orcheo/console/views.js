@@ -23,7 +23,7 @@ const enc = encodeURIComponent;
 export const href = {
   recipe: (recipe) => `#/recipes/${enc(recipe)}`,
   revision: (recipe, revision, tab) => `#/recipes/${enc(recipe)}/revisions/${enc(revision)}${tab ? `?tab=${enc(tab)}` : ""}`,
-  launch: (recipe, revision) => `#/recipes/${enc(recipe)}/revisions/${enc(revision)}/run`,
+  launch: (recipe, revision, from) => `#/recipes/${enc(recipe)}/revisions/${enc(revision)}/run${from ? `?from=${enc(from)}` : ""}`,
   run: (id) => `#/runs/${enc(id)}`,
   runs: (filters = {}) => {
     const search = new URLSearchParams(Object.entries(filters).filter(([, value]) => value)).toString();
@@ -33,6 +33,14 @@ export const href = {
 };
 
 export const ACTIVE_STATES = new Set(["queued", "running"]);
+
+// True when the step's call never left Orcheo, so the step changed nothing.
+// Older records lack `sent`; a failed step without a start time was never
+// reserved, so it was never sent either.
+export function notSent(step) {
+  if (step.sent !== undefined) return step.sent === false;
+  return step.diagnostic?.code === "DISPATCH_WITHHELD" || (step.state === "failed" && !step.started);
+}
 
 export function runDuration(run) {
   if (run.started) return durationBetween(run.started, run.finished);
@@ -45,7 +53,7 @@ export function stepBar(run) {
   const started = (step) => parseTime(step.started)?.getTime() ?? Infinity;
   const steps = [...(run.steps ?? [])].sort((a, b) => started(a) - started(b));
   if (!steps.length) return h("span", { class: "muted" }, ACTIVE_STATES.has(run.state) ? "Waiting" : "—");
-  const summary = steps.map((step) => `${step.step}: ${step.state}`).join(", ");
+  const summary = steps.map((step) => `${step.step}: ${step.state}${step.state === "failed" && notSent(step) ? " (not sent)" : ""}`).join(", ");
   return h(
     "span",
     { class: "stepbar", role: "img", "aria-label": `Steps: ${summary}`, title: summary },

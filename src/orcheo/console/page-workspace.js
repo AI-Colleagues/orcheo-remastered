@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { PERMISSIONS } from "./messages.js";
+import { AUDIT_ACTIONS, PERMISSIONS } from "./messages.js";
 import {
   badge,
   button,
@@ -30,6 +30,10 @@ export function mount(root, ctx) {
   let checkError = null;
   let actionError = null;
   const agentsSlot = h("div");
+  const grantsSlot = h("div");
+  const auditSlot = h("div");
+  let auditEvents = [];
+  let auditNext = null;
 
   function render() {
     const status = ctx.status;
@@ -43,6 +47,8 @@ export function mount(root, ctx) {
       }),
       h("div", { class: "grid-2" }, executionCard(status, admin), accessCard(status)),
       agentsSlot,
+      admin ? grantsSlot : null,
+      admin ? auditSlot : null,
       admin && status.verified ? compatibilityCard(status) : null,
       status.verified ? null : recoveryCard(),
     );
@@ -51,7 +57,83 @@ export function mount(root, ctx) {
   async function refresh() {
     await ctx.refreshStatus();
     if (ctx.alive()) render();
+    loadAdministration();
+  }
+
+  function loadAdministration() {
     loadAgents();
+    if (ctx.can("administer")) {
+      loadGrants();
+      loadAudit();
+    }
+  }
+
+  async function loadGrants() {
+    try {
+      const { grants } = await api.grants({ signal: ctx.signal });
+      if (ctx.alive()) replace(grantsSlot, grantsCard(grants));
+    } catch (error) {
+      if (ctx.alive()) replace(grantsSlot, card({ title: "Access", body: errorCallout(error, { retry: loadGrants }) }));
+    }
+  }
+
+  function grantsCard(grants) {
+    return card({
+      title: "Access",
+      subtitle: "Every actor with a grant in this workspace. Change grants on the host with orcheo grants apply.",
+      body: table({
+        caption: "Grants",
+        empty: h("p", { class: "muted" }, "No grants."),
+        columns: [
+          { label: "Actor", render: (row) => h("code", null, row.actor) },
+          { label: "Permissions", render: (row) => (row.permissions.length ? row.permissions.map((name) => chip(name)) : h("span", { class: "muted" }, "None")) },
+          {
+            label: "Signs in with",
+            render: (row) =>
+              h(
+                "span",
+                { class: "cell-stack" },
+                row.email ? h("span", null, "Email ", h("code", null, row.email)) : null,
+                row.token ? h("span", null, "API token") : null,
+              ),
+          },
+        ],
+        rows: grants,
+      }),
+    });
+  }
+
+  async function loadAudit({ more = false } = {}) {
+    try {
+      const page = await api.audit({ limit: 25, before: more ? auditNext : undefined }, { signal: ctx.signal });
+      if (!ctx.alive()) return;
+      auditEvents = more ? [...auditEvents, ...page.events] : page.events;
+      auditNext = page.next;
+      replace(auditSlot, auditCard());
+    } catch (error) {
+      if (ctx.alive()) replace(auditSlot, card({ title: "Audit log", body: errorCallout(error, { retry: () => loadAudit({ more }) }) }));
+    }
+  }
+
+  function auditCard() {
+    return card({
+      title: "Audit log",
+      subtitle: "Administrative actions recorded in this workspace, newest first.",
+      body: [
+        table({
+          caption: "Audit events",
+          empty: h("p", { class: "muted" }, "No administrative actions are recorded yet."),
+          columns: [
+            { label: "When", render: (row) => timeAgo(row.created) },
+            { label: "Actor", render: (row) => h("code", null, row.actor ?? "—") },
+            { label: "Action", render: (row) => h("span", { title: row.action }, AUDIT_ACTIONS[row.action] ?? row.action) },
+            { label: "Details", render: (row) => auditDetails(row) },
+          ],
+          rows: auditEvents,
+        }),
+        auditNext ? h("div", { class: "form-actions" }, button("Show older events", { size: "sm", onClick: () => loadAudit({ more: true }) })) : null,
+      ],
+    });
   }
 
   async function loadAgents() {
@@ -228,7 +310,29 @@ export function mount(root, ctx) {
   }
 
   render();
-  loadAgents();
+  loadAdministration();
+}
+
+function auditDetails(event) {
+  const details = event.details ?? {};
+  const entries = Object.entries(details).filter(([, value]) => value !== null && value !== undefined && !(Array.isArray(value) && !value.length));
+  if (!entries.length) return h("span", { class: "muted" }, "—");
+  return h(
+    "span",
+    { class: "cell-stack" },
+    entries.map(([key, value]) =>
+      h(
+        "span",
+        null,
+        h("span", { class: "muted" }, `${key} `),
+        Array.isArray(value)
+          ? value.map((item) => chip(typeof item === "string" ? item : JSON.stringify(item)))
+          : typeof value === "string" && /^[0-9a-f]{32,}$/.test(value)
+            ? idValue(value, { length: 16 })
+            : h("code", null, typeof value === "string" ? value : JSON.stringify(value)),
+      ),
+    ),
+  );
 }
 
 function workerCommand(action, workspace) {

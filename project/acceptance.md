@@ -59,8 +59,10 @@ with one observed read and zero writer calls.
 
 Install the locked package and run the core and opt-in physical checks.
 Use a dedicated PostgreSQL database for the core tests and disposable
-disk-backed directories for physical backups. Run as a non-root user on
-Linux with PostgreSQL 17's binary directory on PATH.
+disk-backed directories for physical backups. Run as a non-root user with
+PostgreSQL 17's binary directory on PATH, or named in `ORCHEO_PG_BINDIR`
+when several versions are installed. The physical drills also run on macOS,
+and CI runs them on every push in the `restore-drills` job.
 
 ```sh
 uv sync --locked --no-editable

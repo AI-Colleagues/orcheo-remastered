@@ -960,6 +960,88 @@ class Service:
                         self.update_run(conn, run)
             return len(expired)
 
+    def list_grants(self, token):
+        """List every actor's grant for an administrator.
+
+        Token digests are never returned, only whether a grant has a token.
+        """
+        with self.storage.transaction(snapshot=True) as (conn, _, verified):
+            self.authorize(conn, token, "administer")
+            rows = conn.execute(
+                "SELECT actor, permissions, email, token_hash IS NOT NULL AS token FROM grants WHERE workspace_id=%s ORDER BY actor",
+                (self.workspace,),
+            ).fetchall()
+            result = {
+                "grants": [
+                    {
+                        "actor": row["actor"],
+                        "permissions": [
+                            name for name in PERMISSIONS if name in row["permissions"]
+                        ],
+                        "email": row["email"],
+                        "token": row["token"],
+                    }
+                    for row in rows
+                ]
+            }
+            if not verified:
+                result["recoveryStatus"] = "unverified_snapshot"
+            return result
+
+    def list_audit(self, token, action=None, limit=50, before=None):
+        """List recorded administrative actions, newest first.
+
+        `before` is the ID of the last event of the previous page.
+        """
+        if (
+            type(limit) is not int
+            or not 1 <= limit <= 200
+            or not all(
+                value is None or isinstance(value, str) for value in (action, before)
+            )
+        ):
+            raise Diagnostic("INVALID_REQUEST")
+        with self.storage.transaction(snapshot=True) as (conn, _, verified):
+            self.authorize(conn, token, "administer")
+            conditions, params = ["workspace_id=%s"], [self.workspace]
+            if action is not None:
+                conditions.append("record->>'action'=%s")
+                params.append(action)
+            if before is not None:
+                anchor = conn.execute(
+                    "SELECT created FROM audit WHERE workspace_id=%s AND id=%s",
+                    (self.workspace, before),
+                ).fetchone()
+                if not anchor:
+                    raise conflict("AUDIT_EVENT_NOT_FOUND")
+                conditions.append("(created, id) < (%s, %s)")
+                params.extend([anchor["created"], before])
+            rows = conn.execute(
+                "SELECT id, created, record FROM audit WHERE "
+                + " AND ".join(conditions)
+                + " ORDER BY created DESC, id DESC LIMIT %s",
+                (*params, limit + 1),
+            ).fetchall()
+            events = []
+            for row in rows[:limit]:
+                record = dict(row["record"])
+                events.append(
+                    {
+                        "id": row["id"],
+                        "created": row["created"].astimezone(timezone.utc).isoformat(),
+                        "actor": record.pop("actor", None),
+                        "action": record.pop("action", None),
+                        "details": record,
+                    }
+                )
+            result = {
+                "events": events,
+                "next": rows[limit - 1]["id"] if len(rows) > limit else None,
+            }
+            if not verified:
+                result["recoveryStatus"] = "unverified_snapshot"
+            return result
+
     def change_grant(self, token, actor, permissions, credential=None, email=None):
         """Create or change an actor's grant.
 

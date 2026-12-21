@@ -11,7 +11,7 @@ import time
 import tomllib
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 from . import __version__
@@ -112,6 +112,15 @@ def parser():
 For fixture syntax use orcheo test --help; for recipe syntax use orcheo validate --help.
 These commands work with the bundled catalog in a clean directory, with no server.
 
+Running a published revision by hand:
+  orcheo recipes preview name@revision --input in.json --approval-out approval.json --json
+  orcheo runs new-key --json                    Save data.key before submitting
+  orcheo run name@revision --input in.json --allow-write <step> \\
+    --approval-file approval.json --key <key> --wait --json
+
+On a service host, orcheo doctor --json checks prerequisites before starting
+or after upgrading.
+
 AI agents can use the same authoring and operating steps as MCP tools:
   orcheo mcp                                    Serve them over stdio
 """,
@@ -149,6 +158,7 @@ AI agents can use the same authoring and operating steps as MCP tools:
     recipes = sub(commands, "recipes", "Resolve and inspect revisions").add_subparsers(
         dest="operation", required=True
     )
+    sub(recipes, "list", "List recipes with their head revision and latest run")
     resolve = sub(recipes, "resolve", "Resolve candidate pins")
     resolve.add_argument("source")
     resolve.add_argument("--base", required=True)
@@ -157,6 +167,23 @@ AI agents can use the same authoring and operating steps as MCP tools:
     resolve.add_argument("--refresh-policies", action="store_true")
     history = sub(recipes, "history", "List immutable revisions")
     history.add_argument("recipe")
+    review = sub(
+        recipes,
+        "preview",
+        "Preview a published revision on the server, with its write approval",
+    )
+    review.add_argument("revision", help="recipe@revision")
+    review.add_argument(
+        "--input",
+        metavar="INPUT_JSON_FILE",
+        help="Path to a JSON file of input values; omit to preview symbolic arguments",
+    )
+    review.add_argument(
+        "--approval-out",
+        metavar="JSON_FILE",
+        help="Also write the revision's write approval here, for orcheo run "
+        "--approval-file",
+    )
     get = sub(recipes, "get", "Fetch a revision and its lock and fixtures")
     get.add_argument("revision")
     get.add_argument("--out", required=True)
@@ -171,7 +198,15 @@ AI agents can use the same authoring and operating steps as MCP tools:
     run.add_argument("revision")
     run.add_argument("--input", required=True)
     run.add_argument("--allow-write", action="append", default=[])
-    run.add_argument("--approval")
+    approval_source = run.add_mutually_exclusive_group()
+    approval_source.add_argument(
+        "--approval", help="The write approval as JSON text, from a preview"
+    )
+    approval_source.add_argument(
+        "--approval-file",
+        metavar="JSON_FILE",
+        help="The write approval from orcheo recipes preview --approval-out",
+    )
     run.add_argument("--key", required=True)
     run.add_argument("--wait", action="store_true")
     run.add_argument("--timeout", type=float, default=600)
@@ -179,6 +214,16 @@ AI agents can use the same authoring and operating steps as MCP tools:
         dest="operation", required=True
     )
     sub(runs, "new-key", "Create a full epoch-bound request key")
+    listing = sub(runs, "list", "List run summaries, newest first")
+    listing.add_argument("--recipe", help="Only runs of this recipe")
+    listing.add_argument(
+        "--state",
+        choices=["queued", "running", "succeeded", "failed", "cancelled", "unknown"],
+    )
+    listing.add_argument("--limit", type=int, default=50, help="1 to 200 (default 50)")
+    listing.add_argument(
+        "--before", help="Continue after this run ID, the previous page's next"
+    )
     for name in ("get", "cancel"):
         sub(runs, name, "Run " + name).add_argument("id")
     connections = sub(
@@ -215,9 +260,10 @@ AI agents can use the same authoring and operating steps as MCP tools:
     sub(
         workspace, "acknowledge-loss", "Acknowledge incomplete restored history"
     ).add_argument("--reason", required=True)
-    grants = sub(commands, "grants", "Change an actor's permissions").add_subparsers(
-        dest="operation", required=True
-    )
+    grants = sub(
+        commands, "grants", "List or change actors' permissions"
+    ).add_subparsers(dest="operation", required=True)
+    sub(grants, "list", "List every actor's permissions, email and token presence")
     grant = sub(
         grants,
         "apply",
@@ -235,13 +281,37 @@ AI agents can use the same authoring and operating steps as MCP tools:
     ).add_subparsers(dest="operation", required=True)
     sub(agents, "list", "List your connected agents, or every actor's as administrator")
     sub(agents, "disconnect", "End an agent's access").add_argument("session")
+    audit = sub(
+        commands, "audit", "Inspect recorded administrative actions"
+    ).add_subparsers(dest="operation", required=True)
+    events = sub(audit, "list", "List audit events, newest first")
+    events.add_argument("--action", help="Only events of this action, e.g. grant")
+    events.add_argument("--limit", type=int, default=50, help="1 to 200 (default 50)")
+    events.add_argument(
+        "--before", help="Continue after this event ID, the previous page's next"
+    )
     sub(
         commands, "migrate", "Apply database schema migrations from the installed build"
+    )
+    doctor = sub(
+        commands,
+        "doctor",
+        "Check this host before starting or after upgrading the services",
+    )
+    doctor.epilog = (
+        "Run it as the service account with the workspace's environment file "
+        "loaded. It changes nothing, so it is safe beside running services. "
+        "Exit code 1 means at least one check failed."
     )
     bootstrap = sub(commands, "init", "Initialize a new empty workspace")
     bootstrap.add_argument("--actor", default="operator")
     server = sub(commands, "serve", "Start the private API")
-    server.add_argument("--port", type=int, default=8745)
+    server.add_argument(
+        "--port",
+        type=int,
+        help="Loopback port (default ORCHEO_PORT, else 8745). Give each "
+        "workspace on a host its own port.",
+    )
     server.add_argument(
         "--synthetic", action="store_true", help="Controlled test processes only"
     )
@@ -476,7 +546,23 @@ def command(args):
             return {**result, "lockFile": args.lock_out}, [], 0
         if args.operation == "history":
             return api("GET", f"/recipes/{quote(args.recipe)}/revisions"), [], 0
+        if args.operation == "list":
+            return api("GET", "/recipes"), [], 0
         recipe, revision = revision_parts(args.revision)
+        if args.operation == "preview":
+            result = api(
+                "POST",
+                f"/recipes/{quote(recipe)}/revisions/{quote(revision)}/preview",
+                {"inputs": read_json(args.input)} if args.input else {},
+            )
+            if args.approval_out:
+                write_json(args.approval_out, result["approval"])
+                result["approvalFile"] = args.approval_out
+            # A revision that can't run now is reported like a blocked
+            # compatibility check, so a deployment script stops here.
+            if not result["readiness"]["executable"]:
+                return result, [result["readiness"]["blocked"]], 3
+            return result, [], 0
         record = api("GET", f"/recipes/{quote(recipe)}/revisions/{quote(revision)}")
         path = Path(args.out)
         path.write_bytes(record["source"].encode())
@@ -501,6 +587,18 @@ def command(args):
         if args.operation == "new-key":
             epoch = api("GET", "/workspace/epoch")["epoch"]
             return {"key": f"{epoch}:{new_id()}"}, [], 0
+        if args.operation == "list":
+            query = {
+                key: value
+                for key, value in (
+                    ("recipe", args.recipe),
+                    ("state", args.state),
+                    ("limit", str(args.limit)),
+                    ("before", args.before),
+                )
+                if value is not None
+            }
+            return api("GET", "/runs?" + urlencode(query)), [], 0
         path = f"/runs/{quote(args.id)}"
         return (
             api("GET", path)
@@ -515,10 +613,16 @@ def command(args):
         if not math.isfinite(args.timeout) or args.timeout < 0:
             raise Diagnostic("INVALID_WAIT_TIMEOUT")
         recipe, revision = revision_parts(args.revision)
-        try:
-            reviewed = parse_json(args.approval) if args.approval else None
-        except ValueError:
-            raise Diagnostic("INVALID_WRITE_APPROVAL") from None
+        if args.approval_file:
+            try:
+                reviewed = read_json(args.approval_file)
+            except Diagnostic:
+                raise Diagnostic("INVALID_WRITE_APPROVAL") from None
+        else:
+            try:
+                reviewed = parse_json(args.approval) if args.approval else None
+            except ValueError:
+                raise Diagnostic("INVALID_WRITE_APPROVAL") from None
         result = api(
             "POST",
             "/runs",
@@ -623,6 +727,8 @@ def command(args):
             0,
         )
     if name == "grants":
+        if args.operation == "list":
+            return api("GET", "/grants"), [], 0
         return (
             api(
                 "POST",
@@ -639,6 +745,17 @@ def command(args):
             [],
             0,
         )
+    if name == "audit":
+        query = {
+            key: value
+            for key, value in (
+                ("action", args.action),
+                ("limit", str(args.limit)),
+                ("before", args.before),
+            )
+            if value is not None
+        }
+        return api("GET", "/audit?" + urlencode(query)), [], 0
     if name == "agents":
         if args.operation == "list":
             return {"agents": api("GET", "/auth/agents")}, [], 0
@@ -652,6 +769,11 @@ def command(args):
 
         profiles = load_config(os.environ["ORCHEO_PROFILES"])["profiles"]
         return {"build": build_digest(profiles[args.profile])}, [], 0
+    if name == "doctor":
+        from .doctor import diagnose
+
+        data, diagnostics, code = diagnose()
+        return data, diagnostics, code
     service = local_service()
     if name == "migrate":
         service.storage.migrate()
@@ -669,7 +791,17 @@ def command(args):
     if name == "serve":
         from .api import serve
 
-        serve(service, port=args.port, synthetic=args.synthetic)
+        port = args.port
+        if port is None:
+            try:
+                port = int(os.environ.get("ORCHEO_PORT", "8745"))
+            except ValueError:
+                raise Diagnostic(
+                    "SERVICE_CONFIGURATION_REQUIRED", exit_code=1
+                ) from None
+        if not 0 < port < 65536:
+            raise Diagnostic("INVALID_PORT", exit_code=2)
+        serve(service, port=port, synthetic=args.synthetic)
     if name == "worker":
         from .worker import Worker
 

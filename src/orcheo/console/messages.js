@@ -7,6 +7,7 @@ const MESSAGES = {
   ABORTED: ["Request cancelled"],
   ACCESS_DENIED: ["Access denied", "The token isn't recognized, or its grant lacks the permission this action needs."],
   ACCESS_REVOKED: ["Access was revoked", "The actor that submitted the run lost execute access before this step was sent."],
+  AUDIT_EVENT_NOT_FOUND: ["Audit event not found", "The page anchor no longer exists. Reload the audit log."],
   AGENT_NOT_FOUND: ["Agent not found", "It was already disconnected, or it isn't yours to disconnect."],
   COMPATIBILITY_CONTEXT_CHANGED: ["The workspace changed during the check", "Another change was committed while the check ran. Run the check again."],
   CONNECTION_UNAVAILABLE: ["A pinned connection is unavailable", "The connection this revision is bound to no longer exists in the workspace."],
@@ -89,6 +90,18 @@ function humanize(code) {
   const text = code.toLowerCase().replaceAll("_", " ");
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
+
+// Labels for the actions recorded in the audit log.
+export const AUDIT_ACTIONS = {
+  "acknowledge-loss": "Acknowledged lost history",
+  "connections-apply": "Applied connection changes",
+  grant: "Changed a grant",
+  "package-register": "Registered a package",
+  pause: "Paused execution",
+  resume: "Resumed execution",
+  "runtime-check": "Ran a compatibility check",
+  "server-approve": "Approved a server build",
+};
 
 export const PERMISSIONS = {
   read: "Inspect recipes, revisions, runs, the catalog and connections",

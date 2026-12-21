@@ -2,47 +2,82 @@
 
 ## Installation
 
-Use a dedicated Linux host running systemd with cgroup v2, PostgreSQL 17 or
-later, Python 3.12, uv, bubblewrap, and unprivileged user namespaces. Install
-a dedicated service account named `orcheo`. Place a clean copy of this project
-in `/opt/orcheo` and install the pinned Python dependencies with
-`uv sync --locked --no-dev`. Give the service account read access to the
-installation and MCP artifacts. Use separate writable directories for
-production exports and disposable contract-test exports.
-
-Create a standalone PostgreSQL database and login for Orcheo. PostgreSQL must
-have durable commits enabled. An example configuration is provided in
-[workspace.env.example](workspace.env.example). Store its populated copy in
-`/etc/orcheo/default.env` with restricted permissions and an independently
-backed up encryption key. Create the key once with
-`python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`
-and generate a high-entropy operator token. Credentials belong in the service's
-environment or credential store. Rotate a provider token at its credential
-handle and restart the API and worker after pausing and confirming shutdown.
-
-Mount the external execution state volume independently of the database and
-system disk. Preserve it across restarts and exclude it from database backups
-and host snapshots. The service account needs exclusive write access to this
-volume, including the stable lock files. A lost volume requires the audited
-loss procedure below.
-
-Place a copy of the profile template at the configured profile path before
-initialization. Complete the reviewed values during server curation.
-Under the service account, with the environment file loaded, initialize a new
-workspace once.
+Follow these steps once per workspace. Run each local `orcheo` command as the
+service account with the workspace's environment file loaded, for example:
 
 ```sh
-orcheo init --actor operator --json
+sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orcheo/.venv/bin/orcheo doctor --json'
 ```
 
-Install [orcheo-api@.service](orcheo-api@.service) and
-[orcheo-worker@.service](orcheo-worker@.service) in the systemd unit directory.
-Reload systemd and start the API for the workspace.
+1. **Prepare the host.** Use a dedicated Linux host running systemd with
+   cgroup v2, PostgreSQL 17 or later, Python 3.12, uv, bubblewrap and
+   unprivileged user namespaces. Create a service account named `orcheo`.
+2. **Install Orcheo.** Place a clean copy of this project in `/opt/orcheo`,
+   install the pinned dependencies with `uv sync --locked --no-dev` and give
+   the service account read access to the installation and MCP artifacts.
+3. **Create the database.** Create a standalone database and login for
+   Orcheo with UTF8 encoding, for example
+   `createdb -E UTF8 -T template0 -O orcheo orcheo`. Orcheo refuses any other
+   encoding, such as SQL_ASCII, with `DATABASE_ENCODING_UNSUPPORTED`.
+   PostgreSQL must have durable commits enabled, with `fsync` and
+   `full_page_writes` on.
+4. **Mount the state volume.** Mount the external execution state volume
+   independently of the database and the system disk, preserve it across
+   restarts and exclude it from database backups and host snapshots. Give the
+   service account exclusive write access to it, including its stable lock
+   files. A lost volume requires the audited
+   [restore checklist](#restore-checklist).
+5. **Create the export directories.** Create separate writable directories
+   for production exports and disposable contract-test exports.
+6. **Write the environment file.** Copy
+   [workspace.env.example](workspace.env.example) to
+   `/etc/orcheo/default.env` with restricted permissions and fill it in.
+   Create the payload key once with
+   `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`
+   and back it up independently: a restored workspace needs the same key.
+   Generate a high-entropy operator token. Credentials belong in the
+   service's environment or credential store.
+7. **Place the profile template.** Copy
+   [profiles.example.toml](profiles.example.toml) to the path in
+   `ORCHEO_PROFILES`. Its reviewed values are completed during
+   [server curation](#curate-server-builds).
+8. **Initialize the workspace,** once:
 
-```sh
-systemctl daemon-reload
-systemctl enable --now orcheo-api@default
-```
+   ```sh
+   orcheo init --actor operator --json
+   ```
+
+9. **Check the host** with `orcheo doctor --json`, as shown above. Every check
+   should pass except the server profile checks, which fail until server
+   curation is done.
+10. **Start the API.** Install [orcheo-api@.service](orcheo-api@.service)
+    and [orcheo-worker@.service](orcheo-worker@.service) in the systemd unit
+    directory, then:
+
+    ```sh
+    systemctl daemon-reload
+    systemctl enable --now orcheo-api@default
+    ```
+
+11. **Curate server builds** as the [next section](#curate-server-builds)
+    describes. It ends by checking the host again and starting the worker.
+
+`orcheo doctor` checks the platform, systemd, cgroup v2 and a trial bubblewrap
+sandbox as the service account, the configuration, PostgreSQL's version,
+encoding and durability settings, the schema and workspace, history against
+the state volume and that volume's independence, whether the payload key
+matches stored data, the server profiles and connections, the API port and
+which recipe heads can run. It changes nothing, so it is safe beside running
+services. A failed check names its diagnostic code with a hint, and any
+failure exits with code `1`. Run it again after every upgrade or restore.
+
+The API listens on the loopback port in `ORCHEO_PORT`, 8745 by default. To
+serve several workspaces from one host, give each workspace's environment
+file its own port. To rotate a provider token later, change it at its
+credential handle, then pause execution, confirm the worker has stopped and
+restart the API and worker.
+
+### Worker supervision
 
 The production worker requires a systemd cgroup. The dedicated external
 execution slot and PostgreSQL advisory lock guard worker ownership. The
@@ -53,6 +88,8 @@ cleanup cannot be confirmed it refuses execution. Inspect the cgroup with
 `systemctl status` and confirm all tool processes are gone before recovery.
 A move to another host requires disabling the old supervisor and independently
 confirming its entire execution group has terminated.
+
+### Remote access and grants
 
 Use an SSH tunnel or an authenticated TLS reverse proxy for remote CLI access.
 The API itself binds only to loopback. A client sets `ORCHEO_URL` and
@@ -66,6 +103,13 @@ orcheo grants apply runner --permission read --permission execute --token-env RU
 ```
 
 Revocation uses the same command with the desired remaining permissions.
+Review who has access with `orcheo grants list --json`, which shows each
+actor's permissions, email address and whether it has a token, never the
+token itself. Administrative actions, including grant and connection
+changes, package registration, pauses, compatibility checks and loss
+acknowledgments, are recorded with their actor and time. Read them with
+`orcheo audit list --json`, newest first, filtered by `--action` and paged
+with `--before` set to the previous page's `next`.
 Connection restrictions, cancellation, revocation and execution pause share the
 dispatch lock.
 
@@ -139,6 +183,12 @@ orcheo connections list --json
 orcheo workspace pause --json
 orcheo runtime check --json
 orcheo workspace resume --json
+```
+
+Run `orcheo doctor` once more. Every check should pass. Then start the
+worker.
+
+```sh
 systemctl enable --now orcheo-worker@default
 ```
 
@@ -193,6 +243,30 @@ payload across clients. A deliberate new submission uses a newly generated
 key. The approved write set and revision-specific approval are checked in
 addition to the actor's access.
 
+Once a revision is reviewed, later runs, such as one step of a manual
+deployment, need no local copy. Preview the stored revision on the server,
+which also writes its approval, then submit with that file:
+
+```sh
+orcheo recipes preview "release-notes@$revision" --input input.json \
+  --approval-out approval.json --json
+orcheo runs new-key --json
+orcheo run "release-notes@$revision" --input input.json --allow-write save \
+  --approval-file approval.json --key "$request_key" --wait --json
+```
+
+The preview lists each call with its resolved arguments and the write set
+to pass to `--allow-write`. It exits with code `3` and the blocking
+diagnostic when the revision can't run now, for example before
+`orcheo runtime check` after an upgrade, so a deployment script stops before
+submitting. The approval names the revision, not its inputs, so keep
+`approval.json` with the deployment and reuse it for every run of that
+revision. Generate a new request key for each deliberate run. With `--wait`,
+`orcheo run` exits `0` when the run succeeded, `4` when it failed or was
+cancelled, `5` when its outcome is unknown and `6` when the wait timed out.
+A release without notes ends `failed` before the write is sent, so it
+changes nothing but still exits `4`.
+
 Compare the exported bytes and reported tag with the known release. Treat the
 export as untrusted Markdown. In particular, avoid running embedded script
 content in an MDX or other executable documentation build.
@@ -223,7 +297,8 @@ Sign in with a code emailed to the address on your grant, or with a token
 issued through a grant. The console keeps the token in the browser tab's
 session storage until you sign out or close the tab, and sends it only to the
 API. It shows only the controls the token's permissions
-allow, and the API enforces the same permissions. Give people who only
+allow, and the API enforces the same permissions. Administrators also see
+every grant and the audit log on the Workspace page. Give people who only
 inspect recipes and runs a read-only grant.
 
 ```sh
@@ -306,17 +381,62 @@ current permissions on each request.
 
 ## Runtime and server updates
 
-Pause execution, stop the worker and confirm its entire cgroup is gone.
-Install the candidate runtime and run `orcheo migrate` before restarting the API with it while paused.
-Run `orcheo runtime check` using the active profiles. It runs the raw MCP
-contract cases and stored revision fixtures, including affected disabled
-connections. A failing combination blocks execution without changing the
-revision's pins. To approve a compatible patched server build, install its
-reviewed artifacts and profile, calculate its exact build digest and run
-`orcheo servers approve <profile> --build <digest>` while paused. The command
-records contract and fixture evidence for the candidate combination and reports
-blocked revisions. Retain identical contract fingerprints for compatible patches.
-Resume and start the worker when the reviewed combination is ready.
+Install a new Orcheo build or a patched server build with execution paused.
+Run local `orcheo` commands as in [Installation](#installation).
+
+1. **Pause execution.**
+
+   ```sh
+   orcheo workspace pause --json
+   ```
+
+2. **Stop the worker** and confirm with `systemctl status` that its entire
+   cgroup is gone.
+
+   ```sh
+   systemctl stop orcheo-worker@default
+   systemctl status orcheo-worker@default
+   ```
+
+3. **Install the candidate.** For a new Orcheo build, update `/opt/orcheo` and
+   run `uv sync --locked --no-dev`. For a patched server build, install its
+   reviewed artifacts and profile.
+4. **Migrate and restart the API** after a new Orcheo build. Execution stays
+   paused. Skip this step for a server build alone.
+
+   ```sh
+   orcheo migrate --json
+   systemctl restart orcheo-api@default
+   ```
+
+5. **Check compatibility.** Run the compatibility check with the active
+   profiles. To approve a compatible patched server build, hash its artifacts
+   and approve that exact digest.
+
+   ```sh
+   orcheo runtime check --json
+   orcheo build-digest <profile> --json
+   orcheo servers approve <profile> --build <digest> --json
+   ```
+
+6. **Check the host** with `orcheo doctor --json`. No check should fail, and
+   `recipes` should list no blocked head that you mean to run.
+7. **Resume and start the worker.**
+
+   ```sh
+   orcheo workspace resume --json
+   systemctl start orcheo-worker@default
+   ```
+
+The runtime check runs the raw MCP contract cases and stored revision
+fixtures, including affected disabled connections. A failing combination
+blocks execution without changing the revision's pins. Approving a server
+build records contract and fixture evidence for the candidate combination and
+reports blocked revisions. Retain identical contract fingerprints for
+compatible patches. Before you resume, `orcheo doctor` reports a connection
+whose installed artifacts differ from its approved build as
+`SERVER_BUILD_MISMATCH`, a payload key that doesn't match stored data and the
+recipe heads that still can't run with the installed runtime and builds.
 
 Run payloads are encrypted using `ORCHEO_PAYLOAD_KEY`. Finalized inputs and
 outputs expire after the configured retention period when the worker performs
@@ -330,39 +450,80 @@ Use PostgreSQL base backups and continuous WAL archiving, with a retention
 period that allows replay to the independent history head. Test the restore
 procedure on an isolated copy of the database. Keep the external execution
 state volume on a separate failure domain and out of database backups and
-host snapshots.
+host snapshots. Keep the payload key's backup apart from both.
 
-Pause execution before restoration. Stop and reap the worker's entire
-execution group. Stop the API and quiesce all other mutating database
-sessions. Restore the base backup and replay the retained WAL. Restart the
-API in the paused workspace and inspect the recovery status. A history head
-includes a random epoch and unique transaction ID as well as a counter.
-Matching a counter alone cannot verify a restore.
+### Restore checklist
 
-An external pending reservation is finalized only when a fresh database
-snapshot contains its exact epoch, transaction number and ID. A pending
-reservation with a preceding or divergent database head remains paused.
-Recover that precise head from backups and WAL. If the external volume
-vanishes, the API treats the available database as unverified. Run inspection
-by an administrator is marked as a restored snapshot; execution stays blocked.
+1. **Pause execution** if the API still answers.
 
-If the complete history is irretrievable, after confirming worker cleanup and
-quiescing other mutating sessions, record an explicit audit acknowledgment.
+   ```sh
+   orcheo workspace pause --json
+   ```
 
-```sh
-orcheo workspace acknowledge-loss --reason "Describe the lost history and reconciliation" --json
-```
+2. **Stop the worker** and confirm with `systemctl status` that its entire
+   execution group is gone.
 
-The acknowledgment establishes a fresh epoch and marks any queued, running
-or unresolved restored run unknown. Review current connection policies and
-access grants and reconcile possible external writes before resuming.
-Keep the previous key even after a new epoch is available. If its run survived,
-an identical retry returns the prior run; if its run was lost, retry is rejected.
+   ```sh
+   systemctl stop orcheo-worker@default
+   systemctl status orcheo-worker@default
+   ```
 
-```sh
-orcheo workspace resume --json
-systemctl start orcheo-worker@default
-```
+3. **Stop the API** and quiesce every other session that writes to the
+   database.
+
+   ```sh
+   systemctl stop orcheo-api@default
+   ```
+
+4. **Restore the database.** Restore the base backup and replay the retained
+   WAL, as far as it goes. Use the workspace's original payload key.
+5. **Check the host** with `orcheo doctor --json`, as in
+   [Installation](#installation). The `history` check passes when the
+   restored database reaches the exact head that the state volume records.
+   `HISTORY_UNVERIFIED` means it doesn't: recover that precise head from
+   backups and WAL and check again. If it is irretrievable, continue anyway;
+   step 7 records the loss. `PAYLOAD_KEY_MISMATCH` means the wrong key.
+6. **Start the API.** Execution stays paused. Inspect the recovery status on
+   the console's Workspace page.
+
+   ```sh
+   systemctl start orcheo-api@default
+   ```
+
+7. **Acknowledge irretrievable history,** only if the complete history can't
+   be recovered:
+
+   ```sh
+   orcheo workspace acknowledge-loss --reason "Describe the lost history and reconciliation" --json
+   ```
+
+8. **Reconcile.** Review current connection policies and access grants.
+   Inspect the destination of every run whose outcome is `unknown`, which
+   `orcheo runs list --state unknown --json` lists, and reconcile possible
+   external writes by hand.
+9. **Resume and start the worker.**
+
+   ```sh
+   orcheo workspace resume --json
+   systemctl start orcheo-worker@default
+   ```
+
+### How recovery is verified
+
+A history head includes a random epoch and unique transaction ID as well as a
+counter. Matching a counter alone cannot verify a restore. An external
+pending reservation is finalized only when a fresh database snapshot contains
+its exact epoch, transaction number and ID. A pending reservation with a
+preceding or divergent database head remains paused. If the external volume
+vanishes, the API treats the available database as unverified. Run
+inspection by an administrator is marked as a restored snapshot; execution
+stays blocked.
+
+The loss acknowledgment needs the worker stopped and other mutating sessions
+quiesced. It establishes a fresh epoch and marks any queued, running or
+unresolved restored run unknown. Keep the previous request key even after a
+new epoch is available. If its run survived, an identical retry returns the
+prior run; if its run was lost, retry is rejected.
 
 An interrupted dispatch reservation represents a potentially dispatched write.
 Inspect the destination and reconcile it manually before deliberately submitting

@@ -40,7 +40,10 @@ See the [operator guide](deploy/README.md) for installing the API and worker
 on Linux, curating MCP server artifacts and connections, publishing a recipe,
 approving a write, and recovering interrupted execution. The API listens on
 loopback and accepts an operator-issued bearer token. Offline authoring needs
-neither the API nor a database.
+neither the API nor a database. On the service host, `orcheo doctor --json`
+checks the prerequisites before starting or after upgrading the services,
+and `orcheo recipes preview name@revision --approval-out approval.json`
+prepares a reviewed revision's run without a local copy.
 
 ## Web console
 
@@ -58,7 +61,8 @@ Email sign-in needs a mail server (see the
 tool catalog, connections and workspace status. Depending on the token's grant
 it can also review and submit runs, authorize their write steps, cancel runs,
 pause and resume execution and run the compatibility check, and the Workspace
-page lists and disconnects agents connected with OAuth. Publishing and other
+page lists and disconnects agents connected with OAuth and shows
+administrators every grant and the audit log. Publishing and other
 administration stay in the CLI. The [operator guide](deploy/README.md#web-console)
 covers remote access and token handling.
 

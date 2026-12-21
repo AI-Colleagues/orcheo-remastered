@@ -1,0 +1,902 @@
+"""Read-only preflight for a manually installed or upgraded host.
+
+`orcheo doctor` checks what the API and worker need before they start,
+reading the same environment file the services load. It changes nothing: it
+takes no history or worker lock, writes no execution state and runs no
+migration, so it is safe beside running services. Each check passes, warns,
+fails or is skipped. A failure carries the diagnostic code the services would
+raise later, often far from its cause, with a hint for the fix.
+"""
+
+from __future__ import annotations
+
+import hmac
+import os
+import socket
+import subprocess
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import ProxyHandler, build_opener
+
+from . import __version__
+from .core import Diagnostic, parse_json
+
+BWRAP = "/usr/bin/bwrap"
+# Kernel settings that decide whether an unprivileged user may create the
+# namespaces bubblewrap needs. Reported only when bubblewrap fails.
+USERNS_SYSCTLS = {
+    "user.max_user_namespaces": "sys/user/max_user_namespaces",
+    "kernel.unprivileged_userns_clone": "sys/kernel/unprivileged_userns_clone",
+    "kernel.apparmor_restrict_unprivileged_userns": (
+        "sys/kernel/apparmor_restrict_unprivileged_userns"
+    ),
+}
+SCHEMA_VERSIONS = {1, 2}
+MIN_POSTGRESQL = 170000
+# Repairs for the worker's own profile diagnostics, raised by launch().
+PROFILE_HINTS = {
+    "BUILD_ARTIFACTS_REQUIRED": "List the profile's server files in artifacts, "
+    "as absolute paths.",
+    "BUILD_ARTIFACT_UNAVAILABLE": "Install the profile's artifacts at the "
+    "absolute paths it lists.",
+    "INVALID_SERVER_PROFILE": "Set command to a list whose first item is an "
+    "absolute path.",
+    "INVALID_SANDBOX_MOUNT": "readOnlyPaths must be absolute and can't include "
+    "/, /home, /root, /exports, /run or /var.",
+    "EXPORT_VOLUME_REQUIRED": "Create exportDirectory and give the service "
+    "account write access to it.",
+}
+LOAD_ENVIRONMENT = (
+    "Load the workspace's environment file first, for example "
+    "set -a; . /etc/orcheo/default.env; set +a."
+)
+
+
+class Report:
+    def __init__(self):
+        self.checks = []
+
+    def add(self, check, status, code=None, hint=None, **detail):
+        item = {"check": check, "status": status}
+        if code:
+            item["code"] = code
+        if hint:
+            item["hint"] = hint
+        if detail:
+            item["detail"] = detail
+        self.checks.append(item)
+        return status != "fail"
+
+    def skip(self, check, reason):
+        return self.add(check, "skip", reason=reason)
+
+    def result(self):
+        counts = {status: 0 for status in ("pass", "warn", "fail", "skip")}
+        diagnostics = []
+        for item in self.checks:
+            counts[item["status"]] += 1
+            if item["status"] in ("warn", "fail"):
+                diagnostics.append(
+                    {
+                        "code": item["code"],
+                        "severity": "error" if item["status"] == "fail" else "warning",
+                        "check": item["check"],
+                        **({"hint": item["hint"]} if "hint" in item else {}),
+                    }
+                )
+        return counts, diagnostics
+
+
+def first_line(value):
+    text = value.decode(errors="replace") if isinstance(value, bytes) else str(value)
+    return next((line.strip() for line in text.splitlines() if line.strip()), "")
+
+
+def check_user(report):
+    if os.geteuid() == 0:
+        return report.add(
+            "user",
+            "warn",
+            "RUN_AS_SERVICE_ACCOUNT",
+            "Run doctor as the service account, for example sudo -u orcheo. Root "
+            "can create namespaces and write files the service account can't, "
+            "so some checks pass here and fail for the services.",
+            uid=0,
+        )
+    return report.add("user", "pass", uid=os.geteuid())
+
+
+def check_platform(report, root):
+    system = os.uname().sysname
+    if system != "Linux":
+        report.add(
+            "platform",
+            "fail",
+            "LINUX_SANDBOX_REQUIRED",
+            "The worker runs tools under bubblewrap in a systemd cgroup, so the "
+            "services need Linux. Authoring commands work anywhere.",
+            system=system,
+        )
+        for check in ("systemd", "cgroup", "sandbox"):
+            report.skip(check, "needs Linux")
+        return False
+    report.add("platform", "pass", system=system, release=os.uname().release)
+    if (root / "run/systemd/system").is_dir():
+        report.add("systemd", "pass")
+    else:
+        report.add(
+            "systemd",
+            "fail",
+            "SYSTEMD_REQUIRED",
+            "Run the services under systemd, which gives the worker one cgroup "
+            "for its tool processes that it can confirm is empty.",
+        )
+    if (root / "sys/fs/cgroup/cgroup.controllers").is_file():
+        report.add("cgroup", "pass", version=2)
+    else:
+        report.add(
+            "cgroup",
+            "fail",
+            "CGROUP_V2_REQUIRED",
+            "Boot with the unified cgroup v2 hierarchy, for example with "
+            "systemd.unified_cgroup_hierarchy=1 on the kernel command line.",
+        )
+    check_sandbox(report, root)
+    return True
+
+
+def check_sandbox(report, root, run=subprocess.run, bwrap=BWRAP):
+    if not os.access(bwrap, os.X_OK):
+        return report.add(
+            "sandbox",
+            "fail",
+            "BUBBLEWRAP_REQUIRED",
+            f"Install bubblewrap at {BWRAP}, for example apt install bubblewrap.",
+        )
+    true = next(
+        (path for path in ("/usr/bin/true", "/bin/true") if os.access(path, os.X_OK)),
+        "/usr/bin/true",
+    )
+    # The same namespaces the worker's sandbox creates, around a no-op.
+    command = [
+        bwrap,
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--ro-bind",
+        "/",
+        "/",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--",
+        true,
+    ]
+    try:
+        result = run(
+            command, capture_output=True, timeout=10, env={"PATH": "/usr/bin:/bin"}
+        )
+        error = None if result.returncode == 0 else first_line(result.stderr)
+    except (OSError, subprocess.SubprocessError) as exc:
+        error = first_line(exc) or type(exc).__name__
+    if error is None:
+        return report.add("sandbox", "pass", bubblewrap=bwrap)
+    settings = {}
+    for name, path in USERNS_SYSCTLS.items():
+        try:
+            settings[name] = (root / "proc" / path).read_text().strip()
+        except OSError:
+            pass
+    return report.add(
+        "sandbox",
+        "fail",
+        "USER_NAMESPACES_UNAVAILABLE",
+        "bubblewrap couldn't create the sandbox's namespaces as this user. Allow "
+        "unprivileged user namespaces: user.max_user_namespaces above 0, "
+        "kernel.unprivileged_userns_clone=1 where it exists, and on Ubuntu "
+        "23.10 and later an AppArmor profile that lets bwrap create them.",
+        error=error,
+        **({"sysctl": settings} if settings else {}),
+    )
+
+
+def check_configuration(report, env):
+    missing = [
+        name
+        for name in ("ORCHEO_DSN", "ORCHEO_STATE_DIR", "ORCHEO_PAYLOAD_KEY")
+        if not env.get(name)
+    ]
+    invalid = []
+    ranges = {
+        "ORCHEO_PORT": ("8745", 1, 65535),
+        "ORCHEO_RUN_TIMEOUT_SECONDS": ("600", 1, 3600),
+        "ORCHEO_PAYLOAD_RETENTION_SECONDS": ("604800", 0, None),
+    }
+    for name, (default, low, high) in ranges.items():
+        try:
+            value = int(env.get(name, default))
+            if value < low or (high is not None and value > high):
+                raise ValueError
+        except ValueError:
+            invalid.append(name)
+    workspace = env.get("ORCHEO_WORKSPACE", "default")
+    if not workspace or any(
+        c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+        for c in workspace
+    ):
+        invalid.append("ORCHEO_WORKSPACE")
+    if missing or invalid:
+        return report.add(
+            "configuration",
+            "fail",
+            "SERVICE_CONFIGURATION_REQUIRED",
+            " ".join(
+                hint
+                for hint, needed in (
+                    (LOAD_ENVIRONMENT, missing),
+                    (
+                        "ORCHEO_PORT is 1 to 65535, ORCHEO_RUN_TIMEOUT_SECONDS 1 to "
+                        "3600, ORCHEO_PAYLOAD_RETENTION_SECONDS 0 or more, and "
+                        "ORCHEO_WORKSPACE letters, digits, _ and -.",
+                        invalid,
+                    ),
+                )
+                if needed
+            ),
+            **({"missing": missing} if missing else {}),
+            **({"invalid": invalid} if invalid else {}),
+        )
+    return report.add("configuration", "pass", workspace=workspace)
+
+
+def check_payload_key(report, env):
+    """Check the key's format. Whether it matches stored data is checked once
+    the database is reachable."""
+    from cryptography.fernet import Fernet
+
+    try:
+        Fernet(env["ORCHEO_PAYLOAD_KEY"])
+    except (ValueError, TypeError):
+        return report.add(
+            "payload key",
+            "fail",
+            "INVALID_PAYLOAD_KEY",
+            "ORCHEO_PAYLOAD_KEY must be the workspace's Fernet key: 32 bytes in "
+            "URL-safe base64. Restore it from its backup; a new key can't read "
+            "what the old one encrypted.",
+        )
+    return True
+
+
+def check_state_volume(report, path, data_directory=None):
+    """Report the volume's fitness and return whether the services can use it
+    at all. A volume that isn't independent still works, so history can still
+    be checked on it."""
+    directory = Path(path)
+    if not directory.is_absolute() or not directory.is_dir():
+        return report.add(
+            "state volume",
+            "fail",
+            "STATE_VOLUME_UNAVAILABLE",
+            "Mount the external execution state volume at ORCHEO_STATE_DIR, an "
+            "absolute path, and give the service account write access to it.",
+            path=str(path),
+        )
+    if not os.access(directory, os.W_OK | os.X_OK):
+        return report.add(
+            "state volume",
+            "fail",
+            "STATE_VOLUME_NOT_WRITABLE",
+            "Give the service account write access to ORCHEO_STATE_DIR, including "
+            "its lock files.",
+            path=str(path),
+        )
+    device = directory.stat().st_dev
+    if data_directory is not None and device == data_directory:
+        report.add(
+            "state volume",
+            "fail",
+            "STATE_VOLUME_NOT_INDEPENDENT",
+            "ORCHEO_STATE_DIR is on the database's filesystem, so one restore or "
+            "loss can take both. Mount the state volume independently.",
+            path=str(path),
+        )
+        return True
+    if device == Path("/").stat().st_dev:
+        report.add(
+            "state volume",
+            "warn",
+            "STATE_VOLUME_NOT_INDEPENDENT",
+            "ORCHEO_STATE_DIR is on the system disk. Mount the state volume "
+            "independently of the system disk and the database, and leave it out "
+            "of database backups and host snapshots.",
+            path=str(path),
+        )
+        return True
+    if directory.stat().st_mode & 0o022:
+        report.add(
+            "state volume",
+            "warn",
+            "STATE_VOLUME_PERMISSIONS",
+            "Only the service account should write to ORCHEO_STATE_DIR: chmod go-w it.",
+            path=str(path),
+        )
+        return True
+    return report.add("state volume", "pass", path=str(path))
+
+
+def check_database(report, env, storage):
+    """Connect as the services do and check the server, schema and history.
+
+    Returns the open connection and workspace head when every database check
+    passed, so later checks can read from it, else None.
+    """
+    import psycopg
+
+    try:
+        conn = storage.connect()
+    except Diagnostic as exc:
+        report.add(
+            "database",
+            "fail",
+            exc.data["code"],
+            exc.data.get("hint"),
+            **{
+                key: value
+                for key, value in exc.data.items()
+                if key not in ("code", "hint")
+            },
+        )
+        return None
+    except psycopg.Error as exc:
+        report.add(
+            "database",
+            "fail",
+            "DATABASE_UNAVAILABLE",
+            "Check that PostgreSQL is running and that ORCHEO_DSN names its "
+            "host, database and login.",
+            error=first_line(exc),
+        )
+        return None
+    try:
+        version = conn.info.server_version
+        settings = {
+            row["name"]: row["setting"]
+            for row in conn.execute(
+                "SELECT name, setting FROM pg_settings "
+                "WHERE name IN ('fsync', 'full_page_writes')"
+            )
+        }
+        label = f"{version // 10000}.{version % 10000}"
+        if version < MIN_POSTGRESQL:
+            report.add(
+                "database",
+                "fail",
+                "POSTGRESQL_VERSION_UNSUPPORTED",
+                "Orcheo needs PostgreSQL 17 or later.",
+                version=label,
+            )
+            conn.close()
+            return None
+        if any(settings.get(name) != "on" for name in ("fsync", "full_page_writes")):
+            report.add(
+                "database",
+                "fail",
+                "DURABLE_COMMITS_REQUIRED",
+                "Turn fsync and full_page_writes on in postgresql.conf. Without "
+                "them a crash can lose history that Orcheo reported committed.",
+                settings=settings,
+            )
+            conn.close()
+            return None
+        report.add("database", "pass", version=label, encoding="UTF8")
+        try:
+            versions = {
+                row["version"]
+                for row in conn.execute("SELECT version FROM schema_migrations")
+            }
+        except psycopg.errors.UndefinedTable:
+            conn.rollback()
+            versions = set()
+        if versions - SCHEMA_VERSIONS:
+            report.add(
+                "schema",
+                "fail",
+                "SCHEMA_NEWER_THAN_BUILD",
+                "A newer Orcheo build migrated this database. Install that build "
+                "again; older builds can't use its schema.",
+                versions=sorted(versions),
+            )
+            conn.close()
+            return None
+        if versions != SCHEMA_VERSIONS:
+            report.add(
+                "schema",
+                "fail",
+                "SCHEMA_MIGRATION_REQUIRED",
+                "Run orcheo migrate with this build before starting the API. "
+                "orcheo init migrates a new database itself.",
+                versions=sorted(versions),
+            )
+            conn.close()
+            return None
+        report.add("schema", "pass", version=max(versions))
+        row = conn.execute(
+            "SELECT head FROM workspaces WHERE workspace_id=%s", (storage.workspace,)
+        ).fetchone()
+        if not row:
+            known = [
+                row["workspace_id"]
+                for row in conn.execute(
+                    "SELECT workspace_id FROM workspaces ORDER BY workspace_id LIMIT 20"
+                )
+            ]
+            report.add(
+                "workspace",
+                "fail",
+                "WORKSPACE_NOT_INITIALIZED",
+                "Run orcheo init once for a new workspace, or set ORCHEO_WORKSPACE "
+                "to an existing one.",
+                workspace=storage.workspace,
+                **({"existing": known} if known else {}),
+            )
+            conn.close()
+            return None
+        report.add("workspace", "pass", workspace=storage.workspace)
+        return conn, row["head"]
+    except psycopg.Error as exc:
+        report.add(
+            "database",
+            "fail",
+            "DATABASE_UNAVAILABLE",
+            "The database answered the connection but not Orcheo's queries. "
+            "Check the login's privileges on the Orcheo database.",
+            error=first_line(exc),
+        )
+        conn.close()
+        return None
+
+
+def data_directory_device(conn):
+    """The device of the database's data directory, when it is on this host
+    and the login may read its location."""
+    import psycopg
+
+    try:
+        path = conn.execute("SHOW data_directory").fetchone()["data_directory"]
+        return Path(path).stat().st_dev
+    except (psycopg.Error, OSError):
+        conn.rollback()
+        return None
+
+
+def check_history(report, storage, head):
+    """Compare the state volume's record with the database head without the
+    repair or pause that the services' own verification would write."""
+    if not storage.state_path.exists():
+        return report.add(
+            "history",
+            "fail",
+            "HISTORY_UNVERIFIED",
+            "The state volume has no record of this workspace's history. If the "
+            "volume was replaced or the database was restored, follow the "
+            "restore checklist in the operator guide before starting the "
+            "services.",
+        )
+    state = storage.state()
+    verified = state["pending"] == head or (
+        state["pending"] is None and state["committed"] == head
+    )
+    if not verified:
+        return report.add(
+            "history",
+            "fail",
+            "HISTORY_UNVERIFIED",
+            "The database and the state volume disagree about the latest "
+            "history. The services will stay paused. Follow the restore "
+            "checklist in the operator guide.",
+            paused=state["paused"],
+        )
+    return report.add("history", "pass", paused=state["paused"])
+
+
+def check_stored_payloads(report, service, conn):
+    """Prove the key is the one that signed locks and encrypted run inputs."""
+    from cryptography.fernet import InvalidToken
+
+    checked = []
+    row = conn.execute(
+        "SELECT record->'lock' AS lock FROM revisions WHERE workspace_id=%s "
+        "ORDER BY created DESC LIMIT 1",
+        (service.workspace,),
+    ).fetchone()
+    if row and isinstance(row["lock"], dict) and "serviceSignature" in row["lock"]:
+        if not hmac.compare_digest(
+            str(row["lock"]["serviceSignature"]), service.sign_lock(row["lock"])
+        ):
+            return mismatch(report)
+        checked.append("revision")
+    row = conn.execute(
+        "SELECT record->>'inputs' AS inputs FROM runs WHERE workspace_id=%s "
+        "AND record ? 'inputs' ORDER BY created DESC LIMIT 1",
+        (service.workspace,),
+    ).fetchone()
+    if row and row["inputs"]:
+        try:
+            service.decrypt(row["inputs"])
+        except (InvalidToken, ValueError):
+            return mismatch(report)
+        checked.append("run")
+    return report.add("payload key", "pass", matched=checked)
+
+
+def mismatch(report):
+    return report.add(
+        "payload key",
+        "fail",
+        "PAYLOAD_KEY_MISMATCH",
+        "ORCHEO_PAYLOAD_KEY isn't the key this workspace's revisions and runs "
+        "were written with. Restore the original key from its backup: with "
+        "another key, publishing fails and queued runs can't read their inputs.",
+    )
+
+
+def load_profiles(report, env):
+    from .cli import load_config
+
+    path = env.get("ORCHEO_PROFILES")
+    if not path:
+        report.add(
+            "profiles",
+            "fail",
+            "SERVER_PROFILES_REQUIRED",
+            "Set ORCHEO_PROFILES to the reviewed server profile file. The worker "
+            "launches tools only from its profiles.",
+        )
+        return None
+    try:
+        profiles = load_config(path)["profiles"]
+        if not isinstance(profiles, dict) or not all(
+            isinstance(value, dict) for value in profiles.values()
+        ):
+            raise Diagnostic("INVALID_CONFIG")
+    except (Diagnostic, KeyError, TypeError):
+        report.add(
+            "profiles",
+            "fail",
+            "INVALID_CONFIG",
+            "ORCHEO_PROFILES must name a TOML or JSON file with a [profiles] "
+            "table, as in deploy/profiles.example.toml.",
+            path=path,
+        )
+        return None
+    report.add("profiles", "pass", path=path, profiles=sorted(profiles))
+    return profiles
+
+
+def artifact_detail(profile, code):
+    """Name the first artifact that isn't installed, for the operator."""
+    if code != "BUILD_ARTIFACT_UNAVAILABLE":
+        return {}
+    for name in profile.get("artifacts", []):
+        if not isinstance(name, str) or not Path(name).is_absolute():
+            return {"path": name}
+        if not Path(name).exists():
+            return {"path": name}
+    return {}
+
+
+def profile_problem(profile, env, linux):
+    """The first error, else the first warning, for one server profile."""
+    from .mcp import build_digest, launch
+
+    if profile.get("synthetic"):
+        return "fail", {
+            "code": "SYNTHETIC_PROFILE",
+            "hint": "This profile is marked synthetic, for controlled tests only. "
+            "The worker never launches it.",
+        }
+    try:
+        build = build_digest(profile)
+        if linux:
+            # The worker's own launch rules, without starting anything.
+            launch(profile, {"package": profile.get("package"), "build": build})
+    except Diagnostic as exc:
+        code = exc.data["code"]
+        return "fail", {
+            "code": code,
+            "hint": PROFILE_HINTS.get(
+                code, "Check the profile against deploy/profiles.example.toml."
+            ),
+            **artifact_detail(profile, code),
+        }
+    command = profile.get("command")
+    if (
+        not isinstance(command, list)
+        or not command
+        or not isinstance(command[0], str)
+        or not Path(command[0]).is_absolute()
+    ):
+        return "fail", {
+            "code": "INVALID_SERVER_PROFILE",
+            "hint": "Set command to a list whose first item is an absolute path.",
+        }
+    if not os.access(command[0], os.X_OK):
+        return "fail", {
+            "code": "SERVER_COMMAND_UNAVAILABLE",
+            "hint": "The profile's command isn't an executable file for this user.",
+            "path": command[0],
+        }
+    for path in profile.get("readOnlyPaths", []):
+        if not isinstance(path, str) or not Path(path).exists():
+            return "fail", {
+                "code": "SANDBOX_MOUNT_UNAVAILABLE",
+                "hint": "Each of readOnlyPaths must exist on this host, since the "
+                "sandbox mounts it.",
+                "path": path,
+            }
+    if profile.get("package") == "filesystem":
+        export = profile.get("exportDirectory")
+        if not isinstance(export, str) or not os.access(export, os.W_OK | os.X_OK):
+            return "fail", {
+                "code": "EXPORT_VOLUME_REQUIRED",
+                "hint": "Create exportDirectory and give the service account "
+                "write access to it.",
+                **({"path": export} if export else {}),
+            }
+        test = profile.get("testExportDirectory")
+        if not isinstance(test, str) or not Path(test).is_dir():
+            return "warn", {
+                "code": "EXPORT_VOLUME_REQUIRED",
+                "hint": "Create testExportDirectory, separate from "
+                "exportDirectory. orcheo runtime check writes there.",
+            }
+        test, live = Path(test).resolve(), Path(export).resolve()
+        if test == live or live in test.parents or test in live.parents:
+            return "warn", {
+                "code": "DISPOSABLE_VOLUME_REQUIRED",
+                "hint": "testExportDirectory must not contain or sit inside "
+                "exportDirectory.",
+            }
+    reference = profile.get("testCredentialRef")
+    if reference and profile.get("package") != "filesystem" and not env.get(reference):
+        return "warn", {
+            "code": "CREDENTIAL_UNAVAILABLE",
+            "hint": f"Set {reference} in the workspace's environment file. orcheo "
+            "runtime check and servers discover use this test credential.",
+        }
+    return "pass", {"build": build}
+
+
+def check_profiles(report, env, profiles, linux):
+    for name in sorted(profiles):
+        status, detail = profile_problem(profiles[name], env, linux)
+        if status == "pass":
+            report.add(f"profile {name}", "pass", **detail)
+        else:
+            report.add(
+                f"profile {name}",
+                status,
+                detail.pop("code"),
+                detail.pop("hint"),
+                **detail,
+            )
+
+
+def check_connections(report, env, profiles, conn, workspace):
+    """Each enabled connection's approved build is the installed one and its
+    credential is set: otherwise a run is accepted and then fails."""
+    from .mcp import build_digest
+
+    rows = conn.execute(
+        "SELECT a.alias, c.record FROM connections c LEFT JOIN aliases a "
+        "ON a.workspace_id=c.workspace_id AND a.connection_id=c.id "
+        "WHERE c.workspace_id=%s ORDER BY a.alias, c.id",
+        (workspace,),
+    ).fetchall()
+    for row in rows:
+        record = row["record"]
+        name = f"connection {row['alias'] or record.get('alias') or record['id']}"
+        if not record.get("enabled"):
+            report.skip(name, "disabled")
+            continue
+        profile = profiles.get(record.get("profile"))
+        if profile is None:
+            report.add(
+                name,
+                "fail",
+                "SERVER_PROFILE_MISSING",
+                "Add the connection's profile to ORCHEO_PROFILES.",
+                profile=record.get("profile"),
+            )
+            continue
+        try:
+            installed = build_digest(profile)
+        except Diagnostic as exc:
+            code = exc.data["code"]
+            report.add(
+                name,
+                "fail",
+                code,
+                PROFILE_HINTS.get(code),
+                profile=record["profile"],
+                **artifact_detail(profile, code),
+            )
+            continue
+        if installed != record["build"]:
+            report.add(
+                name,
+                "fail",
+                "SERVER_BUILD_MISMATCH",
+                "The installed server artifacts differ from the approved build. "
+                "Reinstall the approved build, or with execution paused approve "
+                f"this one: orcheo servers approve {record['profile']} --build "
+                f"{installed}.",
+                approved=record["build"],
+                installed=installed,
+            )
+            continue
+        reference = record.get("credentialRef")
+        if (
+            reference
+            and record["package"] != "filesystem"
+            and (not profile.get("credentialEnv") or not env.get(reference))
+        ):
+            report.add(
+                name,
+                "fail",
+                "CREDENTIAL_UNAVAILABLE",
+                f"Set {reference} in the workspace's environment file, and "
+                "credentialEnv in the connection's profile.",
+                credentialRef=reference,
+            )
+            continue
+        report.add(name, "pass", build=installed)
+
+
+def check_recipes(report, service, conn):
+    rows = conn.execute(
+        "SELECT id, head FROM recipes WHERE workspace_id=%s AND head IS NOT NULL "
+        "ORDER BY id",
+        (service.workspace,),
+    ).fetchall()
+    blocked = []
+    for row in rows:
+        try:
+            service.executable(conn, service.revision(conn, row["id"], row["head"]))
+        except Diagnostic as exc:
+            blocked.append({"recipe": row["id"], "revision": row["head"], **exc.data})
+    if blocked:
+        return report.add(
+            "recipes",
+            "warn",
+            "RECIPES_BLOCKED",
+            "These head revisions can't run yet. After installing a new Orcheo "
+            "build or server build, *_EVIDENCE_REQUIRED clears once you pause "
+            "execution, stop the worker and run orcheo runtime check. A "
+            "PIN_CONFLICT needs a revision republished with refreshed pins.",
+            blocked=blocked,
+            ready=len(rows) - len(blocked),
+        )
+    return report.add("recipes", "pass", ready=len(rows))
+
+
+def check_port(report, env, timeout=2):
+    try:
+        port = int(env.get("ORCHEO_PORT", "8745"))
+        if not 0 < port < 65536:
+            raise ValueError
+    except ValueError:
+        return report.skip("port", "ORCHEO_PORT is invalid")
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=timeout).close()
+    except ConnectionRefusedError:
+        return report.add("port", "pass", port=port, listening=False)
+    except OSError as exc:
+        return report.add(
+            "port",
+            "warn",
+            "PORT_UNREACHABLE",
+            "Nothing answered on the API's loopback port in time. Check local "
+            "firewall rules.",
+            port=port,
+            error=first_line(exc) or type(exc).__name__,
+        )
+    # Something listens. An Orcheo API answers an anonymous request with its
+    # versioned envelope; no credential is sent to whatever holds the port.
+    opener = build_opener(ProxyHandler({}))
+    try:
+        with opener.open(
+            f"http://127.0.0.1:{port}/workspace", timeout=timeout
+        ) as reply:
+            body = reply.read()
+    except HTTPError as exc:
+        body = exc.read()
+    except (URLError, OSError):
+        body = b""
+    try:
+        value = parse_json(body)
+        orcheo = isinstance(value, dict) and value.get("version") == 1 and "ok" in value
+    except ValueError:
+        orcheo = False
+    if orcheo:
+        return report.add("port", "pass", port=port, listening=True, service="orcheo")
+    return report.add(
+        "port",
+        "fail",
+        "PORT_IN_USE",
+        f"Another program listens on 127.0.0.1:{port}. Stop it, or give this "
+        "workspace its own ORCHEO_PORT.",
+        port=port,
+    )
+
+
+def diagnose(env=None, *, root=Path("/")):
+    """Run every check and return the result data and diagnostics."""
+    from .service import Service
+    from .storage import Storage
+
+    env = os.environ if env is None else env
+    report = Report()
+    check_user(report)
+    linux = check_platform(report, root)
+    configured = check_configuration(report, env)
+    key_valid = configured and check_payload_key(report, env)
+    profiles = load_profiles(report, env)
+    if profiles is not None:
+        check_profiles(report, env, profiles, linux)
+    check_port(report, env)
+    workspace = env.get("ORCHEO_WORKSPACE", "default")
+    runtime = None
+    if not configured:
+        for check in ("database", "state volume"):
+            report.skip(check, "configuration incomplete")
+    else:
+        storage = Storage(env["ORCHEO_DSN"], workspace, env["ORCHEO_STATE_DIR"])
+        opened = check_database(report, env, storage)
+        conn = opened[0] if opened else None
+        try:
+            volume_ok = check_state_volume(
+                report,
+                env["ORCHEO_STATE_DIR"],
+                data_directory_device(conn) if conn else None,
+            )
+            if conn is not None:
+                if volume_ok:
+                    verified = check_history(report, storage, opened[1])
+                else:
+                    verified = report.skip("history", "state volume unusable") and False
+                service = None
+                if key_valid:
+                    service = Service(
+                        storage,
+                        env["ORCHEO_PAYLOAD_KEY"],
+                        profiles or {},
+                        run_timeout=int(env.get("ORCHEO_RUN_TIMEOUT_SECONDS", "600")),
+                    )
+                    runtime = service.runtime
+                    check_stored_payloads(report, service, conn)
+                if profiles is not None:
+                    check_connections(report, env, profiles, conn, workspace)
+                if service is not None and verified:
+                    check_recipes(report, service, conn)
+                else:
+                    report.skip("recipes", "history or payload key unusable")
+        finally:
+            if conn is not None:
+                conn.rollback()
+                conn.close()
+    if key_valid and not any(item["check"] == "payload key" for item in report.checks):
+        report.add("payload key", "pass", matched=[])
+    counts, diagnostics = report.result()
+    data = {
+        "orcheo": __version__,
+        "workspace": workspace,
+        **({"runtime": runtime} if runtime else {}),
+        "summary": counts,
+        "checks": report.checks,
+    }
+    return data, diagnostics, 1 if counts["fail"] else 0

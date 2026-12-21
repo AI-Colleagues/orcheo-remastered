@@ -178,6 +178,16 @@ def dispatch(service, method, path, body, token, synthetic=False):
             profile_name=parts[1],
             candidate_build=body["build"],
         )
+    if parts == ["grants"] and method == "GET":
+        return service.list_grants(token)
+    if parts == ["audit"] and method == "GET":
+        query = query_params(url.query, {"action", "limit", "before"})
+        return service.list_audit(
+            token,
+            action=query.get("action"),
+            limit=count(query.get("limit"), 50),
+            before=query.get("before"),
+        )
     if parts == ["grants"] and method == "POST":
         return service.change_grant(
             token,

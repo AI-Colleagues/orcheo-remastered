@@ -8,6 +8,9 @@
 
 const TOKEN_KEY = "orcheo.console.token";
 const SESSION_KEY = "orcheo.console.session";
+// Inputs of runs submitted from this tab, so "Run again" can offer them.
+const INPUTS_KEY = "orcheo.console.runInputs";
+const REMEMBERED_RUNS = 20;
 // Renew a session token this long before it expires.
 const RENEW_MARGIN = 60_000;
 // The console lives at <api>/ui/, so the API root is its parent directory.
@@ -72,9 +75,35 @@ export function clearToken() {
   try {
     storage()?.removeItem(TOKEN_KEY);
     storage()?.removeItem(SESSION_KEY);
+    storage()?.removeItem(INPUTS_KEY);
   } catch {
     // Storage may be unavailable; nothing to clear.
   }
+}
+
+function rememberedInputs() {
+  try {
+    const value = JSON.parse(storage()?.getItem(INPUTS_KEY) || "[]");
+    return Array.isArray(value) ? value : [];
+  } catch {
+    return [];
+  }
+}
+
+// The API never returns a run's inputs, so the console keeps the inputs of
+// runs submitted from this tab, alongside its token, until sign-out.
+export function rememberInputs(runId, inputs) {
+  try {
+    const entries = rememberedInputs().filter((entry) => entry.run !== runId);
+    entries.unshift({ run: runId, inputs });
+    storage()?.setItem(INPUTS_KEY, JSON.stringify(entries.slice(0, REMEMBERED_RUNS)));
+  } catch {
+    // Storage may be full or unavailable; the inputs just aren't offered later.
+  }
+}
+
+export function recallInputs(runId) {
+  return rememberedInputs().find((entry) => entry.run === runId)?.inputs ?? null;
 }
 
 let renewing = null;
@@ -222,6 +251,8 @@ export const api = {
   run: (id, options) => request("GET", `/runs/${segment(id)}`, options),
   submit: (payload, options) => request("POST", "/runs", { ...options, body: payload }),
   cancel: (id, options) => request("POST", `/runs/${segment(id)}/cancel`, { ...options, body: {} }),
+  grants: (options) => request("GET", "/grants", options),
+  audit: (params, options) => request("GET", `/audit${query(params)}`, options),
 };
 
 // A request key is bound to the current restore epoch. Retrying a submission

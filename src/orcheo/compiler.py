@@ -44,6 +44,56 @@ CONSTRAINTS = {
     "max_items": "maxItems",
     "pattern": "pattern",
 }
+DIALECT = ["END", "Input", "START", "StateGraph", "state", "tool"]
+PLANNED_GRAPH = (
+    "Branches, conditional edges, joins and iteration are planned but not yet "
+    "supported. Connect the steps in one sequence with add_edge."
+)
+# Repair guidance for syntax outside the v1 dialect. Every diagnostic keeps
+# its stable code; the hint says what the dialect accepts instead.
+HINTS = {
+    "statement": (
+        "A recipe holds only the orcheo import, tool(...) definitions, one "
+        "StateGraph(...), graph.add_node(...) and graph.add_edge(...) calls, and "
+        "workflow = graph.compile(...). Run orcheo validate --help for the "
+        "recipe shape."
+    ),
+    "module": (
+        "Recipes can't import modules or run host Python. Import only from "
+        "orcheo: from orcheo import " + ", ".join(DIALECT) + "."
+    ),
+    "import_order": "Put the orcheo import first, before definitions and the graph.",
+    "import_alias": "Import names without renaming them with as.",
+    "import_repeat": "Import each name once.",
+    "argument": (
+        "Arguments are literal JSON values (strings, numbers, booleans, None, "
+        "lists and dicts with string keys) or references such as state.owner "
+        "and state.fetch.body."
+    ),
+    "graph_method": "The graph supports add_node and add_edge only. " + PLANNED_GRAPH,
+    "edges": (
+        "Each step has one incoming and one outgoing edge, so the route is a "
+        "single sequence from START to END. " + PLANNED_GRAPH
+    ),
+    "graph": "A recipe declares one StateGraph.",
+    "after_compile": (
+        "Declare every step and edge before workflow = graph.compile(...), "
+        "which ends the recipe."
+    ),
+    "custom_node": (
+        "Custom @node functions are planned but not yet supported. Use a tool "
+        "from the catalog instead: orcheo nodes search <keyword>."
+    ),
+    "iteration": (
+        "Iterating with each and item is planned but not yet supported. A "
+        "recipe runs its steps once, in one sequence."
+    ),
+    "input_type": (
+        "Declare an input as str, int, float, bool, dict, list[<type>] or "
+        "Input(<type>, <constraint>=<literal>, ...)."
+    ),
+}
+PLANNED_IMPORTS = {"node": "custom_node", "each": "iteration", "item": "iteration"}
 
 
 def validation_error(value, schema):
@@ -144,16 +194,38 @@ class Compiler:
         raise Diagnostic(code, severity="error", source=self.location(node), **details)
 
     def call(self, expr, positional, names):
-        if not isinstance(expr, ast.Call) or len(expr.args) != positional:
-            self.fail("UNSUPPORTED_SYNTAX", expr)
+        if not isinstance(expr, ast.Call):
+            self.fail("UNSUPPORTED_SYNTAX", expr, hint=HINTS["statement"])
+        label = ast.unparse(expr.func)
+        if len(expr.args) != positional:
+            self.fail(
+                "UNSUPPORTED_SYNTAX",
+                expr,
+                hint=f"{label}(...) takes {positional} positional "
+                f"argument{'' if positional == 1 else 's'}.",
+            )
         result = {}
         for arg in expr.keywords:
-            if (
-                arg.arg is None
-                or arg.arg in result
-                or (names is not None and arg.arg not in names)
-            ):
-                self.fail("UNSUPPORTED_SYNTAX", arg)
+            if arg.arg is None:
+                self.fail(
+                    "UNSUPPORTED_SYNTAX",
+                    arg,
+                    hint="Pass each keyword argument by name, without **.",
+                )
+            if arg.arg in result:
+                self.fail(
+                    "UNSUPPORTED_SYNTAX", arg, hint="Pass each keyword argument once."
+                )
+            if names is not None and arg.arg not in names:
+                self.fail(
+                    "UNSUPPORTED_SYNTAX",
+                    arg,
+                    name=arg.arg,
+                    expected=sorted(names),
+                    hint=f"{label}(...) accepts the keywords {', '.join(sorted(names))}."
+                    if names
+                    else f"{label}(...) takes no keyword arguments.",
+                )
             result[arg.arg] = arg.value
         return result
 
@@ -178,7 +250,9 @@ class Compiler:
         result = {}
         for key_node, value in zip(expr.keys, expr.values):
             if key_node is None:
-                self.fail("UNSUPPORTED_SYNTAX", expr)
+                self.fail(
+                    "UNSUPPORTED_SYNTAX", expr, hint="Write each key out, without **."
+                )
             key = self.string(key_node)
             if key in result:
                 self.fail("DUPLICATE_KEY", key_node)
@@ -229,7 +303,7 @@ class Compiler:
                 node = node.value
             if self.name(node) == "state" and isinstance(path[-1], str):
                 return {"$state": list(reversed(path))}
-        self.fail("UNSUPPORTED_SYNTAX", expr)
+        self.fail("UNSUPPORTED_SYNTAX", expr, hint=HINTS["argument"])
 
     def input_schema(self, expr):
         if self.name(expr) in TYPES:
@@ -267,7 +341,7 @@ class Compiler:
             except Exception:
                 self.fail("INVALID_INPUT_CONSTRAINT", expr)
             return schema
-        self.fail("UNSUPPORTED_INPUT_TYPE", expr)
+        self.fail("UNSUPPORTED_INPUT_TYPE", expr, hint=HINTS["input_type"])
 
     def definition(self, name, expr):
         values = self.call(expr, 1, {"version", "connection"})
@@ -277,7 +351,7 @@ class Compiler:
 
     def graph_declaration(self, name, expr):
         if self.graph is not None:
-            self.fail("UNSUPPORTED_GRAPH_SHAPE", expr)
+            self.fail("UNSUPPORTED_GRAPH_SHAPE", expr, hint=HINTS["graph"])
         values = self.call(expr, 0, {"inputs"})
         self.graph = name
         if "inputs" in values:
@@ -292,7 +366,7 @@ class Compiler:
             or not isinstance(stmt.targets[0], ast.Name)
             or not isinstance(stmt.value, ast.Call)
         ):
-            self.fail("UNSUPPORTED_SYNTAX", stmt)
+            self.fail("UNSUPPORTED_SYNTAX", stmt, hint=HINTS["statement"])
         name = stmt.targets[0].id
         if (
             name in self.definitions
@@ -319,8 +393,14 @@ class Compiler:
             if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", recipe):
                 self.fail("INVALID_RECIPE_NAME", values["name"])
             self.root = (recipe, self.expression(values["output"]), values["output"])
+        elif isinstance(expr.func, ast.Attribute) and expr.func.attr == "compile":
+            self.fail(
+                "UNSUPPORTED_SYNTAX",
+                stmt,
+                hint="Compile the graph once, as workflow = graph.compile(name=..., output={...}).",
+            )
         else:
-            self.fail("UNSUPPORTED_SYNTAX", stmt)
+            self.fail("UNSUPPORTED_SYNTAX", stmt, hint=HINTS["statement"])
 
     def endpoint(self, expr):
         name = self.name(expr)
@@ -333,20 +413,27 @@ class Compiler:
     def builder(self, stmt):
         expr = stmt.value
         if (
-            self.root
-            or not isinstance(expr, ast.Call)
+            not isinstance(expr, ast.Call)
             or not isinstance(expr.func, ast.Attribute)
             or self.name(expr.func.value) != self.graph
         ):
-            self.fail("UNSUPPORTED_SYNTAX", stmt)
+            self.fail("UNSUPPORTED_SYNTAX", stmt, hint=HINTS["statement"])
+        if self.root:
+            self.fail("UNSUPPORTED_SYNTAX", stmt, hint=HINTS["after_compile"])
+        if expr.func.attr not in ("add_edge", "add_node"):
+            self.fail(
+                "UNSUPPORTED_SYNTAX",
+                expr,
+                name=expr.func.attr,
+                expected=["add_edge", "add_node"],
+                hint=HINTS["graph_method"],
+            )
         self.call(expr, 2, set())
         if expr.func.attr == "add_edge":
             self.edges.append(
                 (self.endpoint(expr.args[0]), self.endpoint(expr.args[1]), expr)
             )
             return
-        if expr.func.attr != "add_node":
-            self.fail("UNSUPPORTED_SYNTAX", expr)
         step = self.identifier(self.string(expr.args[0]), expr.args[0])
         if step in self.nodes or step in self.inputs:
             self.fail("DUPLICATE_STEP", expr.args[0], step=step)
@@ -362,6 +449,25 @@ class Compiler:
         for key, value in args.items():
             self.source_map[f"/steps/{step}/args/{pointer(key)}"] = self.location(value)
 
+    def statement_hint(self, stmt):
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            if (
+                isinstance(stmt, ast.ImportFrom)
+                and stmt.module == "orcheo"
+                and stmt.level == 0
+            ):
+                return HINTS["import_order"]
+            return HINTS["module"]
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+            self.name(decorator) == "node" for decorator in stmt.decorator_list
+        ):
+            return HINTS["custom_node"]
+        if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            return HINTS["iteration"] + " " + HINTS["statement"]
+        if isinstance(stmt, ast.If):
+            return PLANNED_GRAPH + " " + HINTS["statement"]
+        return HINTS["statement"]
+
     def parse(self):
         if len(self.source.encode()) > MAX_BYTES:
             raise Diagnostic("PAYLOAD_LIMIT")
@@ -376,8 +482,9 @@ class Compiler:
                     "line": exc.lineno,
                     "column": exc.offset,
                 },
+                hint=exc.msg,
             ) from exc
-        allowed = {"END", "START", "Input", "StateGraph", "state", "tool"}
+        allowed = set(DIALECT)
         for index, stmt in enumerate(tree.body):
             if (
                 index == 0
@@ -394,21 +501,51 @@ class Compiler:
                 and not self.definitions
             ):
                 for alias in stmt.names:
-                    if (
-                        alias.asname
-                        or alias.name not in allowed
-                        or alias.name in self.imports
-                    ):
-                        self.fail("UNSUPPORTED_IMPORT", stmt)
+                    if alias.name not in allowed:
+                        self.fail(
+                            "UNSUPPORTED_IMPORT",
+                            stmt,
+                            name=alias.name,
+                            expected=DIALECT,
+                            hint=HINTS[PLANNED_IMPORTS[alias.name]]
+                            if alias.name in PLANNED_IMPORTS
+                            else f"{alias.name} isn't part of the recipe dialect. "
+                            + HINTS["module"],
+                        )
+                    if alias.asname:
+                        self.fail(
+                            "UNSUPPORTED_IMPORT",
+                            stmt,
+                            name=alias.name,
+                            hint=HINTS["import_alias"],
+                        )
+                    if alias.name in self.imports:
+                        self.fail(
+                            "UNSUPPORTED_IMPORT",
+                            stmt,
+                            name=alias.name,
+                            hint=HINTS["import_repeat"],
+                        )
                     self.imports.add(alias.name)
             elif isinstance(stmt, ast.Assign):
                 self.assignment(stmt)
             elif isinstance(stmt, ast.Expr):
                 self.builder(stmt)
             else:
-                self.fail("UNSUPPORTED_SYNTAX", stmt)
-        if not self.root or not self.nodes or len(self.nodes) > MAX_STEPS:
-            raise Diagnostic("INVALID_ROOT")
+                self.fail("UNSUPPORTED_SYNTAX", stmt, hint=self.statement_hint(stmt))
+        if not self.root:
+            raise Diagnostic(
+                "INVALID_ROOT",
+                hint="End the recipe with workflow = graph.compile(name=..., output={...}).",
+            )
+        if not self.nodes:
+            raise Diagnostic(
+                "INVALID_ROOT", hint="Add at least one step with graph.add_node(...)."
+            )
+        if len(self.nodes) > MAX_STEPS:
+            raise Diagnostic(
+                "INVALID_ROOT", hint=f"A recipe has at most {MAX_STEPS} steps."
+            )
         required = {"StateGraph", "tool", "START", "END"}
         for node in ast.walk(tree):
             if isinstance(node, ast.Name) and node.id in allowed:
@@ -431,7 +568,7 @@ class Compiler:
             ):
                 self.fail("UNKNOWN_ENDPOINT", node)
             if start in outgoing or end in incoming:
-                self.fail("UNSUPPORTED_GRAPH_SHAPE", node)
+                self.fail("UNSUPPORTED_GRAPH_SHAPE", node, hint=HINTS["edges"])
             outgoing[start] = end
             incoming.add(end)
         route = []

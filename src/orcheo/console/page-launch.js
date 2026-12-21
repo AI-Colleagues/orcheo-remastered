@@ -1,4 +1,4 @@
-import { api, newRequestKey } from "./api.js";
+import { api, newRequestKey, recallInputs, rememberInputs } from "./api.js";
 import { describe } from "./messages.js";
 import {
   badge,
@@ -30,6 +30,7 @@ const UNCERTAIN = new Set(["SERVICE_UNAVAILABLE", "REQUEST_TIMEOUT", "INVALID_RE
 
 export function mount(root, ctx) {
   const { recipe, revision } = ctx.params;
+  const from = ctx.query.get("from");
   ctx.setTitle(`Run ${recipe}`);
   replace(root, loading());
 
@@ -60,11 +61,18 @@ export function mount(root, ctx) {
     const properties = plan.inputs?.properties ?? {};
     const required = new Set(plan.inputs?.required ?? []);
     const fields = Object.entries(properties).map(([name, schema]) => inputField(name, schema, required.has(name)));
+    const previous = from ? recallInputs(from) : null;
+    if (previous) {
+      for (const field of fields) {
+        if (Object.hasOwn(previous, field.name)) field.setValue(previous[field.name]);
+      }
+    }
     const formFeedback = h("div", { "aria-live": "polite" });
     const reviewButton = h("button", { type: "submit", class: "btn btn-primary" }, icon("search", { size: 16 }), "Review run");
     const form = h(
       "form",
       { class: "input-form", novalidate: true },
+      previous && fields.length ? h("p", { class: "hint" }, "Filled in from run ", h("a", { class: "mono", href: href.run(from) }, shortId(from, 12)), ". Review them before running again.") : null,
       fields.length ? fields.map((field) => field.element) : h("p", { class: "muted" }, "This recipe takes no inputs."),
       formFeedback,
       h("div", { class: "form-actions" }, reviewButton),
@@ -207,6 +215,7 @@ export function mount(root, ctx) {
             },
             { signal: ctx.signal, timeout: 60_000 },
           );
+          rememberInputs(run.id, current.inputs);
           toast(`Run ${shortId(run.id)} submitted`, "success");
           location.hash = href.run(run.id);
         } catch (error) {
@@ -367,6 +376,12 @@ function inputField(name, schema, required) {
     control,
     element,
     read,
+    setValue(value) {
+      if (type === "boolean") control.checked = value === true;
+      else if (type === "string") control.value = typeof value === "string" ? value : "";
+      else if (type === "integer" || type === "number") control.value = typeof value === "number" ? String(value) : "";
+      else control.value = JSON.stringify(value, null, 2);
+    },
     setError(message) {
       error.hidden = !message;
       error.textContent = message ?? "";

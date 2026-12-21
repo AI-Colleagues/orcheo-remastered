@@ -28,7 +28,7 @@ import {
   table,
   toast,
 } from "./ui.js";
-import { ACTIVE_STATES, argumentList, href, recipeRef, runDuration } from "./views.js";
+import { ACTIVE_STATES, argumentList, href, notSent, recipeRef, runDuration } from "./views.js";
 
 const STEP_ICONS = { succeeded: "check", failed: "x", unknown: "alert", skipped: "minus", pending: "clock" };
 
@@ -80,7 +80,7 @@ export function mount(root, ctx) {
       );
     }
     if (ctx.can("execute") && !active) {
-      actions.push(button("Run again", { size: "sm", iconName: "play", href: href.launch(run.recipe, run.revision) }));
+      actions.push(button("Run again", { size: "sm", iconName: "play", href: href.launch(run.recipe, run.revision, run.id) }));
     }
     replace(
       root,
@@ -99,7 +99,7 @@ export function mount(root, ctx) {
         ),
         actions,
       }),
-      stateCallouts(run, ctx.status),
+      stateCallouts(run, ctx.status, plan),
       h(
         "div",
         { class: "grid-main" },
@@ -138,7 +138,16 @@ export function mount(root, ctx) {
   ctx.poll(() => (run && ACTIVE_STATES.has(run.state) ? load({ quiet: true }) : undefined), 1500);
 }
 
-function stateCallouts(run, status) {
+// True when no write was sent, so the run changed nothing outside Orcheo.
+// A step without a recorded effect was never reserved, so it wasn't sent.
+function changedNothing(run, plan) {
+  return (run.steps ?? []).every((step) => {
+    const effect = step.effect ?? plan?.steps?.[step.step]?.effect;
+    return effect !== "write" || step.state === "skipped" || notSent(step);
+  });
+}
+
+function stateCallouts(run, status, plan) {
   const items = [];
   if (run.recoveryStatus === "unverified_snapshot") {
     items.push(callout("warning", "Restored snapshot", h("p", null, "History is unverified, so this record may be older than the real outcome. Outputs are hidden until the history is verified.")));
@@ -155,9 +164,24 @@ function stateCallouts(run, status) {
   } else if (run.state === "failed") {
     const [first] = run.diagnostics ?? [];
     const { title, hint } = describe(first?.code);
-    items.push(callout("danger", `Run failed: ${title.charAt(0).toLowerCase()}${title.slice(1)}`, hint ? h("p", null, hint) : null, first ? diagnosticLine(first) : null));
+    items.push(
+      callout(
+        "danger",
+        `Run failed: ${title.charAt(0).toLowerCase()}${title.slice(1)}`,
+        hint ? h("p", null, hint) : null,
+        first ? diagnosticLine(first) : null,
+        changedNothing(run, plan) ? h("p", null, "No write was sent, so nothing outside Orcheo changed.") : null,
+      ),
+    );
   } else if (run.state === "cancelled") {
-    items.push(callout("info", "Run cancelled", h("p", null, "Steps that never ran are marked skipped.")));
+    items.push(
+      callout(
+        "info",
+        "Run cancelled",
+        h("p", null, "Steps that never ran are marked skipped."),
+        changedNothing(run, plan) ? h("p", null, "No write was sent, so nothing outside Orcheo changed.") : null,
+      ),
+    );
   } else if (run.state === "queued") {
     items.push(
       callout(
@@ -201,6 +225,7 @@ function steps(run, plan, expanded) {
       const tool = step.tool ?? definition?.tool;
       const duration = step.started ? durationBetween(step.started, step.finished) : null;
       const showArgs = definition && (effect === "write" || step.state === "unknown" || step.state === "failed");
+      const unsent = step.state === "failed" && notSent(step);
       return h(
         "li",
         { class: ["run-step", `run-step-${step.state}`] },
@@ -215,6 +240,7 @@ function steps(run, plan, expanded) {
             effect ? effectBadge(effect) : null,
             tool ? h("code", { class: "muted-code" }, tool) : null,
             step.state === "pending" ? badge("not started", "neutral") : statePill(step.state),
+            unsent ? badge("not sent", "neutral", "Orcheo never sent this call to the tool") : null,
           ),
           step.started || step.finished
             ? h(
@@ -226,6 +252,7 @@ function steps(run, plan, expanded) {
               )
             : null,
           step.diagnostic ? h("div", { class: "run-step-diagnostic" }, diagnosticLine(step.diagnostic), describe(step.diagnostic.code).hint ? h("p", { class: "hint" }, describe(step.diagnostic.code).hint) : null) : null,
+          unsent ? h("p", { class: "hint" }, effect === "write" ? "The call was never sent, so this write changed nothing." : "The call was never sent.") : null,
           showArgs ? argumentDetails(step, definition, expanded) : null,
         ),
       );

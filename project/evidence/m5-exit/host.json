@@ -1,0 +1,323 @@
+[
+  {
+    "step": "migrate",
+    "reply": {
+      "version": 1,
+      "ok": true,
+      "data": {
+        "schemaVersion": 5
+      },
+      "diagnostics": []
+    }
+  },
+  {
+    "step": "init",
+    "reply": {
+      "version": 1,
+      "ok": true,
+      "data": {
+        "workspace": "m5exit"
+      },
+      "diagnostics": []
+    }
+  },
+  {
+    "step": "connections apply (dry run)",
+    "reply": {
+      "version": 1,
+      "ok": true,
+      "data": {
+        "blocked": [],
+        "changes": [
+          {
+            "alias": "source",
+            "enabled": true,
+            "id": "conn_767bc6c509c245f99d53f3af376a68f0_370d35ecf64448c8934a44885b3c36b1",
+            "policyChanged": true,
+            "previousId": null
+          }
+        ],
+        "impactDigest": "69667f6ec72204c9667d7983b44993d7e60563ca5a72591b4c14aab9039ea554"
+      },
+      "diagnostics": []
+    }
+  },
+  {
+    "step": "connections apply",
+    "reply": {
+      "version": 1,
+      "ok": true,
+      "data": {
+        "blocked": [],
+        "changes": [
+          {
+            "alias": "source",
+            "enabled": true,
+            "id": "conn_767bc6c509c245f99d53f3af376a68f0_370d35ecf64448c8934a44885b3c36b1",
+            "policyChanged": true,
+            "previousId": null
+          }
+        ],
+        "impactDigest": "69667f6ec72204c9667d7983b44993d7e60563ca5a72591b4c14aab9039ea554"
+      },
+      "diagnostics": []
+    }
+  },
+  {
+    "step": "grant agent",
+    "reply": {
+      "version": 1,
+      "ok": true,
+      "data": {
+        "actor": "agent",
+        "email": null,
+        "permissions": [
+          "read",
+          "publish",
+          "execute"
+        ]
+      },
+      "diagnostics": []
+    }
+  },
+  {
+    "step": "workspace pause",
+    "reply": {
+      "version": 1,
+      "ok": true,
+      "data": {
+        "paused": true,
+        "verified": true
+      },
+      "diagnostics": []
+    }
+  },
+  {
+    "step": "runtime check",
+    "reply": {
+      "version": 1,
+      "ok": true,
+      "data": {
+        "approved": null,
+        "blocked": [],
+        "checkedRevisions": [],
+        "contractTestsPassed": true,
+        "runtime": "c670555d860f4f4eade880a5d5019f00c139bd959558cde8115db00c789fd770"
+      },
+      "diagnostics": []
+    }
+  },
+  {
+    "step": "workspace resume",
+    "reply": {
+      "version": 1,
+      "ok": true,
+      "data": {
+        "paused": false,
+        "verified": true
+      },
+      "diagnostics": []
+    }
+  },
+  {
+    "step": "doctor",
+    "reply": {
+      "version": 1,
+      "ok": false,
+      "data": {
+        "orcheo": "0.1.0",
+        "workspace": "m5exit",
+        "runtime": "c670555d860f4f4eade880a5d5019f00c139bd959558cde8115db00c789fd770",
+        "summary": {
+          "pass": 12,
+          "warn": 1,
+          "fail": 3,
+          "skip": 3
+        },
+        "checks": [
+          {
+            "check": "user",
+            "status": "pass",
+            "detail": {
+              "uid": 501
+            }
+          },
+          {
+            "check": "platform",
+            "status": "fail",
+            "code": "LINUX_SANDBOX_REQUIRED",
+            "hint": "The worker runs tools under bubblewrap in a systemd cgroup, so the services need Linux. Authoring commands work anywhere.",
+            "detail": {
+              "system": "Darwin"
+            }
+          },
+          {
+            "check": "systemd",
+            "status": "skip",
+            "detail": {
+              "reason": "needs Linux"
+            }
+          },
+          {
+            "check": "cgroup",
+            "status": "skip",
+            "detail": {
+              "reason": "needs Linux"
+            }
+          },
+          {
+            "check": "sandbox",
+            "status": "skip",
+            "detail": {
+              "reason": "needs Linux"
+            }
+          },
+          {
+            "check": "configuration",
+            "status": "pass",
+            "detail": {
+              "workspace": "m5exit"
+            }
+          },
+          {
+            "check": "public access",
+            "status": "warn",
+            "code": "PROXY_NOT_TRUSTED",
+            "hint": "ORCHEO_PUBLIC_URL is served through a proxy, but ORCHEO_TRUST_PROXY isn't 1, so rate limits count every client as the proxy's address. Set it once the API is reachable only through the proxy.",
+            "detail": {
+              "publicUrl": "https://localhost:8443",
+              "trustProxy": false,
+              "limits": {
+                "ORCHEO_MAX_BODY_BYTES": 2097152,
+                "ORCHEO_READ_TIMEOUT": 30,
+                "ORCHEO_KEEPALIVE_TIMEOUT": 5,
+                "ORCHEO_MAX_CONNECTIONS": 200,
+                "ORCHEO_MAX_STREAMS_PER_ACTOR": 5,
+                "ORCHEO_MAX_STREAMS": 100,
+                "ORCHEO_STREAM_LIFETIME": 3600,
+                "ORCHEO_API_THREADS": 32
+              }
+            }
+          },
+          {
+            "check": "profiles",
+            "status": "pass",
+            "detail": {
+              "path": "$ORCHEO_M5_RUN/profiles.json",
+              "profiles": [
+                "github"
+              ]
+            }
+          },
+          {
+            "check": "profile github",
+            "status": "fail",
+            "code": "SYNTHETIC_PROFILE",
+            "hint": "This profile is marked synthetic, for controlled tests only. The worker never launches it."
+          },
+          {
+            "check": "port",
+            "status": "pass",
+            "detail": {
+              "port": 8745,
+              "listening": true,
+              "service": "orcheo"
+            }
+          },
+          {
+            "check": "database",
+            "status": "pass",
+            "detail": {
+              "version": "17.10",
+              "encoding": "UTF8"
+            }
+          },
+          {
+            "check": "schema",
+            "status": "pass",
+            "detail": {
+              "version": 5
+            }
+          },
+          {
+            "check": "workspace",
+            "status": "pass",
+            "detail": {
+              "workspace": "m5exit"
+            }
+          },
+          {
+            "check": "state volume",
+            "status": "fail",
+            "code": "STATE_VOLUME_NOT_INDEPENDENT",
+            "hint": "ORCHEO_STATE_DIR is on the database's filesystem, so one restore or loss can take both. Mount the state volume independently.",
+            "detail": {
+              "path": "$ORCHEO_M5_RUN/state"
+            }
+          },
+          {
+            "check": "history",
+            "status": "pass",
+            "detail": {
+              "paused": false
+            }
+          },
+          {
+            "check": "payload key",
+            "status": "pass",
+            "detail": {
+              "matched": []
+            }
+          },
+          {
+            "check": "connection source",
+            "status": "pass",
+            "detail": {
+              "build": "f36b8523ff7396c41f95d19ec9cf0de21095f99906c5075a1e01e5df8943e69a"
+            }
+          },
+          {
+            "check": "credential key",
+            "status": "pass",
+            "detail": {
+              "signIns": 0
+            }
+          },
+          {
+            "check": "recipes",
+            "status": "pass",
+            "detail": {
+              "ready": 0
+            }
+          }
+        ]
+      },
+      "diagnostics": [
+        {
+          "code": "LINUX_SANDBOX_REQUIRED",
+          "severity": "error",
+          "check": "platform",
+          "hint": "The worker runs tools under bubblewrap in a systemd cgroup, so the services need Linux. Authoring commands work anywhere."
+        },
+        {
+          "code": "PROXY_NOT_TRUSTED",
+          "severity": "warning",
+          "check": "public access",
+          "hint": "ORCHEO_PUBLIC_URL is served through a proxy, but ORCHEO_TRUST_PROXY isn't 1, so rate limits count every client as the proxy's address. Set it once the API is reachable only through the proxy."
+        },
+        {
+          "code": "SYNTHETIC_PROFILE",
+          "severity": "error",
+          "check": "profile github",
+          "hint": "This profile is marked synthetic, for controlled tests only. The worker never launches it."
+        },
+        {
+          "code": "STATE_VOLUME_NOT_INDEPENDENT",
+          "severity": "error",
+          "check": "state volume",
+          "hint": "ORCHEO_STATE_DIR is on the database's filesystem, so one restore or loss can take both. Mount the state volume independently."
+        }
+      ]
+    }
+  }
+]

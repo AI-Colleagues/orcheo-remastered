@@ -1,6 +1,6 @@
 # MVP implementation and release verification
 
-**Status** M0–M4 verification accepted on 2026-12-18. The MVP is not yet released: remote servers, schedules and webhooks, agent notifications and public access ([M5](plan.md#m5--connect-remote-servers-and-work-from-anywhere)) and the release on the production host ([M6](plan.md#m6--release-the-mvp)) remain. This report records the M0–M4 evidence; M6 adds the release evidence.
+**Status** M0–M4 verification accepted on 2026-12-18. The [M5 exit run](#m5-exit-run) passed locally on 2026-12-21, awaiting the owner's acceptance. The MVP is not yet released: the release on the production host ([M6](plan.md#m6--release-the-mvp)) remains. This report records the M0–M5 evidence; M6 adds the release evidence.
 
 The final package was installed from its wheel on a disposable Ubuntu 24.04
 arm64 machine. Verification used Python 3.12.3, the locked LangGraph 1.2.15
@@ -95,6 +95,49 @@ python project/checks/agent_exercises.py \
 The harness can resume a gate interrupted by the model service's usage
 limit with `--resume`, preserving the interrupted attempts and rerunning
 only the infrastructure-interrupted trials.
+
+## M5 exit run
+
+On 2026-12-21 the remote recipe ran end to end through `orcheo serve`
+behind a local TLS proxy on macOS. It started with adding the connection
+through the console's API, then ran through a webhook-triggered run that
+failed on a changed tool, to the agent's republished fix and re-pointed
+trigger. The [run's record](evidence/m5-exit/README.md) describes the
+setup, every step and what it found.
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Automated suite with PostgreSQL | **192 passed, 12 skipped** (the opt-in physical restore drills) | `pytest -q` on the same build |
+| Sign-in through the public URL | **Passed** | Client ID metadata document, PKCE S256, `resource`, provider redirect through the proxy to the console's callback route ([scenario](evidence/m5-exit/scenario.json)) |
+| Changed tool on a webhook run | **Passed** | `TOOL_CONTRACT_CHANGED` before the send, one paused trigger, `503 paused` for the next delivery, notification after 0.19 s |
+| Agent's repair | **Passed** | Diagnostic and `show_node` reveal the new argument; republished with the new plan digest; trigger re-pointed with the new approval; next delivery files the issue |
+| Secrets | **Passed** | The provider's tokens appear nowhere in the evidence, the 23 tables, the state files or the logs |
+| Console in a browser | **Passed on loopback** | The browser couldn't trust the run's CA, so the console's pages and its add-and-sign-in form were checked on the server's loopback port ([screenshot](evidence/m5-exit/console-tools.jpg)) |
+
+The run found one bug, now fixed: right after `resolve_recipe` recorded a
+changed tool, the MCP server kept serving its cached catalog for up to 30
+seconds.
+
+To reproduce, use a PostgreSQL role that can create databases and a run
+directory outside the repository. Then start the services in the operator
+guide's order: the worker starts after the runtime check.
+
+```sh
+export ORCHEO_M5_RUN=/tmp/orcheo-m5
+export ORCHEO_M5_ADMIN_DSN=postgresql://orcheo@localhost/postgres
+uv run python project/checks/m5_exit/setup.py
+sh project/checks/m5_exit/host.sh
+uv run python project/checks/m5_exit/harness.py &
+(set -a; . "$ORCHEO_M5_RUN/workspace.env"; uv run orcheo serve --synthetic) &
+sh project/checks/m5_exit/admin.sh
+(set -a; . "$ORCHEO_M5_RUN/workspace.env"; uv run orcheo worker --synthetic) &
+uv run python project/checks/m5_exit/scenario.py
+```
+
+The proxy listens on port 8443, the API on 8745, the synthetic server on
+9300 and its control endpoint on 9301. `--synthetic` lets the runtime check
+and the worker start the controlled GitHub test server without the Linux
+sandbox. It doesn't change remote calls.
 
 ## Requirements traceability
 

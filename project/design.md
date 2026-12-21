@@ -1225,7 +1225,10 @@ A step pins its tool's fingerprint, not the snapshot, so a refresh that
 adds or changes other tools blocks nothing, and a revision keeps running
 until a tool it calls changes. An agent adopts a changed tool by resolving
 the recipe with a pin refresh, which lists the server's tools again,
-updating its fixtures and publishing with the new plan digest. The
+updating its fixtures and publishing with the new plan digest. The MCP
+server keeps the catalog for at most 30 seconds and reads it again after
+every resolve, so `show_node` and `validate_recipe` then describe the
+listing the refresh recorded. The
 connection's policy version, not its tool snapshot, records what an
 administrator restricted.
 

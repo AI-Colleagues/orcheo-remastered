@@ -673,16 +673,21 @@ def resolve_recipe(server, args, cancelled):
     compiler = Compiler(source, "recipe.py")
     compiler.parse()
     recipe = compiler.root[0]
-    result = server.api(
-        "POST",
-        f"/recipes/{segment(recipe)}/resolve",
-        {
-            "source": source,
-            "base": args["base"],
-            "refresh": args.get("refresh_steps"),
-            "refreshPolicies": args.get("refresh_policies", False),
-        },
-    )
+    try:
+        result = server.api(
+            "POST",
+            f"/recipes/{segment(recipe)}/resolve",
+            {
+                "source": source,
+                "base": args["base"],
+                "refresh": args.get("refresh_steps"),
+                "refreshPolicies": args.get("refresh_policies", False),
+            },
+        )
+    finally:
+        # The resolve may have listed a remote server's tools anew, even
+        # when the recipe then failed against them.
+        server.forget_catalog()
     lock = result["lock"]
     return {
         "recipe": recipe,
@@ -1124,6 +1129,12 @@ class Server:
                 None if lasting else time.monotonic() + CATALOG_SECONDS
             )
         return catalog
+
+    def forget_catalog(self):
+        """Read a changing catalog again on its next use."""
+        with self.guard:
+            if self.catalog_expires is not None:
+                self.cached_catalog = None
 
     def load_catalog(self):
         """The workspace's catalog when a token can read it, so remote

@@ -77,7 +77,7 @@ def b64(data):
 
 
 class RemoteServer:
-    def __init__(self, *, mode="modern", auth="none", static_token="static-remote-token"):
+    def __init__(self, *, mode="modern", auth="none", static_token="static-remote-token", port=0):
         self.mode = mode
         self.auth = auth
         self.static_token = static_token
@@ -105,7 +105,7 @@ class RemoteServer:
         self.redirect = None
         self.on_call = None
         self.fail_refresh = False
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
+        self.server = ThreadingHTTPServer(("127.0.0.1", port), self.handler())
         self.server.daemon_threads = True
         # Orcheo closes each connection after its answer.
         self.server.handle_error = lambda request, address: None

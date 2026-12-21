@@ -1044,3 +1044,60 @@ def test_a_subscribed_agent_hears_of_a_changed_tool_failure_within_five_seconds(
             server.shutdown()
             server.server_close()
             thread.join(timeout=10)
+
+
+@needs_database
+def test_an_agent_sees_a_changed_tool_as_soon_as_it_resolves_with_a_refresh(tmp_path):
+    from test_triggers import tool as mcp_tool
+    from test_web import start
+    from orcheo.web import Limits
+
+    service = workspace(tmp_path)
+    instance, thread = start(service, Limits())
+    try:
+        with RemoteServer() as remote:
+            service.remotes.add(TOKEN, remote.url, "tracker", "tracker")
+            published, _ = publish(service)
+            failed, shown = mcp_tool(instance, "show_node", {"tool": "tracker.create_issue"}, token=TOKEN)
+            assert not failed and shown["arguments"]["required"] == ["team", "title"]
+            old_version = shown["version"]
+            remote.change(
+                "create_issue",
+                inputSchema={
+                    "type": "object",
+                    "properties": {"team": {"type": "string"}, "body": {"type": "string"}},
+                    "required": ["team", "body"],
+                },
+            )
+            # Until a refresh lists the server again, agents see the
+            # listing that revisions were resolved against.
+            failed, shown = mcp_tool(instance, "show_node", {"tool": "tracker.create_issue"}, token=TOKEN)
+            assert shown["version"] == old_version
+            # The unchanged recipe no longer fits, and the refresh says how.
+            failed, resolved = mcp_tool(
+                instance,
+                "resolve_recipe",
+                {"source": SOURCE, "base": published["revision"], "refresh_steps": ["file"]},
+                token=TOKEN,
+            )
+            [detail] = resolved["diagnostics"]
+            assert failed and detail["code"] == "UNKNOWN_ARGUMENT"
+            assert detail["expected"] == ["body", "team"]
+            # The agent's next look at the tool and the corrected recipe agree.
+            failed, shown = mcp_tool(instance, "show_node", {"tool": "tracker.create_issue"}, token=TOKEN)
+            assert not failed and shown["version"] != old_version
+            assert shown["arguments"]["required"] == ["team", "body"]
+            fixed = SOURCE.replace("title=state.fetch.title", "body=state.fetch.title")
+            failed, validated = mcp_tool(instance, "validate_recipe", {"source": fixed}, token=TOKEN)
+            assert not failed, validated
+            failed, resolved = mcp_tool(
+                instance,
+                "resolve_recipe",
+                {"source": fixed, "base": published["revision"], "refresh_steps": ["file"]},
+                token=TOKEN,
+            )
+            assert not failed and [c["step"] for c in resolved["pinChanges"]] == ["file"]
+    finally:
+        instance.shutdown()
+        instance.server_close()
+        thread.join(timeout=5)

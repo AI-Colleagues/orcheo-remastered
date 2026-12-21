@@ -1,6 +1,6 @@
 # Orcheo delivery plan
 
-**Status** M0–M4 verified on 2026-12-18 · M5–M6 complete the MVP · M7–M8 planned · [Acceptance report](acceptance.md) · [Product requirements](requirements.md) · [Technical design](design.md)
+**Status** M0–M4 verified on 2026-12-18 · M5 exit run passed on 2026-12-21 · M6 completes the MVP · M7–M8 planned · [Acceptance report](acceptance.md) · [Product requirements](requirements.md) · [Technical design](design.md)
 
 The first release is complete when an agent can author, edit and test a
 two-server workflow offline and an operator can safely run the reviewed
@@ -700,6 +700,12 @@ remote recipe runs end to end through the production server behind a
 local TLS proxy, from adding the connection in the console, through a
 webhook-triggered run that fails on a changed tool, to the agent's
 republished fix and re-pointed trigger.
+
+*The exit run passed on 2026-12-21 on macOS, with a local TLS terminator in
+place of Caddy and the worker in `--synthetic` mode
+([record](evidence/m5-exit/README.md)). The console was checked in a
+browser on the loopback port, because that browser couldn't trust the
+run's test CA.*
 
 ## M6 · Release the MVP
 

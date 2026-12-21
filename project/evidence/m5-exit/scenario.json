@@ -1,0 +1,359 @@
+{
+  "publicUrl": "https://localhost:8443",
+  "steps": [
+    {
+      "step": "probe",
+      "seconds": 0.01,
+      "signIn": "oauth"
+    },
+    {
+      "step": "add",
+      "seconds": 0.02,
+      "connection": "conn_767bc6c509c245f99d53f3af376a68f0_99519a3d53654586b88b57621b543d3f",
+      "auth": "oauth",
+      "signIn": "required"
+    },
+    {
+      "step": "sign-in started",
+      "seconds": 0.03,
+      "clientId": "https://localhost:8443/oauth/client-metadata.json",
+      "redirectUri": "https://localhost:8443/connections/oauth/callback",
+      "resource": "http://127.0.0.1:9300/mcp",
+      "codeChallengeMethod": "S256"
+    },
+    {
+      "step": "provider returned",
+      "seconds": 0.04,
+      "callbackStatus": 302,
+      "consoleRoute": "/connections/callback",
+      "consolePage": 200,
+      "handedKeys": [
+        "code",
+        "state"
+      ]
+    },
+    {
+      "step": "signed in",
+      "seconds": 0.07,
+      "signIn": "active",
+      "tools": {
+        "linear.create_issue": "write",
+        "linear.get_issue": "read",
+        "linear.notes": "read",
+        "linear.search": "read"
+      },
+      "metadataDocumentServed": 200
+    },
+    {
+      "step": "agent found tools",
+      "seconds": 0.09,
+      "protocol": [
+        "2026-07-28",
+        "2025-11-25",
+        "2025-06-18",
+        "2025-03-26",
+        "2024-11-05"
+      ],
+      "matches": {
+        "linear.create_issue": true,
+        "linear.get_issue": true,
+        "linear.search": true
+      },
+      "createIssue": {
+        "effect": "write",
+        "example": "create_issue = tool(\"linear.create_issue\", connection=\"tracker\")"
+      }
+    },
+    {
+      "step": "agent tools touching connections",
+      "seconds": 0.1,
+      "tools": [
+        "list_connections"
+      ]
+    },
+    {
+      "step": "agent published",
+      "seconds": 0.15,
+      "revision": "r_84f7e7af01314d378da81a405d889bc1",
+      "writeSet": [
+        "file"
+      ],
+      "warnings": [
+        "RUNTIME_STATE_CHECK"
+      ],
+      "pins": {
+        "fetch": {
+          "tool": "github.get_latest_release",
+          "effect": "read",
+          "version": "1.0.0"
+        },
+        "file": {
+          "tool": "linear.create_issue",
+          "effect": "write",
+          "version": "remote-674ebf40af02b24f"
+        }
+      }
+    },
+    {
+      "step": "webhook created",
+      "seconds": 0.17,
+      "trigger": "trg_4aef6c0fd70b44138d3ebb1e9c7f7590",
+      "path": "/hooks/trg_4aef6c0fd70b44138d3ebb1e9c7f7590",
+      "writes": [
+        "file"
+      ]
+    },
+    {
+      "step": "delivery 1",
+      "seconds": 0.7,
+      "status": 202,
+      "outcome": "started",
+      "run": "run_3349f33168c3493688f2b25715dddf34",
+      "state": "succeeded",
+      "steps": {
+        "fetch": {
+          "effect": "read",
+          "sent": true,
+          "state": "succeeded",
+          "tool": "github.get_latest_release"
+        },
+        "file": {
+          "effect": "write",
+          "sent": true,
+          "state": "succeeded",
+          "tool": "linear.create_issue"
+        }
+      },
+      "outputs": {
+        "issue": "ENG-1"
+      }
+    },
+    {
+      "step": "agent subscribed",
+      "seconds": 0.71,
+      "method": "notifications/subscriptions/acknowledged"
+    },
+    {
+      "step": "provider changed linear.create_issue",
+      "seconds": 0.72,
+      "required": [
+        "team",
+        "title",
+        "description"
+      ]
+    },
+    {
+      "step": "delivery 2",
+      "seconds": 1.26,
+      "status": 202,
+      "outcome": "started",
+      "run": "run_aa2e075625db4f06aea63b9d1cb6e2b4",
+      "state": "failed",
+      "steps": {
+        "fetch": {
+          "effect": "read",
+          "sent": true,
+          "state": "succeeded",
+          "tool": "github.get_latest_release"
+        },
+        "file": {
+          "diagnostic": {
+            "code": "TOOL_CONTRACT_CHANGED",
+            "path": "/steps/file",
+            "step": "file"
+          },
+          "sent": false,
+          "state": "failed"
+        }
+      },
+      "createIssueCalls": 1,
+      "notification": "notifications/resources/updated",
+      "notificationSeconds": 0.19
+    },
+    {
+      "step": "agent read events",
+      "seconds": 1.28,
+      "events": [
+        {
+          "type": "run.finished",
+          "state": "failed",
+          "code": "TOOL_CONTRACT_CHANGED",
+          "step": "file",
+          "run": "run_aa2e075625db4f06aea63b9d1cb6e2b4",
+          "trigger": "trg_4aef6c0fd70b44138d3ebb1e9c7f7590"
+        },
+        {
+          "type": "trigger.paused",
+          "state": null,
+          "code": "TOOL_CONTRACT_CHANGED",
+          "step": null,
+          "run": "run_aa2e075625db4f06aea63b9d1cb6e2b4",
+          "trigger": "trg_4aef6c0fd70b44138d3ebb1e9c7f7590"
+        }
+      ],
+      "trigger": {
+        "state": "paused",
+        "pausedReason": "TOOL_CONTRACT_CHANGED"
+      }
+    },
+    {
+      "step": "delivery while paused",
+      "seconds": 1.28,
+      "status": 503,
+      "outcome": "paused",
+      "code": "TOOL_CONTRACT_CHANGED",
+      "run": null
+    },
+    {
+      "step": "agent learned the change",
+      "seconds": 1.33,
+      "resolveUnchanged": {
+        "code": "MISSING_ARGUMENT",
+        "path": null,
+        "expected": [
+          "description"
+        ],
+        "missing": null
+      },
+      "showNode": {
+        "version": "remote-ed40d7ecf4b77ce2",
+        "required": [
+          "team",
+          "title",
+          "description"
+        ]
+      },
+      "validateFix": true
+    },
+    {
+      "step": "agent republished and re-pointed",
+      "seconds": 1.39,
+      "pinChanges": [
+        {
+          "step": "file",
+          "fingerprintChanged": true
+        }
+      ],
+      "revision": "r_ec435156d2e94d7db3acf67a658748e9",
+      "trigger": {
+        "state": "active",
+        "revision": "r_ec435156d2e94d7db3acf67a658748e9"
+      }
+    },
+    {
+      "step": "delivery 4",
+      "seconds": 1.91,
+      "status": 202,
+      "outcome": "started",
+      "run": "run_29b807f9e5294c8eaaf6cdd989e1a9c1",
+      "state": "succeeded",
+      "steps": {
+        "fetch": {
+          "effect": "read",
+          "sent": true,
+          "state": "succeeded",
+          "tool": "github.get_latest_release"
+        },
+        "file": {
+          "effect": "write",
+          "sent": true,
+          "state": "succeeded",
+          "tool": "linear.create_issue"
+        }
+      },
+      "outputs": {
+        "issue": "ENG-2"
+      },
+      "issues": {
+        "ENG-1": {
+          "team": "eng",
+          "title": "v2.1.0"
+        },
+        "ENG-2": {
+          "description": "Improved search.",
+          "team": "eng",
+          "title": "v2.1.0"
+        }
+      },
+      "createIssueCalls": 2
+    },
+    {
+      "step": "records read",
+      "seconds": 1.96,
+      "listenerCloseSeconds": 0.02,
+      "readSeconds": 0.03
+    }
+  ],
+  "provider": {
+    "mcpRequests": {
+      "server/discover": 11,
+      "tools/list": 14,
+      "subscriptions/listen": 3,
+      "tools/call": 2
+    },
+    "clients": [],
+    "authorizations": [
+      "/as/authorize",
+      "/as/token"
+    ],
+    "proxiedConnections": 43
+  },
+  "audit": [
+    "connections-apply",
+    "grant",
+    "pause",
+    "remote-connection-add",
+    "remote-sign-in",
+    "resume",
+    "runtime-check",
+    "trigger-create",
+    "trigger-update"
+  ],
+  "firings": [
+    {
+      "key": "delivery:delivery-4",
+      "outcome": "started",
+      "code": null,
+      "run": "run_29b807f9e5294c8eaaf6cdd989e1a9c1",
+      "revision": "r_ec435156d2e94d7db3acf67a658748e9"
+    },
+    {
+      "key": "delivery:delivery-3",
+      "outcome": "paused",
+      "code": "TOOL_CONTRACT_CHANGED",
+      "run": null,
+      "revision": "r_84f7e7af01314d378da81a405d889bc1"
+    },
+    {
+      "key": "delivery:delivery-2",
+      "outcome": "started",
+      "code": null,
+      "run": "run_aa2e075625db4f06aea63b9d1cb6e2b4",
+      "revision": "r_84f7e7af01314d378da81a405d889bc1"
+    },
+    {
+      "key": "delivery:delivery-1",
+      "outcome": "started",
+      "code": null,
+      "run": "run_3349f33168c3493688f2b25715dddf34",
+      "revision": "r_84f7e7af01314d378da81a405d889bc1"
+    }
+  ],
+  "secrets": {
+    "providerTokensIssued": 2,
+    "providerTokensFound": 0,
+    "orcheoTokensFound": 0,
+    "atRest": {
+      "tables": 23,
+      "rows": 49,
+      "stateFiles": 4,
+      "serviceLogs": [
+        "harness.log",
+        "serve.log",
+        "worker.log"
+      ],
+      "providerTokensIssued": 2,
+      "providerTokensFound": 0
+    }
+  }
+}

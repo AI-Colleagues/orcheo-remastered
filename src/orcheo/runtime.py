@@ -166,11 +166,10 @@ class FixtureExecutor(Executor):
             self.mismatch(step, "fixture")
         self.consumed.add(step)
         pin = definition["pin"]
-        target = {
-            "tool": definition["tool"],
-            "version": pin["version"],
-            "connection": pin["connection"],
-        }
+        target = {"tool": definition["tool"], "connection": pin["connection"]}
+        if contract.get("decoder") != "remote":
+            # A remote tool has no package version.
+            target["version"] = pin["version"]
         if "connectionId" in pin:
             target["connectionId"] = pin["connectionId"]
         if canonical(spec["expectTarget"]) != canonical(target):

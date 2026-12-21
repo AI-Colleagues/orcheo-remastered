@@ -97,7 +97,8 @@ root of its own hostname. The proxy adds no login of its own: Orcheo's
 sign-in is the only access control, and agents connecting with OAuth
 couldn't pass a second one. Every route except sign-in, OAuth, discovery
 metadata, webhook deliveries and the console's static files requires a
-valid token.
+valid token. The remote sign-in callback and the client metadata document,
+described under [Remote MCP servers](#remote-mcp-servers), are public too.
 
 With [Caddy](https://caddyserver.com/), which obtains the certificate and
 sets `X-Forwarded-For` itself:
@@ -497,6 +498,67 @@ follow `GET /events/stream`, a server-sent event stream that resumes from
 `Last-Event-ID`. After a restore, a cursor from before it fails with
 `EVENT_CURSOR_STALE` and the first cursor of the new history, so a client
 rereads instead of skipping events.
+
+## Remote MCP servers
+
+Recipes can call the tools of remote MCP servers, such as Linear, Gmail or
+Supabase, that speak Streamable HTTP. Remote connections are added, signed
+in to and changed in the console's Connections page; agents can find and
+use their tools but can't change them.
+
+Set `ORCHEO_CREDENTIAL_KEY` in the workspace's environment file first, and
+restart the API and worker. It encrypts sign-ins and access tokens, kept
+apart from the payload key; back it up with it. The host needs outbound
+HTTPS to each server and its authorization server. Plain HTTP is accepted
+only for servers on the host itself.
+
+To add a server, choose **Add remote server**, enter its URL and choose
+**Check server**. Orcheo finds how it signs in:
+
+- **OAuth.** After adding it, your browser goes to the provider and returns
+  to `https://orcheo.example.com/connections/oauth/callback`, and the
+  console tab that started the sign-in finishes it. Orcheo identifies itself
+  with the client metadata document it serves at
+  `https://orcheo.example.com/oauth/client-metadata.json`, or registers
+  dynamically when the provider doesn't accept metadata documents. A
+  provider that accepts only clients registered by hand isn't supported yet.
+- **Access token.** A server that requires authorization but publishes no
+  OAuth metadata takes a token, which is encrypted and sent only to it.
+- **None.** The server is listed at once.
+
+Name the server's package, which recipes call as `package.tool`, and its
+alias. Every tool the server lists is available; uncheck any you don't want
+used. A tool is a write unless the server marks it read-only, and a run of a
+recipe that uses it needs a write approval.
+
+```python
+create_issue = tool("linear.create_issue")
+```
+
+Remote tools take no `version`. Resolving a recipe pins each step to the
+server's tool list as Orcheo last read it. Validation, publication, fixture
+tests and runtime checks use that stored list and never contact the server.
+Before each call, Orcheo checks that the tool's schema and read-only hint
+still match the pin. If the server changed them, the step fails with
+`TOOL_CONTRACT_CHANGED` before anything is sent; resolve the recipe again,
+refreshing that step's pin, and publish. A change to a tool the run doesn't
+use doesn't stop it. **List again** on the connection shows which published
+steps a change affects.
+
+Orcheo refreshes access tokens before they expire and once after a refused
+request. If the provider refuses the refresh, runs that use the connection
+fail with `SIGN_IN_REQUIRED` before sending; sign in again, and the same
+revisions run. A write that was sent and whose reply was lost, timed out,
+failed or was refused ends with an unknown outcome and is never sent again;
+a trigger that started it pauses. Check the provider before resuming.
+
+**Disconnect** disables the connection, revokes its tokens at the provider
+and deletes them; signing in again and choosing **Enable** reconnects it.
+Disabling a tool, disabling the connection or disconnecting it blocks the
+published revisions that use it, and asks you to accept that first.
+Adding, signing in, listing again, changing and disconnecting are recorded
+in the audit log. `orcheo doctor` checks that `ORCHEO_CREDENTIAL_KEY` reads
+every stored sign-in, without contacting the servers.
 
 ## Schedules and webhooks
 

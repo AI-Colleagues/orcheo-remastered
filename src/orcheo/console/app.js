@@ -39,6 +39,7 @@ const ROUTES = [
   ["/catalog", catalog, "catalog"],
   ["/catalog/:tool", catalog, "catalog"],
   ["/connections", connections, "connections"],
+  ["/connections/callback", connections, "connections"],
   ["/workspace", workspace, "workspace"],
 ].map(([pattern, page, nav, isPublic = false, bare = false]) => {
   const keys = [];

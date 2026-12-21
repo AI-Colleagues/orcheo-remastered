@@ -55,12 +55,15 @@ class Catalog:
                 qualified = f"{package}.{name}"
                 haystack = f"{qualified} {tool['summary']}".casefold()
                 if all(term in haystack for term in terms):
-                    matches.append(
-                        {
-                            "tool": qualified,
-                            "version": version,
-                            "summary": tool["summary"],
-                            "effect": tool["effect"],
-                        }
-                    )
+                    match = {
+                        "tool": qualified,
+                        "version": version,
+                        "summary": tool["summary"],
+                        "effect": tool["effect"],
+                    }
+                    if manifest.get("kind") == "remote":
+                        # Select it without a version: a lock pins the
+                        # listing it was resolved from.
+                        match["remote"] = True
+                    matches.append(match)
         return matches[:limit]

@@ -25,6 +25,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
 from . import __version__
+from .catalog import Catalog
 from .cli import api, local_catalog
 from .compiler import Compiler, compile_locked, compile_source, preview, write_set
 from .core import MAX_BYTES, Diagnostic, digest, new_id, parse_json
@@ -51,6 +52,8 @@ UNSUPPORTED_VERSION = -32022
 MAX_LINE = 2 * MAX_BYTES
 LIST_TTL_MS = 3_600_000
 LOCK_LIMIT = 64
+# How long a workspace catalog is reused before it is read again.
+CATALOG_SECONDS = 30
 MAX_WAIT_SECONDS = 60
 # Requests run at most this many at a time; more wait their turn, up to a
 # bounded number in progress.
@@ -154,6 +157,10 @@ HINTS = {
     "TRIGGER_NOT_FOUND": "Call list_triggers for the workspace's trigger IDs.",
     "WEBHOOK_REQUIRES_CONSOLE": "Webhooks and their secrets are managed in the console or with the CLI. Agents can create schedules and pause, resume, re-point or delete any trigger.",
     "INVALID_SCHEDULE": "Use a five-field cron expression and an IANA timezone, as reason explains.",
+    "TOOL_CONTRACT_CHANGED": "The remote server changed this tool's schema or read-only hint since the revision pinned it, so the step wasn't sent. Resolve with refresh_steps naming the step, update the recipe if its arguments changed, review the new plan and publish.",
+    "SIGN_IN_REQUIRED": "The remote connection's sign-in expired or was refused. An administrator must sign in again on the console's Connections page; the revision needs no change.",
+    "REMOTE_TOOL_VERSION": "Remote tools have no package version. Select the tool without version=; the lock pins the server listing it was resolved from.",
+    "REMOTE_REQUIRES_CONSOLE": "Remote connections are added, signed in to and changed on the console's Connections page.",
     "WORKER_SLOT_HELD": "The check needs the host's execution slot. Stop the worker service on the host first (systemctl stop orcheo-worker@<workspace>) and start it again after resuming.",
 }
 
@@ -336,8 +343,10 @@ RUN = {"type": "string", "minLength": 1, "description": "Run ID (run_...)."}
     None,
     "Search the curated MCP tools that recipe steps can call, by keyword or "
     "qualified name (for example release or filesystem.write_file). Returns "
-    "short matches; inspect one with show_node. Uses the bundled catalog, or "
-    "the snapshot named by ORCHEO_CATALOG.",
+    "short matches; inspect one with show_node. With a token, searches the "
+    "workspace's catalog, including the tools of its remote servers (marked "
+    "remote: select those without a version); otherwise the bundled catalog, "
+    "or the snapshot named by ORCHEO_CATALOG.",
     {
         "query": {
             "type": "string",
@@ -1090,6 +1099,7 @@ class Server:
         self.listing_guard = threading.Lock()
         self.listing = None
         self.cached_catalog = None
+        self.catalog_expires = None
         self.slots = threading.Semaphore(CONCURRENCY)
         self.channel = False
         self.subscriptions = {}
@@ -1103,9 +1113,29 @@ class Server:
 
     def catalog(self):
         with self.guard:
-            if self.cached_catalog is None:
-                self.cached_catalog = local_catalog()
-            return self.cached_catalog
+            if self.cached_catalog is not None and (
+                self.catalog_expires is None or time.monotonic() < self.catalog_expires
+            ):
+                return self.cached_catalog
+        catalog, lasting = self.load_catalog()
+        with self.guard:
+            self.cached_catalog = catalog
+            self.catalog_expires = (
+                None if lasting else time.monotonic() + CATALOG_SECONDS
+            )
+        return catalog
+
+    def load_catalog(self):
+        """The workspace's catalog when a token can read it, so remote
+        servers' tools are found; else the local one, kept for good.
+        Returns the catalog and whether it never changes."""
+        if os.environ.get("ORCHEO_CATALOG") or not os.environ.get("ORCHEO_TOKEN"):
+            return local_catalog(), True
+        try:
+            snapshot = self.api("GET", "/packages", timeout=10)
+        except Exception:
+            return local_catalog(), False
+        return Catalog(snapshot["manifests"], snapshot["recommended"]), False
 
     @staticmethod
     def checked(source):

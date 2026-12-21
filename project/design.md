@@ -132,7 +132,9 @@ the file untouched.
 A remote tool is written the same way. Here the operator has connected
 Linear's hosted MCP server under the alias `tracker`. The Linear tool name
 and its arguments are illustrative; the real ones come from the tool list
-the server publishes, which `orcheo nodes show` returns.
+the server publishes, which agents read with `search_nodes` and `show_node`.
+The CLI's `orcheo nodes show` reads it from a catalog snapshot taken with
+`orcheo packages snapshot`.
 
 ```python
 from orcheo import END, START, Input, StateGraph, state, tool
@@ -155,8 +157,9 @@ graph.add_edge("file", END)
 workflow = graph.compile(name="release-issue", output={"issue": state.file.id})
 ```
 
-A remote tool has no package version. Its step pins the fingerprint of the
-tool as the bound connection lists it, and its fixtures omit `version` from
+A remote tool has no package version, and selecting one fails with
+`REMOTE_TOOL_VERSION`. Its step pins the fingerprint of the tool as the
+bound connection lists it, and its fixtures omit `version` from
 `expectTarget`. The server marks the issue tool as not read-only, so `file`
 is a write and every run that reaches it needs a write approval. If the
 server declares no output schema, `state.file.id` is checked when the run
@@ -1003,8 +1006,10 @@ browser.
   contains a token, and agents never handle one.
 - **Use.** Present a token only to the origin of the connection's URL and
   never follow a redirect to another origin with it. Refresh an access token
-  that expires within 60 seconds before using it, and refresh once when
-  the tool listing that precedes a call is refused with `401`. Serialize
+  that expires within 60 seconds before using it, or within the second half
+  of its lifetime when that is shorter, so short-lived tokens aren't
+  refreshed before every request. Refresh once when the tool listing that
+  precedes a call is refused with `401`. Serialize
   refreshes for each connection, because refresh tokens may rotate.
 - **Fail.** When a refresh fails or the listing is still refused, mark the
   connection as needing sign-in and fail the step before sending its call
@@ -1030,7 +1035,7 @@ operation.
 | Operation | Command | Rules |
 | --- | --- | --- |
 | Change connections | `orcheo connections apply connections.toml --dry-run` | Create connections, change secret handles, retarget aliases, enable or disable connections and issue policy versions from a reviewed file that holds no secrets. The dry run lists each change and the recipe heads and revisions it would block, with an impact digest. Applying a change that blocks anything requires `--accept-impact` with that digest, and the service rejects it if the impact has changed since. |
-| Manage remote connections | Console Connections page | Add a remote connection, sign in or sign in again, refresh its tool list, disable tools, retarget its alias, or disable or disconnect it, as [signing in to remote servers](#signing-in-to-remote-servers) describes. Each change that issues a policy version or blocks revisions shows the same impact list and requires confirming it, as the dry run does. Refreshing the tool list changes no pin. `connections apply` can also declare remote connections without credentials, which then need a sign-in in the console. |
+| Manage remote connections | Console Connections page | Add a remote connection, sign in or sign in again, refresh its tool list, disable tools, rename its alias, or disable or disconnect it, as [signing in to remote servers](#signing-in-to-remote-servers) describes. Each change that issues a policy version or blocks revisions shows the same impact list and requires confirming it, as the dry run does. Refreshing the tool list changes no pin. `connections apply` can also declare remote connections without credentials, which then need a sign-in in the console. |
 | Approve a server build | `orcheo servers approve <profile> --build <digest>` | Requires passing package contract tests with the active runtime against the candidate build and, for a profile that verifies once per process, a recorded fixed-list finding for that build. Rerun affected revisions' stored fixtures and report any that would be blocked before activation. |
 | Check a runtime | `orcheo runtime check` | Run from a candidate installation. Reruns stored fixtures and package contract tests with its runtime and the selected server builds, records passing evidence for that combination and lists the revisions that would be blocked. |
 | Pause or resume execution | `orcheo workspace pause`, `orcheo workspace resume` | Pause closes dispatch under the send lock and remains set across restarts. The worker keeps running while paused, without claiming runs or recovering interrupted ones, and resumes claiming when execution resumes, so neither operation needs a restart. Unverified history still stops the worker. Resuming requires the database's history head to match the external state exactly, with no pending transaction. |
@@ -1192,7 +1197,9 @@ than a surprise after one.
    blocks become a list of strings. Other content types are dropped, and a
    reply without any text becomes `null`. A
    reply that isn't an error therefore always decodes, so a successful
-   write never becomes `unknown` because of its shape. A path into a result
+   write never becomes `unknown` because of its shape. Structured content
+   that fails a declared output schema records the step as succeeded,
+   since the call took effect, and then fails the run. A path into a result
    without an output schema is checked when a later step or the output
    projection reads it, and a missing value fails that step with
    `MISSING_STATE_VALUE` before it sends anything.
@@ -1212,6 +1219,8 @@ than a surprise after one.
    never advertise those capabilities. A lost reply, a timeout or an error
    after a write is sent leaves its outcome `unknown`.
 
+The catalog that agents search, `GET /packages`, offers each connection's
+latest snapshot; earlier snapshots stay only in the locks that pinned them.
 A step pins its tool's fingerprint, not the snapshot, so a refresh that
 adds or changes other tools blocks nothing, and a revision keeps running
 until a tool it calls changes. An agent adopts a changed tool by resolving
@@ -1354,7 +1363,7 @@ documents stand for actual identifiers returned by the service.
 
 | Record | Data and invariants |
 | --- | --- |
-| Connection | Stable connection ID, server profile and approved build, grant, secret handle, policy version and enabled state. An active alias names one connection in the workspace. Credential rotation preserves the connection ID. Changing reviewed connection restrictions requires a new, never-reused policy version for that connection. Retargeting points the alias at another connection ID. Retain the old connection record for referenced revisions. A remote connection holds its URL, package name and sign-in state instead of a server profile and build, and its disabled tools are its policy. |
+| Connection | Stable connection ID, server profile and approved build, grant, secret handle, policy version and enabled state. An active alias names one connection in the workspace. Credential rotation preserves the connection ID. Changing reviewed connection restrictions requires a new, never-reused policy version for that connection. Retargeting points the alias at another connection ID. Retain the old connection record for referenced revisions. A remote connection holds its URL, package name and sign-in state instead of a server profile and build, and its disabled tools are its policy. Its package belongs to it alone, so its alias isn't retargeted: moving to another server means adding that server and resolving the recipe against its tools. |
 | Remote tool snapshot | Connection ID, never-reused snapshot ID, time and each listed tool's name, schemas, annotations and fingerprint. Immutable. The newest is the connection's generated package; retain older ones while a revision's lock refers to them. |
 | Sign-in | Connection ID, kind (OAuth or static token), encrypted tokens, expiry, OAuth client registration and authorization server, and the time of the last refresh or failure. Kept outside the fenced history and never returned by any operation. |
 | Event | Workspace ID, restore epoch, never-reused sequence number, time, kind, recipe, revision and run IDs, any trigger ID, final state or pause reason, and any failed step and safe diagnostic code. Inserted in the transaction that records the run's final state or the trigger's pause, and deleted after 30 days. |

@@ -1,0 +1,975 @@
+"""Remote MCP servers over Streamable HTTP.
+
+A remote server's provider runs and changes it, so Orcheo trusts the tool
+list and hints it publishes and keeps two defenses: a fingerprint check of
+the called tool before every send, and conservative write outcomes. This
+module lists tools into generated package manifests, decodes results and
+runs one transport session per connection per run, negotiating the
+stateless 2026-07-28 revision or an earlier one from 2025-03-26 on.
+
+The session mirrors the stdio session's interface, so the worker's
+reservation, send lock and outcome rules apply unchanged: `prepare` lists
+or checks the subscription outside any lock, `validate_call` and
+`send_call` run under the send lock, and `call_result` settles the reply.
+"""
+
+from __future__ import annotations
+
+import http.client
+import ipaddress
+import re
+import socket
+import ssl
+import threading
+import time
+from urllib.parse import urlsplit, urlunsplit
+
+from jsonschema import Draft202012Validator
+from jsonschema.validators import validator_for
+
+from . import __version__
+from .core import MAX_BYTES, Diagnostic, canonical, digest, parse_json
+
+MODERN = "2026-07-28"
+LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26")
+VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
+SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
+SUBSCRIPTION_KEY = "io.modelcontextprotocol/subscriptionId"
+CLIENT_INFO = {"name": "orcheo", "version": __version__}
+USER_AGENT = f"orcheo/{__version__}"
+TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+PACKAGE = re.compile(r"[a-z][a-z0-9_-]{0,39}")
+PAGES = 100
+REDIRECTS = 3
+# Server requests (sampling, elicitation, roots) refused during one reply.
+INTERACTIONS = 8
+# How long to wait for a subscription's acknowledgment before re-listing
+# before every call instead.
+ACKNOWLEDGE_SECONDS = 5
+DEFAULT_TIMEOUT = 30
+
+
+class Unauthorized(Exception):
+    """The server answered 401. `challenge` is its WWW-Authenticate value."""
+
+    def __init__(self, challenge):
+        super().__init__("401")
+        self.challenge = challenge
+
+
+# Addresses and URLs
+
+
+def loopback(host):
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def check_url(url, *, code="INVALID_REMOTE_URL"):
+    """Return the parts of an HTTPS URL, or HTTP on this host only."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except (TypeError, ValueError, AttributeError):
+        raise Diagnostic(code) from None
+    if (
+        not isinstance(url, str)
+        or len(url) > 2048
+        or parts.scheme not in ("https", "http")
+        or not parts.hostname
+        or parts.username
+        or parts.password
+        or parts.fragment
+        or any(c.isspace() for c in url)
+    ):
+        raise Diagnostic(code)
+    if parts.scheme == "http" and not loopback(parts.hostname):
+        raise Diagnostic("HTTPS_REQUIRED")
+    del port
+    return parts
+
+
+def origin(url):
+    parts = urlsplit(url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return (parts.scheme, (parts.hostname or "").lower(), port)
+
+
+def target(parts):
+    return urlunsplit(("", "", parts.path or "/", parts.query, ""))
+
+
+# Tools, fingerprints and manifests
+
+
+def read_only(tool):
+    """The effective read-only hint: true only when the server says so."""
+    annotations = tool.get("annotations")
+    return isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
+
+
+def fingerprint(tool):
+    """Hash what a call depends on, and nothing else, so that a reworded
+    description or title blocks nothing."""
+    return digest(
+        {
+            "name": tool["name"],
+            "inputSchema": tool["inputSchema"],
+            "outputSchema": tool.get("outputSchema"),
+            "readOnly": read_only(tool),
+        }
+    )
+
+
+def schema_validator(schema):
+    return validator_for(schema, default=Draft202012Validator)
+
+
+def check_tool(tool):
+    """Check one listed tool's shape. Returns it, keeping only the fields a
+    snapshot records."""
+    if not isinstance(tool, dict):
+        raise ValueError
+    name = tool.get("name")
+    if not isinstance(name, str) or not TOOL_NAME.fullmatch(name):
+        raise ValueError
+    schema = tool.get("inputSchema")
+    if not isinstance(schema, dict) or schema.get("type") != "object":
+        raise ValueError
+    schema_validator(schema).check_schema(schema)
+    kept = {"name": name, "inputSchema": schema}
+    if tool.get("outputSchema") is not None:
+        output = tool["outputSchema"]
+        if not isinstance(output, dict):
+            raise ValueError
+        schema_validator(output).check_schema(output)
+        kept["outputSchema"] = output
+    for key in ("title", "description"):
+        if isinstance(tool.get(key), str):
+            kept[key] = tool[key][:20000]
+    if isinstance(tool.get("annotations"), dict):
+        kept["annotations"] = tool["annotations"]
+    return kept
+
+
+def inline_refs(schema, limit=MAX_BYTES):
+    """Return `schema` with its local `$ref`s inlined, so each property's
+    schema can be checked on its own. A recursive reference becomes `{}`,
+    which accepts anything; the live schema still checks every call."""
+    root = schema
+
+    def resolve(ref):
+        if ref == "#":
+            return root
+        if not ref.startswith("#/"):
+            return {}
+        node = root
+        for part in ref[2:].split("/"):
+            part = part.replace("~1", "/").replace("~0", "~")
+            if isinstance(node, dict) and part in node:
+                node = node[part]
+            elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
+                node = node[int(part)]
+            else:
+                return {}
+        return node
+
+    budget = [limit]
+
+    def walk(node, stack):
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise OverflowError
+        if isinstance(node, list):
+            return [walk(item, stack) for item in node]
+        if not isinstance(node, dict):
+            return node
+        reference = node.get("$ref")
+        rest = {
+            key: walk(value, stack)
+            for key, value in node.items()
+            if key != "$ref" and not (node is root and key in ("$defs", "definitions"))
+        }
+        if not isinstance(reference, str):
+            return rest
+        if reference in stack or len(stack) >= 32:
+            inlined = {}
+        else:
+            inlined = walk(resolve(reference), stack + (reference,))
+        if not isinstance(inlined, dict):
+            inlined = {}
+        return {**inlined, **rest}
+
+    try:
+        result = walk(schema, ())
+        if len(canonical(result)) > limit:
+            raise OverflowError
+        return result
+    except (OverflowError, RecursionError):
+        return None
+
+
+def summary(tool):
+    text = tool.get("description") or tool.get("title") or tool["name"]
+    line = text.strip().splitlines()[0] if text.strip() else tool["name"]
+    return line[:200]
+
+
+def contract(tool, qualified, alias):
+    arguments = inline_refs(tool["inputSchema"])
+    if arguments is None:
+        # Too large or deep to inline: keep the names only. The live schema
+        # still checks every call before it is sent.
+        source = tool["inputSchema"]
+        arguments = {
+            "type": "object",
+            "properties": {key: {} for key in source.get("properties", {})},
+            "required": list(source.get("required", [])),
+        }
+    if not isinstance(arguments.get("properties"), dict):
+        arguments["properties"] = {}
+    result = {}
+    if "outputSchema" in tool:
+        result = inline_refs(tool["outputSchema"]) or {"type": "object"}
+    variable = re.sub(r"[^a-z0-9_]", "_", tool["name"].lower()) or "call"
+    if variable[0].isdigit():
+        variable = "t_" + variable
+    return {
+        "summary": summary(tool),
+        **({"title": tool["title"]} if "title" in tool else {}),
+        **({"description": tool["description"]} if "description" in tool else {}),
+        "annotations": tool.get("annotations", {}),
+        "effect": "read" if read_only(tool) else "write",
+        "arguments": arguments,
+        "result": result,
+        "decoder": "remote",
+        "policy": "remote",
+        "upstreamFingerprint": fingerprint(tool),
+        "example": f'{variable} = tool("{qualified}", connection="{alias}")',
+    }
+
+
+def manifest(package, alias, tools):
+    """A generated package for one listing. Its version is the digest of its
+    content, so each distinct listing is its own immutable package."""
+    body = {
+        "package": package,
+        "kind": "remote",
+        "tools": {
+            tool["name"]: contract(tool, f"{package}.{tool['name']}", alias)
+            for tool in sorted(tools.values(), key=lambda item: item["name"])
+        },
+    }
+    return {**body, "version": "remote-" + digest(body)[:16]}
+
+
+def decode(reply):
+    """The remote result rules: structured content when present, else the
+    text. A reply that isn't an error always decodes."""
+    if not isinstance(reply, dict) or reply.get("isError"):
+        raise Diagnostic("MCP_TOOL_ERROR")
+    if "structuredContent" in reply:
+        return reply["structuredContent"]
+    content = reply.get("content")
+    texts = [
+        block["text"]
+        for block in (content if isinstance(content, list) else [])
+        if isinstance(block, dict)
+        and block.get("type") == "text"
+        and isinstance(block.get("text"), str)
+    ]
+    if not texts:
+        return None
+    if len(texts) > 1:
+        return texts
+    try:
+        return parse_json(texts[0])
+    except (ValueError, UnicodeError):
+        return texts[0]
+
+
+# Transport
+
+
+def server_events(response, budget, deadline, set_timeout):
+    """Yield the data of each server-sent event in `response`."""
+    data = []
+    while True:
+        set_timeout(deadline)
+        try:
+            line = response.readline(budget[0] + 1)
+        except (socket.timeout, TimeoutError):
+            raise Diagnostic("MCP_CALL_TIMEOUT") from None
+        except (OSError, http.client.HTTPException):
+            raise Diagnostic("MCP_TRANSPORT_LOST") from None
+        if not line:
+            if data:
+                yield "\n".join(data)
+            return
+        budget[0] -= len(line)
+        if budget[0] < 0:
+            raise Diagnostic("PAYLOAD_LIMIT")
+        line = line.rstrip(b"\r\n")
+        if not line:
+            if data:
+                yield "\n".join(data)
+                data = []
+            continue
+        if line.startswith(b":"):
+            continue
+        name, _, value = line.partition(b":")
+        if name == b"data":
+            data.append(value.removeprefix(b" ").decode("utf-8", "replace"))
+
+
+class Exchange:
+    """One HTTP request on its own connection, read as JSON-RPC messages."""
+
+    def __init__(self, session, conn):
+        self.session = session
+        self.conn = conn
+        self.response = None
+
+    def set_timeout(self, deadline):
+        remaining = max(0.05, deadline - time.monotonic())
+        sock = self.conn.sock
+        if sock is not None:
+            sock.settimeout(remaining)
+
+    def messages(self, deadline):
+        response = self.response
+        kind = (response.getheader("Content-Type") or "").split(";")[0].strip().lower()
+        budget = [MAX_BYTES]
+        if kind == "application/json":
+            self.set_timeout(deadline)
+            try:
+                data = response.read(MAX_BYTES + 1)
+            except (socket.timeout, TimeoutError):
+                raise Diagnostic("MCP_CALL_TIMEOUT") from None
+            except (OSError, http.client.HTTPException):
+                raise Diagnostic("MCP_TRANSPORT_LOST") from None
+            if len(data) > MAX_BYTES:
+                raise Diagnostic("PAYLOAD_LIMIT")
+            try:
+                message = parse_json(data)
+            except (ValueError, UnicodeError):
+                raise Diagnostic("MCP_INVALID_MESSAGE") from None
+            yield from message if isinstance(message, list) else [message]
+            return
+        if kind != "text/event-stream":
+            raise Diagnostic("MCP_INVALID_MESSAGE")
+        for data in server_events(response, budget, deadline, self.set_timeout):
+            try:
+                yield parse_json(data)
+            except (ValueError, UnicodeError):
+                raise Diagnostic("MCP_INVALID_MESSAGE") from None
+
+    def close(self):
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+
+
+class HTTPSession:
+    """One transport session with a remote server, for one run or listing.
+
+    `auth` supplies the Authorization header and refreshes it after a
+    refused request; None sends no credentials. The token goes only to the
+    origin of `url`, and a redirect to another origin is never followed.
+    """
+
+    remote = True
+
+    def __init__(self, url, auth=None, *, timeout=DEFAULT_TIMEOUT, lifetime=600):
+        self.parts = check_url(url)
+        self.url = url
+        self.origin = origin(url)
+        self.path = target(self.parts)
+        self.auth = auth
+        self.timeout = min(max(float(timeout), 1), 120)
+        self.deadline = time.monotonic() + min(max(lifetime, 1), 3600)
+        self.version = None
+        self.modern = False
+        self.session_id = None
+        self.capabilities = {}
+        self.server_info = {}
+        self.next_id = 0
+        self.closed = False
+        self.listener = None
+        self.subscribed = False
+        self.tools = {}
+        self.listed_changes = None
+        self.expected = {}
+        self.call = None
+        self.call_header = None
+        self.lock = threading.Lock()
+        try:
+            self.negotiate()
+        except BaseException:
+            self.close()
+            raise
+
+    # HTTP
+
+    def connect(self):
+        if time.monotonic() >= self.deadline:
+            raise Diagnostic("MCP_SESSION_DEADLINE")
+        host, port = self.parts.hostname, self.parts.port
+        timeout = min(self.timeout, max(0.05, self.deadline - time.monotonic()))
+        if self.parts.scheme == "https":
+            conn = http.client.HTTPSConnection(
+                host, port, timeout=timeout, context=ssl.create_default_context()
+            )
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        try:
+            conn.connect()
+        except (OSError, http.client.HTTPException):
+            conn.close()
+            raise Diagnostic("MCP_CONNECT_FAILED") from None
+        return conn
+
+    def headers(self, authorization):
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "User-Agent": USER_AGENT,
+        }
+        if self.version:
+            headers["MCP-Protocol-Version"] = self.version
+        if self.session_id:
+            headers["Mcp-Session-Id"] = self.session_id
+        if authorization:
+            headers["Authorization"] = authorization
+        return headers
+
+    def header(self):
+        return self.auth.header() if self.auth is not None else None
+
+    def send(self, conn, method, message, authorization, path=None):
+        """Begin one request. Raises before anything is sent only when the
+        connection is already unusable."""
+        body = canonical(message) if message is not None else None
+        if body is not None and len(body) > MAX_BYTES:
+            raise Diagnostic("PAYLOAD_LIMIT")
+        try:
+            conn.request(method, path or self.path, body, self.headers(authorization))
+        except (socket.timeout, TimeoutError):
+            raise Diagnostic("MCP_SEND_TIMEOUT") from None
+        except (OSError, http.client.HTTPException):
+            raise Diagnostic("MCP_TRANSPORT_LOST") from None
+
+    def open(self, conn, deadline):
+        """Read the status line and headers of the answer on `conn`."""
+        exchange = Exchange(self, conn)
+        exchange.set_timeout(deadline)
+        try:
+            exchange.response = conn.getresponse()
+        except (socket.timeout, TimeoutError):
+            raise Diagnostic("MCP_CALL_TIMEOUT") from None
+        except (OSError, http.client.HTTPException):
+            raise Diagnostic("MCP_TRANSPORT_LOST") from None
+        return exchange
+
+    def redirect(self, exchange):
+        """Return the same-origin path of a permanent or temporary
+        redirect that keeps the method, else raise."""
+        response = exchange.response
+        location = response.getheader("Location") or ""
+        if response.status not in (307, 308) or not location:
+            raise Diagnostic("MCP_REDIRECT_REFUSED", status=response.status)
+        absolute = urlsplit(location)
+        if absolute.scheme or absolute.netloc:
+            if origin(location) != self.origin:
+                raise Diagnostic("MCP_REDIRECT_REFUSED", status=response.status)
+            path = target(absolute)
+        else:
+            path = location if location.startswith("/") else None
+        if not path:
+            raise Diagnostic("MCP_REDIRECT_REFUSED", status=response.status)
+        return path
+
+    def post(self, message, *, authorization):
+        """Send one message and return the open answer, following
+        same-origin 307 and 308 redirects."""
+        path = self.path
+        for _ in range(REDIRECTS + 1):
+            conn = self.connect()
+            deadline = min(self.deadline, time.monotonic() + self.timeout)
+            try:
+                self.send(conn, "POST", message, authorization, path)
+                exchange = self.open(conn, deadline)
+            except BaseException:
+                conn.close()
+                raise
+            status = exchange.response.status
+            if status in (301, 302, 303, 307, 308):
+                exchange.close()
+                path = self.redirect(exchange)
+                if exchange.response.status == 308:
+                    self.path = path
+                continue
+            return exchange, deadline
+        raise Diagnostic("MCP_REDIRECT_REFUSED")
+
+    def check_status(self, exchange):
+        response = exchange.response
+        if response.status == 401:
+            challenge = response.getheader("WWW-Authenticate") or ""
+            exchange.close()
+            raise Unauthorized(challenge)
+        if response.status == 404 and self.session_id:
+            exchange.close()
+            raise Diagnostic("MCP_SESSION_EXPIRED")
+        if response.status not in (200, 202, 204):
+            exchange.close()
+            raise Diagnostic("MCP_HTTP_ERROR", status=response.status)
+
+    # JSON-RPC
+
+    def message(self, method, params, id=None):
+        if self.modern:
+            params = {
+                **params,
+                "_meta": {
+                    **params.get("_meta", {}),
+                    VERSION_KEY: MODERN,
+                    CAPABILITIES_KEY: {},
+                },
+            }
+        message = {"jsonrpc": "2.0", "method": method, "params": params}
+        if id is not None:
+            message["id"] = id
+        return message
+
+    def refuse(self, request):
+        """Answer a server request for sampling, elicitation or roots with
+        an error. Best effort: the reply to our own request decides."""
+        try:
+            conn = self.connect()
+            try:
+                self.send(
+                    conn,
+                    "POST",
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "error": {"code": -32601, "message": "Method not found"},
+                    },
+                    self.call_header if self.call_header else self.header(),
+                )
+                self.open(conn, time.monotonic() + min(self.timeout, 5))
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def settle(self, exchange, id, deadline):
+        """Read the answer to request `id`, handling what the server sends
+        before it. Returns the result object."""
+        try:
+            self.check_status(exchange)
+            interactions = 0
+            for message in exchange.messages(deadline):
+                if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+                    raise Diagnostic("MCP_INVALID_MESSAGE")
+                if "method" in message and "id" in message:
+                    interactions += 1
+                    if interactions > INTERACTIONS:
+                        raise Diagnostic("MCP_UNSUPPORTED_INTERACTION")
+                    self.refuse(message)
+                    continue
+                if "method" in message:
+                    self.notification(message)
+                    continue
+                if message.get("id") != id:
+                    continue
+                if "error" in message or not isinstance(message.get("result"), dict):
+                    raise Diagnostic("MCP_PROTOCOL_ERROR")
+                result = message["result"]
+                if self.modern and result.get("resultType", "complete") != "complete":
+                    raise Diagnostic("MCP_UNSUPPORTED_INTERACTION")
+                return result
+            raise Diagnostic("MCP_TRANSPORT_LOST")
+        finally:
+            exchange.close()
+
+    def notification(self, message):
+        if message.get("method") == "notifications/tools/list_changed":
+            self.tools = {}
+
+    def request(self, method, params, *, retry=True):
+        """One request outside a call: authorized, and refreshed once after
+        a 401 when credentials allow it."""
+        self.next_id += 1
+        id = self.next_id
+        message = self.message(method, params, id)
+        try:
+            exchange, deadline = self.post(message, authorization=self.header())
+            if method == "initialize":
+                self.session_id = exchange.response.getheader("Mcp-Session-Id")
+            return self.settle(exchange, id, deadline)
+        except Unauthorized:
+            if self.auth is None or not retry:
+                raise
+            if not self.auth.refresh():
+                self.auth.required()
+                raise Diagnostic("SIGN_IN_REQUIRED") from None
+            try:
+                return self.request(method, params, retry=False)
+            except Unauthorized:
+                self.auth.required()
+                raise Diagnostic("SIGN_IN_REQUIRED") from None
+
+    def notify(self, method, params=None):
+        exchange, _ = self.post(
+            self.message(method, params or {}), authorization=self.header()
+        )
+        try:
+            self.check_status(exchange)
+        finally:
+            exchange.close()
+
+    def negotiate(self):
+        """Prefer the stateless revision; fall back to initialize."""
+        self.modern = True
+        try:
+            result = self.request("server/discover", {})
+            versions = result.get("supportedVersions")
+            if isinstance(versions, list) and MODERN in versions:
+                self.version = MODERN
+                capabilities = result.get("capabilities")
+                self.capabilities = capabilities if isinstance(capabilities, dict) else {}
+                info = (result.get("_meta") or {}).get(SERVER_INFO_KEY)
+                self.server_info = info if isinstance(info, dict) else {}
+                return
+        except Diagnostic as exc:
+            # A server of an earlier revision refuses the request without a
+            # session, or doesn't know the method. Anything else is final.
+            if exc.data["code"] not in (
+                "MCP_HTTP_ERROR",
+                "MCP_PROTOCOL_ERROR",
+                "MCP_INVALID_MESSAGE",
+            ):
+                self.modern = False
+                raise
+        except Unauthorized:
+            self.modern = False
+            raise
+        self.modern = False
+        result = self.request(
+            "initialize",
+            {
+                "protocolVersion": LEGACY[0],
+                "capabilities": {},
+                "clientInfo": CLIENT_INFO,
+            },
+        )
+        version = result.get("protocolVersion")
+        capabilities = result.get("capabilities")
+        if version not in LEGACY or not isinstance(capabilities, dict):
+            raise Diagnostic("MCP_PROTOCOL_UNSUPPORTED")
+        self.version = version
+        self.capabilities = capabilities
+        info = result.get("serverInfo")
+        self.server_info = info if isinstance(info, dict) else {}
+        self.notify("notifications/initialized")
+
+    # Tools
+
+    def enumerate(self):
+        tools = {}
+        cursors = set()
+        cursor = None
+        for _ in range(PAGES):
+            result = self.request("tools/list", {"cursor": cursor} if cursor else {})
+            page = result.get("tools")
+            if not isinstance(page, list):
+                raise Diagnostic("MCP_INVALID_TOOL_LIST")
+            for item in page:
+                try:
+                    tool = check_tool(item)
+                except Exception:
+                    raise Diagnostic("MCP_INVALID_TOOL_LIST") from None
+                if tool["name"] in tools:
+                    raise Diagnostic("MCP_INCONSISTENT_PAGINATION")
+                tools[tool["name"]] = tool
+            cursor = result.get("nextCursor")
+            if not cursor:
+                return tools
+            if not isinstance(cursor, str) or cursor in cursors:
+                raise Diagnostic("MCP_INCONSISTENT_PAGINATION")
+            cursors.add(cursor)
+        raise Diagnostic("MCP_TOOL_LIST_LIMIT")
+
+    def list_tools(self):
+        """Every page of the tool list, restarting once if pages repeat or
+        disagree, because pagination has no consistency guarantee."""
+        try:
+            return self.enumerate()
+        except Diagnostic as exc:
+            if exc.data["code"] != "MCP_INCONSISTENT_PAGINATION":
+                raise
+            return self.enumerate()
+
+    def subscribe(self):
+        """Open a tool-list subscription when the server offers one. Without
+        an acknowledgment that honors tool-list changes, the session
+        re-lists before every call."""
+        tools = self.capabilities.get("tools")
+        if not self.modern or not isinstance(tools, dict) or not tools.get("listChanged"):
+            return
+        listener = Listener(self)
+        listener.start()
+        if listener.acknowledged.wait(min(ACKNOWLEDGE_SECONDS, self.timeout)) and (
+            listener.honored
+        ):
+            self.listener = listener
+        else:
+            listener.close()
+
+    def current(self):
+        """Whether the last listing still holds: an acknowledged subscription
+        is alive and reported no change since."""
+        listener = self.listener
+        return (
+            bool(self.tools)
+            and listener is not None
+            and listener.alive
+            and listener.changes == self.listed_changes
+        )
+
+    def prepare(self, expected):
+        """Check the step's tools against the live list, and get ready to
+        send. Runs outside the workspace lock: it may list, refresh a token
+        and open the connection the call will use."""
+        if self.closed:
+            raise Diagnostic("MCP_VERIFICATION_INVALIDATED")
+        if not self.subscribed:
+            self.subscribed = True
+            self.subscribe()
+        if not self.current():
+            changes = self.listener.changes if self.listener else None
+            self.tools = self.list_tools()
+            self.listed_changes = changes
+        for qualified, expected_hash in expected.items():
+            name = qualified.partition(".")[2]
+            tool = self.tools.get(name)
+            if tool is None or fingerprint(tool) != expected_hash:
+                raise Diagnostic("TOOL_CONTRACT_CHANGED", tool=qualified)
+        self.expected = dict(expected)
+        self.drop_call()
+        self.call_header = self.header()
+        self.call = self.connect()
+
+    def drop_call(self):
+        if self.call is not None:
+            self.call.close()
+            self.call = None
+
+    def validate_call(self, qualified, args):
+        """Under the send lock: no network, only checks that the listing
+        still holds and the arguments fit the live input schema."""
+        name = qualified.partition(".")[2]
+        if qualified not in self.expected or name not in self.tools or self.call is None:
+            raise Diagnostic("MCP_TOOL_NOT_VERIFIED")
+        if self.listener is not None and not self.current():
+            raise Diagnostic("MCP_VERIFICATION_INVALIDATED")
+        if time.monotonic() >= self.deadline:
+            raise Diagnostic("MCP_SESSION_DEADLINE")
+        schema = self.tools[name]["inputSchema"]
+        if not schema_validator(schema)(schema).is_valid(args):
+            raise Diagnostic("MCP_INVALID_ARGUMENT")
+
+    def send_call(self, qualified, args):
+        """Begin sending the call on the prepared connection. Anything that
+        fails from here on leaves a write's outcome unknown."""
+        self.next_id += 1
+        id = self.next_id
+        conn, self.call = self.call, None
+        message = self.message(
+            "tools/call", {"name": qualified.partition(".")[2], "arguments": args}, id
+        )
+        try:
+            self.send(conn, "POST", message, self.call_header)
+        except BaseException:
+            conn.close()
+            raise
+        return conn, id
+
+    def call_result(self, handle, qualified, contract=None):
+        conn, id = handle
+        deadline = min(self.deadline, time.monotonic() + self.timeout)
+        try:
+            exchange = self.open(conn, deadline)
+        except BaseException:
+            conn.close()
+            raise
+        if exchange.response.status in (301, 302, 303, 307, 308):
+            # Following would send the call a second time.
+            exchange.close()
+            raise Diagnostic("MCP_REDIRECT_REFUSED")
+        try:
+            result = self.settle(exchange, id, deadline)
+        except Unauthorized:
+            raise Diagnostic("MCP_UNAUTHORIZED") from None
+        return decode(result)
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.drop_call()
+        if self.listener is not None:
+            self.listener.close()
+        if self.session_id and not self.modern:
+            try:
+                conn = self.connect()
+                try:
+                    self.send(conn, "DELETE", None, self.header())
+                    self.open(conn, time.monotonic() + min(self.timeout, 5))
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+
+
+class Listener(threading.Thread):
+    """A 2026-07-28 `subscriptions/listen` stream for tool-list changes."""
+
+    def __init__(self, session):
+        super().__init__(daemon=True)
+        self.session = session
+        self.acknowledged = threading.Event()
+        self.honored = False
+        self.alive = False
+        self.changes = 0
+        self.conn = None
+        self.stopped = False
+        session.next_id += 1
+        self.id = session.next_id
+
+    def run(self):
+        session = self.session
+        try:
+            message = session.message(
+                "subscriptions/listen",
+                {"notifications": {"toolsListChanged": True}},
+                self.id,
+            )
+            self.conn = session.connect()
+            session.send(self.conn, "POST", message, session.header())
+            exchange = session.open(self.conn, session.deadline)
+            session.check_status(exchange)
+            self.alive = True
+            for item in exchange.messages(session.deadline):
+                if self.stopped:
+                    break
+                if not isinstance(item, dict):
+                    break
+                params = item.get("params") if isinstance(item.get("params"), dict) else {}
+                meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+                if meta.get(SUBSCRIPTION_KEY) != self.id and item.get("id") != self.id:
+                    continue
+                method = item.get("method")
+                if method == "notifications/subscriptions/acknowledged":
+                    honored = params.get("notifications")
+                    self.honored = (
+                        isinstance(honored, dict) and honored.get("toolsListChanged") is True
+                    )
+                    self.acknowledged.set()
+                elif method == "notifications/tools/list_changed":
+                    self.changes += 1
+                elif "result" in item or "error" in item:
+                    break
+        except BaseException:
+            pass
+        finally:
+            self.alive = False
+            self.acknowledged.set()
+            if self.conn is not None:
+                self.conn.close()
+
+    def close(self):
+        self.stopped = True
+        self.alive = False
+        conn = self.conn
+        if conn is not None and conn.sock is not None:
+            try:
+                conn.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        if conn is not None:
+            conn.close()
+
+
+def parse_challenge(value):
+    """The parameters of a Bearer WWW-Authenticate challenge."""
+    if not isinstance(value, str) or not value.strip().lower().startswith("bearer"):
+        return {}
+    found = {}
+    for key, quoted, bare in re.findall(
+        r'([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s,]+))',
+        value.strip()[6:],
+    ):
+        found[key.lower()] = quoted.replace('\\"', '"') if quoted else bare
+    return found
+
+
+def probe(url, *, timeout=DEFAULT_TIMEOUT):
+    """Connect without credentials. Returns `("oauth", challenge)` when the
+    server asks for sign-in, else `("open", session)` with the session
+    still open, or raises."""
+    try:
+        session = HTTPSession(url, None, timeout=timeout, lifetime=timeout * 4)
+    except Unauthorized as exc:
+        return "oauth", parse_challenge(exc.challenge)
+    return "open", session
+
+
+def fetch(method, url, *, form=None, body=None, headers=None, timeout=DEFAULT_TIMEOUT):
+    """One request to an OAuth or metadata endpoint. Follows no redirect.
+    Returns the status and the parsed JSON answer, or None for another
+    content type."""
+    parts = check_url(url, code="INVALID_PROVIDER_URL")
+    timeout = min(max(float(timeout), 1), 120)
+    if parts.scheme == "https":
+        conn = http.client.HTTPSConnection(
+            parts.hostname, parts.port, timeout=timeout, context=ssl.create_default_context()
+        )
+    else:
+        conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+    sent = {"Accept": "application/json", "User-Agent": USER_AGENT, **(headers or {})}
+    data = None
+    if form is not None:
+        from urllib.parse import urlencode
+
+        data = urlencode(form).encode()
+        sent["Content-Type"] = "application/x-www-form-urlencoded"
+    elif body is not None:
+        data = canonical(body)
+        sent["Content-Type"] = "application/json"
+    try:
+        conn.request(method, target(parts), data, sent)
+        response = conn.getresponse()
+        raw = response.read(MAX_BYTES + 1)
+    except (OSError, http.client.HTTPException):
+        raise Diagnostic("PROVIDER_UNAVAILABLE") from None
+    finally:
+        conn.close()
+    if len(raw) > MAX_BYTES:
+        raise Diagnostic("PAYLOAD_LIMIT")
+    kind = (response.getheader("Content-Type") or "").split(";")[0].strip().lower()
+    value = None
+    if kind == "application/json" or kind.endswith("+json"):
+        try:
+            value = parse_json(raw) if raw else None
+        except (ValueError, UnicodeError):
+            value = None
+    return response.status, value

@@ -718,9 +718,25 @@ class Compiler:
             selector, args, node = self.nodes[step]
             tool = selector["tool"]
             pin = self.resolve_pin(step, selector) if self.resolve_pin else None
-            manifest, contract = self.catalog.resolve(
-                tool, pin["version"] if pin else selector.get("version")
+            package = tool.partition(".")[0]
+            recommended = self.catalog.manifests.get(
+                (package, self.catalog.recommended.get(package)), {}
             )
+            if pin is None and "version" in selector and recommended.get("kind") == "remote":
+                manifest = recommended
+            else:
+                manifest, contract = self.catalog.resolve(
+                    tool, pin["version"] if pin else selector.get("version")
+                )
+            if manifest.get("kind") == "remote" and "version" in selector:
+                self.fail(
+                    "REMOTE_TOOL_VERSION",
+                    node,
+                    step=step,
+                    tool=tool,
+                    hint="A remote tool has no package version. Remove version=; "
+                    "the step pins the tool's fingerprint when it is resolved.",
+                )
             manifest_hash = digest(manifest)
             self.manifests[manifest_hash] = manifest
             if pin:

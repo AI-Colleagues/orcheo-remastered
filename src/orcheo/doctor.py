@@ -31,7 +31,7 @@ USERNS_SYSCTLS = {
         "sys/kernel/apparmor_restrict_unprivileged_userns"
     ),
 }
-SCHEMA_VERSIONS = {1, 2, 3, 4}
+SCHEMA_VERSIONS = {1, 2, 3, 4, 5}
 MIN_POSTGRESQL = 170000
 # Repairs for the worker's own profile diagnostics, raised by launch().
 PROFILE_HINTS = {
@@ -725,6 +725,80 @@ def check_profiles(report, env, profiles, linux):
             )
 
 
+def remote_rows(conn, workspace, columns):
+    """Stored remote sign-ins, or none before the schema that holds them."""
+    if not conn.execute(
+        "SELECT to_regclass('remote_credentials') AS name"
+    ).fetchone()["name"]:
+        return []
+    return conn.execute(
+        f"SELECT {columns} FROM remote_credentials WHERE workspace_id=%s",
+        (workspace,),
+    ).fetchall()
+
+
+def remote_statuses(conn, workspace):
+    return {
+        row["connection_id"]: row["status"]
+        for row in remote_rows(conn, workspace, "connection_id, status")
+    }
+
+
+def check_credential_key(report, env, conn, workspace):
+    """ORCHEO_CREDENTIAL_KEY decrypts every stored remote sign-in, and is
+    kept apart from the payload key."""
+    from cryptography.fernet import Fernet, InvalidToken
+
+    rows = remote_rows(conn, workspace, "connection_id, sealed")
+    key = env.get("ORCHEO_CREDENTIAL_KEY")
+    if not key:
+        if rows:
+            return report.add(
+                "credential key",
+                "fail",
+                "CREDENTIAL_KEY_REQUIRED",
+                "Set ORCHEO_CREDENTIAL_KEY to the key that encrypted this "
+                "workspace's remote sign-ins. Without it every remote "
+                "connection needs a new sign-in.",
+                signIns=len(rows),
+            )
+        return report.skip("credential key", "not set: remote sign-in unavailable")
+    try:
+        cipher = Fernet(key)
+    except (ValueError, TypeError):
+        return report.add(
+            "credential key",
+            "fail",
+            "INVALID_CREDENTIAL_KEY",
+            "ORCHEO_CREDENTIAL_KEY must be a Fernet key: 32 bytes in URL-safe "
+            "base64, generated like the payload key.",
+        )
+    if key == env.get("ORCHEO_PAYLOAD_KEY"):
+        return report.add(
+            "credential key",
+            "fail",
+            "CREDENTIAL_KEY_REUSED",
+            "Use a credential key of its own, kept apart from the payload key.",
+        )
+    unreadable = []
+    for row in rows:
+        try:
+            cipher.decrypt(row["sealed"].encode())
+        except InvalidToken:
+            unreadable.append(row["connection_id"])
+    if unreadable:
+        return report.add(
+            "credential key",
+            "fail",
+            "CREDENTIAL_KEY_MISMATCH",
+            "ORCHEO_CREDENTIAL_KEY isn't the key these sign-ins were stored "
+            "with. Restore it from its backup, or sign in to these connections "
+            "again.",
+            connections=sorted(unreadable),
+        )
+    return report.add("credential key", "pass", signIns=len(rows))
+
+
 def check_connections(report, env, profiles, conn, workspace):
     """Each enabled connection's approved build is the installed one and its
     credential is set: otherwise a run is accepted and then fails."""
@@ -736,11 +810,26 @@ def check_connections(report, env, profiles, conn, workspace):
         "WHERE c.workspace_id=%s ORDER BY a.alias, c.id",
         (workspace,),
     ).fetchall()
+    statuses = remote_statuses(conn, workspace)
     for row in rows:
         record = row["record"]
         name = f"connection {row['alias'] or record.get('alias') or record['id']}"
         if not record.get("enabled"):
             report.skip(name, "disabled")
+            continue
+        if record.get("kind") == "remote":
+            # Doctor never contacts the server: it checks the stored sign-in.
+            if record["auth"] == "none" or statuses.get(record["id"]) == "active":
+                report.add(name, "pass", remote=record["package"], auth=record["auth"])
+            else:
+                report.add(
+                    name,
+                    "fail",
+                    "SIGN_IN_REQUIRED",
+                    "Sign in to this connection again on the console's "
+                    "Connections page.",
+                    remote=record["package"],
+                )
             continue
         profile = profiles.get(record.get("profile"))
         if profile is None:
@@ -921,6 +1010,7 @@ def diagnose(env=None, *, root=Path("/")):
                     check_stored_payloads(report, service, conn)
                 if profiles is not None:
                     check_connections(report, env, profiles, conn, workspace)
+                check_credential_key(report, env, conn, workspace)
                 if service is not None and verified:
                     check_recipes(report, service, conn)
                 else:

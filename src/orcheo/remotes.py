@@ -1,0 +1,1186 @@
+"""Remote connections: adding them, signing in, tool snapshots and tokens.
+
+An administrator adds a remote server in the console. Orcheo lists its tools
+into an immutable snapshot, a generated package that recipes compile
+against, and signs in with OAuth as the client or stores a static token.
+
+Snapshots are workspace history: they sit in the fenced history beside the
+connections they describe. Tokens and sign-ins in progress do not. Like
+console sessions, they are written outside the fence, so refreshing a token
+never advances the history head. They are encrypted with
+ORCHEO_CREDENTIAL_KEY, a key kept apart from the payload key, and no
+response, lock, log, event or run record contains one.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import re
+import secrets
+import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from urllib.parse import urlencode, urlsplit
+
+import psycopg
+from cryptography.fernet import Fernet, InvalidToken
+from psycopg.types.json import Jsonb
+
+from .core import Diagnostic, canonical, conflict, digest, new_id, parse_json
+from .remote import (
+    DEFAULT_TIMEOUT,
+    PACKAGE,
+    HTTPSession,
+    check_url,
+    fetch,
+    manifest,
+    probe,
+)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS remote_snapshots (
+    workspace_id text REFERENCES workspaces, connection_id text, version text,
+    record jsonb NOT NULL, listed timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(workspace_id, connection_id, version)
+);
+CREATE TABLE IF NOT EXISTS remote_credentials (
+    workspace_id text REFERENCES workspaces, connection_id text,
+    sealed text NOT NULL, status text NOT NULL,
+    updated timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(workspace_id, connection_id)
+);
+CREATE TABLE IF NOT EXISTS remote_sign_ins (
+    workspace_id text REFERENCES workspaces, state_hash text,
+    connection_id text NOT NULL, binding text NOT NULL, sealed text NOT NULL,
+    expires timestamptz NOT NULL, consumed timestamptz,
+    created timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(workspace_id, state_hash)
+);
+"""
+
+SIGN_IN_SECONDS = 600
+# Refresh an access token that expires within this many seconds before use.
+REFRESH_MARGIN = 60
+ALIAS = re.compile(r"[a-z][a-z0-9_-]{0,39}")
+CALLBACK_PATH = "/connections/oauth/callback"
+METADATA_PATH = "/oauth/client-metadata.json"
+SAFE_ERROR = re.compile(r"[a-z_]{1,40}")
+
+
+def is_remote(record):
+    return isinstance(record, dict) and record.get("kind") == "remote"
+
+
+def safe_remote(record):
+    return {
+        key: record[key]
+        for key in (
+            "id",
+            "kind",
+            "package",
+            "url",
+            "auth",
+            "policyVersion",
+            "enabled",
+            "disabledTools",
+        )
+    }
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def hashed(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def propose(name, host, taken):
+    """A package name from the server's reported name or its host."""
+    candidates = []
+    if isinstance(name, str):
+        candidates.append(name)
+    labels = [
+        label
+        for label in (host or "").lower().split(".")
+        if label not in ("mcp", "www", "api", "app", "com", "io", "dev", "ai", "net", "org")
+    ]
+    candidates.extend(labels[:1])
+    for candidate in candidates:
+        base = re.sub(r"[^a-z0-9_-]+", "-", candidate.lower()).strip("-_")
+        base = re.sub(r"^[^a-z]+", "", base)[:36]
+        if not base:
+            continue
+        for suffix in [""] + [f"-{n}" for n in range(2, 10)]:
+            if base + suffix not in taken:
+                return base + suffix
+    return None
+
+
+class StaticAuth:
+    """A static token while a connection is being added."""
+
+    def __init__(self, token):
+        self.token = token
+
+    def header(self):
+        return "Bearer " + self.token
+
+    def refresh(self):
+        return False
+
+    def required(self):
+        pass
+
+
+class Credentials:
+    """A connection's stored sign-in, for one transport session.
+
+    The access token is refreshed when it expires within a minute and once
+    after a refused request. Refreshes are serialized for each connection
+    across processes, because refresh tokens may rotate.
+    """
+
+    def __init__(self, remotes, connection_id):
+        self.remotes = remotes
+        self.id = connection_id
+        self.value = None
+        self.lock = threading.Lock()
+
+    def header(self):
+        with self.lock:
+            if self.value is None:
+                self.value = self.remotes.load_credentials(self.id)
+            if self.remotes.expiring(self.value):
+                value = self.remotes.renew(self.id, self.value["access"])
+                if value is None:
+                    raise Diagnostic("SIGN_IN_REQUIRED")
+                self.value = value
+            return "Bearer " + self.value["access"]
+
+    def refresh(self):
+        with self.lock:
+            stale = self.value["access"] if self.value else None
+            value = self.remotes.renew(self.id, stale)
+            if value is None:
+                return False
+            self.value = value
+            return True
+
+    def required(self):
+        self.remotes.mark_required(self.id)
+
+
+class Remotes:
+    def __init__(self, service, key=None, public_url=None, clock=time.time):
+        self.service = service
+        self.storage = service.storage
+        self.workspace = service.workspace
+        self.cipher = Fernet(key) if key else None
+        self.public_url = public_url.rstrip("/") if public_url else None
+        self.clock = clock
+
+    # Storage outside the fence
+
+    @contextmanager
+    def db(self):
+        """A short read-committed transaction outside the history fence."""
+        conn = self.storage.connect()
+        try:
+            conn.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def seal(self, value):
+        if self.cipher is None:
+            raise Diagnostic("CREDENTIAL_KEY_REQUIRED", exit_code=1)
+        return self.cipher.encrypt(canonical(value)).decode()
+
+    def unseal(self, text):
+        if self.cipher is None:
+            raise Diagnostic("CREDENTIAL_KEY_REQUIRED", exit_code=1)
+        try:
+            return parse_json(self.cipher.decrypt(text.encode()))
+        except (InvalidToken, ValueError):
+            raise Diagnostic("CREDENTIAL_KEY_MISMATCH", exit_code=1) from None
+
+    def store_credentials(self, connection_id, value):
+        sealed = self.seal(value)
+        with self.db() as conn:
+            conn.execute(
+                """
+                INSERT INTO remote_credentials(workspace_id,connection_id,sealed,status)
+                VALUES (%s,%s,%s,'active')
+                ON CONFLICT(workspace_id,connection_id) DO UPDATE
+                SET sealed=excluded.sealed, status='active', updated=clock_timestamp()
+                """,
+                (self.workspace, connection_id, sealed),
+            )
+
+    def load_credentials(self, connection_id):
+        with self.db() as conn:
+            row = conn.execute(
+                "SELECT sealed,status FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
+                (self.workspace, connection_id),
+            ).fetchone()
+        if not row or row["status"] != "active":
+            raise Diagnostic("SIGN_IN_REQUIRED")
+        return self.unseal(row["sealed"])
+
+    def mark_required(self, connection_id):
+        with self.db() as conn:
+            conn.execute(
+                "UPDATE remote_credentials SET status='sign_in_required', updated=clock_timestamp() WHERE workspace_id=%s AND connection_id=%s",
+                (self.workspace, connection_id),
+            )
+
+    def statuses(self, conn):
+        return {
+            row["connection_id"]: row["status"]
+            for row in conn.execute(
+                "SELECT connection_id,status FROM remote_credentials WHERE workspace_id=%s",
+                (self.workspace,),
+            )
+        }
+
+    def expiring(self, value):
+        """Whether to refresh before use: within a minute of expiry, or within
+        half the token's lifetime when a provider issues short-lived tokens,
+        so they aren't refreshed before every request."""
+        expires = value.get("expiresAt")
+        lifetime = value.get("lifetime")
+        margin = REFRESH_MARGIN
+        if isinstance(lifetime, (int, float)) and lifetime > 0:
+            margin = min(margin, lifetime / 2)
+        return (
+            value.get("kind") == "oauth"
+            and isinstance(expires, (int, float))
+            and expires - self.clock() < margin
+        )
+
+    @staticmethod
+    def client_auth(client, form):
+        """Add the client's authentication to a token request."""
+        headers = {}
+        form["client_id"] = client["id"]
+        secret = client.get("secret")
+        if secret and client.get("auth") == "client_secret_basic":
+            pair = f"{client['id']}:{secret}".encode()
+            headers["Authorization"] = "Basic " + base64.b64encode(pair).decode()
+        elif secret:
+            form["client_secret"] = secret
+        return headers
+
+    def renew(self, connection_id, stale):
+        """Refresh the access token, serialized with every other refresh of
+        this connection. Returns the new value, or None when the connection
+        needs a sign-in. A provider that can't be reached is not a refusal."""
+        with self.db() as conn:
+            row = conn.execute(
+                "SELECT sealed,status FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s FOR UPDATE",
+                (self.workspace, connection_id),
+            ).fetchone()
+            if not row or row["status"] != "active":
+                return None
+            value = self.unseal(row["sealed"])
+            if value["access"] != stale and not self.expiring(value):
+                # Another process refreshed it while this one waited.
+                return value
+            if value.get("kind") != "oauth" or not value.get("refresh"):
+                conn.execute(
+                    "UPDATE remote_credentials SET status='sign_in_required' WHERE workspace_id=%s AND connection_id=%s",
+                    (self.workspace, connection_id),
+                )
+                return None
+            form = {
+                "grant_type": "refresh_token",
+                "refresh_token": value["refresh"],
+                "resource": value["resource"],
+            }
+            headers = self.client_auth(value["client"], form)
+            status, answer = fetch(
+                "POST", value["tokenEndpoint"], form=form, headers=headers
+            )
+            tokens = self.tokens(status, answer)
+            if tokens is None:
+                conn.execute(
+                    "UPDATE remote_credentials SET status='sign_in_required', updated=clock_timestamp() WHERE workspace_id=%s AND connection_id=%s",
+                    (self.workspace, connection_id),
+                )
+                return None
+            value.update(
+                access=tokens["access"],
+                refresh=tokens.get("refresh") or value["refresh"],
+                expiresAt=tokens.get("expiresAt"),
+                lifetime=tokens.get("lifetime"),
+                scope=tokens.get("scope", value.get("scope")),
+            )
+            conn.execute(
+                "UPDATE remote_credentials SET sealed=%s, updated=clock_timestamp() WHERE workspace_id=%s AND connection_id=%s",
+                (self.seal(value), self.workspace, connection_id),
+            )
+            return value
+
+    def tokens(self, status, answer):
+        if (
+            status != 200
+            or not isinstance(answer, dict)
+            or not isinstance(answer.get("access_token"), str)
+            or not answer["access_token"]
+            or str(answer.get("token_type", "bearer")).lower() != "bearer"
+        ):
+            return None
+        tokens = {"access": answer["access_token"]}
+        if isinstance(answer.get("refresh_token"), str) and answer["refresh_token"]:
+            tokens["refresh"] = answer["refresh_token"]
+        lifetime = answer.get("expires_in")
+        if isinstance(lifetime, (int, float)) and lifetime > 0:
+            tokens["expiresAt"] = self.clock() + lifetime
+            tokens["lifetime"] = lifetime
+        if isinstance(answer.get("scope"), str):
+            tokens["scope"] = answer["scope"]
+        return tokens
+
+    # Sessions
+
+    def session(self, record, *, lifetime=120):
+        auth = None if record["auth"] == "none" else Credentials(self, record["id"])
+        return HTTPSession(
+            record["url"],
+            auth,
+            timeout=record.get("timeout", DEFAULT_TIMEOUT),
+            lifetime=lifetime,
+        )
+
+    def listing(self, record, alias, auth=None):
+        """List the server's tools now. Returns a snapshot record."""
+        session = (
+            HTTPSession(record["url"], auth, timeout=record.get("timeout", DEFAULT_TIMEOUT))
+            if auth is not None or record["auth"] == "none"
+            else self.session(record)
+        )
+        try:
+            tools = session.list_tools()
+            return self.snapshot(record, alias, tools, session)
+        finally:
+            session.close()
+
+    @staticmethod
+    def snapshot(record, alias, tools, session):
+        generated = manifest(record["package"], alias, tools)
+        return {
+            "connection": record["id"],
+            "package": record["package"],
+            "version": generated["version"],
+            "manifest": generated,
+            "tools": [tools[name] for name in sorted(tools)],
+            "protocol": session.version,
+            "serverInfo": {
+                key: session.server_info[key]
+                for key in ("name", "title", "version")
+                if isinstance(session.server_info.get(key), str)
+            },
+        }
+
+    def save_snapshot(self, conn, snapshot):
+        conn.execute(
+            """
+            INSERT INTO remote_snapshots(workspace_id,connection_id,version,record)
+            VALUES (%s,%s,%s,%s)
+            ON CONFLICT(workspace_id,connection_id,version)
+            DO UPDATE SET listed=clock_timestamp()
+            """,
+            (self.workspace, snapshot["connection"], snapshot["version"], Jsonb(snapshot)),
+        )
+
+    def latest(self, conn, connection_id):
+        row = conn.execute(
+            "SELECT record, listed FROM remote_snapshots WHERE workspace_id=%s AND connection_id=%s ORDER BY listed DESC LIMIT 1",
+            (self.workspace, connection_id),
+        ).fetchone()
+        if not row:
+            return None
+        return {**row["record"], "listed": row["listed"].isoformat()}
+
+    def catalog(self, conn, catalog):
+        """Add every snapshot to a catalog, recommending each connection's
+        latest listing."""
+        for row in conn.execute(
+            "SELECT record->'manifest' AS manifest FROM remote_snapshots WHERE workspace_id=%s ORDER BY listed",
+            (self.workspace,),
+        ):
+            generated = row["manifest"]
+            catalog.register(generated)
+            catalog.recommended[generated["package"]] = generated["version"]
+        return catalog
+
+    def observe(self, connection_ids):
+        """List these connections now and keep any listing that differs
+        from the latest snapshot. Lists outside every transaction."""
+        with self.storage.transaction() as (conn, _, _):
+            targets = []
+            for connection_id in connection_ids:
+                record = self.service.connection(conn, connection_id)
+                latest = self.latest(conn, connection_id)
+                targets.append(
+                    (record, self.alias(conn, connection_id), latest and latest["version"])
+                )
+        changed = []
+        for record, alias, version in targets:
+            try:
+                snapshot = self.listing(record, alias)
+            except Diagnostic as exc:
+                raise Diagnostic(
+                    exc.data["code"], exit_code=exc.exit_code, connection=alias
+                ) from None
+            if snapshot["version"] != version:
+                changed.append(snapshot)
+        if changed:
+            with self.storage.transaction(write=True) as (conn, _, _):
+                for snapshot in changed:
+                    self.save_snapshot(conn, snapshot)
+
+    # Administration
+
+    @staticmethod
+    def person(token):
+        from .service import MCPToken
+
+        if isinstance(token, MCPToken):
+            raise conflict("REMOTE_REQUIRES_CONSOLE")
+
+    def binding(self, conn, token):
+        """What a sign-in's `state` is bound to: the caller's console session,
+        or the grant token they signed in with."""
+        from .service import token_hash
+
+        value = token_hash(token)
+        if conn.execute(
+            "SELECT 1 FROM grants WHERE workspace_id=%s AND token_hash=%s",
+            (self.workspace, value),
+        ).fetchone():
+            return "grant:" + value
+        row = conn.execute(
+            "SELECT id FROM auth_sessions WHERE workspace_id=%s AND access_hash=%s",
+            (self.workspace, value),
+        ).fetchone()
+        if not row:
+            raise conflict("ACCESS_DENIED")
+        return "session:" + row["id"]
+
+    def alias(self, conn, connection_id):
+        row = conn.execute(
+            "SELECT alias FROM aliases WHERE workspace_id=%s AND connection_id=%s ORDER BY alias LIMIT 1",
+            (self.workspace, connection_id),
+        ).fetchone()
+        return row["alias"] if row else None
+
+    def remote(self, conn, connection_id):
+        record = self.service.connection(conn, connection_id)
+        if not is_remote(record):
+            raise conflict("REMOTE_CONNECTION_REQUIRED")
+        return record
+
+    def taken_packages(self, conn):
+        catalog = self.service.catalog(conn, remote=False)
+        names = {package for package, _ in catalog.manifests}
+        names |= {
+            row["record"]["package"]
+            for row in conn.execute(
+                "SELECT record FROM connections WHERE workspace_id=%s", (self.workspace,)
+            )
+        }
+        return names
+
+    def view(self, conn, record, statuses=None):
+        statuses = self.statuses(conn) if statuses is None else statuses
+        latest = self.latest(conn, record["id"])
+        sign_in = (
+            "none"
+            if record["auth"] == "none"
+            else "active"
+            if statuses.get(record["id"]) == "active"
+            else "required"
+        )
+        return {
+            **safe_remote(record),
+            "alias": self.alias(conn, record["id"]),
+            "signIn": sign_in,
+            "snapshot": latest
+            and {
+                "version": latest["version"],
+                "listed": latest["listed"],
+                "tools": len(latest["tools"]),
+                "serverInfo": latest.get("serverInfo", {}),
+                "protocol": latest.get("protocol"),
+            },
+        }
+
+    def pinned(self, conn, connection_id):
+        """Revisions with a step pinned to this connection."""
+        found = set()
+        for record in self.service.revisions(conn):
+            for step in record["lock"]["plan"]["steps"].values():
+                if step["pin"]["connectionId"] == connection_id:
+                    found.add(
+                        (
+                            record["recipe"],
+                            record["revision"],
+                            self.service.head(conn, record["recipe"]) == record["revision"],
+                        )
+                    )
+        return [
+            {"recipe": recipe, "revision": revision, "head": head}
+            for recipe, revision, head in sorted(found)
+        ]
+
+    def probe(self, token, url):
+        """What adding this server needs: sign-in with OAuth, a static token,
+        or nothing, and a proposed package name."""
+        self.person(token)
+        with self.storage.transaction() as (conn, _, _):
+            self.service.authorize(conn, token, "administer")
+            taken = self.taken_packages(conn)
+        check_url(url)
+        kind, value = probe(url)
+        host = urlsplit(url).hostname
+        if kind == "oauth":
+            offered = self.protected_resource(url, value) is not None
+            return {
+                "url": url,
+                "signIn": "oauth" if offered else "token",
+                "package": propose(None, host, taken),
+            }
+        try:
+            name = value.server_info.get("name")
+            tools = len(value.list_tools())
+        finally:
+            value.close()
+        return {
+            "url": url,
+            "signIn": "none",
+            "package": propose(name, host, taken),
+            "tools": tools,
+        }
+
+    def check_names(self, conn, package, alias):
+        if not isinstance(package, str) or not PACKAGE.fullmatch(package):
+            raise Diagnostic("INVALID_PACKAGE_NAME")
+        if not isinstance(alias, str) or not ALIAS.fullmatch(alias):
+            raise Diagnostic("INVALID_ALIAS")
+        if package in self.taken_packages(conn):
+            raise conflict("PACKAGE_NAME_IN_USE", package=package)
+        if alias in self.service.aliases(conn):
+            raise conflict("ALIAS_IN_USE", alias=alias)
+
+    def add(self, token, url, package, alias, static=None):
+        self.person(token)
+        check_url(url)
+        if static is not None and (
+            not isinstance(static, str)
+            or not 1 <= len(static) <= 4096
+            or any(c.isspace() or ord(c) < 32 for c in static)
+        ):
+            raise Diagnostic("INVALID_TOKEN")
+        with self.storage.transaction() as (conn, _, _):
+            self.service.authorize(conn, token, "administer")
+            self.check_names(conn, package, alias)
+        record = {
+            "id": None,
+            "kind": "remote",
+            "package": package,
+            "url": url,
+            "enabled": True,
+            "disabledTools": [],
+            "timeout": DEFAULT_TIMEOUT,
+        }
+        snapshot = None
+        if static is not None:
+            record["auth"] = "token"
+            snapshot = self.listing(record, alias, StaticAuth(static))
+        else:
+            kind, value = probe(url)
+            if kind == "oauth":
+                if self.protected_resource(url, value) is None:
+                    raise Diagnostic("TOKEN_REQUIRED")
+                record["auth"] = "oauth"
+            else:
+                record["auth"] = "none"
+                try:
+                    tools = value.list_tools()
+                    snapshot = self.snapshot(record, alias, tools, value)
+                finally:
+                    value.close()
+        with self.storage.transaction(write=True) as (conn, state, _):
+            actor = self.service.authorize(conn, token, "administer")
+            self.check_names(conn, package, alias)
+            record["id"] = "conn_" + state["committed"]["epoch"] + "_" + new_id()
+            record["policyVersion"] = new_id()
+            conn.execute(
+                "INSERT INTO connections VALUES (%s,%s,%s)",
+                (self.workspace, record["id"], Jsonb(record)),
+            )
+            conn.execute(
+                "INSERT INTO aliases VALUES (%s,%s,%s)",
+                (self.workspace, alias, record["id"]),
+            )
+            if snapshot is not None:
+                snapshot["connection"] = record["id"]
+                self.save_snapshot(conn, snapshot)
+            self.storage.audit(
+                conn,
+                actor,
+                "remote-connection-add",
+                connection=record["id"],
+                alias=alias,
+                package=package,
+                host=urlsplit(url).hostname,
+                auth=record["auth"],
+            )
+        if static is not None:
+            self.store_credentials(record["id"], {"kind": "token", "access": static})
+        with self.storage.transaction() as (conn, _, _):
+            return self.view(conn, record)
+
+    def tools(self, token, connection_id):
+        with self.storage.transaction() as (conn, _, _):
+            self.service.authorize(conn, token, "read")
+            record = self.remote(conn, connection_id)
+            latest = self.latest(conn, connection_id)
+            used = {}
+            for revision in self.pinned(conn, connection_id):
+                lock = self.service.revision(conn, revision["recipe"], revision["revision"])["lock"]
+                for step in lock["plan"]["steps"].values():
+                    if step["pin"]["connectionId"] == connection_id:
+                        used.setdefault(step["tool"], []).append(
+                            {**revision, "fingerprint": step["pin"]["contractFingerprint"]}
+                        )
+            view = self.view(conn, record)
+        tools = []
+        for tool in (latest or {}).get("tools", []):
+            qualified = f"{record['package']}.{tool['name']}"
+            contract = latest["manifest"]["tools"][tool["name"]]
+            tools.append(
+                {
+                    "tool": qualified,
+                    "title": tool.get("title"),
+                    "summary": contract["summary"],
+                    "effect": contract["effect"],
+                    "fingerprint": contract["upstreamFingerprint"],
+                    "disabled": qualified in record["disabledTools"],
+                    "revisions": used.get(qualified, []),
+                }
+            )
+        return {"connection": view, "tools": tools}
+
+    # OAuth
+
+    def protected_resource(self, url, challenge):
+        """The server's protected resource metadata, or None."""
+        candidates = []
+        if challenge.get("resource_metadata"):
+            candidates.append(challenge["resource_metadata"])
+        parts = urlsplit(url)
+        base = f"{parts.scheme}://{parts.netloc}"
+        path = parts.path.rstrip("/")
+        if path:
+            candidates.append(base + "/.well-known/oauth-protected-resource" + path)
+        candidates.append(base + "/.well-known/oauth-protected-resource")
+        for candidate in candidates:
+            try:
+                status, value = fetch("GET", candidate)
+            except Diagnostic:
+                continue
+            if (
+                status == 200
+                and isinstance(value, dict)
+                and isinstance(value.get("authorization_servers"), list)
+                and value["authorization_servers"]
+                and all(isinstance(item, str) for item in value["authorization_servers"])
+            ):
+                return value
+        return None
+
+    def authorization_server(self, issuer):
+        parts = urlsplit(issuer)
+        base = f"{parts.scheme}://{parts.netloc}"
+        path = parts.path.rstrip("/")
+        candidates = (
+            [
+                base + "/.well-known/oauth-authorization-server" + path,
+                base + "/.well-known/openid-configuration" + path,
+                base + path + "/.well-known/openid-configuration",
+            ]
+            if path
+            else [
+                base + "/.well-known/oauth-authorization-server",
+                base + "/.well-known/openid-configuration",
+            ]
+        )
+        for candidate in candidates:
+            try:
+                status, value = fetch("GET", candidate)
+            except Diagnostic:
+                continue
+            if (
+                status == 200
+                and isinstance(value, dict)
+                and value.get("issuer") == issuer
+                and isinstance(value.get("authorization_endpoint"), str)
+                and isinstance(value.get("token_endpoint"), str)
+            ):
+                check_url(value["authorization_endpoint"], code="INVALID_PROVIDER_URL")
+                check_url(value["token_endpoint"], code="INVALID_PROVIDER_URL")
+                return value
+        raise Diagnostic("AUTHORIZATION_SERVER_UNAVAILABLE")
+
+    def callback_url(self):
+        if not self.public_url:
+            raise Diagnostic("PUBLIC_URL_REQUIRED", exit_code=1)
+        return self.public_url + CALLBACK_PATH
+
+    def metadata_url(self):
+        if not self.public_url:
+            raise Diagnostic("PUBLIC_URL_REQUIRED", exit_code=1)
+        return self.public_url + METADATA_PATH
+
+    def client_metadata(self):
+        """The client ID metadata document served at METADATA_PATH."""
+        return {
+            "client_id": self.metadata_url(),
+            "client_name": "Orcheo",
+            "redirect_uris": [self.callback_url()],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        }
+
+    def register(self, metadata, previous):
+        redirect = self.callback_url()
+        parts = urlsplit(self.public_url)
+        if metadata.get("client_id_metadata_document_supported") is True and (
+            parts.scheme == "https" or parts.hostname in ("localhost", "127.0.0.1", "::1")
+        ):
+            return {"id": self.metadata_url(), "auth": "none", "kind": "metadata"}
+        endpoint = metadata.get("registration_endpoint")
+        if not isinstance(endpoint, str):
+            raise Diagnostic("CLIENT_REGISTRATION_UNSUPPORTED")
+        if (
+            previous
+            and previous.get("kind") == "registered"
+            and previous.get("registration") == endpoint
+            and previous.get("redirect") == redirect
+        ):
+            return previous
+        status, value = fetch(
+            "POST",
+            endpoint,
+            body={
+                "client_name": "Orcheo",
+                "redirect_uris": [redirect],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+            },
+        )
+        if (
+            status not in (200, 201)
+            or not isinstance(value, dict)
+            or not isinstance(value.get("client_id"), str)
+        ):
+            raise Diagnostic("CLIENT_REGISTRATION_FAILED")
+        secret = value.get("client_secret") if isinstance(value.get("client_secret"), str) else None
+        method = value.get("token_endpoint_auth_method")
+        if method not in ("none", "client_secret_post", "client_secret_basic"):
+            method = "client_secret_basic" if secret else "none"
+        return {
+            "id": value["client_id"],
+            "secret": secret,
+            "auth": method,
+            "kind": "registered",
+            "registration": endpoint,
+            "redirect": redirect,
+        }
+
+    def existing(self, connection_id):
+        try:
+            with self.db() as conn:
+                row = conn.execute(
+                    "SELECT sealed FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
+                    (self.workspace, connection_id),
+                ).fetchone()
+            return self.unseal(row["sealed"]) if row else None
+        except Diagnostic:
+            return None
+
+    def begin_sign_in(self, token, connection_id):
+        """Start OAuth for a connection. Returns the URL to send the
+        administrator's browser to."""
+        self.person(token)
+        with self.storage.transaction() as (conn, _, _):
+            self.service.authorize(conn, token, "administer")
+            record = self.remote(conn, connection_id)
+            binding = self.binding(conn, token)
+        if record["auth"] != "oauth":
+            raise conflict("SIGN_IN_NOT_OFFERED")
+        if self.cipher is None:
+            raise Diagnostic("CREDENTIAL_KEY_REQUIRED", exit_code=1)
+        redirect = self.callback_url()
+        kind, value = probe(record["url"])
+        challenge = value if kind == "oauth" else {}
+        if kind != "oauth":
+            value.close()
+        resource = self.protected_resource(record["url"], challenge)
+        if resource is None:
+            raise conflict("SIGN_IN_NOT_OFFERED")
+        issuer = resource["authorization_servers"][0]
+        check_url(issuer, code="INVALID_PROVIDER_URL")
+        metadata = self.authorization_server(issuer)
+        if "S256" not in (metadata.get("code_challenge_methods_supported") or []):
+            raise Diagnostic("PKCE_UNSUPPORTED")
+        previous = self.existing(connection_id)
+        client = self.register(metadata, previous and previous.get("client"))
+        verifier = secrets.token_urlsafe(48)
+        state = secrets.token_urlsafe(32)
+        scopes = challenge.get("scope") or " ".join(
+            item for item in resource.get("scopes_supported") or [] if isinstance(item, str)
+        )
+        params = {
+            "response_type": "code",
+            "client_id": client["id"],
+            "redirect_uri": redirect,
+            "code_challenge": b64(hashlib.sha256(verifier.encode()).digest()),
+            "code_challenge_method": "S256",
+            "state": state,
+            "resource": record["url"],
+        }
+        if scopes:
+            params["scope"] = scopes
+        pending = {
+            "verifier": verifier,
+            "client": client,
+            "issuer": issuer,
+            "issuerParameter": metadata.get("authorization_response_iss_parameter_supported") is True,
+            "tokenEndpoint": metadata["token_endpoint"],
+            "revocationEndpoint": metadata.get("revocation_endpoint"),
+            "redirect": redirect,
+            "resource": record["url"],
+            "scope": scopes or None,
+        }
+        with self.db() as conn:
+            conn.execute(
+                "DELETE FROM remote_sign_ins WHERE workspace_id=%s AND expires < clock_timestamp()",
+                (self.workspace,),
+            )
+            conn.execute(
+                """
+                INSERT INTO remote_sign_ins(workspace_id,state_hash,connection_id,binding,sealed,expires)
+                VALUES (%s,%s,%s,%s,%s,clock_timestamp() + make_interval(secs => %s))
+                """,
+                (
+                    self.workspace,
+                    hashed(state),
+                    connection_id,
+                    binding,
+                    self.seal(pending),
+                    SIGN_IN_SECONDS,
+                ),
+            )
+        endpoint = metadata["authorization_endpoint"]
+        separator = "&" if urlsplit(endpoint).query else "?"
+        return {
+            "connection": connection_id,
+            "authorizationUrl": endpoint + separator + urlencode(params),
+            "expiresIn": SIGN_IN_SECONDS,
+        }
+
+    def finish_sign_in(self, token, state, code=None, error=None, iss=None):
+        """Complete OAuth with the code the provider returned to the
+        administrator's browser, which the console forwards from the same
+        session that started it."""
+        self.person(token)
+        if not isinstance(state, str) or not state:
+            raise Diagnostic("INVALID_REQUEST")
+        with self.storage.transaction() as (conn, _, _):
+            actor = self.service.authorize(conn, token, "administer")
+            binding = self.binding(conn, token)
+        with self.db() as conn:
+            row = conn.execute(
+                """
+                SELECT connection_id, binding, sealed,
+                    consumed IS NULL AND expires > clock_timestamp() AS usable
+                FROM remote_sign_ins WHERE workspace_id=%s AND state_hash=%s FOR UPDATE
+                """,
+                (self.workspace, hashed(state)),
+            ).fetchone()
+            if not row or not row["usable"]:
+                raise conflict("SIGN_IN_EXPIRED")
+            if row["binding"] != binding:
+                raise conflict("SIGN_IN_STATE_MISMATCH")
+            conn.execute(
+                "UPDATE remote_sign_ins SET consumed=clock_timestamp() WHERE workspace_id=%s AND state_hash=%s",
+                (self.workspace, hashed(state)),
+            )
+        connection_id = row["connection_id"]
+        pending = self.unseal(row["sealed"])
+        if error is not None:
+            raise Diagnostic(
+                "SIGN_IN_DENIED",
+                error=error if isinstance(error, str) and SAFE_ERROR.fullmatch(error) else "denied",
+            )
+        if not isinstance(code, str) or not code:
+            raise Diagnostic("INVALID_REQUEST")
+        if (iss is not None or pending["issuerParameter"]) and iss != pending["issuer"]:
+            raise conflict("SIGN_IN_ISSUER_MISMATCH")
+        form = {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": pending["redirect"],
+            "code_verifier": pending["verifier"],
+            "resource": pending["resource"],
+        }
+        headers = self.client_auth(pending["client"], form)
+        status, answer = fetch("POST", pending["tokenEndpoint"], form=form, headers=headers)
+        tokens = self.tokens(status, answer)
+        if tokens is None:
+            raise Diagnostic("SIGN_IN_FAILED")
+        previous = self.existing(connection_id)
+        value = {
+            "kind": "oauth",
+            **tokens,
+            "client": pending["client"],
+            "issuer": pending["issuer"],
+            "tokenEndpoint": pending["tokenEndpoint"],
+            "revocationEndpoint": pending["revocationEndpoint"],
+            "resource": pending["resource"],
+        }
+        self.store_credentials(connection_id, value)
+        if previous and previous.get("kind") == "oauth":
+            self.revoke(previous)
+        with self.storage.transaction() as (conn, _, _):
+            record = self.remote(conn, connection_id)
+            alias = self.alias(conn, connection_id)
+        listing = None
+        snapshot = None
+        try:
+            snapshot = self.listing(record, alias)
+        except Diagnostic as exc:
+            listing = {"code": exc.data["code"]}
+        with self.storage.transaction(write=True) as (conn, _, _):
+            if snapshot is not None:
+                self.save_snapshot(conn, snapshot)
+            self.storage.audit(
+                conn, actor, "remote-sign-in", connection=connection_id, alias=alias
+            )
+            result = {"connection": self.view(conn, record)}
+        if listing:
+            result["listing"] = listing
+        return result
+
+    def revoke(self, value):
+        """Revoke tokens at the provider when it supports RFC 7009. Best
+        effort: the stored copy is deleted either way."""
+        endpoint = value.get("revocationEndpoint")
+        if not isinstance(endpoint, str):
+            return False
+        revoked = False
+        for kind in ("refresh", "access"):
+            if not value.get(kind):
+                continue
+            form = {"token": value[kind], "token_type_hint": f"{kind}_token"}
+            headers = self.client_auth(value["client"], form)
+            try:
+                status, _ = fetch("POST", endpoint, form=form, headers=headers, timeout=10)
+                revoked = revoked or status == 200
+            except Diagnostic:
+                pass
+        return revoked
+
+    # Changes
+
+    def refresh(self, token, connection_id):
+        """List the server's tools again. Changes no pin: report which pinned
+        steps would now fail their check before sending."""
+        self.person(token)
+        with self.storage.transaction() as (conn, _, _):
+            self.service.authorize(conn, token, "administer")
+            record = self.remote(conn, connection_id)
+            alias = self.alias(conn, connection_id)
+            before = self.latest(conn, connection_id)
+        snapshot = self.listing(record, alias)
+        with self.storage.transaction(write=True) as (conn, _, _):
+            actor = self.service.authorize(conn, token, "administer")
+            self.save_snapshot(conn, snapshot)
+            old = {
+                tool["name"]: contract
+                for tool in (before or {}).get("tools", [])
+                for contract in [before["manifest"]["tools"][tool["name"]]]
+            }
+            new = snapshot["manifest"]["tools"]
+            changes = {
+                "added": sorted(set(new) - set(old)),
+                "removed": sorted(set(old) - set(new)),
+                "changed": sorted(
+                    name
+                    for name in set(old) & set(new)
+                    if old[name]["upstreamFingerprint"] != new[name]["upstreamFingerprint"]
+                ),
+            }
+            affected = []
+            for revision in self.pinned(conn, connection_id):
+                lock = self.service.revision(conn, revision["recipe"], revision["revision"])["lock"]
+                for name, step in sorted(lock["plan"]["steps"].items()):
+                    tool = step["tool"].partition(".")[2]
+                    if step["pin"]["connectionId"] == connection_id and (
+                        tool not in new
+                        or new[tool]["upstreamFingerprint"] != step["pin"]["contractFingerprint"]
+                    ):
+                        affected.append({**revision, "step": name, "tool": step["tool"]})
+            self.storage.audit(
+                conn,
+                actor,
+                "remote-refresh",
+                connection=connection_id,
+                version=snapshot["version"],
+                changed=bool(before is None or before["version"] != snapshot["version"]),
+            )
+            return {
+                "connection": self.view(conn, record),
+                "version": snapshot["version"],
+                "changes": changes,
+                "affected": affected,
+            }
+
+    def update(self, token, connection_id, fields):
+        """Disable tools, enable or disable the connection, or rename its
+        alias. A change that issues a policy version or blocks revisions
+        needs its impact accepted, as `connections apply` does."""
+        self.person(token)
+        allowed = {"disabledTools", "enabled", "alias", "dryRun", "acceptImpact"}
+        if not isinstance(fields, dict) or set(fields) - allowed:
+            raise Diagnostic("INVALID_REQUEST")
+        dry_run = fields.get("dryRun", False)
+        if not isinstance(dry_run, bool):
+            raise Diagnostic("INVALID_REQUEST")
+        with self.storage.transaction(write=not dry_run) as (conn, _, _):
+            actor = self.service.authorize(conn, token, "administer")
+            record = self.remote(conn, connection_id)
+            alias = self.alias(conn, connection_id)
+            updated = dict(record)
+            if "disabledTools" in fields:
+                tools = fields["disabledTools"]
+                if not isinstance(tools, list) or not all(
+                    isinstance(tool, str) and tool.startswith(record["package"] + ".")
+                    for tool in tools
+                ):
+                    raise Diagnostic("INVALID_REQUEST")
+                updated["disabledTools"] = sorted(set(tools))
+            if "enabled" in fields:
+                if not isinstance(fields["enabled"], bool):
+                    raise Diagnostic("INVALID_REQUEST")
+                updated["enabled"] = fields["enabled"]
+            new_alias = fields.get("alias", alias)
+            if new_alias != alias:
+                if not isinstance(new_alias, str) or not ALIAS.fullmatch(new_alias):
+                    raise Diagnostic("INVALID_ALIAS")
+                if new_alias in self.service.aliases(conn):
+                    raise conflict("ALIAS_IN_USE", alias=new_alias)
+            policy_changed = updated["disabledTools"] != record["disabledTools"]
+            blocked = (
+                self.pinned(conn, connection_id)
+                if policy_changed or (record["enabled"] and not updated["enabled"])
+                else []
+            )
+            change = {
+                key: fields[key]
+                for key in ("disabledTools", "enabled", "alias")
+                if key in fields
+            }
+            impact = digest(
+                {"connection": record, "alias": alias, "change": change, "blocked": blocked}
+            )
+            result = {
+                "changes": [
+                    {
+                        "id": connection_id,
+                        "alias": new_alias,
+                        "previousAlias": alias,
+                        "policyChanged": policy_changed,
+                        "enabled": updated["enabled"],
+                    }
+                ],
+                "blocked": blocked,
+                "impactDigest": impact,
+            }
+            if dry_run:
+                return result
+            if blocked and fields.get("acceptImpact") != impact:
+                raise conflict("IMPACT_ACCEPTANCE_REQUIRED", **result)
+            if policy_changed:
+                updated["policyVersion"] = new_id()
+            conn.execute(
+                "UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
+                (Jsonb(updated), self.workspace, connection_id),
+            )
+            if new_alias != alias:
+                conn.execute(
+                    "DELETE FROM aliases WHERE workspace_id=%s AND connection_id=%s",
+                    (self.workspace, connection_id),
+                )
+                conn.execute(
+                    "INSERT INTO aliases VALUES (%s,%s,%s)",
+                    (self.workspace, new_alias, connection_id),
+                )
+            self.storage.audit(
+                conn,
+                actor,
+                "remote-connection-update",
+                connection=connection_id,
+                **change,
+                policyVersion=updated["policyVersion"],
+            )
+            return {**result, "connection": self.view(conn, updated)}
+
+    def disconnect(self, token, connection_id, dry_run=False, accept=None):
+        """Disable the connection, revoke its tokens at the provider and
+        delete them. Signing in again and enabling it reconnects."""
+        self.person(token)
+        if not isinstance(dry_run, bool):
+            raise Diagnostic("INVALID_REQUEST")
+        with self.storage.transaction(write=not dry_run) as (conn, _, _):
+            actor = self.service.authorize(conn, token, "administer")
+            record = self.remote(conn, connection_id)
+            blocked = self.pinned(conn, connection_id) if record["enabled"] else []
+            impact = digest({"connection": record, "disconnect": True, "blocked": blocked})
+            result = {"blocked": blocked, "impactDigest": impact}
+            if dry_run:
+                return result
+            if blocked and accept != impact:
+                raise conflict("IMPACT_ACCEPTANCE_REQUIRED", **result)
+            updated = {**record, "enabled": False}
+            conn.execute(
+                "UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
+                (Jsonb(updated), self.workspace, connection_id),
+            )
+            self.storage.audit(conn, actor, "remote-disconnect", connection=connection_id)
+        value = self.existing(connection_id)
+        revoked = bool(value and value.get("kind") == "oauth" and self.revoke(value))
+        with self.db() as conn:
+            conn.execute(
+                "DELETE FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
+                (self.workspace, connection_id),
+            )
+            conn.execute(
+                "DELETE FROM remote_sign_ins WHERE workspace_id=%s AND connection_id=%s",
+                (self.workspace, connection_id),
+            )
+        with self.storage.transaction() as (conn, _, _):
+            return {**result, "revoked": revoked, "connection": self.view(conn, updated)}

@@ -77,6 +77,13 @@ def fields(body):
     return body
 
 
+def only(body, allowed):
+    body = fields(body)
+    if set(body) - allowed:
+        raise ValueError("Unexpected field")
+    return body
+
+
 class Routes:
     """A table of operations by method and path template. A template part in
     braces matches any one path segment and is passed by name."""
@@ -147,7 +154,14 @@ def _packages(call):
         service.authorize(conn, call.token, "read")
         catalog = service.catalog(conn)
         return {
-            "manifests": list(catalog.manifests.values()),
+            # A remote package's earlier listings stay in the locks that
+            # pinned them; the catalog offers each connection's latest.
+            "manifests": [
+                manifest
+                for (package, version), manifest in catalog.manifests.items()
+                if manifest.get("kind") != "remote"
+                or catalog.recommended.get(package) == version
+            ],
             "recommended": catalog.recommended,
         }
 
@@ -165,6 +179,64 @@ def _new_connection_id(call):
 @API("GET", "/connections")
 def _connections(call):
     return call.service.connections(call.token)
+
+
+@API("POST", "/connections/remote/probe")
+def _probe_remote(call):
+    body = only(call.body, {"url"})
+    return call.service.remotes.probe(call.token, body["url"])
+
+
+@API("POST", "/connections/remote")
+def _add_remote(call):
+    body = only(call.body, {"url", "package", "alias", "token"})
+    return call.service.remotes.add(
+        call.token, body["url"], body["package"], body["alias"], body.get("token")
+    )
+
+
+@API("GET", "/connections/{connection}/tools")
+def _remote_tools(call):
+    query_params(call.query, set())
+    return call.service.remotes.tools(call.token, call["connection"])
+
+
+@API("POST", "/connections/{connection}/sign-in")
+def _begin_sign_in(call):
+    only(call.body, set())
+    return call.service.remotes.begin_sign_in(call.token, call["connection"])
+
+
+@API("POST", "/connections/oauth/callback")
+def _finish_sign_in(call):
+    body = only(call.body, {"state", "code", "error", "iss"})
+    return call.service.remotes.finish_sign_in(
+        call.token, body["state"], body.get("code"), body.get("error"), body.get("iss")
+    )
+
+
+@API("POST", "/connections/{connection}/refresh")
+def _refresh_remote(call):
+    only(call.body, set())
+    return call.service.remotes.refresh(call.token, call["connection"])
+
+
+@API("PATCH", "/connections/{connection}")
+def _update_remote(call):
+    return call.service.remotes.update(
+        call.token, call["connection"], fields(call.body)
+    )
+
+
+@API("POST", "/connections/{connection}/disconnect")
+def _disconnect_remote(call):
+    body = only(call.body, {"dryRun", "acceptImpact"})
+    return call.service.remotes.disconnect(
+        call.token,
+        call["connection"],
+        body.get("dryRun", False),
+        body.get("acceptImpact"),
+    )
 
 
 @API("POST", "/connections")

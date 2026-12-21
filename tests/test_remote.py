@@ -1,0 +1,1046 @@
+"""Remote MCP servers: snapshots, fingerprints, sign-in and conservative
+writes, against a synthetic Streamable HTTP server and OAuth provider."""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from cryptography.fernet import Fernet
+
+from orcheo.catalog import Catalog
+from orcheo.compiler import approval, compile_locked, compile_source
+from orcheo.core import Diagnostic, new_id
+from orcheo.remote import HTTPSession, decode, fingerprint, manifest
+from orcheo.service import MCPToken, Service, token_hash
+from orcheo.storage import Storage
+from orcheo.worker import Worker
+from remote_server import DEFAULT_TOOLS, RemoteServer
+
+TOKEN = "operator-token-for-remote-tests"
+READER = "reader-token-for-remote-tests"
+OTHER = "second-administrator-token-for-remote-tests"
+RECIPE = "triage"
+INPUTS = {"key": "ENG-7", "team": "eng"}
+SOURCE = '''from orcheo import END, START, Input, StateGraph, state, tool
+
+get_issue = tool("tracker.get_issue")
+create_issue = tool("tracker.create_issue")
+
+graph = StateGraph(inputs={
+    "key": Input(str, min_length=1),
+    "team": Input(str, min_length=1),
+})
+graph.add_node("fetch", get_issue(key=state.key))
+graph.add_node("file", create_issue(team=state.team, title=state.fetch.title))
+
+graph.add_edge(START, "fetch")
+graph.add_edge("fetch", "file")
+graph.add_edge("file", END)
+
+workflow = graph.compile(name="triage", output={"issue": state.file.id})
+'''
+needs_database = pytest.mark.skipif(
+    not os.environ.get("ORCHEO_TEST_DSN"), reason="requires disposable PostgreSQL"
+)
+
+
+# Without a database
+
+
+def test_fingerprints_ignore_descriptions_and_follow_hints_and_schemas():
+    tool = DEFAULT_TOOLS["get_issue"]
+    base = fingerprint(tool)
+    assert fingerprint({**tool, "description": "Reworded.", "title": "Other"}) == base
+    assert fingerprint({**tool, "annotations": {"readOnlyHint": False}}) != base
+    assert fingerprint({**tool, "annotations": {}}) != base
+    schema = {**tool["inputSchema"], "required": []}
+    assert fingerprint({**tool, "inputSchema": schema}) != base
+    assert fingerprint({key: value for key, value in tool.items() if key != "outputSchema"}) != base
+
+
+def test_generated_packages_classify_by_read_only_hint():
+    generated = manifest("tracker", "tracker", DEFAULT_TOOLS)
+    tools = generated["tools"]
+    assert generated["kind"] == "remote"
+    assert generated["version"].startswith("remote-")
+    assert tools["get_issue"]["effect"] == "read"
+    # No annotations: the protocol's default hint is false, so a write.
+    assert tools["create_issue"]["effect"] == "write"
+    assert tools["create_issue"]["arguments"]["properties"]["team"] == {
+        "type": "string",
+        "minLength": 1,
+    }
+    assert tools["create_issue"]["upstreamFingerprint"] == fingerprint(
+        DEFAULT_TOOLS["create_issue"]
+    )
+    assert tools["search"]["summary"] == "Search issues."
+    reworded = {**DEFAULT_TOOLS, "notes": {**DEFAULT_TOOLS["notes"], "description": "New"}}
+    assert manifest("tracker", "tracker", reworded)["version"] != generated["version"]
+
+
+def test_remote_results_decode_by_the_rules():
+    assert decode({"content": [], "structuredContent": {"a": 1}}) == {"a": 1}
+    assert decode({"content": [{"type": "text", "text": '{"id": "X"}'}]}) == {"id": "X"}
+    assert decode({"content": [{"type": "text", "text": "plain"}]}) == "plain"
+    assert decode({"content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}) == ["a", "b"]
+    assert decode({"content": [{"type": "image", "data": "AA=="}]}) is None
+    assert decode({"content": []}) is None
+    with pytest.raises(Diagnostic, match="MCP_TOOL_ERROR"):
+        decode({"content": [{"type": "text", "text": "x"}], "isError": True})
+
+
+def test_offline_validation_works_from_a_snapshot_with_the_network_disabled(monkeypatch):
+    import socket
+
+    generated = manifest("tracker", "tracker", DEFAULT_TOOLS)
+    catalog = Catalog([generated], {"tracker": generated["version"]})
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("network used")
+
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    compiled = compile_source(SOURCE, "recipe.py", catalog)
+    assert compiled.plan["steps"]["file"]["effect"] == "write"
+    assert compiled.plan["steps"]["fetch"]["effect"] == "read"
+    with pytest.raises(Diagnostic, match="REMOTE_TOOL_VERSION"):
+        compile_source(
+            SOURCE.replace('tool("tracker.get_issue")', 'tool("tracker.get_issue", version="1")'),
+            "recipe.py",
+            catalog,
+        )
+    with pytest.raises(Diagnostic, match="UNKNOWN_ARGUMENT"):
+        compile_source(SOURCE.replace("key=state.key", "id=state.key"), "recipe.py", catalog)
+
+
+def test_both_protocol_revisions_list_every_page_and_call():
+    for mode in ("modern", "legacy"):
+        with RemoteServer(mode=mode) as server:
+            session = HTTPSession(server.url)
+            try:
+                assert session.version == ("2026-07-28" if mode == "modern" else "2025-11-25")
+                tools = session.list_tools()
+                assert sorted(tools) == sorted(DEFAULT_TOOLS)
+                assert len(server.mcp_requests("tools/list")) == 2
+                session.prepare({"tracker.get_issue": fingerprint(tools["get_issue"])})
+                session.validate_call("tracker.get_issue", {"key": "A"})
+                handle = session.send_call("tracker.get_issue", {"key": "A"})
+                assert session.call_result(handle, "tracker.get_issue") == {
+                    "key": "A",
+                    "title": "Fix it",
+                }
+            finally:
+                session.close()
+
+
+def test_server_requests_are_refused_and_never_advertised():
+    with RemoteServer() as server:
+        server.elicit = True
+        session = HTTPSession(server.url)
+        try:
+            tools = session.list_tools()
+            session.prepare({"tracker.get_issue": fingerprint(tools["get_issue"])})
+            handle = session.send_call("tracker.get_issue", {"key": "A"})
+            assert session.call_result(handle, "tracker.get_issue")["key"] == "A"
+        finally:
+            session.close()
+        refusals = [
+            r for r in server.requests
+            if (r.get("body") or {}).get("id") == "elicit-1"
+        ]
+        assert refusals and refusals[0]["body"]["error"]["code"] == -32601
+        for request in server.mcp_requests():
+            body = request.get("body") or {}
+            meta = (body.get("params") or {}).get("_meta") or {}
+            capabilities = meta.get("io.modelcontextprotocol/clientCapabilities", {})
+            assert capabilities == {}
+            if body.get("method") == "initialize":
+                assert body["params"]["capabilities"] == {}
+
+
+def test_tokens_go_only_to_the_servers_origin_and_redirects_are_refused():
+    from orcheo.remotes import StaticAuth
+
+    with RemoteServer(auth="token") as server, RemoteServer() as other:
+        # A same-origin redirect is followed; another origin's never is.
+        server.redirect = "/mcp?moved=1"
+        session = HTTPSession(server.url, StaticAuth(server.static_token))
+        session.close()
+        assert any(r["path"] == "/mcp?moved=1" for r in server.mcp_requests())
+        server.redirect = other.url + "?moved=1"
+        with pytest.raises(Diagnostic, match="MCP_REDIRECT_REFUSED"):
+            HTTPSession(server.url, StaticAuth(server.static_token))
+        assert other.requests == []
+    with pytest.raises(Diagnostic, match="HTTPS_REQUIRED"):
+        HTTPSession("http://tracker.example/mcp")
+
+
+# With a database
+
+
+def workspace(tmp_path, *, public_url="http://127.0.0.1:9"):
+    storage = Storage(
+        os.environ["ORCHEO_TEST_DSN"], "test_" + new_id(), tmp_path / "external"
+    )
+    storage.initialize(
+        "operator", token_hash(TOKEN), ["read", "publish", "execute", "administer"]
+    )
+    with storage.transaction(write=True) as (conn, _, _):
+        conn.execute(
+            "INSERT INTO grants(workspace_id,actor,token_hash,permissions) VALUES (%s,%s,%s,%s)",
+            (storage.workspace, "reader", token_hash(READER), '["read"]'),
+        )
+        conn.execute(
+            "INSERT INTO grants(workspace_id,actor,token_hash,permissions) VALUES (%s,%s,%s,%s)",
+            (
+                storage.workspace,
+                "other",
+                token_hash(OTHER),
+                '["read","publish","execute","administer"]',
+            ),
+        )
+    return Service(
+        storage,
+        Fernet.generate_key(),
+        {},
+        runtime="test-runtime",
+        credential_key=Fernet.generate_key(),
+        public_url=public_url,
+    )
+
+
+def target(lock, step, tool):
+    return {
+        "tool": tool,
+        "connection": "tracker",
+        "connectionId": lock["plan"]["steps"][step]["pin"]["connectionId"],
+    }
+
+
+def fixtures(lock):
+    return {
+        "success.json": {
+            "inputs": INPUTS,
+            "steps": {
+                "fetch": {
+                    "expectTarget": target(lock, "fetch", "tracker.get_issue"),
+                    "expectArgs": {"key": "ENG-7"},
+                    "returns": {"key": "ENG-7", "title": "Fix it"},
+                },
+                "file": {
+                    "expectTarget": target(lock, "file", "tracker.create_issue"),
+                    "expectArgs": {"team": "eng", "title": "Fix it"},
+                    "returns": {"id": "ENG-9", "url": "https://tracker.test/ENG-9"},
+                },
+            },
+            "expectCalls": ["fetch", "file"],
+            "expectOutputs": {"issue": "ENG-9"},
+        }
+    }
+
+
+def publish(service, source=SOURCE, base="new", refresh=None, data=None):
+    candidate = service.resolve(TOKEN, RECIPE, source, base, refresh)
+    lock = candidate["lock"]
+    compiled = compile_locked(source, "recipe.py", lock)
+    published = service.publish(
+        TOKEN,
+        RECIPE,
+        source,
+        base,
+        lock,
+        compiled.digest,
+        data or fixtures(lock),
+        compiled.digest,
+    )
+    return published, candidate
+
+
+def submit(service, published, inputs=INPUTS, writes=("file",)):
+    key = service.epoch(TOKEN)["epoch"] + ":" + new_id()
+    reviewed = approval(
+        service.workspace, RECIPE, published["revision"], published["planDigest"]
+    )
+    return service.submit(
+        TOKEN, RECIPE, published["revision"], inputs, list(writes), reviewed, key
+    )
+
+
+def work(service):
+    worker = Worker(service, synthetic=True)
+    with worker.ownership():
+        assert worker.run_once()
+
+
+def steps(result):
+    return {item["step"]: item for item in result["steps"]}
+
+
+def calls(server, name):
+    return [call for call in server.calls if call["name"] == name]
+
+
+@needs_database
+def test_a_remote_recipe_resolves_publishes_and_runs(tmp_path):
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        assert added["auth"] == "none" and added["snapshot"]["tools"] == 4
+        published, candidate = publish(service)
+        assert published["writeSet"] == ["file"]
+        pins = {step: value["pin"] for step, value in candidate["lock"]["plan"]["steps"].items()}
+        assert pins["file"]["contractFingerprint"] == fingerprint(DEFAULT_TOOLS["create_issue"])
+        assert pins["fetch"]["version"].startswith("remote-")
+        run = submit(service, published)
+        work(service)
+        result = service.get_run(TOKEN, run["id"])
+        assert result["state"] == "succeeded", result
+        assert result["outputs"] == {"issue": "ENG-1"}
+        assert calls(server, "create_issue") == [
+            {"name": "create_issue", "arguments": {"team": "eng", "title": "Fix it"}}
+        ]
+
+
+SEARCH_SOURCE = (
+    SOURCE.replace('get_issue = tool("tracker.get_issue")', 'search = tool("tracker.search")')
+    .replace("get_issue(key=state.key)", "search(query=state.key)")
+    .replace("state.fetch.title", "state.fetch.missing")
+)
+
+
+@needs_database
+def test_a_missing_field_fails_before_the_dependent_step_sends(tmp_path):
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+        service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        candidate = service.resolve(TOKEN, RECIPE, SEARCH_SOURCE, "new")
+        lock = candidate["lock"]
+        compiled = compile_locked(SEARCH_SOURCE, "recipe.py", lock)
+        # The search tool declares no output schema: the path is checked at
+        # run time.
+        assert any(
+            item["code"] == "RUNTIME_STATE_CHECK" for item in compiled.diagnostics
+        )
+        search = {
+            "expectTarget": target(lock, "fetch", "tracker.search"),
+            "expectArgs": {"query": "ENG-7"},
+        }
+        data = {
+            "success.json": {
+                "inputs": INPUTS,
+                "steps": {
+                    "fetch": {**search, "returns": {"missing": "Found"}},
+                    "file": {
+                        "expectTarget": target(lock, "file", "tracker.create_issue"),
+                        "expectArgs": {"team": "eng", "title": "Found"},
+                        "returns": {"id": "ENG-9"},
+                    },
+                },
+                "expectCalls": ["fetch", "file"],
+                "expectOutputs": {"issue": "ENG-9"},
+            },
+            "missing.json": {
+                "inputs": INPUTS,
+                "steps": {"fetch": {**search, "returns": {"keys": []}}},
+                "expectCalls": ["fetch"],
+                "expectFailure": {
+                    "code": "MISSING_STATE_VALUE",
+                    "step": "file",
+                    "path": "/steps/file/args/title",
+                },
+            },
+        }
+        published, _ = publish(service, SEARCH_SOURCE, data=data)
+        run = submit(service, published)
+        work(service)
+        result = service.get_run(TOKEN, run["id"])
+        assert result["state"] == "failed"
+        assert steps(result)["fetch"]["state"] == "succeeded"
+        assert steps(result)["file"]["diagnostic"]["code"] == "MISSING_STATE_VALUE"
+        assert steps(result)["file"]["sent"] is False
+        assert calls(server, "create_issue") == []
+
+
+@needs_database
+def test_a_changed_tool_fails_before_its_send_and_pauses_the_trigger(tmp_path):
+    from test_triggers import Clock, at
+
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+        service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        published, _ = publish(service)
+        reviewed = approval(
+            service.workspace, RECIPE, published["revision"], published["planDigest"]
+        )
+        clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+        trigger = service.triggers.create(
+            TOKEN,
+            {
+                "recipe": RECIPE,
+                "revision": published["revision"],
+                "approval": reviewed,
+                "inputs": INPUTS,
+                "schedule": {"cron": "0 9 * * *", "timezone": "UTC"},
+            },
+        )
+        clock.moment = at("2026-12-21T09:00:01+00:00")
+        [firing] = service.triggers.fire_due(clock.moment)
+
+        def change(name):
+            # The provider changes the write tool while the run reads.
+            if name == "get_issue":
+                server.change(
+                    "create_issue",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {"team": {"type": "string"}, "body": {"type": "string"}},
+                        "required": ["team", "body"],
+                    },
+                )
+
+        server.on_call = change
+        work(service)
+        result = service.get_run(TOKEN, firing["run"])
+        assert result["state"] == "failed"
+        assert steps(result)["file"]["diagnostic"]["code"] == "TOOL_CONTRACT_CHANGED"
+        assert steps(result)["file"]["sent"] is False
+        assert calls(server, "create_issue") == []
+        events = service.list_events(TOKEN)["events"]
+        finished = [e for e in events if e["type"] == "run.finished"]
+        assert finished[-1]["state"] == "failed"
+        assert finished[-1]["code"] == "TOOL_CONTRACT_CHANGED"
+        assert finished[-1]["step"] == "file"
+        paused = [e for e in events if e["type"] == "trigger.paused"]
+        assert paused[-1]["trigger"] == trigger["id"]
+        assert paused[-1]["code"] == "TOOL_CONTRACT_CHANGED"
+        assert service.triggers.get(TOKEN, trigger["id"])["state"] == "paused"
+        # Later firings start nothing until the trigger is re-pointed or resumed.
+        clock.moment = at("2026-12-22T09:00:01+00:00")
+        assert service.triggers.fire_due(clock.moment) == []
+        assert len([e for e in service.list_events(TOKEN)["events"] if e["type"] == "run.finished"]) == 1
+
+        # Resolving with a pin refresh lists the server again, reports the
+        # change and requires the new plan digest.
+        before = len(server.mcp_requests("tools/list"))
+        source = SOURCE.replace("title=state.fetch.title", "body=state.fetch.title")
+        with pytest.raises(Diagnostic, match="PIN_ACCEPTANCE_REQUIRED"):
+            candidate = service.resolve(TOKEN, RECIPE, source, published["revision"], ["file"])
+            lock = candidate["lock"]
+            compiled = compile_locked(source, "recipe.py", lock)
+            data = fixtures(lock)
+            data["success.json"]["steps"]["file"]["expectArgs"] = {"team": "eng", "body": "Fix it"}
+            service.publish(
+                TOKEN, RECIPE, source, published["revision"], lock, None, data, compiled.digest
+            )
+        assert len(server.mcp_requests("tools/list")) > before
+        [change] = candidate["pinChanges"]
+        assert change["step"] == "file"
+        assert change["after"]["contractFingerprint"] != change["before"]["contractFingerprint"]
+        accepted = service.publish(
+            TOKEN, RECIPE, source, published["revision"], lock, compiled.digest, data, compiled.digest
+        )
+        run = submit(service, accepted)
+        work(service)
+        assert service.get_run(TOKEN, run["id"])["state"] == "succeeded"
+        assert server.issues["ENG-1"] == {"team": "eng", "body": "Fix it"}
+
+
+@needs_database
+def test_a_change_to_a_tool_the_run_does_not_use_blocks_nothing(tmp_path):
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+        service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        published, _ = publish(service)
+        server.change("search", annotations={"readOnlyHint": False})
+        server.remove("notes")
+        refreshed = service.remotes.refresh(TOKEN, service.connections(TOKEN)[0]["id"])
+        assert refreshed["changes"] == {"added": [], "removed": ["notes"], "changed": ["search"]}
+        assert refreshed["affected"] == []
+        run = submit(service, published)
+        work(service)
+        assert service.get_run(TOKEN, run["id"])["state"] == "succeeded"
+        # A changed used tool shows up as affected, and refreshing pins nothing.
+        server.change("get_issue", annotations={})
+        refreshed = service.remotes.refresh(TOKEN, service.connections(TOKEN)[0]["id"])
+        assert [item["step"] for item in refreshed["affected"]] == ["fetch"]
+        run = submit(service, published)
+        work(service)
+        result = service.get_run(TOKEN, run["id"])
+        assert steps(result)["fetch"]["diagnostic"]["code"] == "TOOL_CONTRACT_CHANGED"
+
+
+@needs_database
+@pytest.mark.parametrize("fault", ["drop", "delay", "error", "unauthorized"])
+def test_a_write_that_was_sent_is_unknown_and_never_sent_twice(tmp_path, fault):
+    from psycopg.types.json import Jsonb
+
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        with service.storage.transaction(write=True) as (conn, _, _):
+            record = service.connection(conn, added["id"])
+            conn.execute(
+                "UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
+                (Jsonb({**record, "timeout": 1}), service.workspace, added["id"]),
+            )
+        published, _ = publish(service)
+        server.faults["create_issue"] = fault
+        run = submit(service, published)
+        work(service)
+        result = service.get_run(TOKEN, run["id"])
+        assert result["state"] == "unknown", result
+        assert steps(result)["file"]["state"] == "unknown"
+        assert steps(result)["file"]["sent"] is True
+        assert len(calls(server, "create_issue")) == 1
+        events = service.list_events(TOKEN)["events"]
+        assert events[-1]["state"] == "unknown"
+        assert events[-1]["code"] == "WRITE_OUTCOME_UNKNOWN"
+
+
+@needs_database
+def test_a_read_error_fails_the_step(tmp_path):
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+        service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        published, _ = publish(service)
+        server.faults["get_issue"] = "error"
+        run = submit(service, published)
+        work(service)
+        result = service.get_run(TOKEN, run["id"])
+        assert result["state"] == "failed"
+        assert steps(result)["fetch"]["diagnostic"]["code"] == "MCP_TOOL_ERROR"
+        assert calls(server, "create_issue") == []
+
+
+@needs_database
+def test_cancellation_waits_for_the_remote_send(tmp_path, monkeypatch):
+    from concurrent.futures import TimeoutError
+
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+        service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        published, _ = publish(service)
+        run = submit(service, published)
+        reached, release = threading.Event(), threading.Event()
+        original = HTTPSession.send_call
+
+        def send(self, qualified, args):
+            if qualified == "tracker.create_issue":
+                reached.set()
+                assert release.wait(5)
+            return original(self, qualified, args)
+
+        monkeypatch.setattr(HTTPSession, "send_call", send)
+        with ThreadPoolExecutor(2) as pool:
+            running = pool.submit(work, service)
+            assert reached.wait(5)
+            cancellation = pool.submit(service.cancel, TOKEN, run["id"])
+            try:
+                with pytest.raises(TimeoutError):
+                    cancellation.result(timeout=0.2)
+            finally:
+                release.set()
+            cancellation.result(timeout=10)
+            running.result(timeout=10)
+        assert service.get_run(TOKEN, run["id"])["state"] in ("cancelled", "succeeded")
+        assert len(calls(server, "create_issue")) == 1
+
+
+@needs_database
+def test_cancellation_after_a_committed_reservation_withholds_the_send(tmp_path, monkeypatch):
+    from orcheo.worker import LiveExecutor
+
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+        service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        published, _ = publish(service)
+        run = submit(service, published)
+        executors = []
+        created = LiveExecutor.__init__
+
+        def init(self, *args, **kwargs):
+            created(self, *args, **kwargs)
+            executors.append(self)
+
+        reserve = Service.update_run
+
+        def update_run(self, conn, record):
+            reserve(self, conn, record)
+            if record["steps"].get("file", {}).get("state") == "dispatching":
+                # A stop that arrives once the reservation is written.
+                executors[-1].stopped.set()
+
+        monkeypatch.setattr(LiveExecutor, "__init__", init)
+        monkeypatch.setattr(Service, "update_run", update_run)
+        work(service)
+        result = service.get_run(TOKEN, run["id"])
+        assert steps(result)["file"]["state"] == "failed"
+        assert steps(result)["file"]["sent"] is False
+        assert calls(server, "create_issue") == []
+
+
+@needs_database
+def test_no_publication_upgrade_or_check_contacts_the_server(tmp_path):
+    from orcheo.compatibility import runtime_check
+
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+        service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        candidate = service.resolve(TOKEN, RECIPE, SOURCE, "new")
+        before = len(server.requests)
+        lock = candidate["lock"]
+        compiled = compile_locked(SOURCE, "recipe.py", lock)
+        published = service.publish(
+            TOKEN, RECIPE, SOURCE, "new", lock, compiled.digest, fixtures(lock), compiled.digest
+        )
+        service.preview_revision(TOKEN, RECIPE, published["revision"], INPUTS)
+        service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), True)
+        checked = runtime_check(service, TOKEN, synthetic=True)
+        service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), False)
+        assert checked["blocked"] == []
+        assert service.preview_revision(TOKEN, RECIPE, published["revision"])["readiness"] == {
+            "executable": True
+        }
+        assert len(server.requests) == before
+
+
+def authorize(url):
+    """Follow the provider's sign-in page as the administrator's browser
+    would, up to the redirect back to Orcheo."""
+    import http.client
+
+    parts = urlsplit(url)
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=5)
+    try:
+        conn.request("GET", parts.path + "?" + parts.query)
+        response = conn.getresponse()
+        response.read()
+        assert response.status == 302, response.status
+        location = response.getheader("Location")
+    finally:
+        conn.close()
+    assert location.startswith("http://127.0.0.1:9/connections/oauth/callback?")
+    return {key: values[0] for key, values in parse_qs(urlsplit(location).query).items()}
+
+
+def sign_in(service, connection_id, token=TOKEN):
+    started = service.remotes.begin_sign_in(token, connection_id)
+    answer = authorize(started["authorizationUrl"])
+    return started, answer, service.remotes.finish_sign_in(token, answer["state"], answer["code"])
+
+
+def stored_text(service):
+    """Every row the workspace holds, as text, to scan for secrets."""
+    from psycopg.rows import dict_row
+    import psycopg
+
+    with psycopg.connect(os.environ["ORCHEO_TEST_DSN"], row_factory=dict_row) as conn:
+        tables = [
+            row["table_name"]
+            for row in conn.execute(
+                "SELECT table_name FROM information_schema.columns "
+                "WHERE column_name='workspace_id' AND table_schema='public'"
+            ).fetchall()
+        ]
+        return "\n".join(
+            str(row)
+            for table in tables
+            for row in conn.execute(
+                f"SELECT row_to_json(t)::text AS value FROM {table} t WHERE workspace_id=%s",
+                (service.workspace,),
+            ).fetchall()
+        )
+
+
+def scan(service, server, *texts):
+    import glob
+
+    found = stored_text(service) + "\n".join(str(text) for text in texts)
+    for path in glob.glob(str(service.storage.directory / "**" / "*"), recursive=True):
+        if os.path.isfile(path):
+            with open(path, "rb") as handle:
+                found += handle.read().decode("utf-8", "replace")
+    for secret in server.secrets_seen():
+        assert secret not in found, "a token was stored or returned in plain text"
+
+
+@needs_database
+@pytest.mark.parametrize("document", [False, True])
+def test_oauth_sign_in_binds_state_to_the_session_and_runs(tmp_path, document, caplog, capfd):
+    import logging
+
+    caplog.set_level(logging.DEBUG)
+    service = workspace(tmp_path)
+    with RemoteServer(auth="oauth") as server:
+        server.metadata_document = document
+        probed = service.remotes.probe(TOKEN, server.url)
+        # Before sign-in the server's name is unknown, and an address proposes none.
+        assert probed["signIn"] == "oauth" and probed["package"] is None
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        assert added["signIn"] == "required" and added["snapshot"] is None
+        with pytest.raises(Diagnostic, match="REMOTE_REQUIRES_CONSOLE"):
+            service.remotes.begin_sign_in(MCPToken(TOKEN), added["id"])
+        with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+            service.remotes.begin_sign_in(READER, added["id"])
+
+        started = service.remotes.begin_sign_in(TOKEN, added["id"])
+        query = parse_qs(urlsplit(started["authorizationUrl"]).query)
+        assert query["resource"] == [server.url]
+        assert query["code_challenge_method"] == ["S256"]
+        assert query["redirect_uri"] == ["http://127.0.0.1:9/connections/oauth/callback"]
+        if document:
+            assert query["client_id"] == ["http://127.0.0.1:9/oauth/client-metadata.json"]
+            assert server.clients == {}
+        else:
+            assert list(server.clients) == query["client_id"]
+        answer = authorize(started["authorizationUrl"])
+        # Another administrator's session can't finish this sign-in.
+        with pytest.raises(Diagnostic, match="SIGN_IN_STATE_MISMATCH"):
+            service.remotes.finish_sign_in(OTHER, answer["state"], answer["code"])
+        finished = service.remotes.finish_sign_in(TOKEN, answer["state"], answer["code"])
+        assert finished["connection"]["signIn"] == "active"
+        assert finished["connection"]["snapshot"]["tools"] == 4
+        with pytest.raises(Diagnostic, match="SIGN_IN_EXPIRED"):
+            service.remotes.finish_sign_in(TOKEN, answer["state"], answer["code"])
+
+        signed_in = len(server.mcp_requests())
+        published, _ = publish(service)
+        run = submit(service, published)
+        work(service)
+        result = service.get_run(TOKEN, run["id"])
+        assert result["state"] == "succeeded", result
+        assert all(
+            r["headers"].get("Authorization", "").startswith("Bearer acc-")
+            for r in server.mcp_requests()[signed_in:]
+        )
+
+        # Signing in again replaces the sign-in and revokes the old tokens.
+        old = set(server.access)
+        sign_in(service, added["id"])
+        assert old <= set(server.revoked)
+        output = capfd.readouterr()
+        scan(
+            service,
+            server,
+            started,
+            finished,
+            result,
+            service.connections(TOKEN),
+            caplog.text,
+            output.out,
+            output.err,
+        )
+        with service.storage.transaction() as (conn, _, _):
+            actions = [
+                row["record"]["action"]
+                for row in conn.execute(
+                    "SELECT record FROM audit WHERE workspace_id=%s ORDER BY created",
+                    (service.workspace,),
+                ).fetchall()
+            ]
+        assert actions.count("remote-sign-in") == 2
+        assert "remote-connection-add" in actions
+
+
+@needs_database
+def test_tokens_refresh_before_expiry_and_once_after_a_refusal(tmp_path):
+    service = workspace(tmp_path)
+    with RemoteServer(auth="oauth") as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        sign_in(service, added["id"])
+        published, _ = publish(service)
+
+        # The provider refuses the token before Orcheo's record says it
+        # expires: a listing refreshes once and continues.
+        server.expire_tokens()
+        run = submit(service, published)
+        work(service)
+        assert service.get_run(TOKEN, run["id"])["state"] == "succeeded"
+        assert server.refresh_counter == 1
+
+        # A token that expires within a minute is refreshed before use, but
+        # a short-lived one only in the second half of its life.
+        server.access_seconds = 30
+        server.expire_tokens()
+        run = submit(service, published)
+        work(service)
+        assert service.get_run(TOKEN, run["id"])["state"] == "succeeded"
+        assert server.refresh_counter == 2
+        run = submit(service, published)
+        work(service)
+        assert server.refresh_counter == 2
+        clock = service.remotes.clock
+        service.remotes.clock = lambda: clock() + 20
+        try:
+            run = submit(service, published)
+            work(service)
+        finally:
+            service.remotes.clock = clock
+        assert service.get_run(TOKEN, run["id"])["state"] == "succeeded"
+        assert server.refresh_counter == 3
+
+        # Two sessions that both find the token expiring refresh it once: the
+        # second uses what the first stored, so a rotated refresh token is
+        # never sent twice.
+        from orcheo.remotes import Credentials
+
+        server.refresh_delay = 0.3
+        first, second = Credentials(service.remotes, added["id"]), Credentials(service.remotes, added["id"])
+        first.header(), second.header()
+        server.access_seconds = 3600
+        count = server.refresh_counter
+        with service.remotes.db() as conn:
+            row = conn.execute(
+                "SELECT sealed FROM remote_credentials WHERE connection_id=%s", (added["id"],)
+            ).fetchone()
+        value = service.remotes.unseal(row["sealed"])
+        value["expiresAt"] = time.time() + 5
+        service.remotes.store_credentials(added["id"], value)
+        first.value = second.value = None
+        with ThreadPoolExecutor(2) as pool:
+            headers = list(pool.map(lambda c: c.header(), [first, second]))
+        assert headers[0] == headers[1]
+        assert server.refresh_counter == count + 1
+        scan(service, server)
+
+
+@needs_database
+def test_a_refused_refresh_needs_sign_in_before_anything_is_sent(tmp_path):
+    service = workspace(tmp_path)
+    with RemoteServer(auth="oauth") as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        sign_in(service, added["id"])
+        published, _ = publish(service)
+        server.fail_refresh = True
+        server.expire_tokens()
+        run = submit(service, published)
+        work(service)
+        result = service.get_run(TOKEN, run["id"])
+        assert result["state"] == "failed"
+        assert steps(result)["fetch"]["diagnostic"]["code"] == "SIGN_IN_REQUIRED"
+        assert steps(result)["fetch"]["sent"] is False
+        assert server.calls == []
+        [connection] = service.connections(TOKEN)
+        assert connection["signIn"] == "required"
+        finished = [e for e in service.list_events(TOKEN)["events"] if e["type"] == "run.finished"]
+        assert finished[-1]["code"] == "SIGN_IN_REQUIRED"
+
+        # Signing in again recovers without republishing.
+        server.fail_refresh = False
+        sign_in(service, added["id"])
+        run = submit(service, published)
+        work(service)
+        assert service.get_run(TOKEN, run["id"])["state"] == "succeeded"
+
+
+@needs_database
+def test_disconnect_needs_impact_acceptance_and_revokes_tokens(tmp_path):
+    service = workspace(tmp_path)
+    with RemoteServer(auth="oauth") as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        sign_in(service, added["id"])
+        published, _ = publish(service)
+        tokens = set(server.access) | set(server.refresh)
+        preview = service.remotes.disconnect(TOKEN, added["id"], dry_run=True)
+        assert preview["blocked"] == [
+            {"recipe": RECIPE, "revision": published["revision"], "head": True}
+        ]
+        with pytest.raises(Diagnostic, match="IMPACT_ACCEPTANCE_REQUIRED"):
+            service.remotes.disconnect(TOKEN, added["id"])
+        result = service.remotes.disconnect(TOKEN, added["id"], accept=preview["impactDigest"])
+        assert result["revoked"] is True
+        assert tokens <= set(server.revoked)
+        assert result["connection"]["enabled"] is False
+        assert result["connection"]["signIn"] == "required"
+        with service.remotes.db() as conn:
+            assert conn.execute(
+                "SELECT count(*) AS n FROM remote_credentials WHERE workspace_id=%s",
+                (service.workspace,),
+            ).fetchone()["n"] == 0
+        key = service.epoch(TOKEN)["epoch"] + ":" + new_id()
+        reviewed = approval(service.workspace, RECIPE, published["revision"], published["planDigest"])
+        with pytest.raises(Diagnostic, match="PIN_CONFLICT|REVISION_NOT_EXECUTABLE"):
+            service.submit(TOKEN, RECIPE, published["revision"], INPUTS, ["file"], reviewed, key)
+
+
+@needs_database
+def test_disabling_a_tool_blocks_steps_that_use_it(tmp_path):
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        published, _ = publish(service)
+        change = {"disabledTools": ["tracker.create_issue"]}
+        preview = service.remotes.update(TOKEN, added["id"], {**change, "dryRun": True})
+        assert preview["blocked"] and preview["changes"][0]["policyChanged"]
+        with pytest.raises(Diagnostic, match="IMPACT_ACCEPTANCE_REQUIRED"):
+            service.remotes.update(TOKEN, added["id"], change)
+        service.remotes.update(TOKEN, added["id"], {**change, "acceptImpact": preview["impactDigest"]})
+        with pytest.raises(Diagnostic, match="TOOL_NOT_PERMITTED"):
+            service.resolve(TOKEN, RECIPE, SOURCE, published["revision"], ["file"])
+        renamed = service.remotes.update(TOKEN, added["id"], {"alias": "issues"})
+        assert renamed["connection"]["alias"] == "issues"
+
+
+@needs_database
+def test_a_static_token_is_kept_encrypted_and_sent_only_to_its_server(tmp_path):
+    service = workspace(tmp_path)
+    with RemoteServer(auth="token") as server:
+        with pytest.raises(Diagnostic, match="MCP_UNAUTHORIZED|SIGN_IN_REQUIRED|TOKEN_REQUIRED"):
+            service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker", server.static_token)
+        assert added["auth"] == "token" and added["signIn"] == "active"
+        published, _ = publish(service)
+        run = submit(service, published)
+        work(service)
+        result = service.get_run(TOKEN, run["id"])
+        assert result["state"] == "succeeded"
+        scan(service, server, added, result, service.connections(TOKEN))
+
+
+def call(port, method, path, body=None, token=TOKEN):
+    import http.client
+    import json
+
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    connection.request(method, path, None if body is None else json.dumps(body), headers)
+    response = connection.getresponse()
+    raw = response.read()
+    connection.close()
+    data = raw
+    if raw and response.getheader("Content-Type", "").startswith("application/json"):
+        data = json.loads(raw)
+        if isinstance(data, dict) and "ok" in data and "version" in data:
+            # The API's envelope: its data, or its diagnostics.
+            data = data["data"] if data["ok"] else {"diagnostics": data["diagnostics"]}
+    return response.status, dict(response.getheaders()), data
+
+
+@needs_database
+def test_the_console_signs_in_through_the_api_and_agents_see_remote_tools(tmp_path):
+    from orcheo.auth import Auth
+    from test_triggers import tool as mcp_tool
+    from test_web import start
+    from orcheo.web import Limits
+
+    service = workspace(tmp_path, public_url=None)
+    auth = Auth(service, "http://127.0.0.1:9")
+    instance, thread = start(service, Limits(), auth)
+    port = instance.server_port
+    try:
+        assert service.remotes.public_url == "http://127.0.0.1:9"
+        status, _, document = call(port, "GET", "/oauth/client-metadata.json", token=None)
+        assert status == 200
+        assert document["client_id"] == "http://127.0.0.1:9/oauth/client-metadata.json"
+        assert document["redirect_uris"] == ["http://127.0.0.1:9/connections/oauth/callback"]
+        with RemoteServer(auth="oauth") as server:
+            status, _, probed = call(port, "POST", "/connections/remote/probe", {"url": server.url})
+            assert status == 200 and probed["signIn"] == "oauth"
+            status, _, added = call(
+                port,
+                "POST",
+                "/connections/remote",
+                {"url": server.url, "package": "tracker", "alias": "tracker"},
+            )
+            assert status == 200, added
+            status, _, started = call(port, "POST", f"/connections/{added['id']}/sign-in", {})
+            assert status == 200, started
+            answer = authorize(started["authorizationUrl"])
+            # The provider returns the browser to Orcheo, which hands the
+            # answer to the console in the fragment.
+            status, headers, _ = call(
+                port,
+                "GET",
+                f"/connections/oauth/callback?code={answer['code']}&state={answer['state']}&extra=1",
+                token=None,
+            )
+            assert status == 302
+            location = headers["Location"]
+            assert location.startswith("../../ui/index.html#/connections/callback?")
+            handed = parse_qs(location.partition("?")[2])
+            assert handed == {"code": [answer["code"]], "state": [answer["state"]]}
+            # The console finishes with the session that started it.
+            status, _, finished = call(
+                port, "POST", "/connections/oauth/callback", {"state": answer["state"], "code": answer["code"]}
+            )
+            assert status == 200 and finished["connection"]["signIn"] == "active"
+            status, _, tools = call(port, "GET", f"/connections/{added['id']}/tools")
+            effects = {item["tool"]: item["effect"] for item in tools["tools"]}
+            assert effects == {
+                "tracker.create_issue": "write",
+                "tracker.get_issue": "read",
+                "tracker.notes": "read",
+                "tracker.search": "read",
+            }
+
+            # Agents find the remote tools and can't administer the connection.
+            failed, found = mcp_tool(instance, "search_nodes", {"query": "issue"}, token=TOKEN)
+            assert not failed
+            remote = {m["tool"]: m.get("remote") for m in found["matches"]}
+            assert remote["tracker.create_issue"] is True
+            assert remote["tracker.get_issue"] is True
+            failed, shown = mcp_tool(instance, "show_node", {"tool": "tracker.create_issue"}, token=TOKEN)
+            assert not failed and shown["effect"] == "write"
+            assert 'version=' not in shown["example"]
+            status, _, packages = call(port, "GET", "/packages")
+            versions = [m["version"] for m in packages["manifests"] if m["package"] == "tracker"]
+            assert len(versions) == 1
+            status, _, refused = call(port, "POST", f"/connections/{added['id']}/refresh", {}, token=READER)
+            assert status == 409 and refused["diagnostics"][0]["code"] == "ACCESS_DENIED"
+            status, _, refreshed = call(port, "POST", f"/connections/{added['id']}/refresh", {})
+            assert status == 200 and refreshed["changes"]["changed"] == []
+            status, _, updated = call(
+                port, "PATCH", f"/connections/{added['id']}", {"disabledTools": ["tracker.notes"]}
+            )
+            assert status == 200 and updated["connection"]["disabledTools"] == ["tracker.notes"]
+            status, _, gone = call(port, "POST", f"/connections/{added['id']}/disconnect", {})
+            assert status == 200 and gone["revoked"] is True
+            scan(service, server, probed, added, started, finished, tools, refreshed, updated, gone)
+    finally:
+        instance.shutdown()
+        instance.server_close()
+        thread.join(timeout=5)
+
+
+@needs_database
+def test_a_subscribed_agent_hears_of_a_changed_tool_failure_within_five_seconds(tmp_path):
+    from orcheo.api import create_server
+    from test_events import listen, messages
+
+    service = workspace(tmp_path)
+    with RemoteServer() as remote:
+        service.remotes.add(TOKEN, remote.url, "tracker", "tracker")
+        published, _ = publish(service)
+        server = create_server(service, port=0, synthetic=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            assert server.api.notifier.connected.wait(10)
+            connection, response = listen(server, TOKEN, ["orcheo://events"])
+            [acknowledged] = messages(response, 1, 5)
+            assert acknowledged["method"] == "notifications/subscriptions/acknowledged"
+            remote.change("create_issue", annotations={"readOnlyHint": True})
+            run = submit(service, published)
+            started = time.monotonic()
+            work(service)
+            [updated] = messages(response, 1, 10)
+            assert time.monotonic() - started < 5
+            assert updated["method"] == "notifications/resources/updated"
+            assert updated["params"]["uri"] == "orcheo://events"
+            [event] = [
+                e for e in service.list_events(TOKEN)["events"] if e.get("run") == run["id"]
+            ]
+            assert event["code"] == "TOOL_CONTRACT_CHANGED" and event["step"] == "file"
+            assert "Fix it" not in str(event) and "ENG-7" not in str(event)
+            connection.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=10)

@@ -77,7 +77,7 @@ def runtime_check(
             baseline = state["committed"]
         selected = {
             id: {**binding, "build": candidate_build}
-            if candidate_build and binding["profile"] == profile_name
+            if candidate_build and binding.get("profile") == profile_name
             else binding
             for id, binding in bindings.items()
         }
@@ -86,6 +86,9 @@ def runtime_check(
         blocked = []
         affected = set()
         for id, binding in selected.items():
+            if binding.get("kind") == "remote":
+                # A provider runs it: no build to contract-test.
+                continue
             if profile_name and binding["profile"] != profile_name:
                 continue
             for tool in binding["allowedTools"]:
@@ -116,6 +119,15 @@ def runtime_check(
             for step in steps.values():
                 pin = step["pin"]
                 binding = selected.get(pin["connectionId"])
+                if binding and binding.get("kind") == "remote":
+                    if (
+                        pin["policyVersion"] != binding["policyVersion"]
+                        or step["tool"] in binding["disabledTools"]
+                    ):
+                        valid = False
+                        break
+                    builds[binding["id"]] = service.build_identity(binding)
+                    continue
                 if (
                     not binding
                     or pin["policyVersion"] != binding["policyVersion"]
@@ -166,7 +178,7 @@ def runtime_check(
                 from psycopg.types.json import Jsonb
 
                 for id, binding in selected.items():
-                    if binding["profile"] == profile_name:
+                    if binding.get("profile") == profile_name:
                         conn.execute(
                             "UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
                             (Jsonb(binding), service.workspace, id),

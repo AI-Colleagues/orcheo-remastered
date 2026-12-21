@@ -552,7 +552,7 @@ def test_bearer_webhooks_and_delivery_previews(hooks):
     assert len(service.list_runs(TOKEN)["runs"]) == 1
 
 
-def tool(server, name, arguments, id=1):
+def tool(server, name, arguments, id=1, token=TOKEN):
     body = json.dumps(
         {
             "jsonrpc": "2.0",
@@ -574,7 +574,7 @@ def tool(server, name, arguments, id=1):
         "/mcp",
         body,
         {
-            "Authorization": f"Bearer {TOKEN}",
+            "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
             "MCP-Protocol-Version": "2026-07-28",

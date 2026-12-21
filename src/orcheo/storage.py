@@ -16,6 +16,7 @@ from psycopg.types.json import Jsonb
 from .core import Diagnostic, canonical, conflict, new_id, parse_json
 from .events import SCHEMA as EVENTS_SCHEMA
 from .events import record_event, run_finished
+from .remotes import SCHEMA as REMOTES_SCHEMA
 from .triggers import SCHEMA as TRIGGERS_SCHEMA
 from .triggers import pause_all as pause_triggers
 
@@ -235,8 +236,9 @@ class Storage:
             conn.execute(AUTH_SCHEMA)
             conn.execute(EVENTS_SCHEMA)
             conn.execute(TRIGGERS_SCHEMA)
+            conn.execute(REMOTES_SCHEMA)
             conn.execute(
-                "INSERT INTO schema_migrations(version) VALUES (1), (2), (3), (4) ON CONFLICT DO NOTHING"
+                "INSERT INTO schema_migrations(version) VALUES (1), (2), (3), (4), (5) ON CONFLICT DO NOTHING"
             )
 
     def initialize(self, actor, token_hash, permissions):

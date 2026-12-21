@@ -14,6 +14,7 @@ import threading
 from collections import OrderedDict
 
 from .core import MAX_BYTES, Diagnostic, parse_json
+from .catalog import Catalog
 from .mcp_server import (
     EVENTS_URI,
     INSTRUCTIONS,
@@ -110,6 +111,11 @@ class RemoteServer(Server):
 
     def visible(self):
         return listing({"token", *self.caller.permissions})
+
+    def load_catalog(self):
+        # The hosted server always reads the workspace's catalog.
+        snapshot = self.api("GET", "/packages")
+        return Catalog(snapshot["manifests"], snapshot["recommended"]), False
 
 
 class Endpoint:

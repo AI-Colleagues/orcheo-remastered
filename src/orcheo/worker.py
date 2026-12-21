@@ -17,6 +17,9 @@ from .service import now
 
 
 def enforce_policy(binding, definition, args):
+    if binding.get("kind") == "remote":
+        # A remote connection restricts which tools run, not their arguments.
+        return
     policy = binding["policy"]
     if binding["package"] == "github":
         repo = f"{args.get('owner')}/{args.get('repo')}"
@@ -136,6 +139,8 @@ class LiveExecutor(Executor):
             run = self.service.run_record(conn, self.run_id)
             self.gate(conn, run)
             binding = self.service.check_pin(conn, definition)
+        if binding.get("kind") == "remote":
+            return self.prepare_remote(definition, binding)
         expected = {
             step["tool"]: step["pin"]["contractFingerprint"]
             for step in self.record["lock"]["plan"]["steps"].values()
@@ -155,6 +160,20 @@ class LiveExecutor(Executor):
             )
             self.sessions[connection_id] = session
         session.prepare(expected)
+        return session
+
+    def prepare_remote(self, definition, binding):
+        """One transport session per connection per run. Before each call,
+        compare the step's own tool with its pinned fingerprint, listing
+        again unless an acknowledged subscription shows no change."""
+        connection_id = binding["id"]
+        session = self.sessions.get(connection_id)
+        if session is None:
+            session = self.service.remotes.session(
+                binding, lifetime=max(1, self.deadline - time.monotonic())
+            )
+            self.sessions[connection_id] = session
+        session.prepare({definition["tool"]: definition["pin"]["contractFingerprint"]})
         return session
 
     def gate(self, conn, run):
@@ -180,6 +199,7 @@ class LiveExecutor(Executor):
         path = f"/steps/{step}"
         reserved = False
         sending = False
+        answered = False
         try:
             session = self.prepare(definition)
             with storage.lock():
@@ -211,7 +231,12 @@ class LiveExecutor(Executor):
                     sending = True
                     request_id = session.send_call(definition["tool"], args)
             result = session.call_result(request_id, definition["tool"], contract)
-            check_result(contract, result, step)
+            if getattr(session, "remote", False):
+                # A remote reply that isn't an error settles the call, so a
+                # write that succeeded is never unknown because of its shape.
+                answered = True
+            else:
+                check_result(contract, result, step)
         except Diagnostic as exc:
             if reserved:
                 outcome = (
@@ -264,6 +289,8 @@ class LiveExecutor(Executor):
                 raise Diagnostic("DISPATCH_WITHHELD", step=step, path=path) from None
             raise
         self.outcome(step, "succeeded", sent=True)
+        if answered:
+            check_result(contract, result, step)
         return result
 
     def outcome(self, step, state, diagnostic=None, *, sent):

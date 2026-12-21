@@ -69,6 +69,8 @@ PUBLIC_ROUTES = {
     ("POST", "/oauth/register"),
     ("POST", "/oauth/token"),
     ("POST", "/oauth/revoke"),
+    ("GET", "/oauth/client-metadata.json"),
+    ("GET", "/connections/oauth/callback"),
     # Verified by the trigger's own secret, as triggers.py describes.
     ("POST", "/hooks/{trigger_id}"),
 }
@@ -337,6 +339,10 @@ class API:
         self.auth = auth
         self.synthetic = synthetic
         self.limits = limits or Limits()
+        remotes = getattr(service, "remotes", None)
+        if remotes is not None and not remotes.public_url:
+            # Providers return the administrator's browser to this origin.
+            remotes.public_url = auth.origin
         self.assets = console_assets()
         self.mcp_endpoint = Endpoint(service, auth, dispatch, synthetic)
         self.limiter = None
@@ -448,10 +454,38 @@ class API:
         return reply
 
     def respond(self, method, path, target_text, request, body):
+        if method == "GET" and path == "/connections/oauth/callback":
+            return self.sign_in_callback(target_text)
         reply = self.oauth(method, path, target_text, request, body)
         if reply is not None:
             return reply
         return self.operation(method, target_text, path, request, body)
+
+    def sign_in_callback(self, target_text):
+        """A provider returns the administrator's browser here. The console
+        tab that started the sign-in finishes it with its own session, so
+        hand the answer to the console in the fragment, which browsers
+        never send to a server."""
+        from urllib.parse import parse_qs, urlencode
+
+        values = parse_qs(target_text.partition("?")[2], keep_blank_values=True)
+        kept = {
+            key: values[key][0]
+            for key in ("code", "state", "error", "iss")
+            if len(values.get(key, [])) == 1 and len(values[key][0]) <= 2048
+        }
+        return Reply(
+            302,
+            b"",
+            "text/plain",
+            [
+                (
+                    "Location",
+                    "../../ui/index.html#/connections/callback?" + urlencode(kept),
+                ),
+                ("Cache-Control", "no-store"),
+            ],
+        )
 
     def console(self, path, headers):
         """Serve the console without credentials. None for API paths."""
@@ -524,6 +558,13 @@ class API:
                         [("Pragma", "no-cache")],
                     )
                 return json_reply(200, auth.revoke(form, authorization))
+            if path == "/oauth/client-metadata.json" and method == "GET":
+                remotes = getattr(self.service, "remotes", None)
+                if remotes is None or not remotes.public_url:
+                    return json_reply(404, {"error": "not_found"})
+                return json_reply(
+                    200, remotes.client_metadata(), [("Cache-Control", "max-age=300")]
+                )
             if path.startswith(("/.well-known/", "/oauth/")) and not path.startswith(
                 "/oauth/requests/"
             ):

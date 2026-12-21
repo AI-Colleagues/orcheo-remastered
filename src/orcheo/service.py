@@ -17,6 +17,7 @@ from psycopg.types.json import Jsonb
 
 from .catalog import Catalog
 from .compiler import (
+    Compiler,
     approval,
     check_lock,
     compile_locked,
@@ -36,6 +37,7 @@ from .events import (
     record_event,
     run_finished,
 )
+from .remotes import Remotes, is_remote, safe_remote
 from .runtime import test_fixtures
 from .storage import Storage
 from .triggers import Triggers, pause_for_run
@@ -84,6 +86,8 @@ def runtime_id():
 
 
 def safe_connection(record):
+    if is_remote(record):
+        return safe_remote(record)
     return {
         key: record[key]
         for key in (
@@ -107,6 +111,8 @@ class Service:
         runtime=None,
         retention_seconds=604800,
         run_timeout=600,
+        credential_key=None,
+        public_url=None,
     ):
         self.storage = storage
         self.workspace = storage.workspace
@@ -124,6 +130,7 @@ class Service:
         # soon as an event commits.
         self.events_waiter = Poller()
         self.triggers = Triggers(self)
+        self.remotes = Remotes(self, credential_key, public_url)
         self.run_timeout = run_timeout
         if retention_seconds < 0 or not 1 <= run_timeout <= 3600:
             raise ValueError("Invalid retention period or run deadline")
@@ -195,11 +202,16 @@ class Service:
 
         return parse_json(self.cipher.decrypt(value.encode()))
 
-    def catalog(self, conn):
+    def catalog(self, conn, remote=True):
+        """The workspace catalog: bundled and registered packages, and with
+        `remote`, every remote snapshot, recommending each connection's
+        latest listing."""
         stored = conn.execute("SELECT manifest FROM packages").fetchall()
         catalog = Catalog()
         for row in stored:
             manifest = row["manifest"]
+            if manifest.get("kind") == "remote" and not remote:
+                continue
             catalog.register(manifest)
             catalog.recommended.setdefault(manifest["package"], manifest["version"])
         for row in conn.execute(
@@ -207,6 +219,8 @@ class Service:
             (self.workspace,),
         ):
             catalog.recommended[row["package"]] = row["version"]
+        if remote:
+            self.remotes.catalog(conn, catalog)
         return catalog
 
     def sign_lock(self, lock):
@@ -259,6 +273,14 @@ class Service:
             raise Diagnostic("INVALID_PACKAGE_MANIFEST") from None
         with self.storage.transaction(write=True) as (conn, _, _):
             actor = self.authorize(conn, token, "administer")
+            if any(
+                is_remote(row["record"]) and row["record"]["package"] == package
+                for row in conn.execute(
+                    "SELECT record FROM connections WHERE workspace_id=%s",
+                    (self.workspace,),
+                )
+            ):
+                raise conflict("PACKAGE_NAME_IN_USE", package=package)
             catalog = self.catalog(conn)
             catalog.register(manifest)
             conn.execute(
@@ -306,10 +328,15 @@ class Service:
     def connections(self, token):
         with self.storage.transaction() as (conn, _, _):
             self.authorize(conn, token, "read")
-            return [
-                {"alias": alias, **safe_connection(self.connection(conn, id))}
-                for alias, id in sorted(self.aliases(conn).items())
-            ]
+            statuses = self.remotes.statuses(conn)
+            result = []
+            for alias, id in sorted(self.aliases(conn).items()):
+                record = self.connection(conn, id)
+                if is_remote(record):
+                    result.append({**self.remotes.view(conn, record, statuses), "alias": alias})
+                else:
+                    result.append({"alias": alias, **safe_connection(record)})
+            return result
 
     def head(self, conn, recipe):
         row = conn.execute(
@@ -419,12 +446,14 @@ class Service:
 
     def pin_for(self, conn, catalog, selector):
         package = selector["tool"].partition(".")[0]
-        manifest, contract = catalog.resolve(selector["tool"], selector.get("version"))
         alias = selector.get("connection", package)
         connection_id = self.aliases(conn).get(alias)
         if not connection_id:
             raise conflict("CONNECTION_UNAVAILABLE", connection=alias)
         binding = self.connection(conn, connection_id)
+        if is_remote(binding):
+            return self.remote_pin(catalog, selector, alias, binding)
+        manifest, contract = catalog.resolve(selector["tool"], selector.get("version"))
         if (
             binding["package"] != package
             or selector["tool"] not in binding["allowedTools"]
@@ -450,9 +479,40 @@ class Service:
             "contractFingerprint": fingerprint,
         }
 
+    @staticmethod
+    def remote_pin(catalog, selector, alias, binding):
+        """Pin a remote tool to the connection's latest listing. A remote
+        tool has no package version: the step pins its fingerprint."""
+        package = selector["tool"].partition(".")[0]
+        if binding["package"] != package:
+            raise conflict("TOOL_NOT_PERMITTED", tool=selector["tool"])
+        if selector["tool"] in binding["disabledTools"]:
+            raise conflict("TOOL_NOT_PERMITTED", tool=selector["tool"])
+        if not binding["enabled"]:
+            raise conflict("CONNECTION_UNAVAILABLE", connection=alias)
+        version = catalog.recommended.get(package)
+        manifest, contract = catalog.resolve(selector["tool"], version)
+        return {
+            "version": manifest["version"],
+            "manifestDigest": digest(manifest),
+            "connection": alias,
+            "connectionId": binding["id"],
+            "policyVersion": binding["policyVersion"],
+            "contractFingerprint": contract["upstreamFingerprint"],
+        }
+
     def check_pin(self, conn, step, *, allow_disabled=False):
         pin = step["pin"]
         binding = self.connection(conn, pin["connectionId"])
+        if is_remote(binding):
+            if (
+                binding["policyVersion"] != pin["policyVersion"]
+                or binding["package"] != step["tool"].partition(".")[0]
+                or step["tool"] in binding["disabledTools"]
+                or (not allow_disabled and not binding["enabled"])
+            ):
+                raise conflict("PIN_CONFLICT", connectionId=binding["id"])
+            return binding
         if (
             binding["policyVersion"] != pin["policyVersion"]
             or binding["package"] != step["tool"].partition(".")[0]
@@ -463,9 +523,53 @@ class Service:
             raise conflict("PIN_CONFLICT", connectionId=binding["id"])
         return binding
 
+    def observe_remotes(self, token, recipe, source, base, refresh, refresh_policies):
+        """List the remote servers whose steps will be resolved anew, so
+        their pins come from the server's current tool list."""
+        if refresh_policies:
+            return
+        try:
+            compiler = Compiler(source, "recipe.py")
+            compiler.parse()
+        except Diagnostic:
+            return
+        with self.storage.transaction() as (conn, _, _):
+            self.authorize(conn, token, "publish")
+            try:
+                previous = (
+                    self.revision(conn, recipe, base)["lock"]["plan"]["steps"]
+                    if base != "new"
+                    else {}
+                )
+            except Diagnostic:
+                return
+            aliases = self.aliases(conn)
+            targets = set()
+            for step, (selector, _, _) in compiler.nodes.items():
+                old = previous.get(step)
+                if (
+                    old
+                    and old["selector"] == selector
+                    and "*" not in refresh
+                    and step not in refresh
+                ):
+                    continue
+                connection_id = aliases.get(
+                    selector.get("connection", selector["tool"].partition(".")[0])
+                )
+                if connection_id:
+                    record = self.connection(conn, connection_id)
+                    if is_remote(record) and record["enabled"]:
+                        targets.add(connection_id)
+        if targets:
+            self.remotes.observe(sorted(targets))
+
     def resolve(
         self, token, recipe, source, base, refresh=None, refresh_policies=False
     ):
+        self.observe_remotes(
+            token, recipe, source, base, refresh or [], refresh_policies
+        )
         with self.storage.transaction() as (conn, _, _):
             self.authorize(conn, token, "publish")
             self.verify_base(conn, recipe, base)
@@ -493,10 +597,17 @@ class Service:
                     if refresh_policies:
                         connection = self.connection(conn, pin["connectionId"])
                         pin["policyVersion"] = connection["policyVersion"]
-                        if (
-                            connection["contracts"].get(selector["tool"])
-                            != pin["contractFingerprint"]
-                        ):
+                        if is_remote(connection):
+                            listed = catalog.manifests.get(
+                                (connection["package"], catalog.recommended.get(connection["package"]))
+                            )
+                            current = (
+                                (listed or {}).get("tools", {}).get(selector["tool"].partition(".")[2])
+                                or {}
+                            ).get("upstreamFingerprint")
+                        else:
+                            current = connection["contracts"].get(selector["tool"])
+                        if current != pin["contractFingerprint"]:
                             raise conflict("CONTRACT_REFRESH_REQUIRED", step=step)
                     return pin
                 if refresh_policies and (not old or old["selector"] != selector):
@@ -675,6 +786,9 @@ class Service:
             }
 
     def build_identity(self, binding):
+        if is_remote(binding):
+            # A provider runs a remote server: there is no build to pin.
+            return {"remote": binding["id"]}
         profile = self.profiles.get(binding["profile"])
         return {
             "build": binding["build"],
@@ -729,6 +843,9 @@ class Service:
             raise conflict("FIXTURE_EVIDENCE_REQUIRED")
         for step in record["lock"]["plan"]["steps"].values():
             binding = self.check_pin(conn, step)
+            if is_remote(binding):
+                # Checked live before every call instead.
+                continue
             if not self.evidence(conn, "contract", self.contract_key(binding, step)):
                 raise conflict("CONTRACT_EVIDENCE_REQUIRED")
         return builds
@@ -1288,6 +1405,8 @@ class Service:
                 policy_changed = old is None or any(
                     old[key] != item[key] for key in reviewed_fields
                 )
+                if old and is_remote(old):
+                    raise conflict("REMOTE_CONNECTION_IN_CONSOLE", connection=id)
                 if old and old["package"] != item["package"]:
                     raise conflict("CONNECTION_PACKAGE_IMMUTABLE")
                 if old and old["build"] != item["build"]:

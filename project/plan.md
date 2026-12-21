@@ -583,7 +583,7 @@ development and CI use it. M6 verifies a real provider.
 
 ### Remote servers
 
-- [ ] Add a Streamable HTTP transport to the existing MCP adapter,
+- [x] Add a Streamable HTTP transport to the existing MCP adapter,
       negotiating 2026-07-28 and earlier revisions from 2025-03-26 on, with
       one transport session per connection per run. Apply the connection's
       timeout and the payload limit, refuse sampling, elicitation and roots
@@ -591,43 +591,44 @@ development and CI use it. M6 verifies a real provider.
       policy and cancellation checks are synchronized with the HTTP send as
       they are with stdio, including a cancellation that races a committed
       dispatch reservation.
-- [ ] List every page of a remote server's tools into immutable snapshots
+- [x] List every page of a remote server's tools into immutable snapshots
       with fingerprints, and serve them as generated packages through
-      `GET /catalog`, `nodes search`, `nodes show`, `packages snapshot` and
-      lock files. Verify that a reworded description keeps the fingerprint,
+      `GET /packages`, `search_nodes`, `show_node`, `packages snapshot` (which
+      `nodes search` and `nodes show` read) and lock files. Verify that a reworded description keeps the fingerprint,
       a changed read-only hint or schema changes it, and offline validation
       and tests work from a snapshot with the network disabled.
-- [ ] Classify tools by `readOnlyHint` and decode results by the
+- [x] Classify tools by `readOnlyHint` and decode results by the
       [remote rules](design.md#remote-servers). Verify that a tool without
       annotations needs a write approval, that JSON text decodes to fields
       and other text stays a string, and that a reference to an undeclared
       field fails with `MISSING_STATE_VALUE` before the dependent step
       sends.
-- [ ] Pin tool fingerprints and check them before every call, by
+- [x] Pin tool fingerprints and check them before every call, by
       subscription or by re-listing. Change a tool the run uses between
       its two steps and verify `TOOL_CONTRACT_CHANGED` before the second
       send. Change a tool it doesn't use and verify the run succeeds.
       Verify that resolving with a pin refresh lists the server again,
       reports the change and requires the new digest.
-- [ ] Implement [provider sign-in](design.md#signing-in-to-remote-servers)
+- [x] Implement [provider sign-in](design.md#signing-in-to-remote-servers)
       with a client ID metadata document and with dynamic registration,
       PKCE, bound `state` and the `resource` parameter, plus the static
       token form. Verify refresh before expiry and after a refused listing,
       serialized refreshes under rotation, `SIGN_IN_REQUIRED` before any
       send when refresh fails, recovery by signing in again without
       republishing, and revocation on disconnect.
-- [ ] Encrypt sign-ins with `ORCHEO_CREDENTIAL_KEY` and keep them outside
+- [x] Encrypt sign-ins with `ORCHEO_CREDENTIAL_KEY` and keep them outside
       the fenced history. Scan responses, locks, logs, events, audit records
       and run records for the synthetic server's tokens, as M4 did for test
       credentials.
-- [ ] Verify that no publication, upgrade or compatibility check sends a
+- [x] Verify that no publication, upgrade or compatibility check sends a
       request to the synthetic server, and that a dropped reply, a timeout,
       an error result and a `401` after a write is sent each leave the
       outcome `unknown` with no second send.
-- [ ] Add remote connections to the console's Connections page: add, sign
+- [x] Add remote connections to the console's Connections page: add, sign
       in, show tools as reads or writes, disable tools after confirming the
-      blocked revisions, refresh, retarget and disconnect, each recorded in
+      blocked revisions, refresh, rename and disconnect, each recorded in
       the audit log.
+      *Moving a remote connection or its alias to another server is deferred to after the MVP (2026-12-21): each remote connection has its own package, so recipes would change tool names anyway. Add the new server and resolve the recipe against it instead.*
 
 ### Schedules and webhooks
 
@@ -651,14 +652,13 @@ development and CI use it. M6 verifies a real provider.
       release delivery maps to `owner` and `repo`, that a non-matching
       action and invalid inputs are recorded without a run, and that the
       map preview matches what a real delivery does.
-- [ ] Pause triggers on a failed or `unknown` run, a revision that can't
+- [x] Pause triggers on a failed or `unknown` run, a revision that can't
       run, an owner without execute access at firing or at claim, and an
       acknowledged loss, each with a `trigger.paused` event, but not on a
       run a person cancels. Using the synthetic server's tool change,
       verify one failed run, one paused trigger, both events, and no
       further runs at later firings until the trigger is re-pointed or
       resumed.
-      *Remaining: the synthetic server's tool change, once remote servers exist. The other pause causes are verified in `tests/test_triggers.py`.*
 - [x] Generate, encrypt, show once and rotate webhook secrets. Scan MCP
       responses, logs, events and audit records for them.
 
@@ -672,13 +672,12 @@ development and CI use it. M6 verifies a real provider.
       and send coalesced `notifications/resources/updated`. Add
       `list_events`, and make `orcheo mcp` follow the event stream and
       forward events as `claude/channel` notifications.
-- [ ] Verify that a run failing on a changed tool yields one event and a
+- [x] Verify that a run failing on a changed tool yields one event and a
       notification within five seconds to a subscribed client, that a
       disconnected client catches up from its cursor, that a restore makes
       old cursors fail with `EVENT_CURSOR_STALE`, that a caller without
       read access receives nothing, and that events hold no inputs,
       outputs or tokens.
-      *Remaining: the changed-tool failure, once remote servers exist. Catch-up, stale cursors, access and contents are verified in `tests/test_events.py`.*
 
 ### Production server
 
@@ -692,10 +691,9 @@ development and CI use it. M6 verifies a real provider.
       requests are still answered, forwarded addresses from anything but
       loopback are ignored, and a test enumerating every route finds none
       outside the public list that answers without a valid token.
-- [ ] Add an example proxy configuration, the new environment settings and
+- [x] Add an example proxy configuration, the new environment settings and
       remote connections to the operator guide, and extend `orcheo doctor`
       for the credential key, the public URL and the limits in force.
-      *Remaining: remote connections in the operator guide and the credential key in `orcheo doctor`, with the remote servers stream.*
 
 **M5 passes** when these checks pass against the synthetic server, and the
 remote recipe runs end to end through the production server behind a

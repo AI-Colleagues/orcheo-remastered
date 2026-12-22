@@ -321,6 +321,28 @@ def test_repointing_needs_the_new_revisions_approval(tmp_path):
 
 
 @needs_database
+def test_changing_what_a_trigger_runs_makes_the_caller_its_owner(tmp_path):
+    service, published, reviewed = setup(tmp_path)
+    service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    trigger = schedule(service, published, reviewed)
+    owner = trigger["owner"]
+    runner = "runner-token-" + new_id()
+    service.change_grant(TOKEN, "runner", ["read", "execute"], runner)
+    # Pausing and resuming leave the owner as it was.
+    service.triggers.update(runner, trigger["id"], {"paused": True})
+    resumed = service.triggers.update(runner, trigger["id"], {"paused": False})
+    assert resumed["owner"] == owner
+    # Firings act as the owner, so changing their inputs or schedule makes
+    # the caller the owner instead of running the change as someone else.
+    changed = service.triggers.update(runner, trigger["id"], {"inputs": INPUTS})
+    assert changed["owner"] == "runner"
+    rescheduled = service.triggers.update(
+        TOKEN, trigger["id"], {"schedule": {"cron": "0 10 * * *", "timezone": "UTC"}}
+    )
+    assert rescheduled["owner"] == owner
+
+
+@needs_database
 def test_acknowledging_a_loss_pauses_every_trigger(tmp_path):
     service, published, reviewed = setup(tmp_path)
     service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")

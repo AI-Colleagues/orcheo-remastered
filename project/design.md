@@ -910,7 +910,7 @@ write approval record intent and grant no permissions.
 | `GET /runs/{id}` | Return state, step history, safe diagnostics and authorized named outputs. Each settled step records whether its call began sending, so a step that failed before dispatch reads as not sent. When the run did not succeed, list completed and unresolved writes first. |
 | `GET /runs` | List safe run summaries newest first, without inputs or outputs, optionally filtered by recipe and state. Page with `limit` (1 to 200, default 50) and `before`, the last run ID of the previous page. While history is unverified, only administer access may read it, as a snapshot. |
 | `POST /runs/{id}/cancel` | Cancel a queued run, or durably record the cancellation of a running run under the same lock used for dispatch and transport send. Acknowledgment guarantees that no new request will be sent for the run. Calls already sent still settle and record their outcomes. |
-| `GET /triggers`, `POST /triggers`, `PATCH /triggers/{id}`, `DELETE /triggers/{id}` | List triggers with read access. Create, update, pause, resume and delete them with execute access, as [schedules and webhooks](#schedules-and-webhooks) describes. Creating a trigger or pointing it at a revision checks the approval as `POST /runs` does, and the caller becomes its owner. |
+| `GET /triggers`, `POST /triggers`, `PATCH /triggers/{id}`, `DELETE /triggers/{id}` | List triggers with read access. Create, update, pause, resume and delete them with execute access, as [schedules and webhooks](#schedules-and-webhooks) describes. Creating a trigger or pointing it at a revision checks the approval as `POST /runs` does. The caller becomes its owner, as they do when changing its inputs, schedule or webhook mapping. |
 | `POST /triggers/{id}/secret`, `POST /triggers/{id}/map`, `GET /triggers/{id}/firings` | Rotate a webhook secret and return it once, to a first-party sign-in only. Show the inputs and condition results a sample delivery would produce. List firings, newest first. |
 | `POST /hooks/{trigger_id}` | Public. Verify a webhook delivery and start at most one run for it, as [schedules and webhooks](#schedules-and-webhooks) describes. |
 
@@ -1011,16 +1011,21 @@ browser.
   refreshed before every request. Refresh once when the tool listing that
   precedes a call is refused with `401`. Serialize
   refreshes for each connection, because refresh tokens may rotate.
-- **Fail.** When a refresh fails or the listing is still refused, mark the
-  connection as needing sign-in and fail the step before sending its call
-  with `SIGN_IN_REQUIRED`. The run's event carries that code. A `401`
-  answer to a write call that was already sent leaves its outcome
-  `unknown`, like any other error after dispatch.
+- **Fail.** When the provider refuses a refresh with an OAuth error answer
+  (`400` or `401`), or the listing is still refused, mark the connection as
+  needing sign-in and fail the step before sending its call with
+  `SIGN_IN_REQUIRED`. When the provider can't be reached or answers with
+  another status, such as `429` or `503`, keep the sign-in and fail the step
+  before sending its call with `PROVIDER_UNAVAILABLE`. The run's event
+  carries the code. A `401` answer to a write call that was already sent
+  leaves its outcome `unknown`, like any other error after dispatch.
 - **Renew.** Signing in again replaces the tokens without changing the
   connection ID or policy version, so existing revisions run again without
-  republishing. Disconnecting revokes the tokens at the provider when it
-  supports [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009) and deletes
-  them. A restored database can hold refresh tokens the provider has since
+  republishing. It doesn't revoke the replaced tokens: a provider may return
+  the same refresh token, or end the whole grant when one token is revoked.
+  Disconnecting revokes the tokens at the provider when it supports
+  [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009) and deletes them. A
+  restored database can hold refresh tokens the provider has since
   replaced; the first failed refresh then asks for a new sign-in.
 
 The audit log records adding, signing in to, refreshing and disconnecting
@@ -1287,9 +1292,10 @@ failure.
   approval, as a manual run would, so no write ever runs under an approval
   that someone didn't obtain for its exact revision.
 - **Owner.** The actor who creates a trigger, or last points it at a
-  revision, owns it. Each firing acts as the owner and checks the owner's
-  current execute access when it submits the run, and the worker checks it
-  again when it claims the run.
+  revision or changes its inputs, schedule or webhook mapping, owns it.
+  Each firing acts as the owner and checks the owner's current execute
+  access when it submits the run, and the worker checks it again when it
+  claims the run.
 - **Schedule.** A five-field cron expression and an IANA timezone. A local
   time that the clock skips is not fired and a repeated one fires once, at
   its first occurrence, so an hourly schedule skips the repeated hour. When
@@ -1359,14 +1365,15 @@ produce, without starting a run.
 Every private table carries `workspace_id`. Use composite keys and foreign
 keys that include it, including those between a run and its revision. An
 explicit workspace context is required for every repository operation.
-Public, immutable package manifests can be shared.
+Public, immutable package manifests can be shared. A remote server's tool
+listings are private to its workspace and are never stored with them.
 Use never-reused identifiers for revisions, runs, connections and policy
 versions, including after an acknowledged loss. The example IDs in these
 documents stand for actual identifiers returned by the service.
 
 | Record | Data and invariants |
 | --- | --- |
-| Connection | Stable connection ID, server profile and approved build, grant, secret handle, policy version and enabled state. An active alias names one connection in the workspace. Credential rotation preserves the connection ID. Changing reviewed connection restrictions requires a new, never-reused policy version for that connection. Retargeting points the alias at another connection ID. Retain the old connection record for referenced revisions. A remote connection holds its URL, package name and sign-in state instead of a server profile and build, and its disabled tools are its policy. Its package belongs to it alone, so its alias isn't retargeted: moving to another server means adding that server and resolving the recipe against its tools. |
+| Connection | Stable connection ID, server profile and approved build, grant, secret handle, policy version and enabled state. An active alias names one connection in the workspace. Credential rotation preserves the connection ID. Changing reviewed connection restrictions requires a new, never-reused policy version for that connection. Retargeting points the alias at another connection ID. Retain the old connection record for referenced revisions. A remote connection holds its URL, package name and sign-in state instead of a server profile and build, and its disabled tools are its policy. Its package belongs to it alone, so its alias isn't retargeted: moving to another server means adding that server and resolving the recipe against its tools. `connections apply` refuses to give a local connection a remote connection's alias or package name. |
 | Remote tool snapshot | Connection ID, never-reused snapshot ID, time and each listed tool's name, schemas, annotations and fingerprint. Immutable. The newest is the connection's generated package; retain older ones while a revision's lock refers to them. |
 | Sign-in | Connection ID, kind (OAuth or static token), encrypted tokens, expiry, OAuth client registration and authorization server, and the time of the last refresh or failure. Kept outside the fenced history and never returned by any operation. |
 | Event | Workspace ID, restore epoch, never-reused sequence number, time, kind, recipe, revision and run IDs, any trigger ID, final state or pause reason, and any failed step and safe diagnostic code. Inserted in the transaction that records the run's final state or the trigger's pause, and deleted after 30 days. |
@@ -1721,8 +1728,9 @@ reservation replaces any unresolved reservation from the previous history
 (or establishes the external state if it was lost). In the same database
 transaction, record the acknowledgment, mark every queued, running or
 unresolved run in the restored data `unknown` with a history-loss
-diagnostic and record the new head. Preserve completed step records and
-mark unresolved dispatched writes unknown. Finalize the reserved head
+diagnostic and record the new head. A run that was already `unknown` keeps
+its end time and gains that diagnostic only once. Preserve completed step
+records and mark unresolved dispatched writes unknown. Finalize the reserved head
 after commit and leave the pause set. If interrupted, a matching pending
 head can be finalized as usual. Otherwise remain paused and require an
 explicit recovery or renewed loss acknowledgment after confirming all

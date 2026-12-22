@@ -215,15 +215,18 @@ class Remotes:
     def store_credentials(self, connection_id, value):
         sealed = self.seal(value)
         with self.db() as conn:
-            conn.execute(
-                """
-                INSERT INTO remote_credentials(workspace_id,connection_id,sealed,status)
-                VALUES (%s,%s,%s,'active')
-                ON CONFLICT(workspace_id,connection_id) DO UPDATE
-                SET sealed=excluded.sealed, status='active', updated=clock_timestamp()
-                """,
-                (self.workspace, connection_id, sealed),
-            )
+            self.write_credentials(conn, connection_id, sealed)
+
+    def write_credentials(self, conn, connection_id, sealed):
+        conn.execute(
+            """
+            INSERT INTO remote_credentials(workspace_id,connection_id,sealed,status)
+            VALUES (%s,%s,%s,'active')
+            ON CONFLICT(workspace_id,connection_id) DO UPDATE
+            SET sealed=excluded.sealed, status='active', updated=clock_timestamp()
+            """,
+            (self.workspace, connection_id, sealed),
+        )
 
     def load_credentials(self, connection_id):
         with self.db() as conn:
@@ -309,6 +312,10 @@ class Remotes:
             status, answer = fetch(
                 "POST", value["tokenEndpoint"], form=form, headers=headers
             )
+            if status not in (200, 400, 401):
+                # Only an OAuth error answer refuses a refresh (RFC 6749
+                # section 5.2). An outage or rate limit keeps the sign-in.
+                raise Diagnostic("PROVIDER_UNAVAILABLE")
             tokens = self.tokens(status, answer)
             if tokens is None:
                 conn.execute(
@@ -593,6 +600,9 @@ class Remotes:
         with self.storage.transaction() as (conn, _, _):
             self.service.authorize(conn, token, "administer")
             self.check_names(conn, package, alias)
+        # Seal the token before anything is stored, so a missing credential
+        # key leaves no connection behind.
+        sealed = None if static is None else self.seal({"kind": "token", "access": static})
         record = {
             "id": None,
             "kind": "remote",
@@ -635,6 +645,9 @@ class Remotes:
             if snapshot is not None:
                 snapshot["connection"] = record["id"]
                 self.save_snapshot(conn, snapshot)
+            if sealed is not None:
+                # Stored with the connection, so neither exists without the other.
+                self.write_credentials(conn, record["id"], sealed)
             self.storage.audit(
                 conn,
                 actor,
@@ -645,8 +658,6 @@ class Remotes:
                 host=urlsplit(url).hostname,
                 auth=record["auth"],
             )
-        if static is not None:
-            self.store_credentials(record["id"], {"kind": "token", "access": static})
         with self.storage.transaction() as (conn, _, _):
             return self.view(conn, record)
 
@@ -952,7 +963,6 @@ class Remotes:
         tokens = self.tokens(status, answer)
         if tokens is None:
             raise Diagnostic("SIGN_IN_FAILED")
-        previous = self.existing(connection_id)
         value = {
             "kind": "oauth",
             **tokens,
@@ -962,9 +972,10 @@ class Remotes:
             "revocationEndpoint": pending["revocationEndpoint"],
             "resource": pending["resource"],
         }
+        # The previous tokens are replaced, not revoked: a provider may hand
+        # back the same refresh token, or end the whole grant for this
+        # client when one token is revoked, which would void the new ones.
         self.store_credentials(connection_id, value)
-        if previous and previous.get("kind") == "oauth":
-            self.revoke(previous)
         with self.storage.transaction() as (conn, _, _):
             record = self.remote(conn, connection_id)
             alias = self.alias(conn, connection_id)

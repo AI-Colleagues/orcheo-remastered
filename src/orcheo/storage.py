@@ -369,19 +369,23 @@ class Storage:
             finished = []
             for row in rows:
                 run = row["record"]
-                if run["state"] in ("queued", "running", "unknown"):
-                    if run["state"] != "unknown":
-                        finished.append(run)
+                if run["state"] in ("queued", "running"):
+                    finished.append(run)
                     run["state"] = "unknown"
                     run["finished"] = datetime.now(timezone.utc).isoformat()
+                elif run["state"] != "unknown":
+                    continue
+                # A run that already ended unknown keeps its end time, and
+                # gains the history-loss diagnostic only once.
+                if not any(d.get("code") == "HISTORY_LOSS" for d in run["diagnostics"]):
                     run["diagnostics"].append({"code": "HISTORY_LOSS"})
-                    for step in run["steps"].values():
-                        if step["state"] == "dispatching":
-                            step["state"] = "unknown"
-                    conn.execute(
-                        "UPDATE runs SET record=%s WHERE workspace_id=%s AND id=%s",
-                        (Jsonb(run), self.workspace, row["id"]),
-                    )
+                for step in run["steps"].values():
+                    if step["state"] == "dispatching":
+                        step["state"] = "unknown"
+                conn.execute(
+                    "UPDATE runs SET record=%s WHERE workspace_id=%s AND id=%s",
+                    (Jsonb(run), self.workspace, row["id"]),
+                )
             self.audit(conn, actor, "acknowledge-loss", reason=reason)
             conn.execute(
                 "UPDATE workspaces SET head=%s WHERE workspace_id=%s",

@@ -630,6 +630,10 @@ class Triggers:
                 trigger["schedule"] = self.schedule(body["schedule"], self.clock())
             if "inputs" in body:
                 trigger["inputs"] = body["inputs"]
+            if {"inputs", "schedule", "webhook"} & body.keys():
+                # Each firing acts as the owner, so whoever changes what or
+                # when it runs becomes the owner, as a re-point does.
+                trigger["owner"] = actor
             self.check_inputs(
                 plan, trigger["kind"], trigger["inputs"], trigger.get("webhook")
             )

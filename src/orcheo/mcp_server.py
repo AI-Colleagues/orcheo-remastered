@@ -159,6 +159,7 @@ HINTS = {
     "INVALID_SCHEDULE": "Use a five-field cron expression and an IANA timezone, as reason explains.",
     "TOOL_CONTRACT_CHANGED": "The remote server changed this tool's schema or read-only hint since the revision pinned it, so the step wasn't sent. Resolve with refresh_steps naming the step, update the recipe if its arguments changed, review the new plan and publish.",
     "SIGN_IN_REQUIRED": "The remote connection's sign-in expired or was refused. An administrator must sign in again on the console's Connections page; the revision needs no change.",
+    "PROVIDER_UNAVAILABLE": "The remote connection's sign-in provider couldn't be reached or was temporarily unavailable, so the step wasn't sent. The sign-in is kept: run again later; the revision needs no change.",
     "REMOTE_TOOL_VERSION": "Remote tools have no package version. Select the tool without version=; the lock pins the server listing it was resolved from.",
     "REMOTE_REQUIRES_CONSOLE": "Remote connections are added, signed in to and changed on the console's Connections page.",
     "WORKER_SLOT_HELD": "The check needs the host's execution slot. Stop the worker service on the host first (systemctl stop orcheo-worker@<workspace>) and start it again after resuming.",

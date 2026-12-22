@@ -548,9 +548,12 @@ steps a change affects.
 Orcheo refreshes access tokens before they expire and once after a refused
 request. If the provider refuses the refresh, runs that use the connection
 fail with `SIGN_IN_REQUIRED` before sending; sign in again, and the same
-revisions run. A write that was sent and whose reply was lost, timed out,
-failed or was refused ends with an unknown outcome and is never sent again;
-a trigger that started it pauses. Check the provider before resuming.
+revisions run. If the provider is down or rate-limits the refresh, they fail
+with `PROVIDER_UNAVAILABLE` before sending and the sign-in is kept, so the
+next run works once the provider recovers. A write that was sent and whose
+reply was lost, timed out, failed or was refused ends with an unknown
+outcome and is never sent again; a trigger that started it pauses. Check the
+provider before resuming.
 
 **Disconnect** disables the connection, revokes its tokens at the provider
 and deletes them; signing in again and choosing **Enable** reconnects it.
@@ -605,7 +608,9 @@ acknowledged. Read the run before resuming with
 may have written. Point a trigger at a fixed revision with
 `--revision <revision> --approval-file approval.json`, which also resumes
 it. `orcheo triggers firings <trigger>` lists what each firing did; firing
-records are kept for 30 days. Agents can create schedules and pause, resume,
+records are kept for 30 days. Whoever creates a trigger, re-points it or
+changes its inputs, schedule or webhook mapping becomes its owner, and its
+firings run as them. Agents can create schedules and pause, resume,
 re-point and delete any trigger, but never see a webhook secret.
 
 ## Runtime and server updates

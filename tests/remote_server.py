@@ -105,6 +105,8 @@ class RemoteServer:
         self.redirect = None
         self.on_call = None
         self.fail_refresh = False
+        # A status the token endpoint answers refreshes with, as in an outage.
+        self.refresh_outage = None
         self.server = ThreadingHTTPServer(("127.0.0.1", port), self.handler())
         self.server.daemon_threads = True
         # Orcheo closes each connection after its answer.
@@ -531,6 +533,10 @@ class RemoteServer:
                 if grant == "refresh_token":
                     if outer.refresh_delay:
                         time.sleep(outer.refresh_delay)
+                    if outer.refresh_outage:
+                        with outer.lock:
+                            outer.refresh_counter += 1
+                        return self.reply(outer.refresh_outage, {"error": "temporarily_unavailable"})
                     with outer.lock:
                         outer.refresh_counter += 1
                         record = outer.refresh.pop(form.get("refresh_token"), None)

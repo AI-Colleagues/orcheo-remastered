@@ -206,12 +206,16 @@ class Service:
         """The workspace catalog: bundled and registered packages, and with
         `remote`, every remote snapshot, recommending each connection's
         latest listing."""
-        stored = conn.execute("SELECT manifest FROM packages").fetchall()
+        # Every workspace shares `packages`, so it holds only public
+        # manifests. A remote package's listings are private to its
+        # workspace and come from its own snapshots; any remote row an
+        # earlier version stored here is ignored.
+        stored = conn.execute(
+            "SELECT manifest FROM packages WHERE manifest->>'kind' IS DISTINCT FROM 'remote'"
+        ).fetchall()
         catalog = Catalog()
         for row in stored:
             manifest = row["manifest"]
-            if manifest.get("kind") == "remote" and not remote:
-                continue
             catalog.register(manifest)
             catalog.recommended.setdefault(manifest["package"], manifest["version"])
         for row in conn.execute(
@@ -239,7 +243,9 @@ class Service:
                 manifest["tools"],
             )
             if (
-                not isinstance(package, str)
+                # Remote manifests come only from a connection's own listing.
+                manifest.get("kind") == "remote"
+                or not isinstance(package, str)
                 or not re.fullmatch(r"[a-z][a-z0-9_-]*", package)
                 or not isinstance(version, str)
                 or not tools
@@ -772,6 +778,9 @@ class Service:
                 (self.workspace, recipe, revision, Jsonb(record)),
             )
             for manifest in authoritative.manifests:
+                if manifest.get("kind") == "remote":
+                    # Already kept in this workspace's remote snapshots.
+                    continue
                 conn.execute(
                     "INSERT INTO packages VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
                     (manifest["package"], manifest["version"], Jsonb(manifest)),
@@ -1407,6 +1416,16 @@ class Service:
                 )
                 if old and is_remote(old):
                     raise conflict("REMOTE_CONNECTION_IN_CONSOLE", connection=id)
+                # A remote connection's alias and package belong to it alone,
+                # so a local connection can take neither.
+                holder = current.get(aliases.get(alias))
+                if holder is not None and is_remote(holder):
+                    raise conflict("ALIAS_IN_USE", alias=alias)
+                if any(
+                    is_remote(other) and other["package"] == item["package"]
+                    for other in current.values()
+                ):
+                    raise conflict("PACKAGE_NAME_IN_USE", package=item["package"])
                 if old and old["package"] != item["package"]:
                     raise conflict("CONNECTION_PACKAGE_IMMUTABLE")
                 if old and old["build"] != item["build"]:

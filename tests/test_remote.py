@@ -719,10 +719,13 @@ def test_oauth_sign_in_binds_state_to_the_session_and_runs(tmp_path, document, c
             for r in server.mcp_requests()[signed_in:]
         )
 
-        # Signing in again replaces the sign-in and revokes the old tokens.
-        old = set(server.access)
+        # Signing in again replaces the sign-in without revoking the old
+        # tokens: a provider may end the whole grant when one is revoked.
         sign_in(service, added["id"])
-        assert old <= set(server.revoked)
+        assert server.revoked == []
+        run = submit(service, published)
+        work(service)
+        assert service.get_run(TOKEN, run["id"])["state"] == "succeeded"
         output = capfd.readouterr()
         scan(
             service,
@@ -839,6 +842,87 @@ def test_a_refused_refresh_needs_sign_in_before_anything_is_sent(tmp_path):
 
 
 @needs_database
+@pytest.mark.parametrize("status", [429, 503])
+def test_a_provider_outage_keeps_the_sign_in(tmp_path, status):
+    service = workspace(tmp_path)
+    with RemoteServer(auth="oauth") as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        sign_in(service, added["id"])
+        published, _ = publish(service)
+        server.refresh_outage = status
+        server.expire_tokens()
+        run = submit(service, published)
+        work(service)
+        result = service.get_run(TOKEN, run["id"])
+        assert result["state"] == "failed"
+        assert steps(result)["fetch"]["diagnostic"]["code"] == "PROVIDER_UNAVAILABLE"
+        assert steps(result)["fetch"]["sent"] is False
+        assert server.calls == []
+        [connection] = service.connections(TOKEN)
+        assert connection["signIn"] == "active"
+
+        # Once the provider recovers, the same sign-in works.
+        server.refresh_outage = None
+        run = submit(service, published)
+        work(service)
+        assert service.get_run(TOKEN, run["id"])["state"] == "succeeded"
+
+
+@needs_database
+def test_a_remote_listing_stays_in_its_workspace(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    first = workspace(tmp_path / "a")
+    second = workspace(tmp_path / "b")
+    with RemoteServer() as server:
+        first.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        publish(first)
+
+    def packages(service):
+        with service.storage.transaction() as (conn, _, _):
+            return {package for package, _ in service.catalog(conn).manifests}
+
+    assert "tracker" in packages(first)
+    assert "tracker" not in packages(second)
+    with pytest.raises(Diagnostic, match="INVALID_PACKAGE_MANIFEST"):
+        second.register_package(TOKEN, manifest("tracker", "tracker", DEFAULT_TOOLS))
+
+
+@needs_database
+def test_connections_apply_never_takes_a_remote_alias_or_package(tmp_path):
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+    epoch = service.epoch(TOKEN)["epoch"]
+    local = {
+        "id": f"conn_{epoch}_{new_id()}",
+        "alias": "tracker",
+        "package": "github",
+        "profile": "github",
+        "build": "1" * 64,
+        "allowedTools": ["github.get_latest_release"],
+        "contracts": {"github.get_latest_release": "2" * 64},
+        "policy": {"repositories": ["acme/widget"]},
+        "enabled": True,
+    }
+    same_package = {
+        **local,
+        "alias": "issues",
+        "package": "tracker",
+        "allowedTools": ["tracker.get_issue"],
+        "contracts": {"tracker.get_issue": "2" * 64},
+        "policy": {},
+    }
+    for dry_run in (True, False):
+        with pytest.raises(Diagnostic, match="ALIAS_IN_USE"):
+            service.connections_apply(TOKEN, [local], dry_run)
+        with pytest.raises(Diagnostic, match="PACKAGE_NAME_IN_USE"):
+            service.connections_apply(TOKEN, [same_package], dry_run)
+    [connection] = service.connections(TOKEN)
+    assert (connection["id"], connection["alias"]) == (added["id"], "tracker")
+
+
+@needs_database
 def test_disconnect_needs_impact_acceptance_and_revokes_tokens(tmp_path):
     service = workspace(tmp_path)
     with RemoteServer(auth="oauth") as server:
@@ -900,6 +984,21 @@ def test_a_static_token_is_kept_encrypted_and_sent_only_to_its_server(tmp_path):
         result = service.get_run(TOKEN, run["id"])
         assert result["state"] == "succeeded"
         scan(service, server, added, result, service.connections(TOKEN))
+
+
+@needs_database
+def test_a_static_token_without_a_credential_key_stores_nothing(tmp_path):
+    service = workspace(tmp_path)
+    key, service.remotes.cipher = service.remotes.cipher, None
+    with RemoteServer(auth="token") as server:
+        with pytest.raises(Diagnostic, match="CREDENTIAL_KEY_REQUIRED"):
+            service.remotes.add(TOKEN, server.url, "tracker", "tracker", server.static_token)
+        assert service.connections(TOKEN) == []
+        assert server.requests == []
+        # With the key set, the same connection can be added.
+        service.remotes.cipher = key
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker", server.static_token)
+        assert added["auth"] == "token" and added["signIn"] == "active"
 
 
 def call(port, method, path, body=None, token=TOKEN):

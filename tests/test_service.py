@@ -368,6 +368,35 @@ def test_restore_with_divergent_head_and_epoch_keys(tmp_path):
         )
 
 
+def test_a_later_loss_keeps_how_unknown_runs_ended(tmp_path):
+    service, _, _ = environment(tmp_path)
+    publication = publish(service)
+    compatibility(service)
+    queued, _, _ = submit(service, publication)
+
+    def lose_history():
+        with service.storage.connect() as conn:
+            head = service.storage.db_head(conn)
+            conn.execute(
+                "UPDATE workspaces SET head=%s WHERE workspace_id=%s",
+                (Jsonb({**head, "transaction": new_id()}), service.workspace),
+            )
+        service.storage.acknowledge_loss(
+            lambda conn: service.authorize(conn, TOKEN, "administer"),
+            "test lost history",
+        )
+        with service.storage.transaction() as (conn, _, _):
+            return service.run_record(conn, queued["id"])
+
+    first = lose_history()
+    assert first["state"] == "unknown"
+    assert [d["code"] for d in first["diagnostics"]] == ["HISTORY_LOSS"]
+    # A second loss leaves the run's end time and diagnostics as they were.
+    second = lose_history()
+    assert second["finished"] == first["finished"]
+    assert second["diagnostics"] == first["diagnostics"]
+
+
 def test_missing_release_and_cancelled_queue(tmp_path):
     service, _, exports = environment(tmp_path)
     publication = publish(service)

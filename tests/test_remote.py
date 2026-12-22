@@ -118,6 +118,74 @@ def test_offline_validation_works_from_a_snapshot_with_the_network_disabled(monk
         compile_source(SOURCE.replace("key=state.key", "id=state.key"), "recipe.py", catalog)
 
 
+def test_nullable_remote_arguments_and_results_compile():
+    tools = {
+        "get_issue": {
+            **DEFAULT_TOOLS["get_issue"],
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string"},
+                    "title": {"type": ["string", "null"]},
+                    "assignee": {
+                        "type": ["object", "null"],
+                        "properties": {"name": {"type": "string"}},
+                        "required": ["name"],
+                    },
+                },
+                "required": ["key", "title", "assignee"],
+            },
+        },
+        "create_issue": {
+            **DEFAULT_TOOLS["create_issue"],
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "team": {"type": "string", "minLength": 1},
+                    "title": {"type": ["string", "null"]},
+                    "owner": {"type": ["string", "null"]},
+                    "count": {"type": ["number", "null"]},
+                },
+                "required": ["team", "title"],
+            },
+        },
+    }
+    generated = manifest("tracker", "tracker", tools)
+    catalog = Catalog([generated], {"tracker": generated["version"]})
+    call = "create_issue(team=state.team, title=state.fetch.title)"
+
+    def compile_with(arguments):
+        return compile_source(
+            SOURCE.replace(call, f"create_issue({arguments})"), "recipe.py", catalog
+        )
+
+    def deferred(compiled):
+        """Arguments the runtime checks; the output is always among them,
+        because create_issue declares no result schema."""
+        return {
+            item["path"]
+            for item in compiled.diagnostics
+            if item["code"] == "RUNTIME_STATE_CHECK" and item["path"].startswith("/steps/")
+        }
+
+    # A string literal, a string input and an integer fit nullable arguments,
+    # and a field can be read through a nullable object.
+    compiled = compile_with(
+        'team=state.team, title="Fix it", owner=state.fetch.assignee.name, count=3'
+    )
+    assert compiled.plan["steps"]["file"]["args"]["title"] == "Fix it"
+    assert deferred(compiled) == {"/steps/file/args/owner"}
+    assert deferred(compile_with("team=state.team, title=state.key")) == set()
+    # A nullable result passed to a string argument is checked at run time.
+    compiled = compile_with("team=state.fetch.title, title=state.key")
+    assert deferred(compiled) == {"/steps/file/args/team"}
+    # A value of no accepted type is still refused.
+    with pytest.raises(Diagnostic, match="INVALID_ARGUMENT_TYPE"):
+        compile_with("team=state.team, title=7")
+    with pytest.raises(Diagnostic, match="INVALID_ARGUMENT_TYPE"):
+        compile_with("team=state.team, title=state.key, count=state.key")
+
+
 def test_both_protocol_revisions_list_every_page_and_call():
     for mode in ("modern", "legacy"):
         with RemoteServer(mode=mode) as server:

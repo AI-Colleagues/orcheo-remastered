@@ -122,6 +122,17 @@ def validate_value(value, schema, code, path, step=None):
         raise Diagnostic(code, **details)
 
 
+def schema_types(schema):
+    """The JSON types a schema allows, as a set, or None when it doesn't
+    say. A remote tool may list several, as in ["string", "null"]."""
+    kind = schema.get("type")
+    if isinstance(kind, str):
+        return {kind}
+    if isinstance(kind, list) and kind and all(isinstance(k, str) for k in kind):
+        return set(kind)
+    return None
+
+
 def reference(expr):
     return isinstance(expr, dict) and set(expr) == {"$state"}
 
@@ -595,34 +606,28 @@ class Compiler:
             schema = available[root]
             uncertain = False
             for part in parts:
-                kind = schema.get("type")
-                if kind == "object" and type(part) is str:
+                kinds = schema_types(schema)
+                if kinds and "object" in kinds and type(part) is str:
                     properties = schema.get("properties", {})
                     if (
                         part not in properties
                         and schema.get("additionalProperties") is False
                     ):
                         self.fail("UNKNOWN_STATE_PATH", node, step=step, path=path)
+                    # A nullable object may be null when the step runs.
+                    uncertain |= len(kinds) > 1
                     uncertain |= part not in schema.get("required", [])
                     schema = properties.get(part, {})
-                elif kind == "array" and type(part) is int:
+                elif kinds and "array" in kinds and type(part) is int:
                     uncertain = True
                     schema = schema.get("items", {})
-                elif not kind:
+                elif not kinds:
                     uncertain = True
                     schema = {}
                 else:
                     self.fail("INVALID_STATE_PATH", node, step=step, path=path)
             if uncertain:
-                self.diagnostics.append(
-                    {
-                        "severity": "warning",
-                        "code": "RUNTIME_STATE_CHECK",
-                        "step": step,
-                        "path": path,
-                        "source": self.location(node),
-                    }
-                )
+                self.runtime_check(node, path, step)
             return schema
         if isinstance(expr, dict):
             return {
@@ -653,22 +658,37 @@ class Compiler:
         }[type(expr)]
         return {"type": kind}
 
+    def runtime_check(self, node, path, step):
+        """Note a value the compiler can't prove valid; the runtime checks
+        it before the step's call."""
+        warning = {
+            "severity": "warning",
+            "code": "RUNTIME_STATE_CHECK",
+            "step": step,
+            "path": path,
+            "source": self.location(node),
+        }
+        if warning not in self.diagnostics:
+            self.diagnostics.append(warning)
+
     def check_expression(self, expr, inferred, expected, node, path, step):
-        actual_type = inferred.get("type")
-        expected_type = expected.get("type")
-        if (
-            actual_type
-            and expected_type
-            and actual_type != expected_type
-            and (actual_type, expected_type) != ("integer", "number")
-        ):
-            self.fail(
-                "INVALID_ARGUMENT_TYPE",
-                node,
-                step=step,
-                path=path,
-                expected=expected_type,
-            )
+        # Either side may list several types, as a nullable value does.
+        actual = schema_types(inferred)
+        accepted = schema_types(expected)
+        if actual and accepted:
+            if "number" in accepted:
+                accepted = accepted | {"integer"}
+            if not actual & accepted:
+                self.fail(
+                    "INVALID_ARGUMENT_TYPE",
+                    node,
+                    step=step,
+                    path=path,
+                    expected=expected["type"],
+                )
+            if actual - accepted:
+                # It may have another type when the step runs.
+                self.runtime_check(node, path, step)
         if expected.get("x-literal") and is_dynamic(expr):
             self.fail("LITERAL_ARGUMENT_REQUIRED", node, step=step, path=path)
         if not is_dynamic(expr):

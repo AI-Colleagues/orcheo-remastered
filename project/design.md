@@ -365,8 +365,12 @@ result, so the runtime can be replaced without changing recipes.
    When
    reviewing or editing a published revision, use its exported lock file
    and preserve existing pins. Check argument names, types, routing and
-   state availability. Flag optional paths, and every result path of a
-   tool without an output schema, for runtime checks.
+   state availability. A schema may list several types, as a nullable
+   remote argument or result does; a value is refused only when none of
+   its types is accepted. Flag optional paths, paths through a nullable
+   object, values that may have a type the argument doesn't accept, and
+   every result path of a tool without an output schema, for runtime
+   checks.
 3. **Record.** Emit a versioned JSON intermediate representation (IR)
    containing the resolved nodes, arguments, state paths, edges and output
    projections. Store the original source, source map, compiler version

@@ -162,9 +162,10 @@ export function mount(root, ctx) {
   async function showTools(connection, area) {
     replace(area, loading());
     try {
-      const { tools } = await api.remoteTools(connection.id, { signal: ctx.signal });
+      // The reply's connection is as current as its tools.
+      const { connection: current, tools } = await api.remoteTools(connection.id, { signal: ctx.signal });
       if (!ctx.alive()) return;
-      replace(area, toolTable(connection, tools));
+      replace(area, toolTable(current, tools));
     } catch (error) {
       if (ctx.alive()) replace(area, errorCallout(error, { retry: () => showTools(connection, area) }));
     }
@@ -195,12 +196,14 @@ export function mount(root, ctx) {
         },
       },
     ];
+    // A disabled tool the server no longer lists has no box, and stays disabled
+    // so that it doesn't come back enabled.
+    const disabled = () => [
+      ...connection.disabledTools.filter((tool) => !boxes.has(tool)),
+      ...[...boxes].filter(([, box]) => !box.checked).map(([tool]) => tool),
+    ];
     const save = admin
-      ? button("Save enabled tools", {
-          size: "sm",
-          kind: "primary",
-          onClick: () => update(connection, { disabledTools: [...boxes].filter(([, box]) => !box.checked).map(([tool]) => tool) }, "Tools updated"),
-        })
+      ? button("Save enabled tools", { size: "sm", kind: "primary", onClick: () => update(connection, { disabledTools: disabled() }, "Tools updated") })
       : null;
     return h("div", null, table({ columns, rows: tools, caption: `Tools of ${connection.alias}` }), save ? h("div", { class: "row-actions" }, save) : null);
   }

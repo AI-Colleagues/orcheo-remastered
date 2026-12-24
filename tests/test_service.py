@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from cryptography.fernet import Fernet
+from jsonschema import Draft202012Validator
 from psycopg.types.json import Jsonb, set_json_loads
 
 from orcheo.compatibility import runtime_check
@@ -1412,3 +1413,46 @@ def test_the_last_administrator_with_a_token_keeps_administer(tmp_path):
     service.change_grant(rotated, "second", ["administer"], second)
     changed = service.change_grant(second, "operator", ["read"])
     assert changed["permissions"] == ["read"]
+
+
+def test_a_caller_is_refused_before_their_request_costs_work(tmp_path, monkeypatch):
+    service, *_ = environment(tmp_path)
+    lock = service.resolve(TOKEN, RECIPE, SOURCE, "new")["lock"]
+    service.change_grant(TOKEN, "viewer", ["read"], "viewer-token-for-tests")
+    worked = []
+
+    def work(*args, **kwargs):
+        worked.append(True)
+        raise AssertionError("Worked for a caller who was not authorized")
+
+    # What each request costs: a manifest's schemas, a source and a lock.
+    monkeypatch.setattr(Draft202012Validator, "check_schema", work)
+    monkeypatch.setattr("orcheo.service.Compiler", work)
+    monkeypatch.setattr("orcheo.service.check_lock", work)
+    manifest = {
+        "package": "extra",
+        "version": "1",
+        "tools": {
+            "tool": {
+                "effect": "read",
+                "summary": "s",
+                "example": "e",
+                "policy": "p",
+                "decoder": "json",
+                "upstreamFingerprint": "0" * 64,
+                "arguments": {"type": "object", "properties": {}},
+                "result": {},
+            }
+        },
+    }
+    for token in ("not-a-token", "viewer-token-for-tests"):
+        for operation in (
+            lambda: service.register_package(token, manifest),
+            lambda: service.resolve(token, RECIPE, SOURCE, "new"),
+            lambda: service.publish(
+                token, RECIPE, SOURCE, "new", lock, None, {}, lock["planDigest"]
+            ),
+        ):
+            with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+                operation()
+    assert not worked

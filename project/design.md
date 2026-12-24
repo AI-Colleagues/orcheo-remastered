@@ -909,8 +909,10 @@ Bind the service to loopback. Operator-issued credentials grant
 read, publish, execute or administer access independently. Keep credentials
 outside recipes and command arguments. An editing agent can work offline or
 receive read and publish access alone, and never needs administer access.
-The server checks authorization on every operation. The write flag and the
-write approval record intent and grant no permissions.
+The server checks authorization on every operation, before it does the work
+a request asks for, such as compiling a source, checking a lock or checking a
+package's schemas. The write flag and the write approval record intent and
+grant no permissions.
 
 The CLI and `orcheo mcp` call the API at `ORCHEO_URL`, or without it at the
 loopback port in `ORCHEO_PORT`, 8745 by default, which `orcheo serve` binds.

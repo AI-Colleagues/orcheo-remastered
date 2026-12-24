@@ -204,6 +204,16 @@ class Service:
             raise PermissionDenied
         return row["actor"]
 
+    def authorize_ahead(self, token, permission):
+        """Refuse a caller before doing the work their request asks for.
+
+        This takes no workspace lock, so that the work isn't done under it and
+        refused callers don't queue for it. The operation authorizes again
+        under the lock.
+        """
+        with self.storage.connect() as conn:
+            self.authorize(conn, token, permission)
+
     def grant_valid(self, conn, actor):
         row = conn.execute(
             "SELECT permissions FROM grants WHERE workspace_id=%s AND actor=%s",
@@ -261,6 +271,7 @@ class Service:
     def register_package(self, token, manifest, recommend=False):
         from jsonschema import Draft202012Validator
 
+        self.authorize_ahead(token, "administer")
         try:
             package, version, tools = (
                 manifest["package"],
@@ -562,6 +573,7 @@ class Service:
         their pins come from the server's current tool list."""
         if refresh_policies:
             return
+        self.authorize_ahead(token, "publish")
         try:
             compiler = Compiler(source, "recipe.py")
             compiler.parse()
@@ -699,6 +711,8 @@ class Service:
     def publish(
         self, token, recipe, source, base, lock, accepted, fixtures, client_digest
     ):
+        # Even an unsigned lock costs work to check.
+        self.authorize_ahead(token, "publish")
         check_lock(lock)
         if not self.issued(lock):
             raise conflict("LOCK_NOT_ISSUED_BY_SERVICE")

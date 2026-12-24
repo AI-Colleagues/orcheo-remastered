@@ -64,6 +64,9 @@ CREATE TABLE IF NOT EXISTS remote_sign_ins (
 SIGN_IN_SECONDS = 600
 # Refresh an access token that expires within this many seconds before use.
 REFRESH_MARGIN = 60
+# The least a token needs left to be used when that early refresh can't happen.
+# A write refused for an expired token would end with its outcome unknown.
+USABLE_SECONDS = 10
 ALIAS = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 CALLBACK_PATH = "/connections/oauth/callback"
 METADATA_PATH = "/oauth/client-metadata.json"
@@ -145,25 +148,42 @@ class Credentials:
 
     The access token is refreshed when it expires within a minute and once
     after a refused request. Refreshes are serialized for each connection
-    across processes, because refresh tokens may rotate.
+    across processes, because refresh tokens may rotate. While the provider
+    is unavailable, a token with time left stays in use.
     """
 
     def __init__(self, remotes, connection_id):
         self.remotes = remotes
         self.id = connection_id
         self.value = None
+        # An early refresh failed: don't ask again while the token is usable.
+        self.put_off = False
         self.lock = threading.Lock()
 
     def header(self):
         with self.lock:
             if self.value is None:
                 self.value = self.remotes.load_credentials(self.id)
-            if self.remotes.expiring(self.value):
-                value = self.remotes.renew(self.id, self.value["access"])
-                if value is None:
-                    raise Diagnostic("SIGN_IN_REQUIRED")
-                self.value = value
+            if self.remotes.expiring(self.value) and not (
+                self.put_off and self.remotes.usable(self.value)
+            ):
+                self.refresh_early()
             return "Bearer " + self.value["access"]
+
+    def refresh_early(self):
+        try:
+            value = self.remotes.renew(self.id, self.value["access"])
+        except Diagnostic as exc:
+            # Checked after the attempt, which may have taken a while.
+            if exc.data["code"] != "PROVIDER_UNAVAILABLE" or not self.remotes.usable(
+                self.value
+            ):
+                raise
+            self.put_off = True
+            return
+        if value is None:
+            raise Diagnostic("SIGN_IN_REQUIRED")
+        self.value = value
 
     def refresh(self):
         with self.lock:
@@ -268,6 +288,14 @@ class Remotes:
             value.get("kind") == "oauth"
             and isinstance(expires, (int, float))
             and expires - self.clock() < margin
+        )
+
+    def usable(self, value):
+        """Whether the token has long enough left to send a request with."""
+        expires = value.get("expiresAt")
+        return (
+            isinstance(expires, (int, float))
+            and expires - self.clock() >= USABLE_SECONDS
         )
 
     @staticmethod

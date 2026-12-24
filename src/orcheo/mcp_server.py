@@ -134,7 +134,7 @@ under test."""
 
 HINTS = {
     "ACCESS_DENIED": "The token's grant doesn't allow this operation. workspace_status lists its permissions.",
-    "SERVICE_UNAVAILABLE": "The Orcheo API didn't answer. Check that it is running and that ORCHEO_URL points to it.",
+    "SERVICE_UNAVAILABLE": "The Orcheo API didn't answer, or something else answered for it. Check that it is running and that ORCHEO_URL points to it.",
     "WORKSPACE_PAUSED": "Execution is paused. Until an administrator resumes it, new request keys and runs are refused and queued runs wait.",
     "HISTORY_UNVERIFIED": "The workspace history can't be verified, for example after a database restore. An operator must recover it on the host.",
     "STALE_BASE": "Another revision was published since your base. Fetch the head with get_revision, reapply the change and publish with that base.",
@@ -917,9 +917,11 @@ def create_schedule(server, args, cancelled):
     "execute",
     "Pause or resume a trigger, point it at another revision of its recipe "
     "with that revision's approval, or change its fixed inputs or a "
-    "schedule's cron and timezone. Pointing it at a revision resumes it and "
-    "makes you its owner. Read the run that paused a trigger before resuming "
-    "it: a run that ended unknown may have written, and resuming repeats it.",
+    "schedule's cron and timezone. Pointing it at a revision resumes it. "
+    "Doing that, or changing its inputs, cron or timezone, makes you its "
+    "owner: its runs then act as you and need your execute access. Read the "
+    "run that paused a trigger before resuming it: a run that ended unknown "
+    "may have written, and resuming repeats it.",
     {
         "trigger_id": TRIGGER,
         "paused": {"type": "boolean"},

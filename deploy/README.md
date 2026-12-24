@@ -554,12 +554,13 @@ steps a change affects.
 Orcheo refreshes access tokens before they expire and once after a refused
 request. If the provider refuses the refresh, runs that use the connection
 fail with `SIGN_IN_REQUIRED` before sending; sign in again, and the same
-revisions run. If the provider is down or rate-limits the refresh, they fail
-with `PROVIDER_UNAVAILABLE` before sending and the sign-in is kept, so the
-next run works once the provider recovers. A write that was sent and whose
-reply was lost, timed out, failed or was refused ends with an unknown
-outcome and is never sent again; a trigger that started it pauses. Check the
-provider before resuming.
+revisions run. If the provider is down or rate-limits the refresh, the
+sign-in is kept and runs go on using the current token while it has at least
+ten seconds left. After that they fail with `PROVIDER_UNAVAILABLE` before
+sending, and the next run works once the provider recovers. A write that was
+sent and whose reply was lost, timed out, failed or was refused ends with an
+unknown outcome and is never sent again; a trigger that started it pauses.
+Check the provider before resuming.
 
 **Disconnect** disables the connection, revokes its tokens at the provider
 and deletes them; signing in again and choosing **Enable** reconnects it.

@@ -1043,6 +1043,49 @@ def test_a_refused_refresh_needs_sign_in_before_anything_is_sent(tmp_path):
 
 
 @needs_database
+def test_an_early_refresh_waits_out_an_outage_while_the_token_works(tmp_path):
+    from orcheo.remotes import Credentials
+
+    service = workspace(tmp_path)
+    with RemoteServer(auth="oauth") as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        sign_in(service, added["id"])
+        published, _ = publish(service)
+
+        def expire_in(seconds):
+            value = service.remotes.load_credentials(added["id"])
+            value["expiresAt"] = time.time() + seconds
+            service.remotes.store_credentials(added["id"], value)
+
+        def outcome():
+            run = submit(service, published)
+            work(service)
+            return service.get_run(TOKEN, run["id"])
+
+        server.refresh_outage = 503
+        # Due for its early refresh, with time left to send a call with.
+        expire_in(45)
+        assert outcome()["state"] == "succeeded"
+        assert server.refresh_counter > 0
+        # A session asks once, then uses the token without asking again.
+        session = Credentials(service.remotes, added["id"])
+        asked = server.refresh_counter
+        assert session.header() == session.header()
+        assert server.refresh_counter == asked + 1
+
+        # Too close to expiry to risk a write on: fail before sending.
+        calls = len(server.calls)
+        expire_in(5)
+        result = outcome()
+        assert result["state"] == "failed"
+        assert steps(result)["fetch"]["diagnostic"]["code"] == "PROVIDER_UNAVAILABLE"
+        assert steps(result)["fetch"]["sent"] is False
+        assert len(server.calls) == calls
+        [connection] = service.connections(TOKEN)
+        assert connection["signIn"] == "active"
+
+
+@needs_database
 @pytest.mark.parametrize("status", [429, 503])
 def test_a_provider_outage_keeps_the_sign_in(tmp_path, status):
     service = workspace(tmp_path)

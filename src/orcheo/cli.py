@@ -578,13 +578,18 @@ def api(method, path, body=None, *, timeout=120):
         },
     )
     try:
-        with urlopen(req, timeout=timeout) as response:
+        try:
+            response = urlopen(req, timeout=timeout)
+        except HTTPError as exc:
+            # An error reply carries the API's envelope too.
+            response = exc
+        with response:
             result = parse_json(response.read())
-    except HTTPError as exc:
-        result = parse_json(exc.read())
-    except (URLError, OSError, ValueError):
+        succeeded = result["ok"]
+    except (URLError, OSError, ValueError, KeyError, TypeError):
+        # No reply, or not the API's, such as a proxy's error page.
         raise Diagnostic("SERVICE_UNAVAILABLE", exit_code=1) from None
-    if not result["ok"]:
+    if not succeeded:
         detail = result["diagnostics"][0]
         raise Diagnostic(
             detail["code"],

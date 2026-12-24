@@ -13,11 +13,13 @@ import subprocess
 import sys
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
 
 from orcheo.api import create_server
+from orcheo.cli import api
 from orcheo.core import Diagnostic
 from orcheo.mcp_server import LEGACY_VERSIONS, MODERN_VERSIONS, TOOLS, Server
 
@@ -350,6 +352,40 @@ def test_unreachable_api_reports_how_to_recover(monkeypatch):
     assert names(server) == list(TOOLS)
     detail = problem(server, "workspace_status")
     assert detail["code"] == "SERVICE_UNAVAILABLE" and "ORCHEO_URL" in detail["hint"]
+
+
+@pytest.mark.parametrize(
+    "status,content_type,body",
+    [
+        (502, "text/html", b"<html><body>502 Bad Gateway</body></html>"),
+        (503, "application/json", b'{"message":"no healthy upstream"}'),
+        (200, "text/html", b"<html><body>Sign in to this network</body></html>"),
+    ],
+)
+def test_a_reply_that_is_not_the_apis_means_it_is_unavailable(
+    monkeypatch, status, content_type, body
+):
+    class Proxy(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    proxy = HTTPServer(("127.0.0.1", 0), Proxy)
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("ORCHEO_URL", f"http://127.0.0.1:{proxy.server_port}")
+        monkeypatch.setenv("ORCHEO_TOKEN", STUB_TOKEN)
+        with pytest.raises(Diagnostic, match="SERVICE_UNAVAILABLE"):
+            api("GET", "/runs")
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
 
 
 def test_a_wait_refused_between_slices_returns_the_last_page():

@@ -1028,10 +1028,13 @@ browser.
   (`400` or `401`), or the listing is still refused, mark the connection as
   needing sign-in and fail the step before sending its call with
   `SIGN_IN_REQUIRED`. When the provider can't be reached or answers with
-  another status, such as `429` or `503`, keep the sign-in and fail the step
-  before sending its call with `PROVIDER_UNAVAILABLE`. The run's event
-  carries the code. A `401` answer to a write call that was already sent
-  leaves its outcome `unknown`, like any other error after dispatch.
+  another status, such as `429` or `503`, keep the sign-in. A refresh made
+  ahead of expiry then leaves the current token in use while it has at least
+  ten seconds left. Otherwise fail the step before sending its call with
+  `PROVIDER_UNAVAILABLE`. The run's event carries the code. A `401` answer
+  to a write call that was already sent leaves its outcome `unknown`, like
+  any other error after dispatch, which is why a token about to expire isn't
+  used.
 - **Renew.** Signing in again replaces the tokens without changing the
   connection ID or policy version, so existing revisions run again without
   republishing. It doesn't revoke the replaced tokens: a provider may return
@@ -2179,6 +2182,6 @@ that introduces it.
 | `INVALID_ARGUMENTS` | An MCP tool call's arguments don't fit the tool's schema. |
 | `INVALID_OR_UNAVAILABLE_DATA` | A file or reply was missing or had the wrong shape. |
 | `INVALID_RESPONSE` | The console got a reply that isn't an API response. |
-| `SERVICE_UNAVAILABLE` | The API didn't answer. |
+| `SERVICE_UNAVAILABLE` | The API didn't answer, or something else answered in its place, such as a proxy's error page. |
 | `INTERRUPTED` | The command was interrupted. |
 | `ABORTED` | The console cancelled its own request. |

@@ -169,7 +169,8 @@ class Service:
             return row
         session = conn.execute(
             """
-            SELECT g.actor, g.permissions, s.scopes, s.client_id
+            SELECT g.actor, g.permissions, s.client_id,
+                COALESCE(s.access_scopes, s.scopes) AS scopes
             FROM auth_sessions s
             JOIN grants g ON g.workspace_id=s.workspace_id AND g.actor=s.actor
             JOIN workspaces w ON w.workspace_id=s.workspace_id

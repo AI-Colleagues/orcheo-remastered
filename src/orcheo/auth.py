@@ -447,7 +447,11 @@ class Auth:
 
     def rotate(self, conn, refresh, client_id=None, scopes=None):
         """Exchange a refresh token for a new pair. Replaying an old refresh
-        token ends the session, since only a copy could present it."""
+        token ends the session, since only a copy could present it.
+
+        `scopes` narrows the new access token only: the new refresh token
+        keeps the session's scope (RFC 6749 section 6).
+        """
         hashed = token_hash(refresh)
         access = secrets.token_urlsafe(32)
         new_refresh = secrets.token_urlsafe(32)
@@ -455,14 +459,14 @@ class Auth:
         row = conn.execute(
             """
             UPDATE auth_sessions SET access_hash=%s, refresh_hash=%s,
-                scopes=COALESCE(%s, scopes),
+                access_scopes=%s,
                 access_expires=LEAST(expires, clock_timestamp() + make_interval(secs => %s))
             WHERE workspace_id=%s AND refresh_hash=%s AND revoked IS NULL
               AND expires > clock_timestamp()
               AND client_id IS NOT DISTINCT FROM %s
               AND (%s::jsonb IS NULL OR scopes @> %s::jsonb)
               AND epoch=(SELECT head->>'epoch' FROM workspaces WHERE workspace_id=%s)
-            RETURNING id, scopes
+            RETURNING id, COALESCE(access_scopes, scopes) AS scopes
             """,
             (
                 token_hash(access),

@@ -998,7 +998,8 @@ existing database, and follow the same rules.
   approves each authorization on the console's consent page. They can grant
   only scopes that the client requested and their own grant includes, so an
   agent's permissions are the intersection of the two. The scopes are the
-  four permissions.
+  four permissions. A refresh may ask for fewer of the approved scopes for the
+  new access token; the session keeps what was approved.
 - Tokens issued to agents work only at `/mcp`, and only first-party sign-ins,
   never an agent's token, can approve agents or list and disconnect them.
   A reused authorization code ends the session it started.

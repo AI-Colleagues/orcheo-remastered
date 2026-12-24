@@ -107,6 +107,9 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     PRIMARY KEY(workspace_id, id),
     CHECK (email IS NOT NULL OR token_hash IS NOT NULL)
 );
+-- The current access token's scopes, when a refresh asked for fewer than the
+-- session's.
+ALTER TABLE auth_sessions ADD COLUMN IF NOT EXISTS access_scopes jsonb;
 -- Refresh tokens already exchanged: presenting one again ends its session.
 CREATE TABLE IF NOT EXISTS auth_used_refresh_tokens (
     workspace_id text, refresh_hash text, session_id text NOT NULL,

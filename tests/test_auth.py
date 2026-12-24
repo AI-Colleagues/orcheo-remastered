@@ -851,6 +851,73 @@ def test_agent_authorizes_with_oauth(api):
 
 
 @needs_db
+def test_a_narrower_refresh_leaves_the_session_its_scope(api):
+    _, client, _, token, _ = api
+    redirect = "http://127.0.0.1:41000/cb"
+    _, registered, _ = client.raw(
+        "POST",
+        "/oauth/register",
+        {
+            "redirect_uris": [redirect],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "token_endpoint_auth_method": "none",
+        },
+    )
+    client_id = registered["client_id"]
+    verifier, challenge = pkce()
+    request_id = consent_request(
+        authorize(client, client_id, challenge, scope="read execute")
+    )
+    decision = client.call(
+        "POST",
+        f"/oauth/requests/{request_id}/decision",
+        {"approve": True},
+        token=token,
+    )
+    status, tokens, _ = client.raw(
+        "POST",
+        "/oauth/token",
+        {
+            "grant_type": "authorization_code",
+            "code": parse_qs(urlsplit(decision["redirect"]).query)["code"][0],
+            "redirect_uri": redirect,
+            "client_id": client_id,
+            "code_verifier": verifier,
+        },
+        form=True,
+    )
+    assert status == 200, tokens
+
+    def renew(tokens, **scope):
+        status, renewed, _ = client.raw(
+            "POST",
+            "/oauth/token",
+            {
+                "grant_type": "refresh_token",
+                "refresh_token": tokens["refresh_token"],
+                "client_id": client_id,
+                **scope,
+            },
+            form=True,
+        )
+        assert status == 200, renewed
+        _, called, _ = client.mcp(
+            renewed["access_token"],
+            "tools/call",
+            {"name": "workspace_status", "arguments": {}},
+        )
+        permissions = called["result"]["structuredContent"]["permissions"]
+        return renewed, renewed["scope"], permissions
+
+    narrowed, scope, permissions = renew(tokens, scope="read")
+    assert (scope, permissions) == ("read", ["read"])
+    restored, scope, permissions = renew(narrowed)
+    assert (scope, permissions) == ("read execute", ["execute", "read"])
+    narrowed, _, _ = renew(restored, scope="read")
+    assert renew(narrowed, scope="execute")[1:] == ("execute", ["execute"])
+
+
+@needs_db
 def test_confidential_clients_authenticate(api):
     service, client, _, token, _ = api
     status, registered, _ = client.raw(

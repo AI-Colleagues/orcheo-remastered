@@ -451,9 +451,12 @@ def contract(tool, qualified, alias, spare=None):
     arguments = argument_schema(tool["inputSchema"], spare)
     result = {}
     if "outputSchema" in tool:
-        result = inline_refs(tool["outputSchema"], spare=spare)
+        output = tool["outputSchema"]
+        result = inline_refs(output, spare=spare)
         if result is None:
-            result = {"type": "object"}
+            # Too large to inline. Asking more of a result than the type the
+            # schema declares could fail a run after its write.
+            result = {"type": output["type"]} if "type" in output else {}
     variable = re.sub(r"[^a-z0-9_]", "_", tool["name"].lower()) or "call"
     if variable[0].isdigit():
         variable = "t_" + variable

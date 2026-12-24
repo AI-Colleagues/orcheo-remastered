@@ -262,6 +262,27 @@ def test_a_declared_output_schema_that_allows_anything_stays_so():
 
 
 @pytest.mark.parametrize(
+    "declared_type, value", [("object", {}), ("array", ["x"]), (None, "x")]
+)
+def test_an_output_schema_too_large_to_inline_keeps_only_its_type(
+    declared_type, value
+):
+    """Anything more could refuse a result after its write."""
+    root = {"type": declared_type} if declared_type else {}
+    heavy = doubling()
+    listed = check_tool(
+        {
+            "name": "f",
+            "inputSchema": {"type": "object"},
+            "outputSchema": {**root, "$defs": heavy["$defs"], "not": heavy},
+        }
+    )
+    tool = contract(listed, "t.f", "t")
+    assert tool["result"] == root
+    check_result(tool, value, "one")
+
+
+@pytest.mark.parametrize(
     "segment", ["\u00b2", "9" * 5000], ids=["superscript", "huge"]
 )
 def test_a_reference_to_no_array_item_still_lists(segment):

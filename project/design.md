@@ -1273,8 +1273,8 @@ than a surprise after one.
    A copy that is dropped costs as much to make as one that is kept, so
    beyond four times their own size the schemas of one listing also share
    8 MiB between them.
-   Past that, the package keeps only the argument names, and the live schema
-   still checks each call. The inlined copy checks literals as a recipe
+   Past that, the package keeps only the argument names, and of an output
+   schema its `type`, and the live schema still checks each call. The inlined copy checks literals as a recipe
    compiles and results as they arrive, so a part it can't keep may make it
    accept more, never refuse more. A recursive reference, one that names no
    definition, a `$dynamicRef` or a `$recursiveRef` becomes `{}`, and where

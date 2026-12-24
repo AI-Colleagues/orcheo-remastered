@@ -44,6 +44,7 @@ from orcheo.auth import (
 )
 from orcheo.core import Diagnostic
 from orcheo.mcp_http import REMOTE_INSTRUCTIONS
+from orcheo.service import token_hash
 
 needs_db = pytest.mark.skipif(
     not os.environ.get("ORCHEO_TEST_DSN"), reason="requires disposable PostgreSQL"
@@ -550,6 +551,40 @@ def test_replaying_any_used_refresh_token_ends_the_session(api):
         )
         auth.prune(conn)
         assert conn.execute(used, (service.workspace,)).fetchone()["n"] == 0
+
+
+@needs_db
+def test_migrating_keeps_sessions_and_the_token_they_last_rotated_from(api):
+    service, client, mailbox, token, _ = api
+    service.change_grant(token, "ada", ["read"], email="ada@example.com")
+
+    def renew(refresh_token):
+        return client.call("POST", "/auth/refresh", {"refreshToken": refresh_token})
+
+    old = sign_in(client, mailbox, "ada@example.com", 1)["refreshToken"]
+    current = renew(old)["refreshToken"]
+    # Version 5 remembered one used token, in the session's row.
+    with service.storage.connect() as conn:
+        conn.execute(
+            "ALTER TABLE auth_sessions ADD COLUMN IF NOT EXISTS previous_refresh_hash text"
+        )
+        conn.execute(
+            "UPDATE auth_sessions SET previous_refresh_hash=%s WHERE workspace_id=%s",
+            (token_hash(old), service.workspace),
+        )
+        conn.execute(
+            "DELETE FROM auth_used_refresh_tokens WHERE workspace_id=%s",
+            (service.workspace,),
+        )
+    service.storage.migrate()
+    service.storage.migrate()  # Running it again changes nothing.
+
+    renewed = renew(current)
+    assert client.call("GET", "/workspace", token=renewed["accessToken"])
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        renew(old)
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        renew(renewed["refreshToken"])
 
 
 @needs_db

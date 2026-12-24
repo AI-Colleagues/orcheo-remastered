@@ -1604,6 +1604,14 @@ every revision.
   revision, resolve its source with `--refresh-policies`, review the new
   digest and publish it. Rolling back to an earlier revision after such a
   change means republishing its source on the current head the same way.
+- `orcheo migrate` moves the database schema forward and has no reverse.
+  `orcheo doctor` reports a database that needs it as
+  `SCHEMA_MIGRATION_REQUIRED`, and one a newer build migrated as
+  `SCHEMA_NEWER_THAN_BUILD`. Version 6 only adds to version 5: the digests of
+  used refresh tokens, starting from the one each version 5 session kept, and
+  the scopes of a narrowed access token. Sessions and agent connections
+  survive the upgrade, and a database upgraded from version 5 still serves a
+  version 5 build if it has to be rolled back.
 
 ### Worker and failure semantics
 

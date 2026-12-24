@@ -814,6 +814,16 @@ whose installed artifacts differ from its approved build as
 `SERVER_BUILD_MISMATCH`, a payload key that doesn't match stored data and the
 recipe heads that still can't run with the installed runtime and builds.
 
+A new build may need a newer database schema, which step 4 applies. Schema 6
+keeps sign-ins and agent connections, so nobody has to sign in again.
+
+**Rolling back.** `orcheo migrate` has no reverse, and an older build's
+`orcheo doctor` fails a newer schema with `SCHEMA_NEWER_THAN_BUILD`. Schema 6
+only adds to schema 5, so a database upgraded from it still serves a version 5
+build: follow the steps above with that build and accept that one failed check
+until you upgrade again. Don't restore a database backup just to undo a
+migration; that discards everything written since.
+
 Run payloads are encrypted using `ORCHEO_PAYLOAD_KEY`. Finalized inputs and
 outputs expire after the configured retention period when the worker performs
 cleanup; run IDs, request hashes and safe outcomes remain available. Provider

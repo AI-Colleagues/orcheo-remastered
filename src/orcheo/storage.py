@@ -118,6 +118,19 @@ CREATE TABLE IF NOT EXISTS auth_used_refresh_tokens (
 );
 CREATE INDEX IF NOT EXISTS auth_used_refresh_tokens_session
     ON auth_used_refresh_tokens(workspace_id, session_id);
+-- Version 5 kept one used token in the session's row; keep catching its replay.
+DO $$ BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema=current_schema() AND table_name='auth_sessions'
+          AND column_name='previous_refresh_hash'
+    ) THEN
+        INSERT INTO auth_used_refresh_tokens(workspace_id, refresh_hash, session_id)
+        SELECT workspace_id, previous_refresh_hash, id FROM auth_sessions
+        WHERE previous_refresh_hash IS NOT NULL
+        ON CONFLICT DO NOTHING;
+    END IF;
+END $$;
 CREATE TABLE IF NOT EXISTS oauth_clients (
     workspace_id text REFERENCES workspaces, id text, record jsonb NOT NULL,
     secret_hash text, created timestamptz NOT NULL DEFAULT clock_timestamp(),

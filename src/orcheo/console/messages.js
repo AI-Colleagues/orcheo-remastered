@@ -59,6 +59,7 @@ const MESSAGES = {
   IMPACT_ACCEPTANCE_REQUIRED: ["This change blocks published revisions", "Preview it and accept its impact to apply it."],
   INVALID_ALIAS: ["That alias isn't valid", "Use lowercase letters, digits, - and _, starting with a letter."],
   INVALID_PACKAGE_NAME: ["That package name isn't valid", "Use lowercase letters, digits, - and _, starting with a letter, up to 40 characters."],
+  INVALID_PROVIDER_URL: ["Sign-in address refused", "The server or its provider named an address that isn't valid, or one on Orcheo's own machine although the server isn't."],
   INVALID_TOKEN: ["That access token isn't valid", "Paste the token alone, without spaces or line breaks."],
   MCP_REDIRECT_REFUSED: ["The server redirected elsewhere", "Orcheo follows redirects only within the server's own origin. Use the server's final address."],
   MCP_TOOL_ERROR: ["The remote tool reported an error", "The server answered the call with an error result."],

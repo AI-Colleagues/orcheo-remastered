@@ -510,7 +510,8 @@ Set `ORCHEO_CREDENTIAL_KEY` in the workspace's environment file first, and
 restart the API and worker. It encrypts sign-ins and access tokens, kept
 apart from the payload key; back it up with it. The host needs outbound
 HTTPS to each server and its authorization server. Plain HTTP is accepted
-only for servers on the host itself.
+only for servers on the host itself, and only such a server may send its
+sign-in to an address on the host.
 
 To add a server, choose **Add remote server**, enter its URL and choose
 **Check server**. Orcheo finds how it signs in:

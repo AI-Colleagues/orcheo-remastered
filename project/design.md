@@ -1002,6 +1002,13 @@ browser.
   naming the server, so that its tokens are issued for that server alone.
   The callback at `/connections/oauth/callback` checks `state`, exchanges
   the code and stores the tokens.
+- **Addresses.** The server and its provider name further URLs: the
+  resource metadata, the authorization server and its endpoints. Each must
+  use HTTPS, or HTTP on this host, and only a connection whose own URL is
+  on this host may use one on this host, so a remote server can't point
+  sign-in requests at local services. Orcheo passes over such a resource
+  metadata URL in favor of the server's well-known paths, skips such a
+  revocation endpoint and refuses any other with `INVALID_PROVIDER_URL`.
 - **Store.** Encrypt access and refresh tokens and static tokens with
   `ORCHEO_CREDENTIAL_KEY`, a key kept apart from the payload key. Keep them
   outside the fenced history, like console sessions, so a token refresh
@@ -1731,8 +1738,11 @@ transaction ID before committing the acknowledgment. This special
 reservation replaces any unresolved reservation from the previous history
 (or establishes the external state if it was lost). In the same database
 transaction, record the acknowledgment, mark every queued, running or
-unresolved run in the restored data `unknown` with a history-loss
-diagnostic and record the new head. A run that was already `unknown` keeps
+unresolved run in the restored data `unknown` with the diagnostic
+`HISTORY_LOSS`, pause every active trigger with that code as its reason and
+record the new head. The runs that were queued or running get a
+`run.finished` event, and the triggers a `trigger.paused` event, carrying
+the same code in the new epoch. A run that was already `unknown` keeps
 its end time and gains that diagnostic only once. Preserve completed step
 records and mark unresolved dispatched writes unknown. Finalize the reserved head
 after commit and leave the pause set. If interrupted, a matching pending

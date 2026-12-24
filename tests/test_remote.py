@@ -3,6 +3,8 @@ writes, against a synthetic Streamable HTTP server and OAuth provider."""
 
 from __future__ import annotations
 
+import http.client
+import json
 import os
 import threading
 import time
@@ -15,7 +17,13 @@ from cryptography.fernet import Fernet
 from orcheo.catalog import Catalog
 from orcheo.compiler import approval, compile_locked, compile_source
 from orcheo.core import Diagnostic, new_id
-from orcheo.remote import HTTPSession, decode, fingerprint, manifest
+from orcheo.remote import (
+    HTTPSession,
+    check_provider_url,
+    decode,
+    fingerprint,
+    manifest,
+)
 from orcheo.service import MCPToken, Service, token_hash
 from orcheo.storage import Storage
 from orcheo.worker import Worker
@@ -246,6 +254,64 @@ def test_tokens_go_only_to_the_servers_origin_and_redirects_are_refused():
         assert other.requests == []
     with pytest.raises(Diagnostic, match="HTTPS_REQUIRED"):
         HTTPSession("http://tracker.example/mcp")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:8745/",
+        "http://localhost/",
+        "https://LOCALHOST./",
+        "https://orcheo.localhost/",
+        "https://[::1]/",
+        "https://[::ffff:127.0.0.1]/",
+        "https://0.0.0.0/",
+    ],
+)
+def test_only_a_server_on_this_host_may_name_an_address_on_it(url):
+    with pytest.raises(Diagnostic, match="INVALID_PROVIDER_URL|HTTPS_REQUIRED"):
+        check_provider_url(url, "https://mcp.example.com/mcp")
+    elsewhere = "https://auth.example.com/token"
+    assert check_provider_url(elsewhere, "https://mcp.example.com/mcp")
+    assert check_provider_url("http://127.0.0.1:9/token", "http://localhost:8/mcp")
+
+
+class Answer:
+    def __init__(self, status, body=None, headers=()):
+        self.status = status
+        self.headers = {"Content-Type": "application/json", **dict(headers)}
+        self.body = b"" if body is None else json.dumps(body).encode()
+
+    def getheader(self, name, default=None):
+        return self.headers.get(name, default)
+
+    def read(self, amount=None):
+        return self.body
+
+
+def hosts_elsewhere(monkeypatch, answers):
+    """Stand in for HTTPS hosts other than this one: `answers` maps a URL
+    to its answer, and anything else is not found."""
+
+    class Connection:
+        sock = None
+
+        def __init__(self, host, port=None, **options):
+            self.base = f"https://{host}"
+
+        def connect(self):
+            pass
+
+        def request(self, method, path, body=None, headers=None):
+            self.url = self.base + path
+
+        def getresponse(self):
+            return answers.get(self.url, Answer(404))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", Connection)
 
 
 # With a database
@@ -816,6 +882,73 @@ def test_oauth_sign_in_binds_state_to_the_session_and_runs(tmp_path, document, c
             ]
         assert actions.count("remote-sign-in") == 2
         assert "remote-connection-add" in actions
+
+
+@needs_database
+@pytest.mark.parametrize(
+    "named",
+    [
+        "resource_metadata",
+        "authorization_server",
+        "authorization_endpoint",
+        "token_endpoint",
+        "registration_endpoint",
+        "revocation_endpoint",
+    ],
+)
+def test_a_remote_server_cannot_point_sign_in_at_this_host(tmp_path, monkeypatch, named):
+    service = workspace(tmp_path)
+    url = "https://mcp.example.com/mcp"
+    well_known = "https://mcp.example.com/.well-known/oauth-protected-resource/mcp"
+    # The local server stands for any service on Orcheo's own host.
+    with RemoteServer(auth="oauth") as local:
+        issuer = "https://auth.example.com"
+        if named == "authorization_server":
+            issuer = local.base + "/as"
+        metadata = {
+            "issuer": issuer,
+            "authorization_endpoint": "https://auth.example.com/authorize",
+            "token_endpoint": "https://auth.example.com/token",
+            "registration_endpoint": "https://auth.example.com/register",
+            "revocation_endpoint": "https://auth.example.com/revoke",
+            "code_challenge_methods_supported": ["S256"],
+        }
+        if named in metadata:
+            metadata[named] = local.base + "/as/" + named
+        challenged = well_known
+        if named == "resource_metadata":
+            challenged = local.base + "/.well-known/oauth-protected-resource"
+        hosts_elsewhere(
+            monkeypatch,
+            {
+                url: Answer(
+                    401,
+                    headers={"WWW-Authenticate": f'Bearer resource_metadata="{challenged}"'},
+                ),
+                well_known: Answer(
+                    200, {"resource": url, "authorization_servers": [issuer]}
+                ),
+                "https://auth.example.com/.well-known/oauth-authorization-server": Answer(
+                    200, metadata
+                ),
+                "https://auth.example.com/register": Answer(201, {"client_id": "orcheo"}),
+                "https://auth.example.com/token": Answer(
+                    200, {"access_token": "acc", "refresh_token": "ref"}
+                ),
+            },
+        )
+        added = service.remotes.add(TOKEN, url, "tracker", "tracker")
+        if named in ("resource_metadata", "revocation_endpoint"):
+            # Passed over: the server's own well-known path serves instead,
+            # and disconnecting skips the revocation.
+            started = service.remotes.begin_sign_in(TOKEN, added["id"])
+            query = parse_qs(urlsplit(started["authorizationUrl"]).query)
+            service.remotes.finish_sign_in(TOKEN, query["state"][0], "code")
+            service.remotes.disconnect(TOKEN, added["id"])
+        else:
+            with pytest.raises(Diagnostic, match="INVALID_PROVIDER_URL"):
+                service.remotes.begin_sign_in(TOKEN, added["id"])
+        assert local.requests == []
 
 
 @needs_database

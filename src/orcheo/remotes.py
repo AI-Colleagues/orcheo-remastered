@@ -33,6 +33,7 @@ from .remote import (
     DEFAULT_TIMEOUT,
     PACKAGE,
     HTTPSession,
+    check_provider_url,
     check_url,
     fetch,
     manifest,
@@ -310,7 +311,11 @@ class Remotes:
             }
             headers = self.client_auth(value["client"], form)
             status, answer = fetch(
-                "POST", value["tokenEndpoint"], form=form, headers=headers
+                "POST",
+                value["tokenEndpoint"],
+                server=value["resource"],
+                form=form,
+                headers=headers,
             )
             if status not in (200, 400, 401):
                 # Only an OAuth error answer refuses a refresh (RFC 6749
@@ -707,7 +712,7 @@ class Remotes:
         candidates.append(base + "/.well-known/oauth-protected-resource")
         for candidate in candidates:
             try:
-                status, value = fetch("GET", candidate)
+                status, value = fetch("GET", candidate, server=url)
             except Diagnostic:
                 continue
             if (
@@ -720,7 +725,7 @@ class Remotes:
                 return value
         return None
 
-    def authorization_server(self, issuer):
+    def authorization_server(self, issuer, server):
         parts = urlsplit(issuer)
         base = f"{parts.scheme}://{parts.netloc}"
         path = parts.path.rstrip("/")
@@ -738,7 +743,7 @@ class Remotes:
         )
         for candidate in candidates:
             try:
-                status, value = fetch("GET", candidate)
+                status, value = fetch("GET", candidate, server=server)
             except Diagnostic:
                 continue
             if (
@@ -748,8 +753,8 @@ class Remotes:
                 and isinstance(value.get("authorization_endpoint"), str)
                 and isinstance(value.get("token_endpoint"), str)
             ):
-                check_url(value["authorization_endpoint"], code="INVALID_PROVIDER_URL")
-                check_url(value["token_endpoint"], code="INVALID_PROVIDER_URL")
+                check_provider_url(value["authorization_endpoint"], server)
+                check_provider_url(value["token_endpoint"], server)
                 return value
         raise Diagnostic("AUTHORIZATION_SERVER_UNAVAILABLE")
 
@@ -774,7 +779,7 @@ class Remotes:
             "token_endpoint_auth_method": "none",
         }
 
-    def register(self, metadata, previous):
+    def register(self, metadata, previous, server):
         redirect = self.callback_url()
         parts = urlsplit(self.public_url)
         if metadata.get("client_id_metadata_document_supported") is True and (
@@ -794,6 +799,7 @@ class Remotes:
         status, value = fetch(
             "POST",
             endpoint,
+            server=server,
             body={
                 "client_name": "Orcheo",
                 "redirect_uris": [redirect],
@@ -853,12 +859,12 @@ class Remotes:
         if resource is None:
             raise conflict("SIGN_IN_NOT_OFFERED")
         issuer = resource["authorization_servers"][0]
-        check_url(issuer, code="INVALID_PROVIDER_URL")
-        metadata = self.authorization_server(issuer)
+        check_provider_url(issuer, record["url"])
+        metadata = self.authorization_server(issuer, record["url"])
         if "S256" not in (metadata.get("code_challenge_methods_supported") or []):
             raise Diagnostic("PKCE_UNSUPPORTED")
         previous = self.existing(connection_id)
-        client = self.register(metadata, previous and previous.get("client"))
+        client = self.register(metadata, previous and previous.get("client"), record["url"])
         verifier = secrets.token_urlsafe(48)
         state = secrets.token_urlsafe(32)
         scopes = challenge.get("scope") or " ".join(
@@ -959,7 +965,13 @@ class Remotes:
             "resource": pending["resource"],
         }
         headers = self.client_auth(pending["client"], form)
-        status, answer = fetch("POST", pending["tokenEndpoint"], form=form, headers=headers)
+        status, answer = fetch(
+            "POST",
+            pending["tokenEndpoint"],
+            server=pending["resource"],
+            form=form,
+            headers=headers,
+        )
         tokens = self.tokens(status, answer)
         if tokens is None:
             raise Diagnostic("SIGN_IN_FAILED")
@@ -1009,7 +1021,14 @@ class Remotes:
             form = {"token": value[kind], "token_type_hint": f"{kind}_token"}
             headers = self.client_auth(value["client"], form)
             try:
-                status, _ = fetch("POST", endpoint, form=form, headers=headers, timeout=10)
+                status, _ = fetch(
+                    "POST",
+                    endpoint,
+                    server=value["resource"],
+                    form=form,
+                    headers=headers,
+                    timeout=10,
+                )
                 revoked = revoked or status == 200
             except Diagnostic:
                 pass

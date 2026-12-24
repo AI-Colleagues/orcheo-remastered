@@ -94,6 +94,30 @@ def check_url(url, *, code="INVALID_REMOTE_URL"):
     return parts
 
 
+def this_host(host):
+    """Whether a request to `host` can reach this host. Broader than
+    `loopback`, which says where plain HTTP is allowed."""
+    host = host.rstrip(".")
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    address = getattr(address, "ipv4_mapped", None) or address
+    return address.is_loopback or address.is_unspecified
+
+
+def check_provider_url(url, server):
+    """Return the parts of a URL that the remote server at `server`, or its
+    provider, named for sign-in. Only a server on this host may name one on
+    this host, so that no other can point requests at local services."""
+    parts = check_url(url, code="INVALID_PROVIDER_URL")
+    if this_host(parts.hostname) and not this_host(urlsplit(server).hostname):
+        raise Diagnostic("INVALID_PROVIDER_URL")
+    return parts
+
+
 def origin(url):
     parts = urlsplit(url)
     port = parts.port or (443 if parts.scheme == "https" else 80)
@@ -933,11 +957,11 @@ def probe(url, *, timeout=DEFAULT_TIMEOUT):
     return "open", session
 
 
-def fetch(method, url, *, form=None, body=None, headers=None, timeout=DEFAULT_TIMEOUT):
-    """One request to an OAuth or metadata endpoint. Follows no redirect.
-    Returns the status and the parsed JSON answer, or None for another
-    content type."""
-    parts = check_url(url, code="INVALID_PROVIDER_URL")
+def fetch(method, url, *, server, form=None, body=None, headers=None, timeout=DEFAULT_TIMEOUT):
+    """One request to an OAuth or metadata endpoint for the remote server at
+    `server`. Follows no redirect. Returns the status and the parsed JSON
+    answer, or None for another content type."""
+    parts = check_provider_url(url, server)
     timeout = min(max(float(timeout), 1), 120)
     if parts.scheme == "https":
         conn = http.client.HTTPSConnection(

@@ -82,6 +82,15 @@ export function mount(root, ctx) {
     let review = null;
     // Counts edits, so a review requested before an edit is never shown.
     let edits = 0;
+    // While a run is being submitted, nothing above it can change: an edit or
+    // another review would replace the card that reports the reply.
+    let submitting = false;
+    let submissions = 0;
+    const setSubmitting = (value) => {
+      submitting = value;
+      if (value) submissions += 1;
+      for (const control of [...fields.map((field) => field.control), reviewButton]) control.disabled = value;
+    };
     const inputsChanged = () => {
       review = null;
       replace(reviewSlot, callout("info", "Inputs changed", h("p", null, "Review the run again before submitting.")));
@@ -108,6 +117,7 @@ export function mount(root, ctx) {
       const inputs = collect(fields, required);
       if (!inputs) return;
       const reviewed = edits;
+      const submitted = submissions;
       reviewButton.disabled = true;
       replace(reviewButton, spinner("Reviewing"), "Reviewing…");
       try {
@@ -121,7 +131,8 @@ export function mount(root, ctx) {
             keyError = error;
           }
         }
-        if (!ctx.alive()) return;
+        // A submission started meanwhile keeps the review it was made from.
+        if (!ctx.alive() || submissions !== submitted) return;
         if (edits !== reviewed) {
           inputsChanged();
           return;
@@ -140,7 +151,7 @@ export function mount(root, ctx) {
         }
       } finally {
         if (ctx.alive()) {
-          reviewButton.disabled = false;
+          reviewButton.disabled = submitting;
           replace(reviewButton, icon("search", { size: 16 }), review ? "Review again" : "Review run");
         }
       }
@@ -198,11 +209,16 @@ export function mount(root, ctx) {
       };
       checks.forEach((check) => check.box.addEventListener("change", update));
       update();
+      const freeze = (value) => {
+        setSubmitting(value);
+        for (const check of checks) check.box.disabled = value;
+      };
 
       submit.addEventListener("click", async () => {
         submit.disabled = true;
         replace(submit, spinner("Submitting"), "Submitting…");
         replace(feedback);
+        freeze(true);
         try {
           const run = await api.submit(
             {
@@ -220,6 +236,7 @@ export function mount(root, ctx) {
           location.hash = href.run(run.id);
         } catch (error) {
           if (!ctx.alive()) return;
+          freeze(false);
           const uncertain = UNCERTAIN.has(error.code);
           replace(
             feedback,

@@ -14,9 +14,12 @@ the recipe ID and step name, which are lowercase identifiers.
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import threading
 import time
+from collections import Counter
+from contextlib import contextmanager
 
 import psycopg
 from psycopg.types.json import Jsonb
@@ -187,6 +190,33 @@ def expired(conn, workspace):
             (workspace, RETENTION_DAYS),
         ).fetchone()
     )
+
+
+class Waits:
+    """Bounds the requests that hold a thread while they wait, so that they
+    can't take every thread the API serves requests with. Unbounded in a
+    process that serves no requests."""
+
+    def __init__(self, per_actor=math.inf, total=math.inf):
+        self.per_actor = per_actor
+        self.total = total
+        self.held = Counter()
+        self.lock = threading.Lock()
+
+    @contextmanager
+    def hold(self, actor):
+        """Hold one of actor's waits, or refuse at either limit."""
+        with self.lock:
+            if self.held.total() >= self.total or self.held[actor] >= self.per_actor:
+                raise Diagnostic("STREAM_LIMIT", exit_code=3)
+            self.held[actor] += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.held[actor] -= 1
+                if not self.held[actor]:
+                    del self.held[actor]
 
 
 class Poller:

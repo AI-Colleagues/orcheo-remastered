@@ -165,7 +165,7 @@ export function mount(root, ctx) {
   async function rotate(trigger) {
     const ok = await confirmDialog({
       title: "Rotate the webhook secret?",
-      body: h("p", null, "Deliveries signed with the current secret will be refused until the sender uses the new one."),
+      body: h("p", null, "Deliveries signed with the current secret will be refused until the sender uses the new one. You become the trigger's owner, so its runs will act as you."),
       confirmLabel: "Rotate",
       tone: "danger",
     });

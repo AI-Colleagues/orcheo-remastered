@@ -819,9 +819,11 @@ can start from now. A cursor combines the restore epoch and a sequence number. A
 cursor from an earlier epoch fails with `EVENT_CURSOR_STALE` and the first
 cursor of the current epoch, so an agent that missed a restore rereads
 rather than skipping events. `GET /events/stream` sends the same events as a
-server-sent event stream. The worker commits run states in its own process,
-so the API learns of new events through PostgreSQL `LISTEN`/`NOTIFY` sent on
-commit and polls every two seconds as a backstop.
+server-sent event stream. A stream with nothing to send yet starts with its
+cursor as an event ID, so a client that asked for `latest` misses nothing
+when it reconnects. The worker commits run states in its own process, so the
+API learns of new events through PostgreSQL `LISTEN`/`NOTIFY` sent on commit
+and polls every two seconds as a backstop.
 
 Agents receive events in three ways, all of them reading the same records:
 
@@ -915,7 +917,7 @@ write approval record intent and grant no permissions.
 | `GET /runs` | List safe run summaries newest first, without inputs or outputs, optionally filtered by recipe and state. Page with `limit` (1 to 200, default 50) and `before`, the last run ID of the previous page. While history is unverified, only administer access may read it, as a snapshot. |
 | `POST /runs/{id}/cancel` | Cancel a queued run, or durably record the cancellation of a running run under the same lock used for dispatch and transport send. Acknowledgment guarantees that no new request will be sent for the run. Calls already sent still settle and record their outcomes. |
 | `GET /triggers`, `POST /triggers`, `PATCH /triggers/{id}`, `DELETE /triggers/{id}` | List triggers with read access. Create, update, pause, resume and delete them with execute access, as [schedules and webhooks](#schedules-and-webhooks) describes. Creating a trigger or pointing it at a revision checks the approval as `POST /runs` does. The caller becomes its owner, as they do when changing its inputs, schedule or webhook mapping. |
-| `POST /triggers/{id}/secret`, `POST /triggers/{id}/map`, `GET /triggers/{id}/firings` | Rotate a webhook secret and return it once, to a first-party sign-in only. Show the inputs and condition results a sample delivery would produce. List firings, newest first. |
+| `POST /triggers/{id}/secret`, `POST /triggers/{id}/map`, `GET /triggers/{id}/firings` | Rotate a webhook secret and return it once, to a first-party sign-in only; the caller becomes the trigger's owner. Show the inputs and condition results a sample delivery would produce. List firings, newest first. |
 | `POST /hooks/{trigger_id}` | Public. Verify a webhook delivery and start at most one run for it, as [schedules and webhooks](#schedules-and-webhooks) describes. |
 
 The API also serves a web console at `/ui/` for operators. It is a set of
@@ -1303,10 +1305,11 @@ failure.
   approval, as a manual run would, so no write ever runs under an approval
   that someone didn't obtain for its exact revision.
 - **Owner.** The actor who creates a trigger, or last points it at a
-  revision or changes its inputs, schedule or webhook mapping, owns it.
-  Each firing acts as the owner and checks the owner's current execute
-  access when it submits the run, and the worker checks it again when it
-  claims the run.
+  revision, changes its inputs, schedule or webhook mapping, or rotates its
+  webhook secret, owns it, so whoever knows a new secret can't start runs as
+  someone else. Each firing acts as the owner and checks the owner's current
+  execute access when it submits the run, and the worker checks it again when
+  it claims the run.
 - **Schedule.** A five-field cron expression and an IANA timezone. A local
   time that the clock skips is not fired and a repeated one fires once, at
   its first occurrence, so an hourly schedule skips the repeated hour. When
@@ -1783,7 +1786,11 @@ functions unchanged behind new routing. Synchronous service calls run in a
 thread pool sized to the database connection pool. Event streams for
 `subscriptions/listen` and `GET /events/stream` are asynchronous and hold
 neither a thread nor a database connection while idle; they are fed by one
-in-process notifier that listens on a dedicated database connection. Run a
+in-process notifier that listens on a dedicated database connection. A
+request that waits, `GET /events` with `wait` or `get_run` and `list_events`
+with `wait_seconds` at `/mcp`, does hold a thread, so only half the pool may
+wait at once. Beyond that, or beyond one actor's share, it is refused with
+`STREAM_LIMIT`, and requests that don't wait are still served. Run a
 single Uvicorn process, because rate limits, lock handles and event fan-out
 are kept in memory. More processes would first need those moved to the
 database.
@@ -1799,6 +1806,7 @@ start when a setting isn't a positive whole number.
 | Idle keep-alive connections | Uvicorn | `ORCHEO_KEEPALIVE_TIMEOUT` | 5 seconds |
 | Concurrent connections, beyond which the API answers `503` | Uvicorn | `ORCHEO_MAX_CONNECTIONS` | 200 |
 | Open event streams | API, per actor and in total | `ORCHEO_MAX_STREAMS_PER_ACTOR`, `ORCHEO_MAX_STREAMS` | 5 and 100 |
+| Requests waiting for events or a run | API, per actor (at most 7) and in total (half the threads) | `ORCHEO_MAX_STREAMS_PER_ACTOR`, `ORCHEO_API_THREADS` | 5 and 16 |
 | Lifetime of one event stream, after which the client reconnects with its cursor | API | `ORCHEO_STREAM_LIFETIME` | 1 hour |
 | Threads for synchronous operations | API | `ORCHEO_API_THREADS` | 32 |
 
@@ -2103,7 +2111,7 @@ that introduces it.
 | `NOT_FOUND` | The server has no such file. |
 | `REQUEST_TIMEOUT` | A request arrived too slowly, or the console stopped waiting for its reply. |
 | `SERVICE_BUSY` | The server is at its connection limit. |
-| `STREAM_LIMIT` | Too many event streams are open. |
+| `STREAM_LIMIT` | Too many event streams are open, or too many requests are waiting. |
 | `OPERATIONAL_FAILURE` | Something failed unexpectedly, or a run ended without a safe code. |
 
 ### Workspace, history and worker

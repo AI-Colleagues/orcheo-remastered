@@ -691,6 +691,8 @@ class Triggers:
                 raise Diagnostic("INVALID_TRIGGER")
             chosen = secret or secrets.token_urlsafe(32)
             trigger["webhook"]["secret"] = self.service.encrypt(chosen)
+            # Whoever knows the secret can start runs, which act as the owner.
+            trigger["owner"] = actor
             save(conn, self.workspace, trigger)
             self.storage.audit(conn, actor, "trigger-secret", trigger=trigger_id)
             return {"trigger": trigger_id, **({} if secret else {"secret": chosen})}

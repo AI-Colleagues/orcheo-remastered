@@ -112,6 +112,10 @@ class RemoteServer(Server):
     def visible(self):
         return listing({"token", *self.caller.permissions})
 
+    def waiting(self):
+        # A wait here holds one of the API's threads.
+        return self.service.waits.hold(self.caller.actor)
+
     def load_catalog(self):
         # The hosted server always reads the workspace's catalog.
         snapshot = self.api("GET", "/packages")
@@ -183,6 +187,7 @@ class Endpoint:
             return 400, JSON, error(None, PARSE_ERROR, "Parse error"), []
         server = self.server(caller["actor"])
         server.caller.token = token
+        server.caller.actor = caller["actor"]
         server.caller.permissions = caller["permissions"]
         if isinstance(message, dict) and message.get("method") == "subscriptions/listen":
             result = listen(server, message, caller, token, legacy)

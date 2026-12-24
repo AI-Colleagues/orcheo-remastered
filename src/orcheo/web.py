@@ -41,8 +41,9 @@ from .api import (
 )
 from .auth import MCP_PATH, Auth, OAuthError, form_fields
 from .core import MAX_BYTES, Diagnostic, canonical, envelope, parse_json
-from .events import Notifier
+from .events import Notifier, Waits
 from .mcp_http import Subscription
+from .mcp_server import CONCURRENCY
 from .triggers import HookRefused, Scheduler
 
 logger = logging.getLogger("orcheo.web")
@@ -361,11 +362,13 @@ class API:
         self.limiter = anyio.CapacityLimiter(self.limits.threads)
         self.closing = asyncio.Event()
         starts = list(self.background)
-        previous_waiter = None
+        previous_waiter = previous_waits = None
         if self.notifier is not None:
             starts.insert(0, lambda api: api.notifier.run())
             previous_waiter = self.service.events_waiter
             self.service.events_waiter = self.notifier
+            previous_waits = self.service.waits
+            self.service.waits = self.waits()
         if self.scheduling:
             starts.append(lambda api: api.schedule())
         tasks = [asyncio.create_task(start(self)) for start in starts]
@@ -374,6 +377,7 @@ class API:
         finally:
             if self.notifier is not None:
                 self.service.events_waiter = previous_waiter
+                self.service.waits = previous_waits
             self.closing.set()
             for task in tasks:
                 task.cancel()
@@ -382,6 +386,15 @@ class API:
     def close(self):
         if self.closing is not None:
             self.closing.set()
+
+    def waits(self):
+        """Limits on requests that hold a thread while they wait. Half the
+        threads stay free for other requests, and one actor's waits don't
+        fill its MCP slots."""
+        return Waits(
+            min(self.limits.streams_per_actor, CONCURRENCY - 1),
+            self.limits.threads // 2,
+        )
 
     async def schedule(self):
         """Fire due schedules every few seconds. Only the instance holding
@@ -615,6 +628,9 @@ class API:
             if exc.data["code"] == "RATE_LIMITED":
                 status = 429
                 headers.append(("Retry-After", str(exc.data["retryAfter"])))
+            if exc.data["code"] == "STREAM_LIMIT":
+                status = 429
+                headers.append(("Retry-After", "5"))
         except (KeyError, TypeError, ValueError):
             response = {
                 **envelope(diagnostics=[{"code": "INVALID_REQUEST"}], ok=False),
@@ -782,6 +798,10 @@ class API:
                 deadline = self.deadline()
                 page = first
                 yield b"retry: 2000\n\n"
+                if not page["events"]:
+                    # A client that asked for `latest` learns where it
+                    # started, so reconnecting misses nothing.
+                    yield f"id: {page['cursor']}\n\n".encode()
                 while True:
                     generation = self.notifier.generation
                     for event in page["events"]:

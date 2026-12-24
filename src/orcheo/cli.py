@@ -273,7 +273,9 @@ AI agents can use the same authoring and operating steps as MCP tools:
     sub(triggers, "delete", "Delete a trigger and its firing records").add_argument(
         "id"
     )
-    rotate = sub(triggers, "rotate-secret", "Replace a webhook's secret")
+    rotate = sub(
+        triggers, "rotate-secret", "Replace a webhook's secret and become its owner"
+    )
     rotate.add_argument("id")
     rotate.add_argument("--secret-env", metavar="VARIABLE", required=True)
     mapping = sub(

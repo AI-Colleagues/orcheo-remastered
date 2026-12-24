@@ -508,6 +508,32 @@ def test_webhook_deliveries_start_at_most_one_run_each(hooks):
 
 
 @needs_database
+def test_rotating_a_webhook_secret_makes_the_caller_its_owner(hooks):
+    service, published, reviewed, server = hooks
+    trigger = webhook(service, published, reviewed)
+    original = trigger.pop("secret")
+    runner = "runner-token-" + new_id()
+    service.change_grant(TOKEN, "runner", ["execute"], runner)
+
+    def actor_of(secret, delivery):
+        status, data = deliver(server, trigger["id"], RELEASE, secret, delivery)
+        assert status == 202, data
+        with service.storage.transaction() as (conn, _, _):
+            return service.run_record(conn, data["run"])["actor"]
+
+    # Whoever knows the secret can start runs, so choosing one or being given
+    # one makes the caller the owner: the runs never act as someone else.
+    chosen = "chosen-by-the-runner"
+    service.triggers.rotate_secret(runner, trigger["id"], chosen)
+    assert service.triggers.get(TOKEN, trigger["id"])["owner"] == "runner"
+    assert actor_of(chosen, "d-1") == "runner"
+    assert deliver(server, trigger["id"], RELEASE, original, "d-2")[0] == 401
+    generated = service.triggers.rotate_secret(TOKEN, trigger["id"])["secret"]
+    assert service.triggers.get(TOKEN, trigger["id"])["owner"] == "operator"
+    assert actor_of(generated, "d-3") == "operator"
+
+
+@needs_database
 def test_webhook_queue_limit_pause_and_failed_checks(hooks, monkeypatch):
     service, published, reviewed, server = hooks
     trigger = webhook(service, published, reviewed, config={**GITHUB, "queueLimit": 2})

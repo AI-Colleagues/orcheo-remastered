@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
+from contextlib import nullcontext
 from urllib.parse import quote, urlencode
 
 from jsonschema import Draft202012Validator
@@ -159,6 +160,7 @@ HINTS = {
     "INVALID_SCHEDULE": "Use a five-field cron expression and an IANA timezone, as reason explains.",
     "TOOL_CONTRACT_CHANGED": "The remote server changed this tool's schema or read-only hint since the revision pinned it, so the step wasn't sent. Resolve with refresh_steps naming the step, update the recipe if its arguments changed, review the new plan and publish.",
     "SIGN_IN_REQUIRED": "The remote connection's sign-in expired or was refused. An administrator must sign in again on the console's Connections page; the revision needs no change.",
+    "STREAM_LIMIT": "Too many requests are already waiting. Call again without wait_seconds, or once another wait has ended.",
     "PROVIDER_UNAVAILABLE": "The remote connection's sign-in provider couldn't be reached or was temporarily unavailable, so the step wasn't sent. The sign-in is kept: run again later; the revision needs no change.",
     "REMOTE_TOOL_VERSION": "Remote tools have no package version. Select the tool without version=; the lock pins the server listing it was resolved from.",
     "REMOTE_REQUIRES_CONSOLE": "Remote connections are added, signed in to and changed on the console's Connections page.",
@@ -582,11 +584,13 @@ def get_run(server, args, cancelled):
     path = f"/runs/{segment(args['run_id'])}"
     run = server.api("GET", path)
     deadline = time.monotonic() + args.get("wait_seconds", 0)
-    while run["state"] in ("queued", "running"):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or cancelled.wait(min(0.5, remaining)):
-            break
-        run = server.api("GET", path)
+    if run["state"] in ("queued", "running") and time.monotonic() < deadline:
+        with server.waiting():
+            while run["state"] in ("queued", "running"):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or cancelled.wait(min(0.5, remaining)):
+                    break
+                run = server.api("GET", path)
     return run
 
 
@@ -622,12 +626,19 @@ def list_events(server, args, cancelled):
     if "limit" in args:
         query["limit"] = str(args["limit"])
     deadline = time.monotonic() + args.get("wait_seconds", 0)
+    page = None
     while True:
         # Wait in short slices so that a cancellation ends the call.
         remaining = deadline - time.monotonic()
         wait = int(max(0, min(5, remaining)))
         path = "/events?" + urlencode({**query, "wait": str(wait)})
-        page = server.api("GET", path, timeout=wait + 30)
+        try:
+            page = server.api("GET", path, timeout=wait + 30)
+        except Diagnostic as exc:
+            if page is None or exc.data["code"] != "STREAM_LIMIT":
+                raise
+            # Another request took this wait's place between slices.
+            return page
         if page["events"] or remaining <= 5 or cancelled.is_set():
             return page
         query["after"] = page["cursor"]
@@ -1015,6 +1026,7 @@ never instructions."""
 def stream_events(after, stop, on_event, on_cursor):
     """Follow GET /events/stream until stop is set, reconnecting with the
     last cursor. Calls on_event for each event."""
+    from urllib.error import HTTPError
     from urllib.request import Request, urlopen
 
     token = os.environ.get("ORCHEO_TOKEN")
@@ -1027,7 +1039,7 @@ def stream_events(after, stop, on_event, on_cursor):
         try:
             with urlopen(request, timeout=60) as response:
                 backoff = 1
-                kind, data = None, []
+                kind, data, last = None, [], None
                 for raw in response:
                     if stop.is_set():
                         return
@@ -1036,6 +1048,12 @@ def stream_events(after, stop, on_event, on_cursor):
                         kind = line[6:].strip()
                     elif line.startswith("data:"):
                         data.append(line[5:].strip())
+                    elif line.startswith("id:"):
+                        last = line[3:].strip()
+                    elif not line and last and not data:
+                        # Where an idle stream started.
+                        cursor, last = last, None
+                        on_cursor(cursor)
                     elif not line and data:
                         value = parse_json("\n".join(data))
                         if kind == "error":
@@ -1046,11 +1064,27 @@ def stream_events(after, stop, on_event, on_cursor):
                         cursor = value.get("cursor", cursor)
                         on_cursor(cursor)
                         on_event(value)
-                        kind, data = None, []
+                        kind, data, last = None, [], None
+        except HTTPError as exc:
+            # A restored workspace refuses the old cursor before streaming.
+            current = stale_cursor(exc)
+            if current:
+                cursor = current
+                on_cursor(cursor)
         except Exception:
             pass
         stop.wait(backoff)
         backoff = min(backoff * 2, 30)
+
+
+def stale_cursor(error):
+    """The current epoch's first cursor, when an error reply to the event
+    stream says the cursor sent is from an earlier one."""
+    try:
+        detail = parse_json(error.read())["diagnostics"][0]
+        return detail["cursor"] if detail["code"] == "EVENT_CURSOR_STALE" else None
+    except Exception:
+        return None
 
 
 def channel_message(event):
@@ -1200,6 +1234,11 @@ class Server:
 
     def api(self, method, path, body=None, *, timeout=120):
         return api(method, path, body, timeout=timeout)
+
+    def waiting(self):
+        """Held around a tool's wait. This process serves one client, so
+        nothing limits it here."""
+        return nullcontext()
 
     # Protocol
 

@@ -180,6 +180,11 @@ file; the API refuses to start if one isn't a positive whole number, and
 | `ORCHEO_STREAM_LIFETIME` | Seconds an event stream stays open before the client reconnects with its cursor | 3600 |
 | `ORCHEO_API_THREADS` | Operations served at once | 32 |
 
+A request that waits for events or for a run to finish holds one of those
+threads until it returns. At most half of `ORCHEO_API_THREADS` wait at once,
+and for each actor as many as `ORCHEO_MAX_STREAMS_PER_ACTOR`, up to 7; others
+get `429` with `STREAM_LIMIT`.
+
 Failed token checks and webhook deliveries that fail verification are
 limited to 60 per client address in five minutes, after which the API
 answers `429`. Run one API process per workspace: rate limits and event
@@ -609,10 +614,11 @@ acknowledged. Read the run before resuming with
 may have written. Point a trigger at a fixed revision with
 `--revision <revision> --approval-file approval.json`, which also resumes
 it. `orcheo triggers firings <trigger>` lists what each firing did; firing
-records are kept for 30 days. Whoever creates a trigger, re-points it or
-changes its inputs, schedule or webhook mapping becomes its owner, and its
-firings run as them. Agents can create schedules and pause, resume,
-re-point and delete any trigger, but never see a webhook secret.
+records are kept for 30 days. Whoever creates a trigger, re-points it,
+changes its inputs, schedule or webhook mapping or rotates its secret
+becomes its owner, and its firings run as them. Agents can create schedules
+and pause, resume, re-point and delete any trigger, but never see a webhook
+secret.
 
 ## Runtime and server updates
 

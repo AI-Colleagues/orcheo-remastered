@@ -6,6 +6,7 @@ Set ORCHEO_TEST_DSN to a disposable database, as for the service tests.
 import http.client
 import json
 import os
+import queue
 import threading
 import time
 
@@ -14,6 +15,7 @@ from psycopg.types.json import Jsonb
 
 from orcheo.api import create_server
 from orcheo.core import Diagnostic, new_id
+from orcheo.mcp_server import stream_events
 from test_service import (
     RECIPE,
     TOKEN,
@@ -126,10 +128,9 @@ def test_a_wait_returns_the_next_event(tmp_path):
     assert time.monotonic() - started < 5
 
 
-def test_a_restore_makes_old_cursors_stale(tmp_path):
-    service, _, _ = environment(tmp_path)
-    published = publish(service)
-    compatibility(service)
+def restore_past_a_cancel(service, published):
+    """Cancel a run, restore a snapshot from before that and accept the loss.
+    Returns the run's ID and the cursor issued before the restore."""
     queued, _, _ = submit(service, published)
     with service.storage.transaction() as (conn, _, _):
         old_head = service.storage.db_head(conn)
@@ -148,6 +149,14 @@ def test_a_restore_makes_old_cursors_stale(tmp_path):
         )
     service.storage.acknowledge_loss(admin(service), "restored for the event test")
     service.storage.pause(admin(service), False)
+    return queued["id"], old_cursor
+
+
+def test_a_restore_makes_old_cursors_stale(tmp_path):
+    service, _, _ = environment(tmp_path)
+    published = publish(service)
+    compatibility(service)
+    run, old_cursor = restore_past_a_cancel(service, published)
     epoch = service.epoch(TOKEN)["epoch"]
     with pytest.raises(Diagnostic) as caught:
         service.list_events(TOKEN, after=old_cursor)
@@ -157,9 +166,7 @@ def test_a_restore_makes_old_cursors_stale(tmp_path):
     }
     # Rereading the new epoch finds the run the restore left unresolved.
     fresh = service.list_events(TOKEN, after=f"{epoch}-0")["events"]
-    assert [(event["run"], event["state"]) for event in fresh] == [
-        (queued["id"], "unknown")
-    ]
+    assert [(event["run"], event["state"]) for event in fresh] == [(run, "unknown")]
     assert fresh[0]["epoch"] == epoch and fresh[0]["code"] == "HISTORY_LOSS"
 
 
@@ -500,3 +507,142 @@ def test_stdio_server_forwards_events(served, monkeypatch):
     finally:
         pipe.input.close()
         thread.join(10)
+
+
+def follow(monkeypatch, server, after):
+    """Run the stdio server's event follower against a served API."""
+    monkeypatch.setenv("ORCHEO_URL", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setenv("ORCHEO_TOKEN", TOKEN)
+    stop = threading.Event()
+    events, cursors = queue.Queue(), queue.Queue()
+    threading.Thread(
+        target=stream_events,
+        args=(after, stop, events.put, cursors.put),
+        daemon=True,
+    ).start()
+    return stop, events, cursors
+
+
+def test_the_follower_moves_to_the_new_epoch_after_a_restore(served, monkeypatch):
+    service, published, server = served
+    run, old_cursor = restore_past_a_cancel(service, published)
+    stop, events, _ = follow(monkeypatch, server, old_cursor)
+    try:
+        event = events.get(timeout=10)
+        assert (event["run"], event["state"], event["code"]) == (
+            run,
+            "unknown",
+            "HISTORY_LOSS",
+        )
+    finally:
+        stop.set()
+
+
+def test_the_follower_misses_nothing_when_it_reconnects_before_any_event(
+    served, monkeypatch
+):
+    service, published, server = served
+    port = server.server_port
+    stop, events, cursors = follow(monkeypatch, server, "latest")
+    try:
+        # The idle stream says where it started.
+        assert cursors.get(timeout=10).endswith("-0")
+        server.shutdown()
+        server.server_close()
+        missed, _, _ = submit(service, published)
+        service.cancel(TOKEN, missed["id"])
+        again = create_server(service, port=port, synthetic=True)
+        thread = threading.Thread(target=again.serve_forever, daemon=True)
+        thread.start()
+        try:
+            assert events.get(timeout=20)["run"] == missed["id"]
+        finally:
+            stop.set()
+            again.shutdown()
+            again.server_close()
+            thread.join(timeout=10)
+    finally:
+        stop.set()
+
+
+def test_waiting_requests_leave_threads_for_others(monkeypatch, request):
+    # Four threads leave two for requests that wait, here one for each actor.
+    monkeypatch.setenv("ORCHEO_API_THREADS", "4")
+    monkeypatch.setenv("ORCHEO_MAX_STREAMS_PER_ACTOR", "1")
+    service, published, server = request.getfixturevalue("served")
+    tokens = {name: f"{name}-token-" + new_id() for name in ("one", "two", "three")}
+    for name, token in tokens.items():
+        service.change_grant(TOKEN, name, ["read"], token)
+    queued, _, _ = submit(service, published)
+
+    def send(method, path, token, body=None):
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", server.server_port, timeout=30
+        )
+        connection.request(
+            method,
+            path,
+            None if body is None else json.dumps(body),
+            {"Authorization": f"Bearer {token}"},
+        )
+        response = connection.getresponse()
+        data = json.loads(response.read())
+        connection.close()
+        return response.status, response.getheader("Retry-After"), data
+
+    def tool(name, arguments, token):
+        call = {"name": name, "arguments": arguments}
+        message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call}
+        status, _, reply = send("POST", "/mcp", token, message)
+        assert status == 200
+        return reply["result"]
+
+    def held(count):
+        deadline = time.monotonic() + 10
+        while sum(service.waits.held.values()) != count:
+            assert time.monotonic() < deadline, service.waits.held
+            time.sleep(0.02)
+
+    results = {}
+
+    def hold(name, function, *args):
+        thread = threading.Thread(
+            target=lambda: results.update({name: function(*args)}), daemon=True
+        )
+        thread.start()
+        return thread
+
+    long_poll = "/events?after=latest&wait=25"
+    get_run = {"run_id": queued["id"], "wait_seconds": 25}
+    refused = lambda reply: (reply[0], reply[1], reply[2]["diagnostics"][0]["code"])  # noqa: E731
+    first = hold("poll", send, "GET", long_poll, tokens["one"])
+    held(1)
+    # One actor's second wait is refused while there is still room.
+    assert refused(send("GET", long_poll, tokens["one"])) == (429, "5", "STREAM_LIMIT")
+    second = hold("run", tool, "get_run", get_run, tokens["two"])
+    held(2)
+    # Then every actor's is, over HTTP and at /mcp.
+    assert refused(send("GET", long_poll, tokens["three"]))[2] == "STREAM_LIMIT"
+    for name, arguments in [
+        ("get_run", get_run),
+        ("list_events", {"after": "latest", "wait_seconds": 25}),
+    ]:
+        result = tool(name, arguments, tokens["three"])
+        assert result["isError"]
+        [detail] = result["structuredContent"]["diagnostics"]
+        assert detail["code"] == "STREAM_LIMIT" and detail["hint"]
+    # Requests that don't wait are served.
+    assert send("GET", "/workspace", tokens["three"])[0] == 200
+    assert send("GET", "/events?after=latest", tokens["three"])[0] == 200
+    assert not tool("get_run", {"run_id": queued["id"]}, tokens["three"])["isError"]
+
+    service.cancel(TOKEN, queued["id"])
+    first.join(10)
+    second.join(10)
+    assert [event["run"] for event in results["poll"][2]["data"]["events"]] == [
+        queued["id"]
+    ]
+    assert results["run"]["structuredContent"]["state"] == "cancelled"
+    # An ended wait frees its place.
+    held(0)
+    assert send("GET", "/events?after=latest&wait=1", tokens["one"])[0] == 200

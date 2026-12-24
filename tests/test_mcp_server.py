@@ -352,6 +352,26 @@ def test_unreachable_api_reports_how_to_recover(monkeypatch):
     assert detail["code"] == "SERVICE_UNAVAILABLE" and "ORCHEO_URL" in detail["hint"]
 
 
+def test_a_wait_refused_between_slices_returns_the_last_page():
+    pages = [{"events": [], "cursor": "c-1"}]
+
+    class Sliced:
+        def api(self, method, path, body=None, *, timeout=120):
+            if pages:
+                return pages.pop()
+            raise Diagnostic("STREAM_LIMIT", exit_code=3)
+
+    wait = TOOLS["list_events"].handler
+    arguments = {"wait_seconds": 30}
+    assert wait(Sliced(), arguments, threading.Event()) == {
+        "events": [],
+        "cursor": "c-1",
+    }
+    # Refused before any page, the call reports it.
+    with pytest.raises(Diagnostic, match="STREAM_LIMIT"):
+        wait(Sliced(), arguments, threading.Event())
+
+
 def read_line(stream, timeout):
     ready, _, _ = select.select([stream], [], [], timeout)
     assert ready, "no response in time"

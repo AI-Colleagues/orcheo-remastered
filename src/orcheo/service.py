@@ -30,6 +30,7 @@ from .core import Diagnostic, canonical, conflict, digest, new_id, source_digest
 from .events import (
     FINAL_STATES,
     Poller,
+    Waits,
     check_query,
     expired as events_expired,
     prune as prune_events,
@@ -129,6 +130,8 @@ class Service:
         # The API replaces this with its notifier, which wakes waiters as
         # soon as an event commits.
         self.events_waiter = Poller()
+        # And this with its limit on requests that wait.
+        self.waits = Waits()
         self.triggers = Triggers(self)
         self.remotes = Remotes(self, credential_key, public_url)
         self.run_timeout = run_timeout
@@ -1014,7 +1017,8 @@ class Service:
         check_query(after, recipe, limit, wait)
         deadline = time.monotonic() + wait
         waiter = self.events_waiter
-        while True:
+
+        def read(after):
             generation = waiter.generation
             with self.storage.transaction(snapshot=True) as (conn, _, verified):
                 grant = self.caller(conn, token)
@@ -1026,14 +1030,19 @@ class Service:
                 events, cursor = read_events(
                     conn, self.workspace, epoch, after, recipe, limit
                 )
-            remaining = deadline - time.monotonic()
-            if events or remaining <= 0:
-                result = {"events": events, "cursor": cursor}
-                if not verified:
-                    result["recoveryStatus"] = "unverified_snapshot"
-                return result
-            after = cursor
-            waiter.wait(generation, remaining)
+            result = {"events": events, "cursor": cursor}
+            if not verified:
+                result["recoveryStatus"] = "unverified_snapshot"
+            return generation, grant["actor"], result
+
+        generation, actor, result = read(after)
+        if result["events"] or deadline <= time.monotonic():
+            return result
+        with self.waits.hold(actor):
+            while not result["events"] and time.monotonic() < deadline:
+                waiter.wait(generation, max(0, deadline - time.monotonic()))
+                generation, _, result = read(result["cursor"])
+        return result
 
     def safe_run(self, run, include_outputs=False):
         fields = (

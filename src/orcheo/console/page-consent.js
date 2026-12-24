@@ -71,7 +71,7 @@ export function mount(root, ctx) {
         "dl",
         { class: "consent-facts" },
         h("dt", null, "Returns to"),
-        h("dd", null, h("code", null, request.redirect.host || `${request.redirect.scheme}:`)),
+        h("dd", null, returnsTo(request.redirect)),
         h("dt", null, "Client ID"),
         h("dd", null, h("code", null, request.client.id)),
       ),
@@ -133,4 +133,11 @@ export function mount(root, ctx) {
     deny.addEventListener("click", () => decide(false));
     replace(body, form);
   }
+}
+
+// Only a web URI's host names a website. Another scheme opens whatever app
+// claims it, and that app chooses the rest of the URI.
+function returnsTo({ scheme, host }) {
+  if (scheme === "https" || scheme === "http") return h("code", null, host);
+  return [h("code", null, `${scheme}:`), " (opens an app on this device)"];
 }

@@ -1949,9 +1949,10 @@ failed bearer-token checks and webhook deliveries that fail verification
 are limited per client address; denied tokens and failed verifications
 together allow 60 per address in five minutes, after which the API answers
 `429`. A request refused only because the grant lacks a permission doesn't
-count. Anyone can register an OAuth client, so the consent page shows the
-client's redirect host and warns that a client chooses its own name. A
-redirect URI, registered or presented at `/oauth/authorize`, is refused if
+count. Anyone can register an OAuth client, so the consent page shows where
+the client returns to and warns that a client chooses its own name. It
+shows the redirect host of a web URI and only the scheme of a private-use
+one, which opens an app and whose host names no website. A redirect URI, registered or presented at `/oauth/authorize`, is refused if
 it isn't ASCII, contains a backslash or whitespace, carries a username or
 password, or percent-encodes its host, so a browser doesn't read a different
 host from the one the page shows. An internationalized domain is written, and

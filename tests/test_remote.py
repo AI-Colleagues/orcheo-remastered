@@ -732,6 +732,150 @@ def test_closing_a_session_ends_its_subscription(kind):
                 assert not thread.is_alive()
 
 
+def mirroring_tool():
+    text = {"type": "string"}
+    schema = {
+        "type": "object",
+        "properties": {
+            "region": {**text, "x-mcp-header": "Region"},
+            "note": {**text, "x-mcp-header": "Note"},
+            "shard": {"type": "integer", "x-mcp-header": "Shard"},
+            "dry": {"type": "boolean", "x-mcp-header": "Dry-Run"},
+            "owner": {"type": ["string", "null"], "x-mcp-header": "Owner"},
+            "filter": {
+                "type": "object",
+                "properties": {"team": {**text, "x-mcp-header": "Team"}},
+            },
+            # Names and values that only look like annotations.
+            "x-mcp-header": {**text, "default": "x-mcp-header"},
+        },
+    }
+    return {"name": "find", "inputSchema": schema}
+
+
+def sent_call(server, args):
+    """Call the server's `find` tool. Returns the headers it was sent."""
+    session = HTTPSession(server.url)
+    try:
+        tools = session.list_tools()
+        session.prepare({"p.find": fingerprint(tools["find"])}, {"p.find": args})
+        session.validate_call("p.find", args)
+        session.call_result(session.send_call("p.find", args), "p.find")
+    finally:
+        session.close()
+    request = server.mcp_requests("tools/call")[-1]
+    return {key.lower(): value for key, value in request["headers"].items()}
+
+
+@pytest.mark.parametrize(
+    "value, header",
+    [
+        ("eu-west", "eu-west"),
+        ("two words", "two words"),
+        ("", ""),
+        ("Zürich", "=?base64?WsO8cmljaA==?="),
+        (" padded", "=?base64?IHBhZGRlZA==?="),
+        ("padded ", "=?base64?cGFkZGVkIA==?="),
+        ("a\r\nX-Other: 1", "=?base64?YQ0KWC1PdGhlcjogMQ==?="),
+        ("a\tb", "=?base64?YQli?="),
+        ("=?base64?eA==?=", "=?base64?PT9iYXNlNjQ/ZUE9PT89?="),
+    ],
+)
+def test_annotated_arguments_are_mirrored_into_headers(value, header):
+    with RemoteServer() as server:
+        server.tools = {"find": mirroring_tool()}
+        headers = sent_call(server, {"region": value})
+        assert headers["mcp-method"] == "tools/call"
+        assert headers["mcp-name"] == "find"
+        assert headers["mcp-param-region"] == header
+
+
+def test_headers_follow_the_type_and_presence_of_each_argument():
+    with RemoteServer() as server:
+        server.tools = {"find": mirroring_tool()}
+        args = {"shard": 7.0, "dry": False, "owner": None, "filter": {"team": "eng"}}
+        headers = sent_call(server, args)
+        mirrored = {k: v for k, v in headers.items() if k.startswith("mcp-param-")}
+        assert mirrored == {
+            "mcp-param-shard": "7",
+            "mcp-param-dry-run": "false",
+            "mcp-param-team": "eng",
+        }
+        # An integer that a JavaScript server can't hold is never sent.
+        with pytest.raises(Diagnostic, match="MCP_INVALID_ARGUMENT"):
+            sent_call(server, {"shard": 2**53})
+        assert len(server.calls) == 1
+
+
+ANNOTATED = {"type": "string", "x-mcp-header": "A"}
+INVALID_ANNOTATIONS = {
+    "number": {"a": {"type": "number", "x-mcp-header": "A"}},
+    "object": {"a": {"type": "object", "x-mcp-header": "A"}},
+    "untyped": {"a": {"x-mcp-header": "A"}},
+    "two-types": {"a": {"type": ["string", "integer"], "x-mcp-header": "A"}},
+    "empty": {"a": {**ANNOTATED, "x-mcp-header": ""}},
+    "not-a-token": {"a": {**ANNOTATED, "x-mcp-header": "A B"}},
+    "line-break": {"a": {**ANNOTATED, "x-mcp-header": "A\r\nB"}},
+    "not-text": {"a": {**ANNOTATED, "x-mcp-header": 1}},
+    "repeated": {"a": ANNOTATED, "b": {**ANNOTATED, "x-mcp-header": "a"}},
+    "items": {"a": {"type": "array", "items": ANNOTATED}},
+    "any-of": {"a": {"anyOf": [ANNOTATED, {"type": "null"}]}},
+    "not": {"a": {"not": ANNOTATED}},
+    "then": {"a": {"if": {}, "then": ANNOTATED}},
+    "below-items": {"a": {"items": {"properties": {"b": ANNOTATED}}}},
+    "additional": {"a": {"type": "object", "additionalProperties": ANNOTATED}},
+}
+INVALID_SCHEMAS = {
+    name: {"type": "object", "properties": properties}
+    for name, properties in INVALID_ANNOTATIONS.items()
+}
+INVALID_SCHEMAS["root"] = {"type": "object", "x-mcp-header": "A"}
+INVALID_SCHEMAS["ref"] = {
+    "type": "object",
+    "$defs": {"a": ANNOTATED},
+    "properties": {"a": {"$ref": "#/$defs/a"}},
+}
+
+
+@pytest.mark.parametrize("schema", INVALID_SCHEMAS.values(), ids=INVALID_SCHEMAS)
+def test_a_tool_with_an_invalid_header_annotation_is_left_out(schema, caplog):
+    with RemoteServer() as server:
+        server.tools["odd"] = {"name": "odd", "inputSchema": schema}
+        session = HTTPSession(server.url)
+        try:
+            assert sorted(session.list_tools()) == sorted(DEFAULT_TOOLS)
+        finally:
+            session.close()
+        assert "odd" in caplog.text and "x-mcp-header" in caplog.text
+
+
+def test_an_earlier_revision_ignores_header_annotations():
+    with RemoteServer(mode="legacy") as server:
+        server.tools["odd"] = {"name": "odd", "inputSchema": INVALID_SCHEMAS["number"]}
+        session = HTTPSession(server.url)
+        try:
+            assert "odd" in session.list_tools()
+        finally:
+            session.close()
+        # Every request after the `server/discover` that was refused.
+        later = server.mcp_requests()[1:]
+        assert later and not any(
+            key.lower().startswith(("mcp-method", "mcp-name", "mcp-param"))
+            for request in later
+            for key in request["headers"]
+        )
+
+
+def test_a_refusal_only_a_current_server_gives_does_not_downgrade(monkeypatch):
+    with RemoteServer() as server:
+        monkeypatch.setattr(
+            HTTPSession, "routing", lambda self, message: {"Mcp-Method": "other"}
+        )
+        with pytest.raises(Diagnostic, match="MCP_HTTP_ERROR"):
+            HTTPSession(server.url)
+        assert [r["body"]["method"] for r in server.mcp_requests()] == ["server/discover"]
+
+
 def serve_tls(server, directory, monkeypatch):
     """Put `server`, not yet started, behind TLS, with a certificate that
     this process trusts."""

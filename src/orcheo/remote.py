@@ -5,7 +5,8 @@ list and hints it publishes and keeps two defenses: a fingerprint check of
 the called tool before every send, and conservative write outcomes. This
 module lists tools into generated package manifests, decodes results and
 runs one transport session per connection per run, negotiating the
-stateless 2026-07-28 revision or an earlier one from 2025-03-26 on.
+stateless 2026-07-28 revision or an earlier one from 2025-03-26 on. A
+2026-07-28 request repeats in HTTP headers what its body says.
 
 The session mirrors the stdio session's interface, so the worker's
 reservation, send lock and outcome rules apply unchanged: `prepare` lists
@@ -16,9 +17,11 @@ settles the reply.
 
 from __future__ import annotations
 
+import base64
 import http.client
 import io
 import ipaddress
+import logging
 import re
 import socket
 import ssl
@@ -36,6 +39,8 @@ from .schemas import (
     refers_outside,
     schema_validator,
 )
+
+logger = logging.getLogger("orcheo.remote")
 
 MODERN = "2026-07-28"
 LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26")
@@ -58,6 +63,13 @@ INTERACTIONS = 8
 # before every call instead.
 ACKNOWLEDGE_SECONDS = 5
 DEFAULT_TIMEOUT = 30
+# The JSON-RPC error for headers that are missing or contradict the body.
+HEADER_MISMATCH = -32020
+# What `x-mcp-header` may name a header after, and the arguments it may mirror.
+HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+MIRRORED = ("integer", "string", "boolean")
+# Integers beyond this change when a server reads them as doubles.
+SAFE_INTEGER = 2**53 - 1
 
 
 class Unauthorized(Diagnostic):
@@ -67,6 +79,11 @@ class Unauthorized(Diagnostic):
     def __init__(self, challenge):
         super().__init__("MCP_UNAUTHORIZED")
         self.challenge = challenge
+
+
+class ModernRefusal(Diagnostic):
+    """A refusal that only a 2026-07-28 server gives, so falling back to
+    `initialize` would downgrade the session."""
 
 
 # Addresses and URLs
@@ -428,6 +445,102 @@ def decode(reply):
         return texts[0]
 
 
+# Request headers
+
+
+def header_value(value):
+    """`value` as the text of a header: base64 encoded when it isn't safe as
+    it stands, or when it would read as encoded."""
+    plain = all(" " <= c <= "~" for c in value) and value == value.strip(" ")
+    if plain and not (value.startswith("=?base64?") and value.endswith("?=")):
+        return value
+    return "=?base64?" + base64.b64encode(value.encode()).decode() + "?="
+
+
+def header_params(schema):
+    """The arguments that a tool's input schema has mirrored into headers, as
+    `{header name: property names leading to it}`. Raises `ValueError` for an
+    `x-mcp-header` that the 2026-07-28 transport doesn't allow."""
+    found, taken = {}, set()
+    # The path is None once anything but `properties` leads to a schema.
+    pending = [(schema, ())]
+    for node, path in pending:
+        if isinstance(node, list):
+            pending.extend((item, None) for item in node)
+        if not isinstance(node, dict):
+            continue
+        if "x-mcp-header" in node:
+            name = node["x-mcp-header"]
+            kinds = node.get("type")
+            kinds = kinds if isinstance(kinds, list) else [kinds]
+            # A nullable argument is left out of the headers when it is null.
+            kinds = [kind for kind in kinds if kind != "null"]
+            if (
+                not path
+                or len(kinds) != 1
+                or kinds[0] not in MIRRORED
+                or not isinstance(name, str)
+                or not HEADER_NAME.fullmatch(name)
+                or name.lower() in taken
+            ):
+                raise ValueError("x-mcp-header")
+            taken.add(name.lower())
+            found[name] = path
+        for key, value in node.items():
+            if key in INSTANCE_KEYWORDS:
+                continue
+            if key in NAME_MAPS and isinstance(value, dict):
+                inside = key == "properties" and path is not None
+                pending.extend(
+                    (item, path + (name,) if inside else None)
+                    for name, item in value.items()
+                )
+            else:
+                pending.append((value, None))
+    return found
+
+
+def mirrored(schema, args):
+    """The `Mcp-Param` headers of a call with `args` to a tool whose input
+    schema is `schema`."""
+    headers = {}
+    for name, path in header_params(schema).items():
+        value = args
+        for key in path:
+            value = value.get(key) if isinstance(value, dict) else None
+        if value is None:
+            continue
+        if isinstance(value, str):
+            text = value
+        elif isinstance(value, bool):
+            text = "true" if value else "false"
+        elif (
+            isinstance(value, (int, float))
+            and abs(value) <= SAFE_INTEGER
+            and value == int(value)
+        ):
+            text = str(int(value))
+        else:
+            raise Diagnostic("MCP_INVALID_ARGUMENT")
+        headers["Mcp-Param-" + name] = header_value(text)
+    return headers
+
+
+def error_code(response):
+    """The JSON-RPC error code in a refusal's body, if it holds one."""
+    try:
+        return parse_json(response.read(MAX_BYTES))["error"]["code"]
+    except (
+        OSError,
+        http.client.HTTPException,
+        ValueError,
+        KeyError,
+        TypeError,
+        RecursionError,
+    ):
+        return None
+
+
 # Transport
 
 
@@ -670,14 +783,30 @@ class HTTPSession:
             raise Diagnostic("MCP_CONNECT_FAILED") from None
         return conn
 
-    def headers(self, authorization):
+    def routing(self, message):
+        """The headers by which a 2026-07-28 request says what it holds."""
+        headers = {"Mcp-Method": message["method"]}
+        if message["method"] == "tools/call":
+            params = message["params"]
+            headers["Mcp-Name"] = header_value(params["name"])
+            tool = self.tools.get(params["name"])
+            if tool is not None:
+                headers.update(mirrored(tool["inputSchema"], params["arguments"]))
+        return headers
+
+    def headers(self, authorization, message=None):
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
             "User-Agent": USER_AGENT,
         }
-        if self.version:
-            headers["MCP-Protocol-Version"] = self.version
+        # Known before `server/discover` answers: it is the one in `_meta`.
+        version = MODERN if self.modern else self.version
+        if version:
+            headers["MCP-Protocol-Version"] = version
+        # A response to a server request has no method to repeat.
+        if self.modern and message is not None and "method" in message:
+            headers.update(self.routing(message))
         if self.session_id:
             headers["Mcp-Session-Id"] = self.session_id
         if authorization:
@@ -694,7 +823,8 @@ class HTTPSession:
         if body is not None and len(body) > MAX_BYTES:
             raise Diagnostic("PAYLOAD_LIMIT")
         try:
-            conn.request(method, path or self.path, body, self.headers(authorization))
+            headers = self.headers(authorization, message)
+            conn.request(method, path or self.path, body, headers)
         except (socket.timeout, TimeoutError):
             raise Diagnostic("MCP_SEND_TIMEOUT") from None
         except (OSError, http.client.HTTPException):
@@ -758,6 +888,13 @@ class HTTPSession:
             challenge = response.getheader("WWW-Authenticate") or ""
             exchange.close()
             raise Unauthorized(challenge)
+        if (
+            response.status == 400
+            and self.modern
+            and error_code(response) == HEADER_MISMATCH
+        ):
+            exchange.close()
+            raise ModernRefusal("MCP_HTTP_ERROR", status=400)
         if response.status == 404 and self.session_id:
             exchange.close()
             raise Diagnostic("MCP_SESSION_EXPIRED")
@@ -886,8 +1023,9 @@ class HTTPSession:
                 return
         except Diagnostic as exc:
             # A server of an earlier revision refuses the request without a
-            # session, or doesn't know the method. Anything else is final.
-            if exc.data["code"] not in (
+            # session, or doesn't know the method. Anything else is final, as
+            # is a refusal that only a current server gives.
+            if isinstance(exc, ModernRefusal) or exc.data["code"] not in (
                 "MCP_HTTP_ERROR",
                 "MCP_PROTOCOL_ERROR",
                 "MCP_INVALID_MESSAGE",
@@ -917,6 +1055,7 @@ class HTTPSession:
 
     def enumerate(self):
         tools = {}
+        names = set()
         size = 0
         cursors = set()
         cursor = None
@@ -930,11 +1069,23 @@ class HTTPSession:
                     tool = check_tool(item)
                 except Exception:
                     raise Diagnostic("MCP_INVALID_TOOL_LIST") from None
-                if tool["name"] in tools:
+                if tool["name"] in names:
                     raise Diagnostic("MCP_INCONSISTENT_PAGINATION")
+                names.add(tool["name"])
                 size += len(canonical(tool))
                 if size > LISTING_BYTES:
                     raise Diagnostic("MCP_TOOL_LIST_LIMIT")
+                if self.modern:
+                    try:
+                        header_params(tool["inputSchema"])
+                    except ValueError:
+                        # The 2026-07-28 transport has clients leave it out.
+                        logger.warning(
+                            "Left out tool %s of %s: invalid x-mcp-header",
+                            tool["name"],
+                            self.parts.hostname,
+                        )
+                        continue
                 tools[tool["name"]] = tool
             cursor = result.get("nextCursor")
             if not cursor:
@@ -1028,6 +1179,9 @@ class HTTPSession:
             is not None
         ):
             raise Diagnostic("MCP_INVALID_ARGUMENT")
+        if self.modern:
+            # Refuses, before the send, a value that no header can carry.
+            mirrored(schema, args)
         return digest(args)
 
     def validate_call(self, qualified, args):

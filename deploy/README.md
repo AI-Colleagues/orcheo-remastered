@@ -636,6 +636,10 @@ A server whose tools take more than 8 MiB, as listed or once their schemas'
 references are filled in, can't be added or refreshed
 (`MCP_TOOL_LIST_LIMIT`).
 
+A tool that the protocol has clients refuse, for an invalid `x-mcp-header`
+annotation in its input schema, isn't listed. The API or worker log names it
+in a `Left out tool` warning; the server's provider has to correct it.
+
 ```python
 create_issue = tool("linear.create_issue")
 ```

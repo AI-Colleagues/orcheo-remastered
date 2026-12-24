@@ -1323,6 +1323,22 @@ than a surprise after one.
    never advertise those capabilities. A lost reply, a timeout or an error
    after a write is sent leaves its outcome `unknown`.
 
+   Every 2026-07-28 request repeats in headers its revision and method and,
+   for a call, the tool's name. A call also mirrors into an `Mcp-Param-`
+   header each argument that the tool's input schema annotates with
+   `x-mcp-header`, leaving out one that is null or absent. A value that
+   isn't safe as header text is sent base64 encoded. The annotation belongs
+   on an integer, string or boolean argument, which may be nullable,
+   reached through `properties` alone, and names a header that no other
+   annotation of the tool does, ignoring case. A tool annotated otherwise is
+   left out of the listing, with a warning in the service's log. An
+   annotated integer beyond ±(2^53 − 1) fails the step before sending with
+   `MCP_INVALID_ARGUMENT`. A server of an earlier revision refuses the
+   `server/discover` that starts a session, and gets `initialize` instead.
+   A `400` whose JSON-RPC error is `-32020`, for mismatched headers, comes
+   only from a current server, so it fails the request without falling
+   back.
+
 The catalog that agents search, `GET /packages`, offers each connection's
 latest snapshot; earlier snapshots stay only in the locks that pinned them.
 A step pins its tool's fingerprint, not the snapshot, so a refresh that

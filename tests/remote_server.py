@@ -1,7 +1,8 @@
 """A synthetic remote MCP server and OAuth authorization server for tests.
 
 It speaks Streamable HTTP in either the stateless 2026-07-28 revision or the
-2025-11-25 session revision, signs clients in with OAuth (PKCE, dynamic
+2025-11-25 session revision, refusing requests without that revision's
+headers, signs clients in with OAuth (PKCE, dynamic
 registration or a client ID metadata document, refresh-token rotation and
 revocation) or a static token, and records every request so tests can show
 what Orcheo sent and when. Faults are injected per tool.
@@ -74,6 +75,28 @@ DEFAULT_TOOLS = {
 
 def b64(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def plain(value):
+    """A header's value, decoded when it was sent as base64."""
+    if value.startswith("=?base64?") and value.endswith("?="):
+        return base64.b64decode(value[9:-2], validate=True).decode()
+    return value
+
+
+def mirrored(schema, args):
+    """The `Mcp-Param` headers that a call to a tool with `schema` must have."""
+    found = {}
+    for name, declaration in schema.get("properties", {}).items():
+        value = args.get(name) if isinstance(args, dict) else None
+        if "x-mcp-header" in declaration and value is not None:
+            key = "mcp-param-" + declaration["x-mcp-header"].lower()
+            # A JSON number has one spelling: 7.0 is the integer 7.
+            if isinstance(value, float) and value.is_integer():
+                value = int(value)
+            found[key] = value if isinstance(value, str) else json.dumps(value)
+        found.update(mirrored(declaration, value))
+    return found
 
 
 # Replies that never complete, though a byte arrives well within any socket
@@ -367,6 +390,18 @@ class RemoteServer:
                 if not isinstance(message, dict):
                     return self.reply(400, {"error": "invalid"})
                 method = message.get("method")
+                if outer.mode == "modern" and method != "initialize":
+                    if self.mismatch(message):
+                        return self.reply(
+                            400,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": message.get("id"),
+                                "error": {"code": -32020, "message": "Header mismatch"},
+                            },
+                        )
+                elif self.headers.get("MCP-Protocol-Version") not in (None, "2025-11-25"):
+                    return self.reply(400, {"error": "unsupported protocol version"})
                 if "method" not in message:
                     return self.reply(202)
                 if method in outer.trickles:
@@ -421,6 +456,32 @@ class RemoteServer:
                 if method == "tools/call":
                     return self.call(message)
                 return self.error(message, -32601, "Method not found")
+
+            def mismatch(self, message):
+                """Whether a 2026-07-28 request's headers are missing, or say
+                other than its body does."""
+                accept = self.headers.get("Accept", "")
+                if "application/json" not in accept or "text/event-stream" not in accept:
+                    return True
+                if self.headers.get("MCP-Protocol-Version") != "2026-07-28":
+                    return True
+                method = message.get("method")
+                params = message.get("params") or {}
+                expected = {}
+                if method is not None:
+                    expected["mcp-method"] = method
+                if method == "tools/call":
+                    expected["mcp-name"] = params.get("name")
+                    tool = outer.tools.get(params.get("name"), {})
+                    expected.update(
+                        mirrored(tool.get("inputSchema", {}), params.get("arguments"))
+                    )
+                sent = {
+                    key.lower(): plain(value)
+                    for key, value in self.headers.items()
+                    if key.lower().startswith(("mcp-method", "mcp-name", "mcp-param-"))
+                }
+                return sent != expected
 
             def answer(self, message, result, headers=()):
                 if outer.mode == "modern":

@@ -220,7 +220,12 @@ def resolve_ref(root, ref):
         part = part.replace("~1", "/").replace("~0", "~")
         if isinstance(node, dict) and part in node:
             node = node[part]
-        elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
+        elif (
+            isinstance(node, list)
+            # `isdigit` alone takes what `int` refuses, such as `²`.
+            and re.fullmatch("[0-9]{1,9}", part)
+            and int(part) < len(node)
+        ):
             node = node[int(part)]
         else:
             return None
@@ -433,7 +438,9 @@ def contract(tool, qualified, alias):
     arguments = argument_schema(tool["inputSchema"])
     result = {}
     if "outputSchema" in tool:
-        result = inline_refs(tool["outputSchema"]) or {"type": "object"}
+        result = inline_refs(tool["outputSchema"])
+        if result is None:
+            result = {"type": "object"}
     variable = re.sub(r"[^a-z0-9_]", "_", tool["name"].lower()) or "call"
     if variable[0].isdigit():
         variable = "t_" + variable

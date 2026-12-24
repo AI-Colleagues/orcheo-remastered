@@ -212,6 +212,28 @@ def test_a_listing_is_refused_once_its_package_grows_too_large():
         manifest("tracker", "tracker", {**four, "e": tool("e")})
 
 
+def test_a_declared_output_schema_that_allows_anything_stays_so():
+    listed = check_tool(
+        {"name": "f", "inputSchema": {"type": "object"}, "outputSchema": {}}
+    )
+    tool = contract(listed, "t.f", "t")
+    assert tool["result"] == {}
+    check_result(tool, "created", "one")
+
+
+@pytest.mark.parametrize(
+    "segment", ["\u00b2", "9" * 5000], ids=["superscript", "huge"]
+)
+def test_a_reference_to_no_array_item_still_lists(segment):
+    schema = {
+        "type": "object",
+        "allOf": [{}, {}],
+        "properties": {"v": {"$ref": f"#/allOf/{segment}"}},
+    }
+    listed = check_tool({"name": "f", "inputSchema": schema})
+    assert contract(listed, "t.f", "t")["arguments"]["properties"] == {"v": {}}
+
+
 def test_listing_stops_once_the_tools_grow_too_large():
     with RemoteServer() as server:
         server.page_size = 1

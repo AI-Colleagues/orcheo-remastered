@@ -31,8 +31,19 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
    for production exports and disposable contract-test exports.
 6. **Write the environment file.** Copy
    [workspace.env.example](workspace.env.example) to
-   `/etc/orcheo/default.env` with restricted permissions and fill it in.
-   Create the payload key once with
+   `/etc/orcheo/default.env`, owned by `root` with group `orcheo` and mode
+   `0640`:
+
+   ```sh
+   sudo install -D -m 0640 -o root -g orcheo \
+     /opt/orcheo/deploy/workspace.env.example /etc/orcheo/default.env
+   ```
+
+   systemd reads it as root. The commands in this guide load it as `orcheo`,
+   which therefore needs to read it and to enter `/etc/orcheo`; no other
+   account needs either. Fill it in, quoting a value that has spaces or
+   shell characters, since `sh` reads it too; single quotes take a value
+   exactly as written. Create the payload key once with
    `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`
    and back it up independently: a restored workspace needs the same key.
    Generate a high-entropy operator token. Credentials belong in the

@@ -221,7 +221,7 @@ def runtime_check(
             "runtime": service.runtime,
             "blocked": blocked,
             "checkedRevisions": sorted(affected),
-            "contractTestsPassed": bool(contract_results)
-            and all(contract_results.values()),
+            # With only remote connections there is nothing to test.
+            "contractTestsPassed": all(contract_results.values()),
             "approved": approved if candidate_build else None,
         }

@@ -1567,7 +1567,10 @@ every revision.
   for the active runtime is the whole requirement, and the fingerprint
   check before every call catches provider changes at run time. A runtime
   upgrade reruns the stored fixtures of every revision, including those
-  using remote connections.
+  using remote connections. Where no local contract is there to test, as in
+  a workspace with only remote connections, the check reports that the
+  contract tests passed; a server build is still approved only after at
+  least one passed.
 - Before resuming after an upgrade, `orcheo doctor` reports a connection
   whose installed server artifacts differ from its approved build as
   `SERVER_BUILD_MISMATCH`, and lists the recipe heads still missing

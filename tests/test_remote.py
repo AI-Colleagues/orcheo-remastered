@@ -1189,7 +1189,15 @@ def test_no_publication_upgrade_or_check_contacts_the_server(tmp_path):
         service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), True)
         checked = runtime_check(service, TOKEN, synthetic=True)
         service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), False)
-        assert checked["blocked"] == []
+        # There are no local contracts to test, so none failed, though no
+        # server build has passed anything either.
+        assert checked["blocked"] == [] and checked["contractTestsPassed"]
+        service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), True)
+        approval_of_nothing = runtime_check(
+            service, TOKEN, synthetic=True, profile_name="github", candidate_build="0" * 64
+        )
+        service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), False)
+        assert approval_of_nothing["approved"] is False
         assert service.preview_revision(TOKEN, RECIPE, published["revision"])["readiness"] == {
             "executable": True
         }

@@ -15,7 +15,10 @@ from pathlib import Path
 import pytest
 
 from orcheo import cli, mcp_server
+from orcheo.catalog import Catalog
 from orcheo.core import Diagnostic
+from orcheo.remote import manifest
+from remote_server import DEFAULT_TOOLS
 
 ROOT = Path(__file__).resolve().parents[1]
 ENVIRONMENT = ROOT / "deploy/workspace.env.example"
@@ -120,3 +123,49 @@ def test_an_unusable_port_is_named_rather_than_called(client, port, code):
     client.setenv("ORCHEO_PORT", port)
     with pytest.raises(Diagnostic, match=code):
         cli.api("GET", "/workspace")
+
+
+def nodes(*args):
+    return cli.command(cli.parser().parse_args(["nodes", *args]))
+
+
+def found(query):
+    return {match["tool"] for match in nodes("search", query)[0]}
+
+
+def workspace_packages():
+    """What GET /packages answers for a workspace with a remote connection."""
+    generated = manifest("tracker", "tracker", DEFAULT_TOOLS)
+    return {
+        "manifests": [*Catalog().manifests.values(), generated],
+        "recommended": {"tracker": generated["version"]},
+    }
+
+
+def test_nodes_cover_the_workspaces_remote_tools(client):
+    with answering(workspace_packages()) as (port, paths):
+        client.setenv("ORCHEO_URL", f"http://127.0.0.1:{port}")
+        assert "tracker.create_issue" in found("issue")
+        assert nodes("show", "tracker.create_issue")[0]["effect"] == "write"
+        # The bundled packages are still there.
+        assert "github.get_latest_release" in found("release")
+        assert set(paths) == {"/packages"}
+
+
+def test_nodes_work_offline_without_a_token_or_a_server(client, tmp_path):
+    with answering(workspace_packages()) as (port, paths):
+        client.setenv("ORCHEO_URL", f"http://127.0.0.1:{port}")
+        client.delenv("ORCHEO_TOKEN")
+        assert "tracker.create_issue" not in found("issue")
+        assert "github.get_latest_release" in found("release")
+        # A snapshot named for offline work is used as it is.
+        snapshot = tmp_path / "catalog.json"
+        snapshot.write_text(json.dumps(workspace_packages()))
+        client.setenv("ORCHEO_TOKEN", "operator-token")
+        client.setenv("ORCHEO_CATALOG", str(snapshot))
+        assert "tracker.create_issue" in found("issue")
+        assert paths == []
+    # A token whose API doesn't answer falls back to the bundled packages.
+    client.delenv("ORCHEO_CATALOG")
+    assert "github.get_latest_release" in found("release")
+    assert nodes("show", "filesystem.write_file")[0]["effect"] == "write"

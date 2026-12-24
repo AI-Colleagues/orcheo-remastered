@@ -473,10 +473,12 @@ contract tests separately exercise raw MCP replies from local servers.
 Remote servers have no contract tests, so their fixtures are the only
 evidence for remote writes.
 
-The bundled catalog holds only curated packages. With `ORCHEO_URL` and a
-token, `nodes search` and `nodes show` also cover the generated packages
-of the workspace's remote connections, and `orcheo packages snapshot`
-saves them for later offline work. A lock file carries the generated
+The bundled catalog holds only curated packages. With a token and a
+reachable API, `nodes search` and `nodes show` cover the workspace's catalog
+instead, which adds its registered packages and the generated packages of its
+remote connections, and `orcheo packages snapshot` saves it for later offline
+work. Without a token or an answering API, or with `ORCHEO_CATALOG` naming a
+snapshot, they read the local catalog. A lock file carries the generated
 contracts its steps use, so reviewing and editing a revision stays offline.
 
 Each MVP fixture declares its workflow `inputs`, the exact ordered

@@ -113,6 +113,8 @@ def parser():
   orcheo test recipe.py --fixture fixtures --json
 For fixture syntax use orcheo test --help; for recipe syntax use orcheo validate --help.
 These commands work with the bundled catalog in a clean directory, with no server.
+With ORCHEO_TOKEN and the API running, nodes also covers the workspace's remote
+tools.
 
 Running a published revision by hand:
   orcheo recipes preview name@revision --input in.json --approval-out approval.json --json
@@ -142,7 +144,7 @@ AI agents can use the same authoring and operating steps as MCP tools:
         packages, "snapshot", "Export a public catalog snapshot for offline authoring"
     )
     snapshot.add_argument("--out", required=True)
-    nodes = sub(commands, "nodes", "Discover curated tools").add_subparsers(
+    nodes = sub(commands, "nodes", "Discover curated and remote tools").add_subparsers(
         dest="operation", required=True
     )
     search = sub(nodes, "search", "Search qualified tool names and summaries")
@@ -441,6 +443,18 @@ def local_catalog():
     return Catalog(snapshot["manifests"], snapshot["recommended"])
 
 
+def workspace_catalog():
+    """The workspace's catalog when a token can read it, so that `nodes` finds
+    remote servers' tools, and else the local one."""
+    if os.environ.get("ORCHEO_CATALOG") or not os.environ.get("ORCHEO_TOKEN"):
+        return local_catalog()
+    try:
+        snapshot = api("GET", "/packages", timeout=10)
+        return Catalog(snapshot["manifests"], snapshot["recommended"])
+    except Exception:
+        return local_catalog()
+
+
 def local_compile(args):
     source = source_file(args.source)
     lock = None
@@ -685,7 +699,7 @@ def command(args):
             0,
         )
     if name == "nodes":
-        catalog = local_catalog()
+        catalog = workspace_catalog()
         data = (
             catalog.search(args.query)
             if args.operation == "search"

@@ -208,7 +208,7 @@ file; the API refuses to start if one isn't a positive whole number, and
 | --- | --- | --- |
 | `ORCHEO_MAX_BODY_BYTES` | Request body; twice this at `/mcp`. Larger bodies get `413` and the connection closes. | 2097152 |
 | `ORCHEO_READ_TIMEOUT` | Seconds to send headers, and then the body. Slower headers close the connection; a slower body gets `408`. | 30 |
-| `ORCHEO_KEEPALIVE_TIMEOUT` | Seconds an idle connection stays open | 5 |
+| `ORCHEO_KEEPALIVE_TIMEOUT` | Seconds an idle connection stays open. Also how long the rest of a body may take to arrive after a reply that didn't wait for it. | 5 |
 | `ORCHEO_MAX_CONNECTIONS` | Open connections; others get `503` and `Retry-After` | 200 |
 | `ORCHEO_MAX_STREAMS_PER_ACTOR`, `ORCHEO_MAX_STREAMS` | Open event streams per actor and in total; others get `429` | 5, 100 |
 | `ORCHEO_STREAM_LIFETIME` | Seconds an event stream stays open before the client reconnects with its cursor | 3600 |

@@ -63,8 +63,8 @@ def start(service, limits, auth=None):
 def limited():
     servers = []
 
-    def make(**values):
-        instance, thread = start(StubService(), Limits(**values))
+    def make(service=None, /, **values):
+        instance, thread = start(service or StubService(), Limits(**values))
         servers.append((instance, thread))
         return instance.server_port
 
@@ -174,11 +174,11 @@ def test_slow_bodies_are_cut_off(limited):
 
 
 def test_oversized_bodies_are_refused_unread(limited):
-    port = limited(body=1000)
+    port = limited(body=1000, keepalive_seconds=1)
     connection = raw(port)
     connection.sendall(request_bytes("/runs", TOKEN, b"x" * 2000)[: -2000 + 10])
     reply = read_reply(connection)
-    assert status_of(reply) == 400 and b"PAYLOAD_LIMIT" in reply
+    assert status_of(reply) == 413 and b"PAYLOAD_LIMIT" in reply
     assert b"Connection: close" in reply
     assert closed(connection, 3)
     # The MCP endpoint allows twice the API's limit.
@@ -188,6 +188,61 @@ def test_oversized_bodies_are_refused_unread(limited):
         + b"x" * 1500
     )
     assert status_of(read_reply(connection)) == 401
+
+
+@pytest.mark.parametrize(
+    "path, body",
+    [
+        ("/runs", b"x" * 3_000_000),
+        ("/mcp", b"x" * 6_000_000),
+        ("/oauth/token", b"x" * 3_000_000),
+        ("/hooks/x", b"x" * 3_000_000),
+    ],
+)
+def test_a_client_still_sending_an_oversized_body_reads_the_413(limited, path, body):
+    class Service(StubService):
+        def identify(self, token):
+            return {"actor": "operator", "permissions": ["read"]}
+
+    port = limited(Service(), body=1000)
+    # urllib and the CLI ask for the connection to close after one reply.
+    for headers in ({}, {"Connection": "close"}):
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        connection.request(
+            "POST", path, body, {"Authorization": f"Bearer {TOKEN}", **headers}
+        )
+        response = connection.getresponse()
+        assert response.status == 413
+        response.read()
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    "line", ["PUT /", "GET /ui/", "PUT /hooks/x", "GET /events/stream", "POST /mcp"]
+)
+def test_a_body_nothing_reads_does_not_hold_the_connection(limited, line):
+    # POST /mcp refuses the declared length at once, without reading it.
+    port = limited(keepalive_seconds=1)
+    connection = raw(port)
+    length = 10_000_000
+    connection.sendall(
+        f"{line} HTTP/1.1\r\nHost: x\r\nContent-Length: {length}\r\n\r\n".encode()
+    )
+    read_reply(connection)
+    # A byte of the body cancels Uvicorn's idle timer.
+    connection.sendall(b"x")
+    assert closed(connection, 4)
+
+
+def test_a_body_that_arrives_after_its_reply_keeps_the_connection(limited):
+    port = limited(keepalive_seconds=2)
+    connection = raw(port)
+    connection.sendall(b"PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n")
+    assert status_of(read_reply(connection)) == 405
+    connection.sendall(b"body")
+    time.sleep(0.5)
+    connection.sendall(request_bytes("/workspace", TOKEN))
+    assert status_of(read_reply(connection)) == 200
 
 
 def test_idle_keep_alive_connections_close(limited):

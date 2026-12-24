@@ -25,6 +25,7 @@ import anyio.to_thread
 import h11
 import uvicorn
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.requests import ClientDisconnect
 from starlette.responses import Response
 from starlette.routing import Route
@@ -186,6 +187,47 @@ async def over_capacity(scope, receive, send):
     await reply(scope, receive, send)
 
 
+class Linger:
+    """Sends a reply without waiting for the request's body, then discards the
+    rest of it for up to `seconds` before ending the reply. Ending it can close
+    the connection, and closing under a client that is still sending resets the
+    connection, so the client never reads the reply."""
+
+    def __init__(self, app, seconds):
+        self.app = app
+        self.seconds = seconds
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        arriving = True
+
+        async def read():
+            nonlocal arriving
+            message = await receive()
+            # The body's last part, or a client that left.
+            if not message.get("more_body"):
+                arriving = False
+            return message
+
+        async def reply(message):
+            nonlocal arriving
+            if message["type"] == "http.response.start":
+                # A body that has missed its deadline gets no more time.
+                if message["status"] == 408:
+                    arriving = False
+            elif arriving and not message.get("more_body"):
+                await send({**message, "more_body": True})
+                with anyio.move_on_after(self.seconds):
+                    while arriving:
+                        await read()
+                message = {"type": "http.response.body", "body": b""}
+            await send(message)
+
+        await self.app(scope, read, reply)
+
+
 class GuardedProtocol(H11Protocol):
     """Uvicorn's HTTP/1.1 protocol with a deadline for request headers and a
     cap on connections. Connections already admitted keep being served when
@@ -217,6 +259,13 @@ class GuardedProtocol(H11Protocol):
             self.await_headers()
         else:
             self.stop_header_timer()
+
+    def on_response_complete(self):
+        # Nothing reads a body once its reply has ended, and each byte of it
+        # would cancel the idle timer, leaving no deadline at all.
+        if self.conn.their_state is h11.SEND_BODY:
+            self.transport.close()
+        super().on_response_complete()
 
     def headers_overdue(self):
         self.header_timer = None
@@ -301,14 +350,19 @@ class Body:
             raise self.problem
         return self.data
 
+    @property
+    def status(self):
+        """The HTTP status that reports this body's problem."""
+        return 413 if isinstance(self.problem, Diagnostic) else 400
+
 
 class BodyTimeout(Exception):
     pass
 
 
 async def receive_body(request, cap, seconds):
-    """Read at most cap bytes within seconds. An oversized body is left
-    unread, and its reply closes the connection."""
+    """Read at most cap bytes within seconds. An oversized body is refused
+    with 413 before the rest is read, and the reply closes the connection."""
     length = request.headers.get("content-length")
     if length is not None:
         if not re.fullmatch(r"[0-9]{1,12}", length):
@@ -433,6 +487,7 @@ class API:
                 Route("/hooks/{trigger_id}", self.hook, methods=ANY_METHOD),
                 Route("/{path:path}", self.main, methods=ANY_METHOD),
             ],
+            middleware=[Middleware(Linger, seconds=self.limits.keepalive_seconds)],
             lifespan=self.lifespan,
         )
 
@@ -564,13 +619,15 @@ class API:
                 try:
                     metadata = parse_json(body())
                 except (Diagnostic, ValueError):
-                    raise OAuthError("invalid_client_metadata") from None
+                    raise OAuthError(
+                        "invalid_client_metadata", status=body.status
+                    ) from None
                 return json_reply(201, auth.register(metadata, self.ip(request)))
             if path in ("/oauth/token", "/oauth/revoke") and method == "POST":
                 try:
                     form = form_fields(body())
                 except (Diagnostic, ValueError):
-                    raise OAuthError("invalid_request") from None
+                    raise OAuthError("invalid_request", status=body.status) from None
                 authorization = request.headers.get("Authorization", "")
                 if path == "/oauth/token":
                     return json_reply(
@@ -637,6 +694,8 @@ class API:
                 "exitCode": exc.exit_code,
             }
             status = 409 if exc.exit_code == 3 else 400 if exc.exit_code == 2 else 500
+            if exc is body.problem:
+                status = body.status
             self.count_refused_token(ip, exc)
             if exc.data["code"] == "RATE_LIMITED":
                 status = 429
@@ -681,9 +740,8 @@ class API:
         except BodyTimeout:
             return json_reply(408, {"error": "request_timeout"}, [("Connection", "close")])
         if body.problem:
-            status = 413 if isinstance(body.problem, Diagnostic) else 400
             return json_reply(
-                status, {"error": "invalid_delivery"}, [("Connection", "close")]
+                body.status, {"error": "invalid_delivery"}, [("Connection", "close")]
             )
         triggers = self.service.triggers
         try:
@@ -874,6 +932,8 @@ class API:
                 {"error": exc.data["code"]},
                 [],
             )
+            if exc is body.problem:
+                status = body.status
         except Exception:
             status, value, headers = 500, {"error": "server_error"}, []
         return json_reply(status, value, headers)

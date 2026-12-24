@@ -1911,6 +1911,13 @@ start when a setting isn't a positive whole number.
 | Lifetime of one event stream, after which the client reconnects with its cursor | API | `ORCHEO_STREAM_LIFETIME` | 1 hour |
 | Threads for synchronous operations | API | `ORCHEO_API_THREADS` | 32 |
 
+A body over its limit gets `413`, and the connection closes. A reply that
+doesn't wait for its request's body, such as that one or a refused method,
+goes out at once. The API then discards the rest of the body for up to
+`ORCHEO_KEEPALIVE_TIMEOUT`, so that a client still sending can read the
+reply, and closes the connection if the body hasn't all arrived: a body that
+nothing reads never holds a connection.
+
 **Costly checks.** A remote server writes its tools' schemas and a recipe's
 author writes input patterns, and either can be small and take hours or
 gigabytes to check a value against. A regular expression can't be interrupted

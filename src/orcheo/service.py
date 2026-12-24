@@ -1388,6 +1388,8 @@ class Service:
     def connections_apply(self, token, records, dry_run, impact=None):
         if not isinstance(records, list) or not records:
             raise Diagnostic("INVALID_CONNECTION_CONFIG")
+        if any(isinstance(x, dict) and x.get("kind") == "remote" for x in records):
+            self.remotes.person(token)
         with self.storage.transaction(write=not dry_run) as (conn, state, _):
             actor = self.authorize(conn, token, "administer")
             current = {
@@ -1400,7 +1402,10 @@ class Service:
             aliases = self.aliases(conn)
             changes, blocked = [], []
             ids, names = set(), set()
+            declared = {}
+            new_id_form = r"conn_" + state["committed"]["epoch"] + r"_[0-9a-f]{32}"
             for item in records:
+                remote = isinstance(item, dict) and item.get("kind") == "remote"
                 required = {
                     "id",
                     "alias",
@@ -1412,13 +1417,13 @@ class Service:
                     "policy",
                     "enabled",
                 }
-                if (
+                if not remote and (
                     not isinstance(item, dict)
                     or set(item) - (required | {"credentialRef"})
                     or not required <= item.keys()
                 ):
                     raise Diagnostic("INVALID_CONNECTION_CONFIG")
-                id, alias = item["id"], item["alias"]
+                id, alias = item.get("id"), item.get("alias")
                 if (
                     not isinstance(id, str)
                     or not isinstance(alias, str)
@@ -1430,6 +1435,22 @@ class Service:
                     raise Diagnostic("INVALID_CONNECTION_CONFIG")
                 ids.add(id)
                 names.add(alias)
+                if remote:
+                    if id not in current and not re.fullmatch(new_id_form, id):
+                        raise Diagnostic("INVALID_NEW_CONNECTION_ID")
+                    record = self.remotes.declared(conn, item, current, aliases)
+                    if record:
+                        declared[id] = record
+                    changes.append(
+                        {
+                            "id": id,
+                            "alias": alias,
+                            "previousId": aliases.get(alias),
+                            "policyChanged": record is not None,
+                            "enabled": item["enabled"],
+                        }
+                    )
+                    continue
                 if (
                     not isinstance(item["enabled"], bool)
                     or not isinstance(item["policy"], dict)
@@ -1477,9 +1498,7 @@ class Service:
                 ):
                     raise Diagnostic("INVALID_CONNECTION_CONFIG")
                 old = current.get(id)
-                if old is None and not re.fullmatch(
-                    r"conn_" + state["committed"]["epoch"] + r"_[0-9a-f]{32}", id
-                ):
+                if old is None and not re.fullmatch(new_id_form, id):
                     raise Diagnostic("INVALID_NEW_CONNECTION_ID")
                 reviewed_fields = (
                     "package",
@@ -1530,6 +1549,11 @@ class Service:
                         "enabled": item["enabled"],
                     }
                 )
+            # A declared connection's package is its alone, within this
+            # file too.
+            for record in declared.values():
+                if sum(x["package"] == record["package"] for x in records) > 1:
+                    raise conflict("PACKAGE_NAME_IN_USE", package=record["package"])
             blocked = sorted({(x["recipe"], x["revision"], x["head"]) for x in blocked})
             blocked = [
                 {"recipe": recipe, "revision": revision, "head": head}
@@ -1554,7 +1578,13 @@ class Service:
                 raise conflict("IMPACT_ACCEPTANCE_REQUIRED", **result)
             for item, change in zip(records, changes):
                 id, alias = item["id"], item["alias"]
-                record = {key: value for key, value in item.items() if key != "alias"}
+                if item.get("kind") == "remote":
+                    if id not in declared:
+                        continue
+                    record = declared[id]
+                    self.remotes.audit_added(conn, actor, record, alias)
+                else:
+                    record = {k: v for k, v in item.items() if k != "alias"}
                 record["policyVersion"] = (
                     new_id()
                     if change["policyChanged"]

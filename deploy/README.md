@@ -560,7 +560,8 @@ rereads instead of skipping events.
 Recipes can call the tools of remote MCP servers, such as Linear, Gmail or
 Supabase, that speak Streamable HTTP. Remote connections are added, signed
 in to and changed in the console's Connections page; agents can find and
-use their tools but can't change them.
+use their tools but can't change them. One can also be declared from the
+host, as below, and then signed in to there.
 
 Set `ORCHEO_CREDENTIAL_KEY` in the workspace's environment file first, and
 restart the API and worker. It encrypts sign-ins and access tokens, kept
@@ -587,6 +588,31 @@ Name the server's package, which recipes call as `package.tool`, and its
 alias. Every tool the server lists is available; uncheck any you don't want
 used. A tool is a write unless the server marks it read-only, and a run of a
 recipe that uses it needs a write approval.
+
+Remote connections can also be declared in the file that
+[`orcheo connections apply`](#curate-server-builds) reads, for example to
+review them with the local ones. Give each a new ID from
+`orcheo connections new-id`:
+
+```toml
+[[connections]]
+kind = "remote"
+id = "conn_..."
+alias = "linear"
+package = "linear"
+url = "https://mcp.linear.app/mcp"
+auth = "oauth"    # or "token" for a server that takes an access token
+enabled = true
+```
+
+`disabledTools = ["linear.delete_comment"]` is optional. The file holds no
+credential, and applying it contacts no server. Afterwards, on the
+Connections page, choose **Sign in** for an OAuth connection, or **Replace
+token** to enter a token. Until then the connection lists no tools, recipes
+can't be resolved against it and `orcheo doctor` reports `SIGN_IN_REQUIRED`.
+The console makes every later change: applying the same entry again changes
+nothing, and a different one is refused with `REMOTE_CONNECTION_IN_CONSOLE`,
+so update or remove it in the file.
 
 A server whose tools take more than 8 MiB, as listed or once their schemas'
 references are filled in, can't be added or refreshed

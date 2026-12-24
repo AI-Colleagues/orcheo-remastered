@@ -24,3 +24,15 @@ enabled = true
 allowedTools = ["filesystem.write_file"]
 contracts = { "filesystem.write_file" = "77f3f31bffac75418b8642b245c14d7a9f16341d920622e8a4c41f2c2c6fdf3f" }
 policy = { extensions = [".md"] }
+
+# A remote server can be declared here too, without its credential: apply
+# the file, then sign in (or, for auth = "token", enter the token) on the
+# console's Connections page.
+# [[connections]]
+# kind = "remote"
+# id = "REVIEWED_REMOTE_ID"
+# alias = "linear"
+# package = "linear"
+# url = "https://mcp.linear.app/mcp"
+# auth = "oauth"
+# enabled = true

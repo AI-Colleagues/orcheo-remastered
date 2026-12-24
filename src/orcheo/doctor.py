@@ -836,8 +836,8 @@ def check_connections(report, env, profiles, conn, workspace):
                     name,
                     "fail",
                     "SIGN_IN_REQUIRED",
-                    "Sign in to this connection again on the console's "
-                    "Connections page.",
+                    "Sign in to this connection, or enter its access token, on "
+                    "the console's Connections page.",
                     remote=record["package"],
                 )
             continue

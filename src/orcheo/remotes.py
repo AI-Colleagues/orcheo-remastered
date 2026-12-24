@@ -71,6 +71,9 @@ ALIAS = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 CALLBACK_PATH = "/connections/oauth/callback"
 METADATA_PATH = "/oauth/client-metadata.json"
 SAFE_ERROR = re.compile(r"[a-z_]{1,40}")
+# What a `connections apply` entry for a remote connection holds, besides an
+# optional disabledTools. It never holds a credential.
+DECLARATION = {"id", "kind", "alias", "package", "url", "auth", "enabled"}
 
 
 def is_remote(record):
@@ -638,6 +641,59 @@ class Remotes:
         ):
             raise Diagnostic("INVALID_TOKEN")
 
+    def declared(self, conn, item, current, aliases):
+        """The record that a `connections apply` entry declares, with no
+        credential and no tool list until someone signs in on the console.
+        None when the entry matches an existing remote connection, which
+        apply never changes."""
+        disabled = item.get("disabledTools", [])
+        if (
+            set(item) - {"disabledTools"} != DECLARATION
+            or item["auth"] not in ("oauth", "token")
+            or not isinstance(item["enabled"], bool)
+            or not isinstance(item["package"], str)
+            or not isinstance(disabled, list)
+            or not all(
+                isinstance(tool, str) and tool.startswith(item["package"] + ".")
+                for tool in disabled
+            )
+        ):
+            raise Diagnostic("INVALID_CONNECTION_CONFIG")
+        check_url(item["url"])
+        record = {
+            "id": item["id"],
+            "kind": "remote",
+            "package": item["package"],
+            "url": item["url"],
+            "auth": item["auth"],
+            "enabled": item["enabled"],
+            "disabledTools": sorted(set(disabled)),
+            "timeout": DEFAULT_TIMEOUT,
+        }
+        old = current.get(item["id"])
+        if old is None:
+            self.check_names(conn, record["package"], item["alias"])
+            return record
+        if not is_remote(old):
+            raise conflict("INVALID_NEW_CONNECTION_ID")
+        if aliases.get(item["alias"]) != item["id"] or any(
+            old[key] != record[key] for key in record if key != "timeout"
+        ):
+            raise conflict("REMOTE_CONNECTION_IN_CONSOLE", connection=item["id"])
+        return None
+
+    def audit_added(self, conn, actor, record, alias):
+        self.storage.audit(
+            conn,
+            actor,
+            "remote-connection-add",
+            connection=record["id"],
+            alias=alias,
+            package=record["package"],
+            host=urlsplit(record["url"]).hostname,
+            auth=record["auth"],
+        )
+
     def add(self, token, url, package, alias, static=None):
         self.person(token)
         check_url(url)
@@ -693,16 +749,7 @@ class Remotes:
             if sealed is not None:
                 # Stored with the connection, so neither exists without the other.
                 self.write_credentials(conn, record["id"], sealed)
-            self.storage.audit(
-                conn,
-                actor,
-                "remote-connection-add",
-                connection=record["id"],
-                alias=alias,
-                package=package,
-                host=urlsplit(url).hostname,
-                auth=record["auth"],
-            )
+            self.audit_added(conn, actor, record, alias)
         with self.storage.transaction() as (conn, _, _):
             return self.view(conn, record)
 

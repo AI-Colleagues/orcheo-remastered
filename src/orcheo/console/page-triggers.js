@@ -246,6 +246,27 @@ function parseObject(text, name) {
   return value;
 }
 
+// Returns a function that lists a recipe's revisions in `select`, newest first,
+// and shows a failure in `feedback` with a retry. Only the latest call fills it.
+function revisionLister(ctx, select, feedback) {
+  let latest = 0;
+  return async function list(recipe) {
+    const call = ++latest;
+    replace(select);
+    replace(feedback);
+    select.disabled = true;
+    if (!recipe) return;
+    try {
+      const history = await api.history(recipe, { signal: ctx.signal });
+      if (!ctx.alive() || call !== latest) return;
+      for (const [index, item] of history.entries()) select.append(h("option", { value: item.revision }, `${item.revision}${index === 0 ? " (latest)" : ""}`));
+      select.disabled = false;
+    } catch (error) {
+      if (ctx.alive() && call === latest) replace(feedback, errorCallout(error, { retry: () => list(recipe) }));
+    }
+  };
+}
+
 function creatorCard(ctx, close, created) {
   const recipe = h("select", { class: "select" }, h("option", { value: "" }, "Choose a recipe"));
   const revision = h("select", { class: "select", disabled: true });
@@ -290,21 +311,19 @@ function creatorCard(ctx, close, created) {
   // Every control the request is built from clears the review.
   for (const control of [recipe, revision, inputs, kind, cron, timezone, scheme, signatureHeader, signaturePrefix, deliveryHeader, pointers, conditions]) control.addEventListener("input", changed);
 
-  api.recipes({ signal: ctx.signal }).then((list) => {
-    for (const item of list) recipe.append(h("option", { value: item.recipe }, item.recipe));
-  });
-  // Counts choices, so only the latest recipe's revisions are listed.
-  let chosen = 0;
-  recipe.addEventListener("change", async () => {
-    const choice = ++chosen;
-    replace(revision);
-    revision.disabled = true;
-    if (!recipe.value) return;
-    const history = await api.history(recipe.value, { signal: ctx.signal });
-    if (choice !== chosen) return;
-    for (const [index, item] of history.entries()) revision.append(h("option", { value: item.revision }, `${item.revision}${index === 0 ? " (latest)" : ""}`));
-    revision.disabled = false;
-  });
+  const listing = h("div", { "aria-live": "polite" });
+  async function listRecipes() {
+    replace(listing);
+    try {
+      const list = await api.recipes({ signal: ctx.signal });
+      for (const item of list) recipe.append(h("option", { value: item.recipe }, item.recipe));
+    } catch (error) {
+      if (ctx.alive()) replace(listing, errorCallout(error, { retry: listRecipes }));
+    }
+  }
+  listRecipes();
+  const listRevisions = revisionLister(ctx, revision, listing);
+  recipe.addEventListener("change", () => listRevisions(recipe.value));
 
   function payload() {
     const body = { recipe: recipe.value, revision: revision.value, inputs: parseObject(inputs.value, "Fixed inputs") };
@@ -387,6 +406,7 @@ function creatorCard(ctx, close, created) {
       { class: "input-form" },
       field("Recipe", recipe),
       field("Revision", revision),
+      listing,
       field("Fixed inputs", inputs, "A JSON object. A schedule needs every input; a webhook takes the rest from each delivery."),
       field("Kind", kind),
       scheduleFields,

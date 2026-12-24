@@ -1851,3 +1851,326 @@ The same connection alias can exist in many workspaces. Moving a recipe
 requires the receiving workspace to bind its own connections and publish
 its own revision. No run history, provider credentials or permissions travel
 with the file.
+
+## Diagnostic codes
+
+A diagnostic code is the stable name of a failure, a warning or a reason.
+It appears in the diagnostics of an API reply, in run, step and firing
+records, in events, as a trigger's pause reason and in `orcheo doctor`
+checks. This list holds every code. Add a new code here in the same change
+that introduces it.
+
+### Recipe source and compilation
+
+| Code | Meaning |
+| --- | --- |
+| `SYNTAX_ERROR` | The source isn't valid Python. |
+| `UNSUPPORTED_SYNTAX` | A statement or expression is outside the recipe dialect. |
+| `UNSUPPORTED_IMPORT` | The source imports something a recipe can't, or renames an import. |
+| `MISSING_ORCHEO_IMPORT` | The source uses an Orcheo name that it doesn't import. |
+| `INVALID_ROOT` | The statement that compiles the workflow is missing or malformed. |
+| `INVALID_RECIPE_NAME` | The recipe name isn't valid. |
+| `INVALID_IDENTIFIER` | A step or other name isn't a lowercase identifier. |
+| `DUPLICATE_DECLARATION` | A name is declared twice. |
+| `DUPLICATE_STEP` | A step name is used twice, or is also an input's name. |
+| `DUPLICATE_KEY` | A mapping repeats a key. |
+| `UNKNOWN_DEFINITION` | A step uses a tool definition that isn't declared. |
+| `EXPECTED_LITERAL_STRING` | A place that needs a string literal holds something else. |
+| `EXPECTED_MAPPING` | A place that needs a dictionary literal holds something else. |
+| `INVALID_LITERAL` | A literal value can't be represented in JSON. |
+| `UNSUPPORTED_INPUT_TYPE` | An input declares a type that recipes don't support. |
+| `INVALID_INPUT_CONSTRAINT` | An input constraint isn't a literal or doesn't fit the input's type. |
+| `UNSUPPORTED_GRAPH_SHAPE` | The graph is declared twice, or its edges branch or join. |
+| `UNKNOWN_ENDPOINT` | An edge names a step that doesn't exist. |
+| `UNREACHABLE_STEP` | A step isn't on the path from start to end, or the path stops early. |
+| `CYCLE` | The edges form a loop. |
+| `UNKNOWN_TOOL` | The catalog has no such tool or package version. |
+| `REMOTE_TOOL_VERSION` | A remote tool is selected with a version, which it doesn't have. |
+| `UNKNOWN_ARGUMENT` | A step passes an argument that its tool doesn't take. |
+| `MISSING_ARGUMENT` | A step omits an argument that its tool requires. |
+| `INVALID_ARGUMENT_TYPE` | An argument's type can never be one the tool accepts. |
+| `INVALID_ARGUMENT_VALUE` | An argument breaks the tool's input schema, found at compilation or just before the call. |
+| `LITERAL_ARGUMENT_REQUIRED` | An argument that must be written in the recipe is read from state. |
+| `INVALID_STATE_PATH` | A state path has an invalid part or reads into a value that has no fields. |
+| `UNKNOWN_STATE_PATH` | A state path reads a field that the value's schema rules out. |
+| `UNAVAILABLE_STATE_VALUE` | A step reads a value that nothing has produced by then. |
+| `RUNTIME_STATE_CHECK` | A warning: the compiler can't prove a value valid, so it is checked at run time. |
+
+### Locks, pins and publication
+
+| Code | Meaning |
+| --- | --- |
+| `STALE_BASE` | A newer revision was published since the base given. |
+| `REVISION_NOT_FOUND` | The recipe has no such revision. |
+| `EXACT_REVISION_REQUIRED` | A revision wasn't named as `recipe@revision`. |
+| `LOCK_REQUIRED` | The command needs a lock and none was given. |
+| `INVALID_LOCK` | The lock is malformed or inconsistent. |
+| `UNKNOWN_LOCK` | The MCP server no longer holds the lock that a handle names. |
+| `LOCK_NOT_ISSUED_BY_SERVICE` | The lock's signature doesn't match, so it was changed or made elsewhere. |
+| `LOCK_BASE_MISMATCH` | The lock belongs to another base revision. |
+| `LOCK_RECIPE_MISMATCH` | The lock or publication names another recipe than the source does. |
+| `PLAN_DIGEST_MISMATCH` | The source doesn't compile to the plan the digest names. |
+| `PIN_RESOLUTION_REQUIRED` | A step's tool selector is new or changed, so its pin must be resolved. |
+| `PIN_MANIFEST_MISMATCH` | A pinned package manifest differs from the one in the catalog. |
+| `PIN_ACCEPTANCE_REQUIRED` | The publication adds or changes pins, and the plan digest wasn't accepted. |
+| `PIN_CONFLICT` | A connection a revision pins has changed or been disabled. |
+| `INCOMPATIBLE_REFRESH` | A resolve asked to refresh pins and policies at once. |
+| `UNKNOWN_REFRESH_STEP` | A resolve asked to refresh a step that the lock doesn't have. |
+| `CONTRACT_REFRESH_REQUIRED` | A policy refresh found a changed tool contract, so that step's pin must be refreshed. |
+| `UNSUPPORTED_IR` | The plan's format is one this build can't run. |
+
+### Fixtures
+
+| Code | Meaning |
+| --- | --- |
+| `FIXTURES_REQUIRED` | No fixtures were given. |
+| `INVALID_FIXTURE` | A fixture doesn't have the required shape. |
+| `INVALID_FIXTURE_NAME` | A fixture's name isn't a plain `.json` file name. |
+| `DUPLICATE_FIXTURE_NAME` | Two fixture files have the same name. |
+| `PUBLICATION_FIXTURES_FAILED` | A fixture failed, none succeeded, or the successful ones missed a write step. |
+| `FIXTURE_ASSERTION` | A step's fixture data is missing, or its target or arguments differ from what it expects. |
+| `FIXTURE_CALLS_MISMATCH` | The steps called differ from `expectCalls`. |
+| `FIXTURE_UNUSED_STEPS` | The steps the fixture answered differ from the steps it provides. |
+| `FIXTURE_FAILURE_MISMATCH` | The fixture expects a failure that didn't happen as described. |
+| `FIXTURE_OUTPUT_MISMATCH` | The outputs differ from `expectOutputs`, or the run didn't succeed. |
+
+### Packages and connections
+
+| Code | Meaning |
+| --- | --- |
+| `INVALID_PACKAGE_MANIFEST` | A package manifest isn't valid, or registers a remote package. |
+| `IMMUTABLE_PACKAGE` | Another manifest already has that package name and version. |
+| `INVALID_PACKAGE_NAME` | A package name isn't valid. |
+| `PACKAGE_NAME_IN_USE` | Another package or remote connection has that name. |
+| `INVALID_ALIAS` | A connection alias isn't valid. |
+| `ALIAS_IN_USE` | Another connection has that alias. |
+| `CONNECTION_UNAVAILABLE` | No connection has that ID or alias, or it is disabled. |
+| `INVALID_CONNECTION_CONFIG` | The connections file doesn't have the required shape. |
+| `INVALID_CONNECTION_POLICY` | A connection's policy isn't valid for its package. |
+| `INVALID_NEW_CONNECTION_ID` | A new connection's ID doesn't carry the current epoch. |
+| `CONNECTION_PACKAGE_IMMUTABLE` | A connection can't change its package. |
+| `SERVER_BUILD_APPROVAL_REQUIRED` | A connection's server build changes only through approval. |
+| `IMPACT_ACCEPTANCE_REQUIRED` | The change blocks published revisions, and its impact wasn't accepted. |
+| `TOOL_NOT_PERMITTED` | The connection doesn't allow the tool. |
+| `CONTRACT_NOT_CURATED` | The connection has no approved contract for the tool. |
+| `CONTRACT_PACKAGE_MISMATCH` | The connection's contract for a tool differs from its package's. |
+| `REPOSITORY_DENIED` | The connection's policy doesn't list the repository. |
+| `DESTINATION_DENIED` | The connection's policy doesn't allow the file type. |
+| `REMOTE_CONNECTION_IN_CONSOLE` | `connections apply` can't change a remote connection. |
+| `REMOTE_CONNECTION_REQUIRED` | The operation applies only to a remote connection. |
+
+### Local servers
+
+| Code | Meaning |
+| --- | --- |
+| `SERVER_PROFILE_UNAVAILABLE` | The worker has no profile for the connection's server. |
+| `INVALID_SERVER_PROFILE` | A server profile's command isn't valid. |
+| `INVALID_SANDBOX_MOUNT` | A profile asks to mount a path the sandbox doesn't allow. |
+| `BUILD_ARTIFACTS_REQUIRED` | A profile lists no server files. |
+| `BUILD_ARTIFACT_UNAVAILABLE` | A listed server file isn't installed at an absolute path. |
+| `SERVER_BUILD_MISMATCH` | The installed server files differ from the approved build. |
+| `CREDENTIAL_UNAVAILABLE` | The environment lacks a credential that a profile refers to. |
+| `EXPORT_VOLUME_REQUIRED` | The filesystem server's export directory is missing or unusable. |
+| `DISPOSABLE_VOLUME_REQUIRED` | The test export directory overlaps the live one. |
+| `SYNTHETIC_PROFILE_REQUIRED` | A synthetic run needs a profile marked synthetic. |
+| `LINUX_SANDBOX_REQUIRED` | A real run of a local server needs Linux, its sandbox and a profile that isn't synthetic. |
+
+### Remote servers and sign-in
+
+| Code | Meaning |
+| --- | --- |
+| `INVALID_REMOTE_URL` | A server's address isn't a valid URL. |
+| `HTTPS_REQUIRED` | An address uses plain HTTP and isn't on this host. |
+| `INVALID_PROVIDER_URL` | A sign-in address isn't valid, or is on this host although the server isn't. |
+| `INVALID_TOKEN` | A static token is empty, too long or contains spaces. |
+| `TOKEN_REQUIRED` | The server requires authorization but offers no OAuth sign-in. |
+| `SIGN_IN_REQUIRED` | The connection has no usable sign-in, or the server or provider refused it. |
+| `SIGN_IN_NOT_OFFERED` | The connection has no OAuth sign-in to start. |
+| `SIGN_IN_DENIED` | The provider's answer was that access wasn't granted. |
+| `SIGN_IN_EXPIRED` | The sign-in is unknown, already used or took too long. |
+| `SIGN_IN_STATE_MISMATCH` | Another session started this sign-in. |
+| `SIGN_IN_ISSUER_MISMATCH` | The answer doesn't name the authorization server that was asked. |
+| `SIGN_IN_FAILED` | The provider issued no usable tokens for the code. |
+| `AUTHORIZATION_SERVER_UNAVAILABLE` | The authorization server's metadata couldn't be read. |
+| `PKCE_UNSUPPORTED` | The authorization server doesn't support PKCE with S256. |
+| `CLIENT_REGISTRATION_UNSUPPORTED` | The provider offers no way for Orcheo to register. |
+| `CLIENT_REGISTRATION_FAILED` | The provider refused or garbled the registration. |
+| `PROVIDER_UNAVAILABLE` | The provider couldn't be reached or was temporarily unavailable. |
+| `PUBLIC_URL_REQUIRED` | OAuth needs `ORCHEO_PUBLIC_URL`. |
+| `CREDENTIAL_KEY_REQUIRED` | Storing or reading a sign-in needs `ORCHEO_CREDENTIAL_KEY`. |
+| `CREDENTIAL_KEY_MISMATCH` | The credential key isn't the one the sign-ins were stored with. |
+| `REMOTE_REQUIRES_CONSOLE` | Agents can't add, sign in to or change remote connections. |
+
+### Tool sessions and calls
+
+| Code | Meaning |
+| --- | --- |
+| `MCP_LAUNCH_FAILED` | A local server process couldn't start. |
+| `MCP_CONNECT_FAILED` | A remote server couldn't be reached. |
+| `MCP_PROTOCOL_UNSUPPORTED` | The server offers no protocol revision that Orcheo supports. |
+| `MCP_PROTOCOL_ERROR` | The server answered a request with an error or without a result. |
+| `MCP_INVALID_MESSAGE` | The server sent something that isn't a valid message. |
+| `MCP_HTTP_ERROR` | A remote server answered with an unexpected HTTP status. |
+| `MCP_REDIRECT_REFUSED` | A remote server redirected somewhere Orcheo won't follow. |
+| `MCP_SESSION_EXPIRED` | A remote server ended the transport session. |
+| `MCP_SESSION_DEADLINE` | The tool session ran out of time. |
+| `MCP_UNSUPPORTED_INTERACTION` | The server asked the client for something Orcheo doesn't provide. |
+| `MCP_NOTIFICATION_LIMIT` | A local server sent too many notifications. |
+| `MCP_INVALID_TOOL_LIST` | The server's tool list or one of its tools isn't valid. |
+| `MCP_INCONSISTENT_PAGINATION` | The tool list's pages repeat or disagree. |
+| `MCP_TOOL_LIST_LIMIT` | The tool list has too many pages. |
+| `MCP_CONTRACT_DRIFT` | A local server's tool differs from the pinned contract. |
+| `TOOL_CONTRACT_CHANGED` | A remote tool changed or disappeared since it was pinned. |
+| `MCP_VERIFICATION_INVALIDATED` | The tool check stopped holding before the send. |
+| `MCP_TOOL_NOT_VERIFIED` | A call was attempted for a tool the session hadn't checked. |
+| `MCP_INVALID_ARGUMENT` | The arguments don't fit the server's live input schema. |
+| `MCP_SEND_TIMEOUT` | Sending a request timed out. |
+| `MCP_CALL_TIMEOUT` | The server didn't answer in time. |
+| `MCP_TRANSPORT_LOST` | The connection to the server failed. |
+| `MCP_UNAUTHORIZED` | A call was sent and then refused with `401`. |
+| `MCP_TOOL_ERROR` | The tool reported an error. |
+| `MCP_INVALID_RESULT` | A local tool's reply doesn't have the expected shape. |
+| `UNKNOWN_DECODER` | A package names a result decoder that this build lacks. |
+| `INVALID_NODE_RESULT` | A tool's result breaks its result schema. |
+| `MISSING_STATE_VALUE` | A value read from state isn't there. |
+| `PAYLOAD_LIMIT` | A source, request, message or payload exceeds the size limit. |
+
+### Runs and dispatch
+
+| Code | Meaning |
+| --- | --- |
+| `INVALID_INPUT` | The inputs don't fit the recipe's input schema. |
+| `INVALID_REQUEST_KEY` | The request key doesn't have the required form. |
+| `REQUEST_KEY_CONFLICT` | The request key was used for a different request. |
+| `REQUEST_EPOCH_LOST` | The request key is from an earlier restore epoch. |
+| `INVALID_WRITE_APPROVAL` | The write approval doesn't have the required shape. |
+| `INVALID_WRITE_SET` | The list of write steps isn't a list of distinct names. |
+| `WRITE_APPROVAL_REQUIRED` | The approval is missing or doesn't name this exact revision. |
+| `WRITE_SET_NOT_AUTHORIZED` | The listed write steps aren't exactly the revision's. |
+| `FIXTURE_EVIDENCE_REQUIRED` | No fixtures have passed on the active runtime and server builds. |
+| `CONTRACT_EVIDENCE_REQUIRED` | No contract check has passed for a step's tool on the active runtime and server build. |
+| `RUN_NOT_FOUND` | The workspace has no such run. |
+| `RUN_CANCELLED` | The run was cancelled or is no longer running. |
+| `RUN_DEADLINE` | The run ran out of time, or its worker is stopping. |
+| `ACCESS_REVOKED` | The run's actor or the trigger's owner may no longer execute. |
+| `RUNTIME_CHANGED` | The runtime or server builds changed after the run started. |
+| `DISPATCH_NOT_AUTHORIZED` | The step was already dispatched, or is a write the run didn't list. |
+| `DISPATCH_WITHHELD` | A reserved call was withheld because of a failure before the send. |
+| `WRITE_OUTCOME_UNKNOWN` | A write was sent and whether it took effect is unknown. |
+| `WORKER_INTERRUPTED` | The worker stopped while the run was running. |
+| `WORKER_OPERATIONAL_FAILURE` | The worker hit an unexpected error during the run. |
+| `RUN_FAILED` | A triggered run failed without a code; used as the pause reason. |
+| `INVALID_WAIT_TIMEOUT` | The wait's timeout isn't a non-negative number. |
+
+### Triggers, firings and events
+
+| Code | Meaning |
+| --- | --- |
+| `INVALID_TRIGGER` | A trigger request or change isn't valid. |
+| `INVALID_SCHEDULE` | The cron expression or time zone isn't valid. |
+| `INVALID_WEBHOOK` | The webhook mapping isn't valid. |
+| `INVALID_WEBHOOK_SECRET` | A webhook secret isn't 16 to 256 printable ASCII characters, or was given for a schedule. |
+| `WEBHOOK_REQUIRES_CONSOLE` | Agents can't create webhooks or rotate their secrets. |
+| `TRIGGER_NOT_FOUND` | The workspace has no such trigger. |
+| `FIRING_NOT_FOUND` | The trigger has no such firing. |
+| `MISSED` | A scheduled time passed too long ago to fire. |
+| `PREVIOUS_RUN_UNFINISHED` | A schedule was skipped because its last run hadn't finished. |
+| `QUEUE_FULL` | A delivery was refused because too many runs are unfinished. |
+| `INVALID_DELIVERY` | A verified delivery's body isn't valid JSON. |
+| `DELIVERY_FIELD_MISSING` | A delivery lacks a field that the mapping reads. |
+| `PAUSED_BY_CALLER` | A person or agent paused the trigger. |
+| `INVALID_EVENT_CURSOR` | The event cursor doesn't have the required form. |
+| `EVENT_CURSOR_STALE` | The event cursor is from an earlier restore epoch. |
+
+### Access and the API
+
+| Code | Meaning |
+| --- | --- |
+| `ACCESS_DENIED` | The token or session is missing, invalid or lacks the permission. |
+| `INVALID_PERMISSIONS` | A grant names an actor or permission that isn't valid. |
+| `CREDENTIAL_REQUIRED` | A needed token or secret wasn't given, or a grant has neither a token nor an email. |
+| `CREDENTIAL_IN_USE` | Another grant has that token or email. |
+| `EMAIL_SIGN_IN_DISABLED` | No mail server is configured. |
+| `INVALID_EMAIL` | The email address isn't valid. |
+| `INVALID_CODE` | The sign-in code is wrong, expired or used up. |
+| `RATE_LIMITED` | Too many requests or refused attempts; retry later. |
+| `OAUTH_REQUEST_NOT_FOUND` | The authorization request doesn't exist or has expired. |
+| `SCOPE_NOT_GRANTABLE` | An approval includes a scope that wasn't requested or that the person lacks. |
+| `AGENT_NOT_FOUND` | There is no such agent session to disconnect. |
+| `AUDIT_EVENT_NOT_FOUND` | The audit page starts after an event that doesn't exist. |
+| `INVALID_REQUEST` | The request is malformed. |
+| `UNKNOWN_API_OPERATION` | The API has no such operation. |
+| `NOT_FOUND` | The server has no such file. |
+| `REQUEST_TIMEOUT` | A request arrived too slowly, or the console stopped waiting for its reply. |
+| `SERVICE_BUSY` | The server is at its connection limit. |
+| `STREAM_LIMIT` | Too many event streams are open. |
+| `OPERATIONAL_FAILURE` | Something failed unexpectedly, or a run ended without a safe code. |
+
+### Workspace, history and worker
+
+| Code | Meaning |
+| --- | --- |
+| `WORKSPACE_NOT_INITIALIZED` | The workspace hasn't been initialized. |
+| `WORKSPACE_ALREADY_INITIALIZED` | The workspace or its state file already exists. |
+| `WORKSPACE_PAUSED` | Execution is paused. |
+| `WORKSPACE_PAUSE_REQUIRED` | The operation needs execution to be paused first. |
+| `HISTORY_UNVERIFIED` | The database and the external state don't agree on the history. |
+| `HISTORY_LOCK_TIMEOUT` | The history lock couldn't be taken in time. |
+| `HISTORY_NOT_LOST` | A loss can be acknowledged only while history is unverified and paused. |
+| `LOSS_REASON_REQUIRED` | A loss acknowledgment needs a reason. |
+| `HISTORY_LOSS` | A run or trigger was affected by an acknowledged loss of history. |
+| `COMPATIBILITY_CONTEXT_CHANGED` | The workspace changed or resumed during a compatibility check. |
+| `DATABASE_ENCODING_UNSUPPORTED` | The database doesn't use UTF-8. |
+| `WORKER_SLOT_HELD` | Another worker or check holds the host's execution slot. |
+| `WORKER_SESSION_HELD` | Another database session holds the workspace's worker lock. |
+| `WORKER_CLEANUP_UNCONFIRMED` | The previous worker's processes can't be confirmed gone. |
+
+### Host checks
+
+| Code | Meaning |
+| --- | --- |
+| `RUN_AS_SERVICE_ACCOUNT` | `doctor` should run as the service account. |
+| `SERVICE_CONFIGURATION_REQUIRED` | A required environment setting is missing or invalid. |
+| `INVALID_CONFIG` | A configuration or profile file can't be read. |
+| `SYSTEMD_REQUIRED` | The services need systemd. |
+| `CGROUP_V2_REQUIRED` | The host needs cgroup v2. |
+| `BUBBLEWRAP_REQUIRED` | bubblewrap isn't installed. |
+| `USER_NAMESPACES_UNAVAILABLE` | bubblewrap can't create its namespaces. |
+| `PROXY_NOT_TRUSTED` | The public URL goes through a proxy that isn't trusted. |
+| `INVALID_PAYLOAD_KEY` | The payload key isn't a valid key. |
+| `PAYLOAD_KEY_MISMATCH` | The payload key isn't the one the workspace's data uses. |
+| `INVALID_CREDENTIAL_KEY` | The credential key isn't a valid key. |
+| `CREDENTIAL_KEY_REUSED` | The credential key is the same as the payload key. |
+| `STATE_VOLUME_UNAVAILABLE` | The external state directory is missing. |
+| `STATE_VOLUME_NOT_WRITABLE` | The service account can't write the state directory. |
+| `STATE_VOLUME_NOT_INDEPENDENT` | The state directory can be restored together with the database. |
+| `STATE_VOLUME_PERMISSIONS` | Other accounts can write the state directory. |
+| `DATABASE_UNAVAILABLE` | The database can't be reached or queried. |
+| `POSTGRESQL_VERSION_UNSUPPORTED` | PostgreSQL is older than 17. |
+| `DURABLE_COMMITS_REQUIRED` | PostgreSQL isn't set to commit durably. |
+| `SCHEMA_NEWER_THAN_BUILD` | A newer build migrated the database. |
+| `SCHEMA_MIGRATION_REQUIRED` | The database needs `orcheo migrate`. |
+| `SERVER_PROFILES_REQUIRED` | Local connections exist but no profile file is set. |
+| `SERVER_PROFILE_MISSING` | A connection names a profile that the file lacks. |
+| `SYNTHETIC_PROFILE` | A profile is marked synthetic, for tests only. |
+| `SERVER_COMMAND_UNAVAILABLE` | A profile's command isn't executable. |
+| `SANDBOX_MOUNT_UNAVAILABLE` | A path the profile mounts doesn't exist. |
+| `RECIPES_BLOCKED` | Some head revisions can't run yet. |
+| `INVALID_PORT` | `ORCHEO_PORT` is out of range. |
+| `PORT_IN_USE` | Another program holds the API's port. |
+| `PORT_UNREACHABLE` | Nothing answered on the API's port in time. |
+
+### Command line, MCP server and console
+
+| Code | Meaning |
+| --- | --- |
+| `INVALID_COMMAND` | The command line isn't valid. |
+| `INVALID_JSON` | A JSON file can't be read or parsed. |
+| `INVALID_SOURCE` | A source file can't be read as text. |
+| `INVALID_HEADER` | A header option isn't `name:value`. |
+| `INVALID_ARGUMENTS` | An MCP tool call's arguments don't fit the tool's schema. |
+| `INVALID_OR_UNAVAILABLE_DATA` | A file or reply was missing or had the wrong shape. |
+| `INVALID_RESPONSE` | The console got a reply that isn't an API response. |
+| `SERVICE_UNAVAILABLE` | The API didn't answer. |
+| `INTERRUPTED` | The command was interrupted. |
+| `ABORTED` | The console cancelled its own request. |

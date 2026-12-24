@@ -88,6 +88,10 @@ export function mount(root, ctx) {
     // another review would replace the card that reports the reply.
     let submitting = false;
     let submissions = 0;
+    // The request keys of submissions whose replies were lost, by their inputs.
+    // Reviewing the same inputs again keeps the key, so that submitting them
+    // can't start a second run.
+    const unsettled = new Map();
     const setSubmitting = (value) => {
       submitting = value;
       if (value) submissions += 1;
@@ -124,9 +128,10 @@ export function mount(root, ctx) {
       replace(reviewButton, spinner("Reviewing"), "Reviewing…");
       try {
         const preview = await api.preview(recipe, revision, inputs, { signal: ctx.signal });
-        let key = null;
+        let key = unsettled.get(JSON.stringify(inputs)) ?? null;
+        const repeat = key !== null;
         let keyError = null;
-        if (ctx.can("execute")) {
+        if (!repeat && ctx.can("execute")) {
           try {
             key = await newRequestKey({ signal: ctx.signal });
           } catch (error) {
@@ -139,7 +144,7 @@ export function mount(root, ctx) {
           inputsChanged();
           return;
         }
-        review = { inputs, preview, key, keyError };
+        review = { inputs, preview, key, keyError, repeat };
         renderReview(review);
         reviewSlot.querySelector("h2")?.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
       } catch (error) {
@@ -240,6 +245,9 @@ export function mount(root, ctx) {
           if (!ctx.alive()) return;
           freeze(false);
           const uncertain = UNCERTAIN.has(error.code);
+          if (uncertain) unsettled.set(JSON.stringify(current.inputs), current.key);
+          // A restore ended the key's epoch, so only a new key can be used.
+          if (error.code === "REQUEST_EPOCH_LOST") unsettled.delete(JSON.stringify(current.inputs));
           replace(
             feedback,
             errorCallout(error),
@@ -275,6 +283,9 @@ export function mount(root, ctx) {
           subtitle: writes.length ? "A run must authorize every write step of the revision. The approval names this exact revision and plan." : "This revision is read-only, so no write approval is needed.",
           body: [
             blockedReason,
+            current.repeat
+              ? callout("info", "An earlier submission may have reached the service", h("p", null, "These are the same inputs, so this review keeps its request key: submitting returns that run if there is one, and starts no second run."))
+              : null,
             checks.length ? h("fieldset", { class: "authorize-list" }, h("legend", { class: "visually-hidden" }, "Write authorization"), checks.map((check) => check.element)) : null,
             kv([
               writes.length ? ["Approval", h("span", { class: "cell-stack" }, h("span", null, "workspace ", h("code", null, preview.approval.workspace)), h("span", null, "plan ", idValue(preview.approval.planDigest, { length: 16 })))] : undefined,

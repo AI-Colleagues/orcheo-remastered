@@ -958,7 +958,10 @@ and disables tools or connections, as [remote servers](#remote-servers)
 describes. Publishing,
 local connection changes, grant changes, server approval and loss
 acknowledgment remain CLI operations. A browser rounds whole numbers beyond
-±2⁵³, so the console refuses one that was typed into it.
+±2⁵³, so the console refuses one that was typed into it. When the reply to a
+submission is lost, the launch page keeps that submission's request key for
+the same inputs, including after they are reviewed again, so submitting them
+can't start a second run.
 
 ### Sign-in and agent authorization
 

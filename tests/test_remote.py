@@ -429,11 +429,13 @@ workflow = graph.compile(name="r", output={{"o": state.one}})
             },
             '{"a": state.q}',
         ),
+        ({"if": {"properties": {"v": {"$ref": "#"}}}}, '"x"'),
     ],
     ids=[
         "boolean", "boolean-dynamic", "draft-07-tuple", "draft-07-tuple-dynamic",
         "prefix-items", "draft-04-bound", "ref-beside-properties", "allOf",
         "ref-in-allOf", "anyOf", "then", "required-only", "nested-ref",
+        "name-only-in-a-recursive-if",
     ],
 )
 def test_a_valid_schema_shape_compiles_and_can_be_called(schema, value):
@@ -520,6 +522,81 @@ workflow = graph.compile(name="r", output={{}})
     assert flagged("2.0") == []
     with pytest.raises(Diagnostic, match="INVALID_ARGUMENT_TYPE"):
         compiled("2.5")
+
+
+def held(**properties):
+    return {"type": "object", "properties": properties}
+
+
+SELF = {"$ref": "#/$defs/n"}
+
+
+def recursive(node, **definitions):
+    """A schema whose `v` is a `node`, which may refer to itself as SELF."""
+    return {**held(v=SELF), "$defs": {"n": node, **definitions}}
+
+
+TEXT_KID = {**held(kid=TEXT), "required": ["kid"]}
+# Each value fits its schema, but not a copy whose cut reference is just `{}`.
+CUT_WHERE_ACCEPTING_MORE_REFUSES_MORE = {
+    "oneOf": (
+        recursive(held(parent={"oneOf": [SELF, {"type": "null"}]})),
+        {"v": {"parent": None}},
+    ),
+    "oneOf-deeper": (
+        recursive(held(kid={"oneOf": [{**held(kid=SELF), "required": ["kid"]}, TEXT_KID]})),
+        {"v": {"kid": {"kid": "x"}}},
+    ),
+    "not": (recursive(held(v={"not": SELF})), {"v": {"v": 1}}),
+    "not-anchor": (
+        recursive(held(v={"not": {"$ref": "#blank"}}), b={"$anchor": "blank", "const": ""}),
+        {"v": {"v": "x"}},
+    ),
+    "not-false": (recursive(held(v={"not": {"$ref": "#/$defs/no"}}), no=False), {"v": {"v": 1}}),
+    "if": (recursive(held(v={"if": SELF, "then": False})), {"v": {"v": 1}}),
+    "maxContains": (
+        recursive(held(v={"type": "array", "contains": SELF, "maxContains": 1})),
+        {"v": {"v": [{}, 1, 2]}},
+    ),
+    "unevaluated": (
+        recursive(held(v={"allOf": [SELF], "unevaluatedProperties": False})),
+        {"v": {"v": {"v": {}}}},
+    ),
+    "dynamicRef": (recursive(held(v={"$dynamicRef": "#/$defs/b"}), b=TEXT), {"v": {"v": "x"}}),
+}
+
+
+@pytest.mark.parametrize(
+    "schema, value",
+    CUT_WHERE_ACCEPTING_MORE_REFUSES_MORE.values(),
+    ids=CUT_WHERE_ACCEPTING_MORE_REFUSES_MORE,
+)
+def test_a_cut_reference_never_makes_the_copy_refuse_more(schema, value):
+    """The live schema checks each call, so the inlined copy that checks
+    literals and results may only accept too much."""
+    assert first_error(value, schema) is None
+    listed = check_tool({"name": "f", "inputSchema": schema, "outputSchema": schema})
+    tool = contract(listed, "t.f", "t")
+    check_result(tool, value, "one")
+    check_arguments(tool, value, "one")
+
+
+def test_only_what_a_cut_reference_weakens_is_relaxed():
+    """An inlined schema is part of its package's version, so where a cut
+    can't turn against a value the copy stays as it was."""
+    optional = {"anyOf": [SELF, {"type": "null"}]}
+    exact = {"oneOf": [TEXT, {"type": "null"}], "not": {"const": ""}}
+    node = held(parent=optional, v=exact, kids={"type": "array", "items": SELF})
+    inlined = inline_refs(recursive({**node, "unevaluatedProperties": False}))
+    assert inlined["properties"]["v"]["unevaluatedProperties"] is False
+    assert inlined["properties"]["v"]["properties"] == {
+        "parent": {"anyOf": [{}, {"type": "null"}]},
+        "v": exact,
+        "kids": {"type": "array", "items": {}},
+    }
+    # A property is only a name, whatever it spells, and so keeps its schema.
+    named = inline_refs(recursive(held(**{"not": SELF, "oneOf": SELF, "if": SELF})))
+    assert named["properties"]["v"]["properties"] == {"not": {}, "oneOf": {}, "if": {}}
 
 
 def test_only_a_composed_schema_changes_the_generated_arguments():

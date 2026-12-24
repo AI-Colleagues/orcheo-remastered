@@ -210,11 +210,11 @@ def check_tool(tool):
 
 
 def resolve_ref(root, ref):
-    """What the reference `ref` names inside `root`, or `{}`."""
+    """What the reference `ref` names inside `root`, or None."""
     if ref == "#":
         return root
     if not ref.startswith("#/"):
-        return {}
+        return None
     node = root
     for part in ref[2:].split("/"):
         part = part.replace("~1", "/").replace("~0", "~")
@@ -223,7 +223,7 @@ def resolve_ref(root, ref):
         elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
             node = node[int(part)]
         else:
-            return {}
+            return None
     return node
 
 
@@ -246,11 +246,42 @@ def beside(target, siblings):
     return merged
 
 
+# Keywords that apply a schema to the same value, so that what it evaluates
+# counts for `unevaluatedProperties` and `unevaluatedItems` beside them.
+IN_PLACE = {"$ref", "allOf", "anyOf", "oneOf", "if", "then", "else", "dependentSchemas"}
+
+
+def relax(schema, weakened):
+    """Drop from `schema` what would refuse more for accepting more, now that
+    the copies under its `weakened` keywords may accept what theirs don't."""
+    also = []
+    if "oneOf" in weakened:
+        also.append({"anyOf": schema.pop("oneOf")})
+    if "if" in weakened:
+        # Moved where they refuse nothing, so that the arguments they declare
+        # are still found.
+        parts = [schema.pop(key) for key in ("if", "then", "else") if key in schema]
+        also.append({"anyOf": parts + [{}]})
+    if also:
+        schema["allOf"] = schema.get("allOf", []) + also
+    if "not" in weakened:
+        schema.pop("not", None)
+    if "contains" in weakened:
+        schema.pop("maxContains", None)
+    if weakened & IN_PLACE:
+        schema.pop("unevaluatedProperties", None)
+        schema.pop("unevaluatedItems", None)
+
+
 def inline_refs(schema, limit=MAX_BYTES):
     """Return `schema` with its local `$ref`s inlined, so each property's
-    schema can be checked on its own. A recursive reference becomes `{}`,
-    which accepts anything; the live schema still checks every call."""
+    schema can be checked on its own. A recursive or unresolved reference
+    becomes `{}`, which accepts anything, and what would turn that against a
+    value is relaxed, so a cut never makes the result refuse what `schema`
+    accepts. The live schema still checks every call."""
     budget = [limit]
+    # How many references were replaced by something that accepts more.
+    cuts = [0]
     # The budget is spent on what the serialized result would hold: one for
     # each object or list, and the size of every key and value copied in, each
     # time it is copied. Counting nodes alone would let what many `$ref`s
@@ -282,12 +313,20 @@ def inline_refs(schema, limit=MAX_BYTES):
         if not isinstance(reference, str):
             reference = None
         rest = {}
+        inlined = {}
+        weakened = set()
         for key, value in node.items():
             if key == "$ref" and reference is not None:
                 continue
             if node is schema and key in ("$defs", "definitions"):
                 continue
+            if key in ("$dynamicRef", "$recursiveRef") and not names:
+                # It may name a definition that the copy doesn't keep.
+                cuts[0] += 1
+                weakened.add("$ref")
+                continue
             charge(key)
+            before = cuts[0]
             if names:
                 rest[key] = walk(value, stack)
             elif key in INSTANCE_KEYWORDS:
@@ -295,17 +334,26 @@ def inline_refs(schema, limit=MAX_BYTES):
                 rest[key] = value
             else:
                 rest[key] = walk(value, stack, key in NAME_MAPS)
-        if reference is None:
-            return rest
-        # Following it reads the whole string, however little it adds.
-        charge(reference)
-        if reference in stack or len(stack) >= 32:
-            inlined = {}
-        else:
-            inlined = walk(resolve_ref(schema, reference), stack + (reference,))
-        if not isinstance(inlined, dict):
-            inlined = {}
-        return beside(inlined, rest)
+            if cuts[0] > before:
+                weakened.add(key)
+        if reference is not None:
+            # Following it reads the whole string, however little it adds.
+            charge(reference)
+            target = None
+            if reference not in stack and len(stack) < 32:
+                target = resolve_ref(schema, reference)
+            before = cuts[0]
+            inlined = None if target is None else walk(target, stack + (reference,))
+            if not isinstance(inlined, dict):
+                # `{}` says all that `true` does, and less than anything else.
+                cuts[0] += inlined is not True
+                inlined = {}
+            if cuts[0] > before:
+                weakened.add("$ref")
+        # A target has relaxed its own keywords, which leaves those beside it.
+        if weakened and not names:
+            relax(rest, weakened)
+        return rest if reference is None else beside(inlined, rest)
 
     try:
         result = walk(schema, ())

@@ -1271,7 +1271,13 @@ than a surprise after one.
    only while the result stays within 2 MiB, counting every key and value
    once for each copy, so what many `$ref`s share can't be copied for free.
    Past that, the package keeps only the argument names, and the live schema
-   still checks each call. A tool's arguments are those its input schema
+   still checks each call. The inlined copy checks literals as a recipe
+   compiles and results as they arrive, so a part it can't keep may make it
+   accept more, never refuse more. A recursive reference, one that names no
+   definition, a `$dynamicRef` or a `$recursiveRef` becomes `{}`, and where
+   accepting more could fail a value, as under `oneOf`, `not`, `if` or
+   `maxContains`, or beside `unevaluatedProperties` or `unevaluatedItems`,
+   that keyword is relaxed. A tool's arguments are those its input schema
    declares or requires: among its own keywords, beside a `$ref`, or in the
    schemas that `allOf`, `anyOf`, `oneOf`, `if`, `then`, `else` or
    `dependentSchemas` compose. A name declared only for some values, or

@@ -265,6 +265,7 @@ export const api = {
   updateTrigger: (id, patch, options) => request("PATCH", `/triggers/${segment(id)}`, { ...options, body: patch }),
   deleteTrigger: (id, options) => request("DELETE", `/triggers/${segment(id)}`, options),
   rotateSecret: (id, options) => request("POST", `/triggers/${segment(id)}/secret`, { ...options, body: {} }),
+  mapDelivery: (id, delivery, options) => request("POST", `/triggers/${segment(id)}/map`, { ...options, body: { delivery } }),
   firings: (id, params, options) => request("GET", `/triggers/${segment(id)}/firings${query(params)}`, options),
   grants: (options) => request("GET", "/grants", options),
   audit: (params, options) => request("GET", `/audit${query(params)}`, options),

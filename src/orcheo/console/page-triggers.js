@@ -1,4 +1,5 @@
-// Schedules and webhooks: list, create, pause, resume, rotate and delete.
+// Schedules and webhooks: list, create, pause, resume, re-point, rotate and
+// delete, and preview what a delivery would do.
 //
 // A webhook's secret is shown once, here, when it is created or rotated. The
 // API stores only its encryption and never returns it again.
@@ -11,15 +12,18 @@ import {
   card,
   confirmDialog,
   copyButton,
+  diagnosticLine,
   emptyState,
   errorCallout,
   formatDateTime,
   h,
   idValue,
+  jsonView,
   kv,
   loading,
   pageHeader,
   replace,
+  shortId,
   spinner,
   table,
   timeAgo,
@@ -84,7 +88,16 @@ export function mount(root, ctx) {
   }
 
   function triggerTable(triggers) {
-    const details = h("div");
+    const details = panel();
+    const open = (content) => {
+      details.show(content);
+      details.element.scrollIntoView({ block: "nearest" });
+    };
+    const close = () => details.show();
+    const moved = () => {
+      toast("Trigger re-pointed", "success");
+      load();
+    };
     const columns = [
       {
         label: "Trigger",
@@ -120,11 +133,13 @@ export function mount(root, ctx) {
             "div",
             { class: "row-actions" },
             button("Firings", { size: "sm", onClick: () => showFirings(t, details) }),
+            t.kind === "webhook" ? button("Preview delivery", { size: "sm", iconName: "search", onClick: () => open(deliveryCard(ctx, t, close)) }) : null,
             canChange
               ? [
                   t.state === "active"
                     ? button("Pause", { size: "sm", iconName: "pause", onClick: () => change(t, { paused: true }, "Paused") })
                     : button("Resume", { size: "sm", iconName: "play", onClick: () => resume(t) }),
+                  button("Re-point", { size: "sm", iconName: "commit", onClick: () => open(repointCard(ctx, t, close, moved)) }),
                   t.kind === "webhook" ? button("Rotate secret", { size: "sm", iconName: "key", onClick: () => rotate(t) }) : null,
                   button("Delete", { size: "sm", kind: "danger", onClick: () => remove(t) }),
                 ]
@@ -132,7 +147,7 @@ export function mount(root, ctx) {
           ),
       },
     ];
-    return [card({ body: table({ columns, rows: triggers, caption: "Triggers", rowClass: (t) => (t.state === "paused" ? "row-attention" : null) }) }), details];
+    return [card({ body: table({ columns, rows: triggers, caption: "Triggers", rowClass: (t) => (t.state === "paused" ? "row-attention" : null) }) }), details.element];
   }
 
   async function change(trigger, patch, message) {
@@ -148,16 +163,7 @@ export function mount(root, ctx) {
   async function resume(trigger) {
     const ok = await confirmDialog({
       title: "Resume this trigger?",
-      body: h(
-        "div",
-        null,
-        h("p", null, "It paused because of ", h("code", null, trigger.pausedReason), "."),
-        trigger.lastRun
-          ? h("p", null, "Read ", h("a", { href: href.run(trigger.lastRun) }, "its last run"), " first. A run that ended with an unknown outcome may have written; resuming can repeat that write.")
-          : null,
-        h("p", null, "Runs it has queued start once it resumes. Cancel first any that shouldn't run."),
-        trigger.kind === "schedule" ? h("p", null, "Firings missed while paused aren't made up.") : null,
-      ),
+      body: h("div", null, pausedNote(trigger)),
       confirmLabel: "Resume",
     });
     if (ok) change(trigger, { paused: false }, "Resumed");
@@ -197,7 +203,7 @@ export function mount(root, ctx) {
   }
 
   async function showFirings(trigger, area) {
-    replace(area, loading());
+    const settle = area.show(loading());
     try {
       const { firings } = await api.firings(trigger.id, { limit: 50 }, { signal: ctx.signal });
       if (!ctx.alive()) return;
@@ -207,17 +213,16 @@ export function mount(root, ctx) {
         { label: "Outcome", render: (f) => h("span", null, badge(f.outcome, f.outcome === "started" ? "success" : f.outcome === "not-matching" ? "neutral" : "warning"), f.code ? [" ", h("code", null, f.code)] : null) },
         { label: "Run", render: (f) => (f.run ? idValue(f.run, { href: href.run(f.run) }) : h("span", { class: "muted" }, "—")) },
       ];
-      replace(
-        area,
+      settle(
         card({
           title: h("span", null, "Firings of ", h("span", { class: "mono" }, trigger.id)),
           subtitle: "Newest first. Records are kept for 30 days.",
-          actions: button("Close", { size: "sm", onClick: () => replace(area) }),
+          actions: button("Close", { size: "sm", onClick: () => area.show() }),
           body: table({ columns, rows: firings, caption: "Firings", empty: emptyState({ icon: "clock", title: "No firings yet" }) }),
         }),
       );
     } catch (error) {
-      if (ctx.alive()) replace(area, errorCallout(error));
+      if (ctx.alive()) settle(errorCallout(error));
     }
   }
 
@@ -246,9 +251,200 @@ function parseObject(text, name) {
   return value;
 }
 
+// The area below the table, which shows one thing about a trigger at a time.
+// `show` returns a function that fills the area later, unless something else
+// has been shown by then.
+function panel() {
+  const element = h("div");
+  let latest = 0;
+  return {
+    element,
+    show(...content) {
+      const call = ++latest;
+      replace(element, ...content);
+      return (...later) => {
+        if (call === latest) replace(element, ...later);
+      };
+    },
+  };
+}
+
+function pausedNote(trigger) {
+  return [
+    h("p", null, "It paused because of ", h("code", null, trigger.pausedReason), "."),
+    trigger.lastRun
+      ? h("p", null, "Read ", h("a", { href: href.run(trigger.lastRun) }, "its last run"), " first. A run that ended with an unknown outcome may have written; resuming can repeat that write.")
+      : null,
+    h("p", null, "Runs it has queued start once it resumes, with the revision they were queued for. Cancel first any that shouldn't run."),
+    trigger.kind === "schedule" ? h("p", null, "Firings missed while paused aren't made up.") : null,
+  ];
+}
+
+// What a trigger's approval of a previewed revision covers, and the button that
+// sends it once any write steps are authorized. `send` gets the approval field
+// of the request.
+function approvalReview(ctx, preview, label, send) {
+  const writes = preview.writeSet;
+  const box = h("input", { type: "checkbox", id: uid("authorize"), class: "checkbox" });
+  const action = button(label, { kind: "primary" });
+  action.disabled = writes.length > 0;
+  box.addEventListener("change", () => {
+    action.disabled = !box.checked;
+  });
+  const feedback = h("div", { "aria-live": "polite" });
+  action.addEventListener("click", async () => {
+    action.disabled = true;
+    try {
+      await send(writes.length ? { approval: preview.approval } : {});
+    } catch (error) {
+      action.disabled = writes.length > 0 && !box.checked;
+      if (ctx.alive()) replace(feedback, errorCallout(error));
+    }
+  });
+  const revision = h("code", { title: preview.revision }, shortId(preview.revision, 12));
+  return [
+    preview.readiness.executable ? null : callout("warning", "This revision can't run now", h("p", null, "Firings will pause the trigger until an administrator runs a compatibility check.")),
+    writes.length
+      ? h(
+          "div",
+          { class: "authorize" },
+          box,
+          h("label", { for: box.id }, h("span", { class: "authorize-title" }, "Authorize every firing of revision ", revision, " to run these write steps: "), writeSetChips(writes)),
+        )
+      : h("p", null, "Revision ", revision, " only reads, so it needs no write approval."),
+    h("div", { class: "form-actions" }, action),
+    feedback,
+  ];
+}
+
+// Points a trigger at another revision, with that revision's approval.
+function repointCard(ctx, trigger, close, moved) {
+  const revision = h("select", { class: "select", disabled: true });
+  const listing = h("div", { "aria-live": "polite" });
+  const review = h("div", { "aria-live": "polite" });
+  const next = button("Review approval", { kind: "primary" });
+  // Counts choices, so a review of another revision is never shown.
+  let edits = 0;
+  revision.addEventListener("input", () => {
+    edits += 1;
+    replace(review);
+  });
+  next.addEventListener("click", async () => {
+    const chosen = revision.value;
+    if (!chosen) {
+      replace(review, callout("danger", "Choose a revision"));
+      return;
+    }
+    replace(review, spinner("Previewing"));
+    const reviewed = edits;
+    try {
+      // A schedule keeps its fixed inputs, so the preview checks them too.
+      const preview = await api.preview(trigger.recipe, chosen, trigger.kind === "schedule" ? trigger.inputs : undefined, { signal: ctx.signal });
+      if (!ctx.alive() || edits !== reviewed) return;
+      replace(
+        review,
+        approvalReview(ctx, preview, "Re-point trigger", async (approval) => {
+          await api.updateTrigger(trigger.id, { revision: chosen, ...approval }, { signal: ctx.signal });
+          moved();
+        }),
+      );
+    } catch (error) {
+      if (ctx.alive() && edits === reviewed) replace(review, errorCallout(error));
+    }
+  });
+  revisionLister(ctx, revision, listing, trigger.revision)(trigger.recipe);
+
+  return card({
+    title: h("span", null, "Re-point ", h("span", { class: "mono" }, trigger.id)),
+    subtitle: h("span", null, "It runs ", recipeRef(trigger.recipe, trigger.revision), ". Pointing it at a revision takes that revision's approval, makes you its owner and resumes it if it's paused."),
+    actions: button("Close", { size: "sm", onClick: close }),
+    body: h(
+      "div",
+      { class: "input-form" },
+      trigger.state === "paused" ? callout("warning", "Re-pointing resumes this trigger", pausedNote(trigger)) : null,
+      field("Revision", revision, ["Its fixed inputs and settings stay as they are. To change them with the revision, use ", h("code", null, "orcheo triggers update"), "."]),
+      listing,
+      h("div", { class: "form-actions" }, next),
+      review,
+    ),
+  });
+}
+
+function deliveryResult(trigger, { outcome, conditions, inputs, diagnostics }) {
+  const [problem] = diagnostics;
+  return [
+    trigger.state === "paused" ? callout("warning", "This trigger is paused", h("p", null, "A real delivery starts no run until it's resumed.")) : null,
+    outcome === "started"
+      ? callout("success", "This delivery would start a run")
+      : outcome === "not-matching"
+        ? callout("info", "This delivery would start no run", h("p", null, "A condition doesn't match, so it would be acknowledged and recorded as not matching."))
+        : callout(
+            "danger",
+            "This delivery would be rejected",
+            diagnosticLine(problem),
+            problem.input ? h("p", null, "Input ", h("code", null, problem.input), " needs ", h("code", null, problem.pointer), ", which the delivery lacks.") : null,
+          ),
+    kv([
+      [
+        "Conditions",
+        conditions.length
+          ? table({
+              caption: "Conditions",
+              columns: [
+                { label: "Pointer", render: (item) => h("code", null, item.pointer) },
+                { label: "Must equal", render: (item) => h("code", null, JSON.stringify(item.expected)) },
+                { label: "Result", render: (item) => (item.matched ? badge("matched", "success") : badge(item.present ? "differs" : "missing", "warning")) },
+              ],
+              rows: conditions,
+            })
+          : h("span", { class: "muted" }, "None"),
+      ],
+      ["Inputs", inputs ? jsonView(inputs, { label: "Inputs from the delivery" }) : undefined],
+    ]),
+  ];
+}
+
+// What a sample delivery would do, without sending it or starting a run.
+function deliveryCard(ctx, trigger, close) {
+  const sample = h("textarea", { class: "input mono", rows: 8, spellcheck: "false" }, "{}");
+  const result = h("div", { "aria-live": "polite" });
+  const preview = button("Preview", { kind: "primary" });
+  // Counts edits, so the result for another delivery is never shown.
+  let edits = 0;
+  sample.addEventListener("input", () => {
+    edits += 1;
+    replace(result);
+  });
+  preview.addEventListener("click", async () => {
+    let delivery;
+    try {
+      delivery = JSON.parse(sample.value);
+    } catch {
+      replace(result, callout("danger", "Enter the delivery as JSON."));
+      return;
+    }
+    replace(result, spinner("Previewing"));
+    const previewed = edits;
+    try {
+      const outcome = await api.mapDelivery(trigger.id, delivery, { signal: ctx.signal });
+      if (!ctx.alive() || edits !== previewed) return;
+      replace(result, deliveryResult(trigger, outcome));
+    } catch (error) {
+      if (ctx.alive() && edits === previewed) replace(result, errorCallout(error));
+    }
+  });
+
+  return card({
+    title: h("span", null, "Preview a delivery to ", h("span", { class: "mono" }, trigger.id)),
+    subtitle: "What a sample delivery would produce with this trigger's conditions and mapping. Nothing is started or recorded.",
+    actions: button("Close", { size: "sm", onClick: close }),
+    body: h("div", { class: "input-form" }, field("Sample delivery", sample, "The JSON body a sender would post."), h("div", { class: "form-actions" }, preview), result),
+  });
+}
+
 // Returns a function that lists a recipe's revisions in `select`, newest first,
 // and shows a failure in `feedback` with a retry. Only the latest call fills it.
-function revisionLister(ctx, select, feedback) {
+function revisionLister(ctx, select, feedback, current) {
   let latest = 0;
   return async function list(recipe) {
     const call = ++latest;
@@ -259,7 +455,9 @@ function revisionLister(ctx, select, feedback) {
     try {
       const history = await api.history(recipe, { signal: ctx.signal });
       if (!ctx.alive() || call !== latest) return;
-      for (const [index, item] of history.entries()) select.append(h("option", { value: item.revision }, `${item.revision}${index === 0 ? " (latest)" : ""}`));
+      for (const [index, item] of history.entries()) {
+        select.append(h("option", { value: item.revision }, `${item.revision}${index === 0 ? " (latest)" : ""}${item.revision === current ? " (current)" : ""}`));
+      }
       select.disabled = false;
     } catch (error) {
       if (ctx.alive() && call === latest) replace(feedback, errorCallout(error, { retry: () => list(recipe) }));
@@ -363,37 +561,12 @@ function creatorCard(ctx, close, created) {
   });
 
   function renderReview(body, preview) {
-    const writes = preview.writeSet;
-    const box = h("input", { type: "checkbox", id: uid("authorize"), class: "checkbox" });
-    const create = button(kind.value === "webhook" ? "Create webhook" : "Create schedule", { kind: "primary" });
-    create.disabled = writes.length > 0;
-    box.addEventListener("change", () => {
-      create.disabled = !box.checked;
-    });
-    const feedback = h("div", { "aria-live": "polite" });
-    create.addEventListener("click", async () => {
-      create.disabled = true;
-      try {
-        const trigger = await api.createTrigger({ ...body, ...(writes.length ? { approval: preview.approval } : {}) }, { signal: ctx.signal });
-        created(trigger, trigger.secret);
-      } catch (error) {
-        create.disabled = false;
-        if (ctx.alive()) replace(feedback, errorCallout(error));
-      }
-    });
     replace(
       review,
-      preview.readiness.executable ? null : callout("warning", "This revision can't run now", h("p", null, "Firings will pause the trigger until an administrator runs a compatibility check.")),
-      writes.length
-        ? h(
-            "div",
-            { class: "authorize" },
-            box,
-            h("label", { for: box.id }, h("span", { class: "authorize-title" }, "Authorize every firing to run these write steps: "), writeSetChips(writes)),
-          )
-        : h("p", null, "This revision only reads, so it needs no write approval."),
-      h("div", { class: "form-actions" }, create),
-      feedback,
+      approvalReview(ctx, preview, body.webhook ? "Create webhook" : "Create schedule", async (approval) => {
+        const trigger = await api.createTrigger({ ...body, ...approval }, { signal: ctx.signal });
+        created(trigger, trigger.secret);
+      }),
     );
   }
 

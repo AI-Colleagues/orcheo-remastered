@@ -643,9 +643,10 @@ orcheo triggers map <trigger> --delivery sample.json
 `inputs` takes recipe inputs from JSON pointers into each delivery, merged
 with the fixed inputs; take destinations and other consequential values from
 fixed inputs, since anyone who can make the sender emit a delivery chooses
-the mapped values. `conditions` select which deliveries run. `map` shows
-what a sample delivery would produce without starting a run. Each delivery
-ID starts at most one run, so a sender's retries are safe.
+the mapped values. `conditions` select which deliveries run. `map`, or
+**Preview delivery** on the console's Triggers page, shows what a sample
+delivery would produce without starting a run. Each delivery ID starts at
+most one run, so a sender's retries are safe.
 
 A trigger pauses itself, and records a `trigger.paused` event, when one of
 its runs fails or ends with an unknown outcome, when its revision can no
@@ -657,7 +658,9 @@ outcome may have written, and the queued runs start once the trigger resumes,
 so first cancel with `orcheo runs cancel <run>` those that shouldn't.
 Deleting a trigger cancels its queued runs. Point a trigger at a fixed revision with
 `--revision <revision> --approval-file approval.json`, which also resumes
-it. `orcheo triggers firings <trigger>` lists what each firing did; firing
+it, or with **Re-point** in the console, which reviews that revision's write
+steps and keeps the trigger's fixed inputs and settings.
+`orcheo triggers firings <trigger>` lists what each firing did; firing
 records are kept for 30 days. Whoever creates a trigger, re-points it,
 changes its inputs, schedule or webhook mapping or rotates its secret
 becomes its owner, and its firings run as them. Agents can create schedules

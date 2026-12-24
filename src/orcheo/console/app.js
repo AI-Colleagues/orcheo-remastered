@@ -1,6 +1,6 @@
 // Orcheo console: hash router, session and application shell.
 
-import { api, clearToken, getToken, isSession, setToken } from "./api.js";
+import { api, claimSession, clearToken, getToken, isSession, releaseSession, setToken } from "./api.js";
 import { button, callout, errorCallout, h, icon, loading, pageHeader, poll, replace, statusPill } from "./ui.js";
 import * as catalog from "./page-catalog.js";
 import * as connections from "./page-connections.js";
@@ -346,8 +346,22 @@ function notFound(root, ctx) {
   replace(root, pageHeader({ title: "Page not found" }), h("p", null, "This page doesn't exist. ", h("a", { href: "#/" }, "Go to the overview"), "."));
 }
 
+// A duplicated tab drops its copy of a session before anything can use it.
+async function claimOwnSession() {
+  if (await claimSession()) return true;
+  state.status = null;
+  sessionStorage.setItem("orcheo.console.notice", "This tab was copied from another one, which keeps the session. Sign in to give this tab its own.");
+  return false;
+}
+
+await claimOwnSession();
 window.addEventListener("hashchange", () => render());
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && state.shell) refreshStatus();
+});
+// A page kept for Back and Forward gives up its lock and takes it again.
+window.addEventListener("pagehide", releaseSession);
+window.addEventListener("pageshow", async (event) => {
+  if (event.persisted && !(await claimOwnSession())) render();
 });
 render();

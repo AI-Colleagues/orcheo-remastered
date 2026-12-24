@@ -936,7 +936,9 @@ static JavaScript modules with no build step or third-party code, served with
 a restrictive content security policy. People sign in with an emailed code or
 a grant token. It calls the operations above with that token or the session's
 access token, which it keeps in the browser tab's session storage and renews
-before it expires, and shows only the controls the grant allows. It hosts the
+before it expires, and shows only the controls the grant allows. A tab holds a
+browser lock for its session, so a duplicate of it, which copies the single-use
+refresh token, drops the copy and asks for its own sign-in. It hosts the
 consent page for agents and lists and disconnects connected agents. It inspects recipes, revisions,
 runs, the catalog and connections. It submits runs after their write steps
 are authorized, cancels runs, pauses and resumes execution and runs the

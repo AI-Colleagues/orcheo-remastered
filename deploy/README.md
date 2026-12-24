@@ -413,10 +413,11 @@ only the console's own scripts and styles and forbids framing.
 Sign in with a code emailed to the address on your grant, or with a token
 issued through a grant. The console keeps the token in the browser tab's
 session storage until you sign out or close the tab, and sends it only to the
-API. It shows only the controls the token's permissions
-allow, and the API enforces the same permissions. Administrators also see
-every grant and the audit log on the Workspace page. Give people who only
-inspect recipes and runs a read-only grant.
+API. A duplicate of a tab signed in by email asks you to sign in again, so
+that each tab has its own session. The console shows only the controls the
+token's permissions allow, and the API enforces the same permissions.
+Administrators also see every grant and the audit log on the Workspace page.
+Give people who only inspect recipes and runs a read-only grant.
 
 ```sh
 orcheo grants apply viewer --permission read --token-env VIEWER_TOKEN

@@ -54,17 +54,72 @@ export function setToken(token) {
   storage()?.setItem(TOKEN_KEY, token);
 }
 
-// Sign in with the tokens from an emailed code.
-export function setSession(tokens) {
+// Sign in with the tokens from an emailed code. A renewal keeps the session's
+// id, which names the lock this tab holds for it.
+export function setSession(tokens, id = randomHex(16)) {
   storage()?.removeItem(TOKEN_KEY);
   storage()?.setItem(
     SESSION_KEY,
     JSON.stringify({
+      id,
       access: tokens.accessToken,
       refresh: tokens.refreshToken,
       expiresAt: Date.now() + tokens.expiresIn * 1000,
     }),
   );
+  claimSession();
+}
+
+function randomHex(length) {
+  return Array.from(crypto.getRandomValues(new Uint8Array(length)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+// A duplicated tab gets a copy of the session storage, and so a refresh token
+// that works once: the second tab to renew would end the session for both. So
+// a tab holds a lock named after its session while it's open, and a tab that
+// finds the lock taken holds only a copy.
+const CLAIM_WAIT = 1000;
+let claim = null;
+
+// Returns false after dropping a copied session. Browsers without Web Locks
+// can't tell, and keep it.
+export async function claimSession() {
+  const id = readSession()?.id;
+  const locks = globalThis.navigator?.locks;
+  if (!id || !locks) return true;
+  if (claim?.id !== id) {
+    releaseSession();
+    let release;
+    const released = new Promise((resolve) => (release = resolve));
+    // A reloading tab may ask before its old page has let go, so wait a
+    // moment before taking the lock to be another tab's.
+    const granted = new Promise((resolve) => {
+      const waiting = new AbortController();
+      const timer = setTimeout(() => waiting.abort(), CLAIM_WAIT);
+      locks
+        .request(`${SESSION_KEY}.${id}`, { signal: waiting.signal }, () => {
+          clearTimeout(timer);
+          resolve(true);
+          return released;
+        })
+        .catch((error) => {
+          clearTimeout(timer);
+          resolve(error.name !== "AbortError");
+        });
+    });
+    claim = { id, granted, release };
+  }
+  const mine = claim;
+  if (await mine.granted) return true;
+  if (claim === mine) claim = null;
+  // Nothing is sent: the session belongs to the other tab.
+  if (readSession()?.id === id) clearToken();
+  return false;
+}
+
+export function releaseSession() {
+  claim?.release();
+  claim = null;
 }
 
 export function isSession() {
@@ -118,7 +173,7 @@ function renewSession(stale) {
       if (current.access !== stale) return current.access;
       try {
         const tokens = await send("POST", "/auth/refresh", { body: { refreshToken: current.refresh }, token: null });
-        setSession(tokens);
+        setSession(tokens, current.id);
         return tokens.accessToken;
       } catch (error) {
         if (error.code === "ACCESS_DENIED") clearToken();

@@ -1693,6 +1693,10 @@ provider errors, stderr, headers, arguments and results out of logs. Protect
 stored inputs and outputs with encryption at rest and a configured retention
 period. Expiring payloads leaves a minimal run record for inspection,
 including the request key and payload digest required for deduplication.
+A workspace can retain more payloads than the service may hold in memory, so
+nothing loads them together: expiry, run lists and a loss acknowledgment leave
+them in the database, and expiry takes the workspace lock anew for each small
+batch of runs.
 
 ### Backup and restore
 

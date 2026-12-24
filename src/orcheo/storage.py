@@ -365,8 +365,12 @@ class Storage:
                 "number": 0,
                 "transaction": new_id(),
             }
+            # Only the runs to change, without their payloads, which together
+            # can exceed the service's memory.
             rows = conn.execute(
-                "SELECT id,record FROM runs WHERE workspace_id=%s", (self.workspace,)
+                "SELECT id, record - 'inputs' - 'outputs' AS record FROM runs "
+                "WHERE workspace_id=%s AND record->>'state' IN ('queued','running','unknown')",
+                (self.workspace,),
             ).fetchall()
             from datetime import datetime, timezone
 
@@ -377,8 +381,6 @@ class Storage:
                     finished.append(run)
                     run["state"] = "unknown"
                     run["finished"] = datetime.now(timezone.utc).isoformat()
-                elif run["state"] != "unknown":
-                    continue
                 # A run that already ended unknown keeps its end time, and
                 # gains the history-loss diagnostic only once.
                 if not any(d.get("code") == "HISTORY_LOSS" for d in run["diagnostics"]):
@@ -386,8 +388,9 @@ class Storage:
                 for step in run["steps"].values():
                     if step["state"] == "dispatching":
                         step["state"] = "unknown"
+                # Merged over the stored record, which keeps its payloads.
                 conn.execute(
-                    "UPDATE runs SET record=%s WHERE workspace_id=%s AND id=%s",
+                    "UPDATE runs SET record=record || %s WHERE workspace_id=%s AND id=%s",
                     (Jsonb(run), self.workspace, row["id"]),
                 )
             self.audit(conn, actor, "acknowledge-loss", reason=reason)

@@ -5,6 +5,7 @@ an isolated workspace and external execution state, with controlled MCP peers.
 """
 
 import copy
+import json
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +13,7 @@ from pathlib import Path
 
 import pytest
 from cryptography.fernet import Fernet
-from psycopg.types.json import Jsonb
+from psycopg.types.json import Jsonb, set_json_loads
 
 from orcheo.compatibility import runtime_check
 from orcheo.compiler import approval, compile_locked, preview
@@ -926,6 +927,112 @@ def test_payload_retention_preserves_idempotency(tmp_path):
         )["id"]
         == run["id"]
     )
+
+
+def payloads_received(monkeypatch, service):
+    """The IDs of the runs whose inputs or outputs the database sends this
+    process from here on. Payloads can be large enough to exhaust the service's
+    memory when many are loaded together."""
+    received = []
+    connect = service.storage.connect
+
+    def loads(data):
+        value = json.loads(data)
+        if isinstance(value, dict) and {"inputs", "outputs"} & value.keys():
+            if str(value.get("id", "")).startswith("run_"):
+                received.append(value["id"])
+        return value
+
+    def watched():
+        conn = connect()
+        set_json_loads(loads, conn)
+        return conn
+
+    monkeypatch.setattr(service.storage, "connect", watched)
+    return received
+
+
+def finished_runs(service, published, count):
+    """Runs that keep their inputs, as cancelled ones do."""
+    ids = []
+    for _ in range(count):
+        run, _, _ = submit(service, published)
+        service.cancel(TOKEN, run["id"])
+        ids.append(run["id"])
+    return ids
+
+
+def test_listing_runs_leaves_payloads_in_the_database(tmp_path, monkeypatch):
+    service, _, _ = environment(tmp_path)
+    published = publish(service)
+    compatibility(service)
+    succeeded, _, _ = submit(service, published)
+    work(service)
+    ids = finished_runs(service, published, 2) + [succeeded["id"]]
+    received = payloads_received(monkeypatch, service)
+    listing = service.list_runs(TOKEN)
+    assert sorted(run["id"] for run in listing["runs"]) == sorted(ids)
+    assert received == []
+
+
+def test_retention_expires_in_batches_without_loading_payloads(tmp_path, monkeypatch):
+    import orcheo.service
+
+    service, _, _ = environment(tmp_path)
+    published = publish(service)
+    compatibility(service)
+    old = finished_runs(service, published, 5)
+    [recent] = finished_runs(service, published, 1)
+    with service.storage.connect() as conn:
+        conn.execute(
+            "UPDATE runs SET record = record || jsonb_build_object('finished', %s::text) "
+            "WHERE workspace_id=%s AND id = ANY(%s)",
+            ("2020-01-01T00:00:00+00:00", service.workspace, old),
+        )
+
+    def head():
+        with service.storage.transaction() as (conn, _, _):
+            return service.storage.db_head(conn)["number"]
+
+    monkeypatch.setattr(orcheo.service, "EXPIRY_BATCH", 2, raising=False)
+    before = head()
+    with monkeypatch.context() as patch:
+        received = payloads_received(patch, service)
+        assert service.expire_payloads() == 5
+        assert received == []
+    # One write, and one hold of the workspace lock, for each batch.
+    assert head() == before + 3
+    for id in old:
+        assert service.get_run(TOKEN, id)["payloadExpired"]
+    assert "payloadExpired" not in service.get_run(TOKEN, recent)
+    with service.storage.transaction() as (conn, _, _):
+        assert "inputs" in service.run_record(conn, recent)
+        assert "inputs" not in service.run_record(conn, old[0])
+    assert service.expire_payloads() == 0 and head() == before + 3
+
+
+def test_acknowledging_a_loss_leaves_payloads_in_the_database(tmp_path, monkeypatch):
+    service, _, _ = environment(tmp_path)
+    published = publish(service)
+    compatibility(service)
+    queued, _, _ = submit(service, published)
+    with service.storage.connect() as conn:
+        head = service.storage.db_head(conn)
+        conn.execute(
+            "UPDATE workspaces SET head=%s WHERE workspace_id=%s",
+            (Jsonb({**head, "transaction": new_id()}), service.workspace),
+        )
+    with monkeypatch.context() as patch:
+        received = payloads_received(patch, service)
+        service.storage.acknowledge_loss(
+            lambda conn: service.authorize(conn, TOKEN, "administer"),
+            "test lost history",
+        )
+        assert received == []
+    with service.storage.transaction() as (conn, _, _):
+        record = service.run_record(conn, queued["id"])
+    assert record["state"] == "unknown"
+    assert service.decrypt(record["inputs"]) == INPUTS
 
 
 def test_access_revocation_between_read_and_writer(tmp_path, monkeypatch):

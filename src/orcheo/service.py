@@ -58,6 +58,10 @@ from .triggers import prune as prune_firings
 
 RUN_STATES = ("queued", "running", "succeeded", "failed", "cancelled", "unknown")
 PERMISSIONS = ("read", "publish", "execute", "administer")
+# How many expired runs one hold of the workspace lock strips, and how long the
+# lock is then left free, so that whoever waits for it gets it.
+EXPIRY_BATCH = 50
+EXPIRY_PAUSE = 0.05
 
 
 class MCPToken(str):
@@ -1159,8 +1163,9 @@ class Service:
                     raise conflict("RUN_NOT_FOUND")
                 conditions.append("(created, id) < (%s, %s)")
                 params.extend([anchor["created"], before])
+            # Summaries have no payloads, so these stay in the database.
             rows = conn.execute(
-                "SELECT record FROM runs WHERE "
+                "SELECT record - 'inputs' - 'outputs' AS record FROM runs WHERE "
                 + " AND ".join(conditions)
                 + " ORDER BY created DESC, id DESC LIMIT %s",
                 (*params, limit + 1),
@@ -1194,33 +1199,42 @@ class Service:
                 run["steps"][step] = {"step": step, "state": "skipped"}
 
     def expire_payloads(self, *, session=None):
-        with self.storage.lock():
-            with self.storage.transaction(session=session, locked=True) as (conn, _, _):
-                rows = conn.execute(
-                    "SELECT record FROM runs WHERE workspace_id=%s AND record ? 'finished' AND record ? 'inputs'",
-                    (self.workspace,),
-                ).fetchall()
-                cutoff = datetime.now(timezone.utc).timestamp() - self.retention_seconds
-                expired = [
-                    row["record"]
-                    for row in rows
-                    if datetime.fromisoformat(row["record"]["finished"]).timestamp()
-                    <= cutoff
-                ]
-                old_events = events_expired(conn, self.workspace)
-                old_firings = firings_expired(conn, self.workspace)
-            if expired or old_events or old_firings:
-                with self.storage.transaction(
-                    write=True, session=session, locked=True
-                ) as (conn, _, _):
-                    for run in expired:
-                        run.pop("inputs", None)
-                        run.pop("outputs", None)
-                        run["payloadExpired"] = True
-                        self.update_run(conn, run)
-                    prune_events(conn, self.workspace)
-                    prune_firings(conn, self.workspace)
-            return len(expired)
+        """Drop the inputs and outputs of runs that finished longer ago than
+        the retention period, and prune old events and firings. The payloads
+        stay in the database: together they can exceed the service's memory."""
+        cutoff = datetime.now(timezone.utc).timestamp() - self.retention_seconds
+        with self.storage.transaction(session=session) as (conn, _, _):
+            expired = [
+                row["id"]
+                for row in conn.execute(
+                    "SELECT id FROM runs WHERE workspace_id=%s "
+                    "AND record ? 'finished' AND record ? 'inputs' "
+                    "AND extract(epoch FROM (record->>'finished')::timestamptz) <= %s",
+                    (self.workspace, cutoff),
+                )
+            ]
+            old = events_expired(conn, self.workspace) or firings_expired(
+                conn, self.workspace
+            )
+        count = 0
+        for start in range(0, len(expired), EXPIRY_BATCH):
+            if start:
+                time.sleep(EXPIRY_PAUSE)
+            with self.storage.transaction(write=True, session=session) as (conn, _, _):
+                count += conn.execute(
+                    "UPDATE runs SET record = (record - 'inputs' - 'outputs') || %s "
+                    "WHERE workspace_id=%s AND id = ANY(%s) AND record ? 'inputs'",
+                    (
+                        Jsonb({"payloadExpired": True}),
+                        self.workspace,
+                        expired[start : start + EXPIRY_BATCH],
+                    ),
+                ).rowcount
+        if old:
+            with self.storage.transaction(write=True, session=session) as (conn, _, _):
+                prune_events(conn, self.workspace)
+                prune_firings(conn, self.workspace)
+        return count
 
     def list_grants(self, token):
         """List every actor's grant for an administrator.

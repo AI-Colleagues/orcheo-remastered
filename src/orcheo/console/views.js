@@ -34,6 +34,9 @@ export const href = {
 
 export const ACTIVE_STATES = new Set(["queued", "running"]);
 
+// How a remote connection signs in to its server.
+export const signInKind = (auth) => (auth === "oauth" ? "OAuth" : auth === "token" ? "Access token" : "None");
+
 // True when the step's call never left Orcheo, so the step changed nothing.
 // Older records lack `sent`; a failed step without a start time was never
 // reserved, so it was never sent either.

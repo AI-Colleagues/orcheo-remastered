@@ -28,7 +28,7 @@ import {
   tabs,
   timeAgo,
 } from "./ui.js";
-import { href, policySummary, routeFlow, writeSetChips } from "./views.js";
+import { href, policySummary, routeFlow, signInKind, writeSetChips } from "./views.js";
 
 const TABS = ["plan", "source", "changes", "fixtures", "pins"];
 const PIN_FIELDS = [
@@ -303,8 +303,8 @@ export function mount(root, ctx) {
             { label: "Connection", render: (item) => idValue(item.id) },
             { label: "Package", render: (item) => h("code", null, item.package) },
             { label: "Enabled", render: (item) => (item.enabled ? badge("enabled", "success") : badge("disabled", "danger")) },
-            { label: "Policy", render: (item) => policySummary(item.policy) },
-            { label: "Allowed tools", render: (item) => item.allowedTools.map((tool) => chip(tool)) },
+            { label: "Policy", render: (item) => (item.kind === "remote" ? remoteServer(item) : policySummary(item.policy)) },
+            { label: "Allowed tools", render: (item) => (item.kind === "remote" ? remoteTools(item) : item.allowedTools.map((tool) => chip(tool))) },
           ],
           rows: Object.values(lock.connections ?? {}),
         }),
@@ -321,6 +321,22 @@ export function mount(root, ctx) {
   }
 
   load();
+}
+
+// A remote connection has a server and disabled tools where a local one has a
+// policy and allowed tools.
+function remoteServer(item) {
+  return h(
+    "span",
+    { class: "cell-stack" },
+    h("span", null, h("span", { class: "muted" }, "server: "), h("code", null, item.url)),
+    h("span", null, h("span", { class: "muted" }, "sign-in: "), signInKind(item.auth)),
+  );
+}
+
+function remoteTools(item) {
+  if (!item.disabledTools.length) return "Every listed tool";
+  return h("span", { class: "cell-stack" }, h("span", null, "Every listed tool except"), h("span", null, item.disabledTools.map((tool) => chip(tool))));
 }
 
 function planChanges(before, after) {

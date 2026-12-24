@@ -28,7 +28,7 @@ import {
   toast,
   uid,
 } from "./ui.js";
-import { href, policySummary } from "./views.js";
+import { href, policySummary, signInKind } from "./views.js";
 
 export function mount(root, ctx) {
   if (location.hash.startsWith("#/connections/callback")) return callback(root, ctx);
@@ -102,7 +102,7 @@ export function mount(root, ctx) {
         kv([
           ["Connection ID", idValue(connection.id)],
           ["Server", h("span", { class: "id-value" }, h("code", { title: connection.url }, connection.url))],
-          ["Sign-in", connection.auth === "oauth" ? "OAuth" : connection.auth === "token" ? "Access token" : "None"],
+          ["Sign-in", signInKind(connection.auth)],
           [
             "Tools",
             connection.snapshot

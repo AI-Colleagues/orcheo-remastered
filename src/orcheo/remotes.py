@@ -621,15 +621,20 @@ class Remotes:
         if alias in self.service.aliases(conn):
             raise conflict("ALIAS_IN_USE", alias=alias)
 
-    def add(self, token, url, package, alias, static=None):
-        self.person(token)
-        check_url(url)
-        if static is not None and (
+    @staticmethod
+    def check_token(static):
+        if (
             not isinstance(static, str)
             or not 1 <= len(static) <= 4096
             or any(c.isspace() or ord(c) < 32 for c in static)
         ):
             raise Diagnostic("INVALID_TOKEN")
+
+    def add(self, token, url, package, alias, static=None):
+        self.person(token)
+        check_url(url)
+        if static is not None:
+            self.check_token(static)
         with self.storage.transaction() as (conn, _, _):
             self.service.authorize(conn, token, "administer")
             self.check_names(conn, package, alias)
@@ -1036,6 +1041,33 @@ class Remotes:
             result["listing"] = listing
         return result
 
+    def replace_token(self, token, connection_id, static):
+        """Give a connection that uses an access token a new one. Its ID and
+        policy version stay, so its revisions run again unchanged."""
+        self.person(token)
+        self.check_token(static)
+        with self.storage.transaction() as (conn, _, _):
+            self.service.authorize(conn, token, "administer")
+            record = self.remote(conn, connection_id)
+            alias = self.alias(conn, connection_id)
+        if record["auth"] != "token":
+            raise conflict("TOKEN_NOT_OFFERED")
+        sealed = self.seal({"kind": "token", "access": static})
+        # Listed with the new token first, so a refused one replaces nothing.
+        snapshot = self.listing(record, alias, StaticAuth(static))
+        with self.storage.transaction(write=True) as (conn, _, _):
+            actor = self.service.authorize(conn, token, "administer")
+            self.save_snapshot(conn, snapshot)
+            self.write_credentials(conn, connection_id, sealed)
+            self.storage.audit(
+                conn,
+                actor,
+                "remote-token-replace",
+                connection=connection_id,
+                alias=alias,
+            )
+            return {"connection": self.view(conn, record)}
+
     def revoke(self, value):
         """Revoke tokens at the provider when it supports RFC 7009. Best
         effort: the stored copy is deleted either way."""
@@ -1209,7 +1241,8 @@ class Remotes:
 
     def disconnect(self, token, connection_id, dry_run=False, accept=None):
         """Disable the connection, revoke its tokens at the provider and
-        delete them. Signing in again and enabling it reconnects."""
+        delete them. Signing in again, or replacing its access token, and
+        enabling it reconnects."""
         self.person(token)
         if not isinstance(dry_run, bool):
             raise Diagnostic("INVALID_REQUEST")

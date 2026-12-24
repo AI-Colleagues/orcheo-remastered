@@ -272,16 +272,22 @@ function creatorCard(ctx, close, created) {
   );
   const review = h("div", { "aria-live": "polite" });
   const next = button("Review approval", { kind: "primary" });
+  // Counts edits, so a review requested before an edit is never shown.
+  let edits = 0;
+  function changed() {
+    edits += 1;
+    replace(review);
+  }
 
   kind.addEventListener("change", () => {
     scheduleFields.hidden = kind.value !== "schedule";
     webhookFields.hidden = kind.value !== "webhook";
-    replace(review);
   });
   scheme.addEventListener("change", () => {
     hmacFields.hidden = scheme.value !== "hmac";
   });
-  for (const control of [recipe, revision, inputs, cron, timezone, pointers, conditions]) control.addEventListener("input", () => replace(review));
+  // Every control the request is built from clears the review.
+  for (const control of [recipe, revision, inputs, kind, cron, timezone, scheme, signatureHeader, signaturePrefix, deliveryHeader, pointers, conditions]) control.addEventListener("input", changed);
 
   api.recipes({ signal: ctx.signal }).then((list) => {
     for (const item of list) recipe.append(h("option", { value: item.recipe }, item.recipe));
@@ -321,13 +327,14 @@ function creatorCard(ctx, close, created) {
       return;
     }
     replace(review, spinner("Previewing"));
+    const reviewed = edits;
     try {
       // A schedule's inputs are complete, so the preview checks them too.
-      const preview = await api.preview(body.recipe, body.revision, kind.value === "schedule" ? body.inputs : undefined, { signal: ctx.signal });
-      if (!ctx.alive()) return;
+      const preview = await api.preview(body.recipe, body.revision, body.schedule ? body.inputs : undefined, { signal: ctx.signal });
+      if (!ctx.alive() || edits !== reviewed) return;
       renderReview(body, preview);
     } catch (error) {
-      if (ctx.alive()) replace(review, errorCallout(error));
+      if (ctx.alive() && edits === reviewed) replace(review, errorCallout(error));
     }
   });
 

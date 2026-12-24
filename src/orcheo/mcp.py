@@ -12,6 +12,7 @@ from pathlib import Path
 from jsonschema import Draft202012Validator
 
 from .core import Diagnostic, MAX_BYTES, canonical, digest, parse_json
+from .schemas import first_error
 
 PROTOCOL = "2025-11-25"
 
@@ -367,7 +368,7 @@ class StdioSession:
         name = qualified.partition(".")[2]
         if qualified not in self.expected:
             raise Diagnostic("MCP_TOOL_NOT_VERIFIED")
-        if not Draft202012Validator(self.schemas[name]["inputSchema"]).is_valid(args):
+        if first_error(args, self.schemas[name]["inputSchema"]) is not None:
             raise Diagnostic("MCP_INVALID_ARGUMENT")
 
     def begin_call(self, qualified, args):
@@ -387,7 +388,7 @@ class StdioSession:
         schema = self.schemas[name].get("outputSchema")
         if schema is not None and (
             "structuredContent" not in reply
-            or not Draft202012Validator(schema).is_valid(reply["structuredContent"])
+            or first_error(reply["structuredContent"], schema) is not None
         ):
             raise Diagnostic("MCP_INVALID_RESULT")
         return decode_result(contract, reply)

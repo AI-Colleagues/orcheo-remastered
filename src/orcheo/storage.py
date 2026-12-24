@@ -187,8 +187,12 @@ class Storage:
             }:
                 raise ValueError
             return value
-        except (OSError, ValueError):
+        except (FileNotFoundError, ValueError):
+            # There is no history here to keep.
             return {"committed": None, "pending": None, "paused": True}
+        except OSError:
+            # The file may be intact, so nothing may be written over it.
+            raise Diagnostic("HISTORY_STATE_UNREADABLE", exit_code=1) from None
 
     def save_state(self, state):
         fd, tmp = tempfile.mkstemp(dir=self.directory)

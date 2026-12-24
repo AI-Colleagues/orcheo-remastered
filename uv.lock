@@ -727,6 +727,7 @@ dependencies = [
     { name = "langgraph" },
     { name = "langsmith" },
     { name = "psycopg", extra = ["binary"] },
+    { name = "referencing" },
     { name = "starlette" },
     { name = "uvicorn" },
 ]
@@ -743,6 +744,7 @@ requires-dist = [
     { name = "langgraph", specifier = "==1.2.15" },
     { name = "langsmith", specifier = "==0.18.0" },
     { name = "psycopg", extras = ["binary"], specifier = "==3.3.4" },
+    { name = "referencing", specifier = "==0.37.0" },
     { name = "starlette", specifier = "==1.11.2" },
     { name = "uvicorn", specifier = "==0.58.0" },
 ]

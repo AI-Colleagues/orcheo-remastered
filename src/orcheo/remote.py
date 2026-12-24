@@ -29,6 +29,7 @@ from jsonschema.validators import validator_for
 
 from . import __version__
 from .core import MAX_BYTES, Diagnostic, canonical, digest, parse_json
+from .schemas import first_error, refers_outside
 
 MODERN = "2026-07-28"
 LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26")
@@ -50,11 +51,12 @@ ACKNOWLEDGE_SECONDS = 5
 DEFAULT_TIMEOUT = 30
 
 
-class Unauthorized(Exception):
-    """The server answered 401. `challenge` is its WWW-Authenticate value."""
+class Unauthorized(Diagnostic):
+    """The server answered 401. `challenge` is its WWW-Authenticate value,
+    which stays out of the diagnostic."""
 
     def __init__(self, challenge):
-        super().__init__("401")
+        super().__init__("MCP_UNAUTHORIZED")
         self.challenge = challenge
 
 
@@ -166,12 +168,16 @@ def check_tool(tool):
     if not isinstance(schema, dict) or schema.get("type") != "object":
         raise ValueError
     schema_validator(schema).check_schema(schema)
+    if refers_outside(schema):
+        raise ValueError
     kept = {"name": name, "inputSchema": schema}
     if tool.get("outputSchema") is not None:
         output = tool["outputSchema"]
         if not isinstance(output, dict):
             raise ValueError
         schema_validator(output).check_schema(output)
+        if refers_outside(output):
+            raise ValueError
         kept["outputSchema"] = output
     for key in ("title", "description"):
         if isinstance(tool.get(key), str):
@@ -683,9 +689,6 @@ class HTTPSession:
             ):
                 self.modern = False
                 raise
-        except Unauthorized:
-            self.modern = False
-            raise
         self.modern = False
         result = self.request(
             "initialize",
@@ -808,7 +811,7 @@ class HTTPSession:
         if time.monotonic() >= self.deadline:
             raise Diagnostic("MCP_SESSION_DEADLINE")
         schema = self.tools[name]["inputSchema"]
-        if not schema_validator(schema)(schema).is_valid(args):
+        if first_error(args, schema, schema_validator(schema)) is not None:
             raise Diagnostic("MCP_INVALID_ARGUMENT")
 
     def send_call(self, qualified, args):

@@ -118,6 +118,7 @@ export function mount(root, ctx) {
           admin
             ? [
                 connection.auth === "oauth" ? button(connection.signIn === "active" ? "Sign in again" : "Sign in", { size: "sm", kind: connection.signIn === "active" ? "default" : "primary", iconName: "key", onClick: () => signIn(connection) }) : null,
+                connection.auth === "token" ? button("Replace token", { size: "sm", kind: connection.signIn === "active" ? "default" : "primary", iconName: "key", onClick: () => replaceToken(connection) }) : null,
                 button("List again", { size: "sm", iconName: "refresh", onClick: () => relist(connection, details) }),
                 button("Rename", { size: "sm", onClick: () => rename(connection) }),
                 connection.enabled
@@ -138,6 +139,23 @@ export function mount(root, ctx) {
       location.assign(authorizationUrl);
     } catch (error) {
       if (ctx.alive()) toast(error.code, "danger");
+    }
+  }
+
+  async function replaceToken(connection) {
+    const input = h("input", { class: "input mono", type: "password", autocomplete: "off", id: uid("token") });
+    const ok = await confirmDialog({
+      title: `Replace the access token for ${connection.alias}?`,
+      body: h("div", null, h("label", { class: "label", for: input.id }, "New access token"), input, h("p", { class: "hint" }, "The server is listed with it first, so a token it refuses changes nothing. Published revisions run again as they are.")),
+      confirmLabel: "Replace token",
+    });
+    if (!ok) return;
+    try {
+      await api.replaceToken(connection.id, input.value, { signal: ctx.signal });
+      toast("Token replaced", "success");
+      load();
+    } catch (error) {
+      if (ctx.alive()) toast(error.code === "SIGN_IN_REQUIRED" ? "The server refused that token. Nothing changed." : error.code, "danger");
     }
   }
 
@@ -258,7 +276,7 @@ export function mount(root, ctx) {
         body: h(
           "div",
           null,
-          h("p", null, "The connection is disabled and its sign-in is revoked at the provider and deleted. Signing in again and enabling it reconnects."),
+          h("p", null, "The connection is disabled and its sign-in or token is deleted, after revoking a sign-in at the provider. Signing in again or replacing the token, then enabling it, reconnects."),
           preview.blocked.length ? impactBody(preview.blocked, "These revisions can't run while it's disconnected.") : null,
         ),
         confirmLabel: "Disconnect",

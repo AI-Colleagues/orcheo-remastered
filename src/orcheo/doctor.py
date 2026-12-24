@@ -525,7 +525,16 @@ def check_history(report, storage, head):
             "restore checklist in the operator guide before starting the "
             "services.",
         )
-    state = storage.state()
+    try:
+        state = storage.state()
+    except Diagnostic as exc:
+        return report.add(
+            "history",
+            "fail",
+            exc.data["code"],
+            "The state file is there but can't be read. Fix its ownership, "
+            "permissions or disk.",
+        )
     verified = state["pending"] == head or (
         state["pending"] is None and state["committed"] == head
     )

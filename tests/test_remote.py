@@ -3,9 +3,11 @@ writes, against a synthetic Streamable HTTP server and OAuth provider."""
 
 from __future__ import annotations
 
+import copy
 import http.client
 import json
 import os
+import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -20,10 +22,12 @@ from orcheo.core import Diagnostic, new_id
 from orcheo.remote import (
     HTTPSession,
     check_provider_url,
+    check_tool,
     decode,
     fingerprint,
     manifest,
 )
+from orcheo.schemas import first_error
 from orcheo.service import MCPToken, Service, token_hash
 from orcheo.storage import Storage
 from orcheo.worker import Worker
@@ -100,6 +104,44 @@ def test_remote_results_decode_by_the_rules():
     assert decode({"content": []}) is None
     with pytest.raises(Diagnostic, match="MCP_TOOL_ERROR"):
         decode({"content": [{"type": "text", "text": "x"}], "isError": True})
+
+
+@pytest.mark.parametrize("keyword", ["$ref", "$dynamicRef", "$recursiveRef"])
+def test_a_schema_that_refers_outside_itself_is_refused(keyword):
+    for reference in ("http://127.0.0.1:9/schema", "file:///etc/hostname", "other.json"):
+        schema = {"type": "object", "properties": {"key": {keyword: reference}}}
+        for field in ("inputSchema", "outputSchema"):
+            with pytest.raises(ValueError):
+                check_tool({**DEFAULT_TOOLS["get_issue"], field: schema})
+    within = {
+        "type": "object",
+        "$defs": {"key": {"type": "string"}},
+        "properties": {"key": {"$ref": "#/$defs/key"}},
+    }
+    assert check_tool({**DEFAULT_TOOLS["get_issue"], "inputSchema": within})
+
+
+@pytest.mark.parametrize("keyword", ["$ref", "$dynamicRef"])
+def test_checking_a_value_never_fetches_a_reference(keyword, tmp_path, monkeypatch):
+    """A schema stored before such references were refused is never followed."""
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("network used")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    local = tmp_path / "schema.json"
+    local.write_text("{}")
+    for reference in ("http://127.0.0.1:9/schema", local.as_uri()):
+        schema = {"type": "object", "properties": {"key": {keyword: reference}}}
+        # The file allows anything, so only an unread reference refuses this.
+        assert first_error({"key": "x"}, schema) == []
+    within = {
+        "type": "object",
+        "$defs": {"key": {"type": "string"}},
+        "properties": {"key": {"$ref": "#/$defs/key"}},
+    }
+    assert first_error({"key": "x"}, within) is None
+    assert first_error({"key": 1}, within) == ["key"]
 
 
 def test_offline_validation_works_from_a_snapshot_with_the_network_disabled(monkeypatch):
@@ -1243,6 +1285,126 @@ def test_a_static_token_without_a_credential_key_stores_nothing(tmp_path):
         service.remotes.cipher = key
         added = service.remotes.add(TOKEN, server.url, "tracker", "tracker", server.static_token)
         assert added["auth"] == "token" and added["signIn"] == "active"
+
+
+@needs_database
+def test_a_listing_that_refers_outside_itself_stores_and_fetches_nothing(tmp_path):
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+
+        def refer_outside():
+            tool = copy.deepcopy(server.tools["get_issue"])
+            tool["inputSchema"]["properties"]["key"] = {"$ref": server.base + "/schema"}
+            server.change("get_issue", inputSchema=tool["inputSchema"])
+
+        original = copy.deepcopy(server.tools["get_issue"])
+        refer_outside()
+        with pytest.raises(Diagnostic, match="MCP_INVALID_TOOL_LIST"):
+            service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        assert service.connections(TOKEN) == []
+
+        server.tools["get_issue"] = original
+        service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        published, _ = publish(service)
+        refer_outside()
+        run = submit(service, published)
+        work(service)
+        result = service.get_run(TOKEN, run["id"])
+        assert steps(result)["fetch"]["diagnostic"]["code"] == "MCP_INVALID_TOOL_LIST"
+        assert server.calls == []
+        assert not any(request["path"] == "/schema" for request in server.requests)
+
+
+@needs_database
+def test_a_replaced_token_brings_published_revisions_back(tmp_path):
+    service = workspace(tmp_path)
+    with RemoteServer(auth="token") as server:
+        added = service.remotes.add(
+            TOKEN, server.url, "tracker", "tracker", server.static_token
+        )
+        published, _ = publish(service)
+
+        def outcome():
+            run = submit(service, published)
+            work(service)
+            return service.get_run(TOKEN, run["id"])
+
+        server.static_token = "rotated-at-the-provider"
+        assert steps(outcome())["fetch"]["diagnostic"]["code"] == "SIGN_IN_REQUIRED"
+
+        replace = service.remotes.replace_token
+        with pytest.raises(Diagnostic, match="INVALID_TOKEN"):
+            replace(TOKEN, added["id"], "two words")
+        for caller in (READER, MCPToken(TOKEN)):
+            with pytest.raises(Diagnostic, match="ACCESS_DENIED|REQUIRES_CONSOLE"):
+                replace(caller, added["id"], server.static_token)
+        # A token the server refuses replaces nothing.
+        with pytest.raises(Diagnostic, match="SIGN_IN_REQUIRED"):
+            replace(TOKEN, added["id"], "not-the-token-either")
+        assert service.connections(TOKEN)[0]["signIn"] == "required"
+
+        connection = replace(TOKEN, added["id"], server.static_token)["connection"]
+        assert connection["signIn"] == "active"
+        assert connection["policyVersion"] == added["policyVersion"]
+        result = outcome()
+        assert result["state"] == "succeeded", result
+
+        # Replacing the token of a disconnected connection, then enabling it,
+        # reconnects it.
+        plan = service.remotes.disconnect(TOKEN, added["id"], dry_run=True)
+        service.remotes.disconnect(TOKEN, added["id"], accept=plan["impactDigest"])
+        replace(TOKEN, added["id"], server.static_token)
+        service.remotes.update(TOKEN, added["id"], {"enabled": True})
+        result = outcome()
+        assert result["state"] == "succeeded", result
+        scan(service, server, added, connection, result, service.connections(TOKEN))
+
+
+@needs_database
+def test_only_a_token_connection_takes_a_new_token(tmp_path):
+    from orcheo.api import create_server
+
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        server_api = create_server(service, port=0, synthetic=True)
+        thread = threading.Thread(target=server_api.serve_forever, daemon=True)
+        thread.start()
+        try:
+            status, _, reply = call(
+                server_api.server_port,
+                "POST",
+                f"/connections/{added['id']}/token",
+                {"token": "abc"},
+            )
+        finally:
+            server_api.shutdown()
+            server_api.server_close()
+            thread.join(timeout=10)
+        assert status == 409
+        assert reply["diagnostics"][0]["code"] == "TOKEN_NOT_OFFERED"
+        assert not any(
+            "Authorization" in request["headers"] for request in server.requests
+        )
+
+
+@needs_database
+def test_an_open_server_that_starts_refusing_is_reported_as_refusing(tmp_path):
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        published, _ = publish(service)
+        server.auth = "token"
+        with pytest.raises(Diagnostic, match="MCP_UNAUTHORIZED"):
+            service.remotes.refresh(TOKEN, added["id"])
+        with pytest.raises(Diagnostic, match="MCP_UNAUTHORIZED"):
+            service.resolve(TOKEN, RECIPE, SOURCE, published["revision"], ["*"])
+        run = submit(service, published)
+        work(service)
+        result = service.get_run(TOKEN, run["id"])
+        assert result["state"] == "failed"
+        assert steps(result)["fetch"]["diagnostic"]["code"] == "MCP_UNAUTHORIZED"
+        assert server.calls == []
 
 
 def call(port, method, path, body=None, token=TOKEN):

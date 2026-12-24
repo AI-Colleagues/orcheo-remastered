@@ -355,6 +355,47 @@ def messages(response, count, timeout):
     return found
 
 
+def test_a_stream_hears_an_event_committed_while_it_reads(tmp_path):
+    service, _, _ = environment(tmp_path)
+    published = publish(service)
+    compatibility(service)
+    runs = [submit(service, published)[0]["id"] for _ in range(2)]
+    server = create_server(service, port=0, synthetic=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        notifier = server.api.notifier
+        assert notifier.connected.wait(10)
+        read, pending = service.list_events, list(runs)
+
+        def list_events(*args, **kwargs):
+            page = read(*args, **kwargs)
+            if pending:
+                # An event commits, and is announced, just after this read:
+                # first after the opening one, then after a later one.
+                generation = notifier.generation
+                service.cancel(TOKEN, pending.pop(0))
+                notifier.wait(generation, 10)
+            return page
+
+        service.list_events = list_events
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", server.server_port, timeout=10
+        )
+        connection.request(
+            "GET",
+            "/events/stream?after=latest",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+        events = messages(connection.getresponse(), 2, 10)
+        assert [event["run"] for event in events] == runs
+        connection.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)
+
+
 def test_mcp_subscribers_are_told_of_new_events(served):
     service, published, server = served
     connection, response = listen(server, TOKEN, ["orcheo://events", "file:///x"])

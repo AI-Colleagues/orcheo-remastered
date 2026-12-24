@@ -225,16 +225,21 @@ def test_email_sign_in_sessions(api):
         service.change_grant(token, "bob", ["read"], email="ada@example.com")
     assert caught.value.data["code"] == "CREDENTIAL_IN_USE"
 
-    # An unknown address gets the same answer, and no email.
+    # An unknown address gets the same answers, and no email.
     unknown = client.call("POST", "/auth/email/start", {"email": "nobody@example.com"})
     assert set(unknown) == {"challenge", "expiresIn"}
-    with pytest.raises(Diagnostic) as caught:
-        client.call(
+
+    def guess():
+        status, envelope, _ = client.raw(
             "POST",
             "/auth/email/verify",
             {"challenge": unknown["challenge"], "code": "123456"},
         )
-    assert caught.value.data["code"] == "INVALID_CODE"
+        return status, envelope["diagnostics"][0]
+
+    for left in (4, 3, 2, 1, 0):
+        assert guess() == (409, {"code": "INVALID_CODE", "attemptsLeft": left})
+    assert guess() == (409, {"code": "INVALID_CODE"})
     assert mailbox.messages == []
 
     # Wrong codes count against the challenge; the fifth locks it.

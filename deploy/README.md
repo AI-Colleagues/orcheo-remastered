@@ -431,9 +431,9 @@ development only, `ORCHEO_AUTH_LOG_CODES=1` writes codes to the API's
 standard error instead of sending them.
 
 A code has six digits, expires after 15 minutes, works once and allows five
-tries. The API answers a request for a code the same way whether or not the
-address has a grant, and it limits requests per address and per client
-address. Behind a reverse proxy, set `ORCHEO_TRUST_PROXY=1` so that the limits
+tries. The API answers a request for a code, and a wrong code, the same way
+whether or not the address has a grant, and it limits requests per address
+and per client address. Behind a reverse proxy, set `ORCHEO_TRUST_PROXY=1` so that the limits
 use the `X-Forwarded-For` address the proxy adds. Never set it when clients can
 reach the API without the proxy.
 
@@ -562,8 +562,17 @@ sent and whose reply was lost, timed out, failed or was refused ends with an
 unknown outcome and is never sent again; a trigger that started it pauses.
 Check the provider before resuming.
 
+When a server refuses an access token, for example because it expired or was
+rotated at the provider, choose **Replace token** on the connection. Orcheo
+lists the server with the new token first, so a refused one changes nothing,
+and the same revisions run. A server added without sign-in that starts to
+require it fails its steps with `MCP_UNAUTHORIZED`; to use it again, add it
+under a new package name. A server whose tool schemas refer outside
+themselves can't be listed, because Orcheo never fetches a reference.
+
 **Disconnect** disables the connection, revokes its tokens at the provider
-and deletes them; signing in again and choosing **Enable** reconnects it.
+and deletes them; signing in again or replacing the token, then choosing
+**Enable**, reconnects it.
 Disabling a tool, disabling the connection or disconnecting it blocks the
 published revisions that use it, and asks you to accept that first.
 Adding, signing in, listing again, changing and disconnecting are recorded
@@ -582,6 +591,10 @@ revision never moves it.
 orcheo triggers create release-notes@<revision> --input inputs.json \
   --approval-file approval.json --schedule "0 9 * * mon-fri" --timezone Europe/Amsterdam
 ```
+
+When the day of month and day of week are both restricted, a schedule fires
+on either. A field that starts with `*`, such as `*/2`, isn't restricted, so
+`0 9 */2 * mon` fires only on Mondays with odd dates.
 
 A webhook verifies each delivery with an HMAC-SHA256 signature of the body,
 as GitHub sends, or with the secret as a bearer token. Create webhooks in
@@ -760,6 +773,12 @@ preceding or divergent database head remains paused. If the external volume
 vanishes, the API treats the available database as unverified. Run
 inspection by an administrator is marked as a restored snapshot; execution
 stays blocked.
+
+A state file that is there but can't be read, for example because its
+ownership changed, fails operations with `HISTORY_STATE_UNREADABLE` and is
+left as it is. Fix its ownership, permissions or disk and they work again;
+systemd keeps restarting the worker until then, and there is no loss to
+acknowledge.
 
 The loss acknowledgment needs the worker stopped and other mutating sessions
 quiesced. It establishes a fresh epoch and marks any queued, running or

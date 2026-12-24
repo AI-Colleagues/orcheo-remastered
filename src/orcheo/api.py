@@ -215,6 +215,14 @@ def _finish_sign_in(call):
     )
 
 
+@API("POST", "/connections/{connection}/token")
+def _replace_token(call):
+    body = only(call.body, {"token"})
+    return call.service.remotes.replace_token(
+        call.token, call["connection"], body["token"]
+    )
+
+
 @API("POST", "/connections/{connection}/refresh")
 def _refresh_remote(call):
     only(call.body, set())

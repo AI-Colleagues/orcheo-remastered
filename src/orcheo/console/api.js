@@ -242,6 +242,7 @@ export const api = {
   remoteTools: (id, options) => request("GET", `/connections/${segment(id)}/tools`, options),
   beginSignIn: (id, options) => request("POST", `/connections/${segment(id)}/sign-in`, { ...options, body: {} }),
   finishSignIn: (answer, options) => request("POST", "/connections/oauth/callback", { ...options, body: answer }),
+  replaceToken: (id, token, options) => request("POST", `/connections/${segment(id)}/token`, { ...options, body: { token } }),
   refreshRemote: (id, options) => request("POST", `/connections/${segment(id)}/refresh`, { ...options, body: {} }),
   updateRemote: (id, change, options) => request("PATCH", `/connections/${segment(id)}`, { ...options, body: change }),
   disconnectRemote: (id, body, options) => request("POST", `/connections/${segment(id)}/disconnect`, { ...options, body }),

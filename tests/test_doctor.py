@@ -340,7 +340,7 @@ def test_run_reads_the_approval_from_a_file(tmp_path, monkeypatch):
 
 
 @database
-def test_doctor_reads_a_workspace_without_changing_it(tmp_path):
+def test_doctor_reads_a_workspace_without_changing_it(tmp_path, monkeypatch):
     from orcheo.service import runtime_id
     from test_service import compatibility, environment, publish, submit
 
@@ -430,6 +430,19 @@ def test_doctor_reads_a_workspace_without_changing_it(tmp_path):
     service.storage.state_path.write_bytes(state)
     assert by_name(doctor.diagnose(env)[0]["checks"])["history"]["status"] == "pass"
     assert service.storage.state_path.read_bytes() == state
+
+    # A state file that can't be read is reported like any other failed check.
+    read = Path.read_bytes
+
+    def refuse(self):
+        if self == service.storage.state_path:
+            raise PermissionError(13, "Permission denied")
+        return read(self)
+
+    monkeypatch.setattr(Path, "read_bytes", refuse)
+    checks = by_name(doctor.diagnose(env)[0]["checks"])
+    assert checks["history"]["code"] == "HISTORY_STATE_UNREADABLE"
+    assert checks["recipes"]["status"] == "skip"
 
 
 def test_doctor_command_reports_through_the_envelope(monkeypatch):

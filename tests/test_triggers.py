@@ -9,7 +9,7 @@ import http.client
 import json
 import os
 import threading
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -56,6 +56,18 @@ def test_cron_fields_and_day_matching():
         "2026-12-06T00:00:00+00:00"
     )
     assert Cron("0 0 * * 7").weekdays == {0}
+
+    def days(expression):
+        cron = Cron(expression)
+        return [n for n in range(1, 15) if cron.matches(date(2027, 1, n))]
+
+    assert days("0 0 1 * sun") == [1, 3, 10]
+    # A day field that starts with `*` isn't restricted, even with a step, so
+    # both fields must match. 1 January 2027 is a Friday.
+    assert days("0 9 */2 * mon-fri") == [1, 5, 7, 11, 13]
+    assert days("0 0 */2 * *") == [1, 3, 5, 7, 9, 11, 13]
+    assert days("0 0 * * */2") == [2, 3, 5, 7, 9, 10, 12, 14]
+    assert days("0 0 */2 * */2") == [3, 5, 7, 9]
     assert Cron("0 12 1 jan,jul *").next_after(at("2026-02-01T00:00:00+00:00"), UTC) == at(
         "2026-07-01T12:00:00+00:00"
     )

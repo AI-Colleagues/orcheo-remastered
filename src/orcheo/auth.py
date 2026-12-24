@@ -494,20 +494,22 @@ class Auth:
                 "SELECT actor FROM grants WHERE workspace_id=%s AND email=%s",
                 (self.workspace, email),
             ).fetchone()
-            if grant:
-                conn.execute(
-                    """
-                    INSERT INTO auth_challenges(workspace_id, id, email, code_hash, expires)
-                    VALUES (%s,%s,%s,%s, clock_timestamp() + make_interval(secs => %s))
-                    """,
-                    (
-                        self.workspace,
-                        challenge,
-                        email,
-                        challenge_hash(challenge, code),
-                        CODE_SECONDS,
-                    ),
-                )
+            # A challenge is stored either way, so that a wrong code gets the
+            # same answer whether or not the address has a grant. For one
+            # without, no address is kept and no code can match.
+            conn.execute(
+                """
+                INSERT INTO auth_challenges(workspace_id, id, email, code_hash, expires)
+                VALUES (%s,%s,%s,%s, clock_timestamp() + make_interval(secs => %s))
+                """,
+                (
+                    self.workspace,
+                    challenge,
+                    email if grant else "",
+                    challenge_hash(challenge, code if grant else secrets.token_hex(16)),
+                    CODE_SECONDS,
+                ),
+            )
         if grant:
             # Sent in the background so that the reply takes as long whether
             # or not the address has a grant.

@@ -1133,3 +1133,23 @@ def test_grants_and_audit_are_visible_only_to_administrators(tmp_path):
         service.list_audit(TOKEN, limit=0)
     with pytest.raises(Diagnostic, match="AUDIT_EVENT_NOT_FOUND"):
         service.list_audit(TOKEN, before="missing")
+
+
+def test_a_state_file_that_cannot_be_read_is_left_as_it_is(tmp_path, monkeypatch):
+    service, _, _ = environment(tmp_path)
+    path = service.storage.state_path
+    before, read = path.read_bytes(), Path.read_bytes
+
+    def refuse(self):
+        if self == path:
+            raise PermissionError(13, "Permission denied")
+        return read(self)
+
+    monkeypatch.setattr(Path, "read_bytes", refuse)
+    with pytest.raises(Diagnostic, match="HISTORY_STATE_UNREADABLE"):
+        service.connections(TOKEN)
+    monkeypatch.undo()
+    assert path.read_bytes() == before
+    # Readable again, the history verifies with nothing to acknowledge.
+    status = service.workspace_status(TOKEN)
+    assert status["verified"] and not status["paused"]

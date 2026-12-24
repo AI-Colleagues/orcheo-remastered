@@ -769,6 +769,9 @@ class API:
             after = request.headers.get("Last-Event-ID") or query.get("after")
             recipe = query.get("recipe")
             caller = await self.run(self.service.identify, token)
+            # Taken before each read, so that an event committed after it
+            # wakes the stream.
+            seen = self.notifier.generation
             # The first page checks the cursor and read access.
             first = await self.run(
                 self.service.list_events, token, after, recipe, 200, 0
@@ -796,14 +799,13 @@ class API:
         async def chunks(disconnected):
             try:
                 deadline = self.deadline()
-                page = first
+                page, generation = first, seen
                 yield b"retry: 2000\n\n"
                 if not page["events"]:
                     # A client that asked for `latest` learns where it
                     # started, so reconnecting misses nothing.
                     yield f"id: {page['cursor']}\n\n".encode()
                 while True:
-                    generation = self.notifier.generation
                     for event in page["events"]:
                         yield sse(event, event["type"], event["cursor"])
                     cursor = page["cursor"]
@@ -819,6 +821,7 @@ class API:
                             yield b": keep-alive\n\n"
                     if self.ended(deadline, disconnected):
                         return
+                    generation = self.notifier.generation
                     try:
                         page = await self.run(
                             self.service.list_events, token, cursor, recipe, 200, 0
@@ -880,6 +883,9 @@ class API:
         def message(method, params):
             return sse({"jsonrpc": "2.0", "method": method, "params": params})
 
+        # Taken before the acknowledgment, so that every event after it counts.
+        subscribed = self.notifier.generation
+
         async def chunks(disconnected):
             try:
                 yield message(
@@ -890,7 +896,7 @@ class API:
                     deadline = self.deadline()
                     loop = asyncio.get_running_loop()
                     last = 0.0
-                    generation = self.notifier.generation
+                    generation = subscribed
                     while not self.ended(deadline, disconnected):
                         remaining = deadline - loop.time()
                         if not await self.pause(

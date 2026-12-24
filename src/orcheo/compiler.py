@@ -24,6 +24,7 @@ from .core import (
     pointer,
     source_digest,
 )
+from .schemas import first_error
 
 START = "__start__"
 END = "__end__"
@@ -97,9 +98,9 @@ PLANNED_IMPORTS = {"node": "custom_node", "each": "iteration", "item": "iteratio
 
 
 def validation_error(value, schema):
-    error = next(Draft202012Validator(schema).iter_errors(value), None)
-    if error:
-        return list(error.absolute_path)
+    error = first_error(value, schema)
+    if error is not None:
+        return error
     if schema.get("x-nonblank") and isinstance(value, str) and not value.strip():
         return []
     if schema.get("x-export-path") and isinstance(value, str):

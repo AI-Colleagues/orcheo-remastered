@@ -933,8 +933,9 @@ compatibility check. With execute access it creates schedule and webhook
 triggers, shows a webhook secret once and rotates it, previews a sample
 delivery, lists firings, and pauses, resumes and re-points triggers. With
 administer access it adds remote connections,
-signs in to them, refreshes their tool lists and disables tools or
-connections, as [remote servers](#remote-servers) describes. Publishing,
+signs in to them or replaces their access tokens, refreshes their tool lists
+and disables tools or connections, as [remote servers](#remote-servers)
+describes. Publishing,
 local connection changes, grant changes, server approval and loss
 acknowledgment remain CLI operations.
 
@@ -949,7 +950,8 @@ existing database, and follow the same rules.
 - Codes and tokens are random, and the database keeps only their digests. A
   code has six digits, expires after 15 minutes, works once and allows five
   tries. Requests for codes are limited per address and per client address,
-  and their answer doesn't reveal whether an address has a grant.
+  and neither their answer nor the answer to a wrong code reveals whether an
+  address has a grant.
 - A session pairs a 15-minute access token with a refresh token that changes
   on every use. Replaying a used refresh token ends the session. Console
   sessions last 12 hours and agent sessions 30 days.
@@ -1043,6 +1045,12 @@ browser.
   [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009) and deletes them. A
   restored database can hold refresh tokens the provider has since
   replaced; the first failed refresh then asks for a new sign-in.
+- **Replace a static token.** An administrator enters a new one on the
+  connection. Orcheo lists the server's tools with it first, so a token the
+  server refuses replaces nothing and fails with `SIGN_IN_REQUIRED`, as when
+  adding a connection. The connection ID and policy version stay, so existing
+  revisions run again without republishing. A connection that uses no access
+  token fails with `TOKEN_NOT_OFFERED`.
 
 The audit log records adding, signing in to, refreshing and disconnecting
 each remote connection, with actor and time and without tokens.
@@ -1056,7 +1064,7 @@ operation.
 | Operation | Command | Rules |
 | --- | --- | --- |
 | Change connections | `orcheo connections apply connections.toml --dry-run` | Create connections, change secret handles, retarget aliases, enable or disable connections and issue policy versions from a reviewed file that holds no secrets. The dry run lists each change and the recipe heads and revisions it would block, with an impact digest. Applying a change that blocks anything requires `--accept-impact` with that digest, and the service rejects it if the impact has changed since. |
-| Manage remote connections | Console Connections page | Add a remote connection, sign in or sign in again, refresh its tool list, disable tools, rename its alias, or disable or disconnect it, as [signing in to remote servers](#signing-in-to-remote-servers) describes. Each change that issues a policy version or blocks revisions shows the same impact list and requires confirming it, as the dry run does. Refreshing the tool list changes no pin. `connections apply` can also declare remote connections without credentials, which then need a sign-in in the console. |
+| Manage remote connections | Console Connections page | Add a remote connection, sign in or sign in again, replace its access token, refresh its tool list, disable tools, rename its alias, or disable or disconnect it, as [signing in to remote servers](#signing-in-to-remote-servers) describes. Each change that issues a policy version or blocks revisions shows the same impact list and requires confirming it, as the dry run does. Refreshing the tool list changes no pin. `connections apply` can also declare remote connections without credentials, which then need a sign-in in the console. |
 | Approve a server build | `orcheo servers approve <profile> --build <digest>` | Requires passing package contract tests with the active runtime against the candidate build and, for a profile that verifies once per process, a recorded fixed-list finding for that build. Rerun affected revisions' stored fixtures and report any that would be blocked before activation. |
 | Check a runtime | `orcheo runtime check` | Run from a candidate installation. Reruns stored fixtures and package contract tests with its runtime and the selected server builds, records passing evidence for that combination and lists the revisions that would be blocked. |
 | Pause or resume execution | `orcheo workspace pause`, `orcheo workspace resume` | Pause closes dispatch under the send lock and remains set across restarts. The worker keeps running while paused, without claiming runs or recovering interrupted ones, and resumes claiming when execution resumes, so neither operation needs a restart. Unverified history still stops the worker. Resuming requires the database's history head to match the external state exactly, with no pending transaction. |
@@ -1202,7 +1210,11 @@ than a surprise after one.
    output schema, annotations and fingerprint. The fingerprint hashes the
    canonical name, input schema, output schema and effective read-only
    hint, and nothing else, so a reworded description blocks nothing.
-   Descriptions are untrusted text that agents see as data.
+   Descriptions are untrusted text that agents see as data. A schema with a
+   `$ref`, `$dynamicRef` or `$recursiveRef` that leaves the schema makes the
+   listing invalid. Orcheo never retrieves a reference, for any schema it
+   checks a value against: one that doesn't resolve within the schema
+   accepts nothing.
 2. **Classify.** A tool whose `readOnlyHint` is `true` is a read. Every
    other tool is a write, which matches the protocol's default of `false`
    for an absent hint. No reply from a remote write is known to guarantee
@@ -1316,7 +1328,9 @@ failure.
 - **Schedule.** A five-field cron expression and an IANA timezone. A local
   time that the clock skips is not fired and a repeated one fires once, at
   its first occurrence, so an hourly schedule skips the repeated hour. When
-  both day fields are restricted, either may match, as in Vixie cron. A
+  both day fields are restricted, either may match, and otherwise both must,
+  as in Vixie cron: a field that starts with `*`, such as `*/2`, isn't
+  restricted, so `0 9 */2 * mon` fires on Mondays with odd dates. A
   firing is skipped while the trigger's previous run is unfinished, while
   execution is paused or history unverified, and while the service is down.
   The scheduler looks for due schedules every five seconds; a firing found
@@ -1700,8 +1714,11 @@ an explicit recovery status marking unverified database records as a
 restored snapshot. Initialize the external state only for an explicitly
 created, empty workspace or through the loss-acknowledgment procedure.
 
-If the external state cannot be read or durably updated, do not attempt an
-unreserved commit or send a request. If the database commit already
+A state file that is there but can't be read may still hold an intact head,
+so the operation fails with `HISTORY_STATE_UNREADABLE` and nothing is
+written over the file. Only an absent or malformed file counts as lost
+history. If the external state cannot be read or durably updated, do not
+attempt an unreserved commit or send a request. If the database commit already
 succeeded but finalizing its reservation failed, return an operational
 failure and revalidate the external state on recovery, including its
 durability if replacement was interrupted. Once the state is reachable
@@ -1995,6 +2012,7 @@ that introduces it.
 | `INVALID_PROVIDER_URL` | A sign-in address isn't valid, or is on this host although the server isn't. |
 | `INVALID_TOKEN` | A static token is empty, too long or contains spaces. |
 | `TOKEN_REQUIRED` | The server requires authorization but offers no OAuth sign-in. |
+| `TOKEN_NOT_OFFERED` | The connection uses no access token that could be replaced. |
 | `SIGN_IN_REQUIRED` | The connection has no usable sign-in, or the server or provider refused it. |
 | `SIGN_IN_NOT_OFFERED` | The connection has no OAuth sign-in to start. |
 | `SIGN_IN_DENIED` | The provider's answer was that access wasn't granted. |
@@ -2038,7 +2056,7 @@ that introduces it.
 | `MCP_SEND_TIMEOUT` | Sending a request timed out. |
 | `MCP_CALL_TIMEOUT` | The server didn't answer in time. |
 | `MCP_TRANSPORT_LOST` | The connection to the server failed. |
-| `MCP_UNAUTHORIZED` | A call was sent and then refused with `401`. |
+| `MCP_UNAUTHORIZED` | The server answered `401` to a call that was sent, or to a connection that has no sign-in. |
 | `MCP_TOOL_ERROR` | The tool reported an error. |
 | `MCP_INVALID_RESULT` | A local tool's reply doesn't have the expected shape. |
 | `UNKNOWN_DECODER` | A package names a result decoder that this build lacks. |
@@ -2126,6 +2144,7 @@ that introduces it.
 | `WORKSPACE_PAUSED` | Execution is paused. |
 | `WORKSPACE_PAUSE_REQUIRED` | The operation needs execution to be paused first. |
 | `HISTORY_UNVERIFIED` | The database and the external state don't agree on the history. |
+| `HISTORY_STATE_UNREADABLE` | The external state file is there but can't be read. |
 | `HISTORY_LOCK_TIMEOUT` | The history lock couldn't be taken in time. |
 | `HISTORY_NOT_LOST` | A loss can be acknowledged only while history is unverified and paused. |
 | `LOSS_REASON_REQUIRED` | A loss acknowledgment needs a reason. |

@@ -116,8 +116,9 @@ def parse_field(text, low, high, names):
 
 class Cron:
     """A five-field cron expression: minute, hour, day of month, month and
-    day of week. When both day fields are restricted, either may match, as
-    in Vixie cron."""
+    day of week. When both day fields are restricted, either may match, and
+    otherwise both must, as in Vixie cron: a field that starts with `*`,
+    such as `*/2`, isn't restricted."""
 
     def __init__(self, expression):
         if not isinstance(expression, str):
@@ -131,21 +132,16 @@ class Cron:
         self.days = parse_field(parts[2], 1, 31, {})
         self.months = parse_field(parts[3], 1, 12, MONTHS)
         self.weekdays = {day % 7 for day in parse_field(parts[4], 0, 7, WEEKDAYS)}
-        self.any_day = parts[2] == "*"
-        self.any_weekday = parts[4] == "*"
+        self.either_day = not (parts[2].startswith("*") or parts[4].startswith("*"))
 
     def matches(self, day):
         if day.month not in self.months:
             return False
         in_month = day.day in self.days
         in_week = day.isoweekday() % 7 in self.weekdays
-        if self.any_day and self.any_weekday:
-            return True
-        if self.any_day:
-            return in_week
-        if self.any_weekday:
-            return in_month
-        return in_month or in_week
+        if self.either_day:
+            return in_month or in_week
+        return in_month and in_week
 
     def next_after(self, after, tz):
         """The first due time strictly after `after`, in UTC.

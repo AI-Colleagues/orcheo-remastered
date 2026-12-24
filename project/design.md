@@ -948,7 +948,8 @@ signs in to them or replaces their access tokens, refreshes their tool lists
 and disables tools or connections, as [remote servers](#remote-servers)
 describes. Publishing,
 local connection changes, grant changes, server approval and loss
-acknowledgment remain CLI operations.
+acknowledgment remain CLI operations. A browser rounds whole numbers beyond
+±2⁵³, so the console refuses one that was typed into it.
 
 ### Sign-in and agent authorization
 

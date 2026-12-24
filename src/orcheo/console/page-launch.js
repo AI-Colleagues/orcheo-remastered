@@ -14,7 +14,9 @@ import {
   kv,
   loading,
   pageHeader,
+  parseExact,
   replace,
+  roundedNumber,
   schemaConstraints,
   schemaType,
   shortId,
@@ -336,6 +338,9 @@ function inputField(name, schema, required) {
       if (!Number.isFinite(value) || (type === "integer" && !Number.isInteger(value))) {
         throw new Error(type === "integer" ? "Enter a whole number." : "Enter a number.");
       }
+      // A number input may hold a decimal that a float rounds, but no whole
+      // number that would be.
+      if (!Number.isSafeInteger(value) && (type === "integer" || /^-?\d+$/.test(raw))) throw roundedNumber(raw);
       return value;
     };
   } else if (type === "string") {
@@ -375,9 +380,9 @@ function inputField(name, schema, required) {
       const raw = control.value.trim();
       if (!raw) return MISSING;
       try {
-        return JSON.parse(raw);
-      } catch {
-        throw new Error("Enter valid JSON.");
+        return parseExact(raw);
+      } catch (error) {
+        throw error instanceof SyntaxError ? new Error("Enter valid JSON.") : error;
       }
     };
   }

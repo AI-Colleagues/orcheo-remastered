@@ -429,7 +429,9 @@ same requirements: execution paused and the worker service stopped, because the
 check takes the host's execution slot. Stop it with
 `systemctl stop orcheo-worker@<workspace>` and start it again after resuming.
 Publishing, connection and grant changes, server approval and loss
-acknowledgment stay in the CLI.
+acknowledgment stay in the CLI. A browser can't hold whole numbers beyond
+±9007199254740991 exactly, so the console refuses them; pass such inputs
+with the CLI.
 
 ## Sign-in by email
 

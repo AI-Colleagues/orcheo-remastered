@@ -22,6 +22,7 @@ import {
   kv,
   loading,
   pageHeader,
+  parseExact,
   replace,
   shortId,
   spinner,
@@ -246,7 +247,7 @@ function field(label, control, hint) {
 }
 
 function parseObject(text, name) {
-  const value = text.trim() ? JSON.parse(text) : {};
+  const value = text.trim() ? parseExact(text) : {};
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${name} must be a JSON object`);
   return value;
 }
@@ -418,9 +419,9 @@ function deliveryCard(ctx, trigger, close) {
   preview.addEventListener("click", async () => {
     let delivery;
     try {
-      delivery = JSON.parse(sample.value);
-    } catch {
-      replace(result, callout("danger", "Enter the delivery as JSON."));
+      delivery = parseExact(sample.value);
+    } catch (error) {
+      replace(result, callout("danger", error instanceof SyntaxError ? "Enter the delivery as JSON." : error.message));
       return;
     }
     replace(result, spinner("Previewing"));

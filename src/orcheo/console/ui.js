@@ -161,6 +161,20 @@ export function durationBetween(start, end) {
   return to ? to.getTime() - from.getTime() : null;
 }
 
+// The service keeps whole numbers of any size; a browser rounds those beyond
+// ±2⁵³, so they're refused instead of being sent changed.
+export const roundedNumber = (text) => new Error(`The console would round ${text}. Use the CLI to send it exactly.`);
+
+// JSON.parse for what someone typed, refusing a whole number it would round.
+export function parseExact(text) {
+  const value = JSON.parse(text);
+  // Strings go first, so digits inside them aren't read as numbers.
+  for (const [number] of text.replace(/"[^"\\]*(?:\\.[^"\\]*)*"/g, '""').matchAll(/-?\d[\d.eE+-]*/g)) {
+    if (/^-?\d+$/.test(number) && !Number.isSafeInteger(Number(number))) throw roundedNumber(number);
+  }
+  return value;
+}
+
 export function shortId(value, length = 8) {
   if (typeof value !== "string") return "—";
   // Connection IDs share their epoch prefix, so their tail distinguishes them.

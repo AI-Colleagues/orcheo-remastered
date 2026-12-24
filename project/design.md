@@ -1559,7 +1559,8 @@ every revision.
   changed, execution was resumed, even if paused again, or a loss was
   acknowledged. Other history, such as the firings and webhook deliveries
   refused while execution is paused, doesn't disturb it, so triggers can stay
-  as they are during an upgrade.
+  as they are during an upgrade. A check that finds too many schema checks
+  already running fails with `SERVICE_BUSY` and records nothing.
 - A compatible new server build can serve the existing package version
   without changing its pins or policy version.
 - A remote server has no build, so no upgrade, approval or compatibility

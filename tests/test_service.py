@@ -1012,6 +1012,26 @@ def test_a_change_during_a_compatibility_check_refuses_it(
         paused_check(tmp_path, monkeypatch, change)
 
 
+def test_a_busy_host_fails_the_check_and_keeps_the_evidence(tmp_path, monkeypatch):
+    import orcheo.runtime
+
+    service, _, _ = environment(tmp_path)
+    published = publish(service)
+    compatibility(service)
+    admin = lambda conn: service.authorize(conn, TOKEN, "administer")  # noqa: E731
+    service.storage.pause(admin, True)
+
+    def busy(*args):
+        raise Diagnostic("SERVICE_BUSY", exit_code=1)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(orcheo.runtime, "validate_inputs", busy)
+        with pytest.raises(Diagnostic, match="SERVICE_BUSY"):
+            runtime_check(service, TOKEN, synthetic=True)
+    service.storage.pause(admin, False)
+    submit(service, published)
+
+
 def test_payload_retention_preserves_idempotency(tmp_path):
     service, _, _ = environment(tmp_path)
     published = publish(service)

@@ -182,7 +182,11 @@ def runtime_check(
                     )
                 )
                 passed = bool(results) and all(item["ok"] for item in results)
-            except Diagnostic:
+            except Diagnostic as exc:
+                # A busy host says nothing about the fixtures, so the check
+                # fails and the evidence already recorded stands.
+                if exc.data["code"] == "SERVICE_BUSY":
+                    raise
                 passed = False
             fixture_results[service.evidence_key(record, builds)] = passed
             if not passed or not all(contract_results[key] for key in keys):

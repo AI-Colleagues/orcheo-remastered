@@ -984,8 +984,11 @@ existing database, and follow the same rules.
   days.
 - A session belongs to an actor and acts with the grant's current
   permissions. It ends when it is signed out or disconnected, when the grant's
-  email or token changes, or when the restore epoch changes. Sessions sit
-  outside the fenced history, so signing in never advances the history head.
+  email or token changes, or when the restore epoch changes. Changing a
+  grant's email or token revokes every session of its actor, and any approval
+  an agent hasn't yet exchanged for tokens; the old value coming back revives
+  nothing. Sessions sit outside the fenced history, so signing in never
+  advances the history head.
 - Anyone can register a client and start an authorization, so what that
   stores is bounded. Authorization requests are limited per client address, a
   client has at most 20 that nobody has answered, a new one taking the place

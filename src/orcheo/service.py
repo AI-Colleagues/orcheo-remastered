@@ -9,6 +9,7 @@ import importlib.metadata
 import platform
 import re
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1338,7 +1339,8 @@ class Service:
 
         A grant needs a token, an email address for emailed sign-in codes,
         or both. Whatever is omitted keeps its current value, permissions
-        included; an empty list removes them all.
+        included; an empty list removes them all. Changing the token or the
+        email ends the actor's sessions.
         """
         from .auth import normalize_email
 
@@ -1354,7 +1356,13 @@ class Service:
             raise Diagnostic("INVALID_PERMISSIONS")
         if email is not None:
             email = normalize_email(email)
-        with self.storage.transaction(write=True) as (conn, _, _):
+        # Read committed, so that a session renewing while this ends it doesn't
+        # fail the whole change. The workspace lock keeps out other changes.
+        session = self.storage.connect()
+        session.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
+        with closing(session), self.storage.transaction(
+            write=True, session=session
+        ) as (conn, _, _):
             admin = self.authorize(conn, token, "administer")
             row = conn.execute(
                 "SELECT token_hash, email, permissions FROM grants WHERE workspace_id=%s AND actor=%s",
@@ -1390,6 +1398,8 @@ class Service:
                 """,
                 (self.workspace, actor, hashed, Jsonb(permissions), email),
             )
+            if row and (hashed, email) != (row["token_hash"], row["email"]):
+                self.end_sign_ins(conn, actor)
             self.storage.audit(
                 conn,
                 admin,
@@ -1399,6 +1409,29 @@ class Service:
                 email=email,
             )
             return {"actor": actor, "permissions": permissions, "email": email}
+
+    def end_sign_ins(self, conn, actor):
+        """End the actor's sessions and unexchanged OAuth approvals for good.
+
+        `caller` already refuses a session whose email or token the grant no
+        longer has, but it could be refreshed, and it would work again if the
+        old value came back.
+        """
+        # Approvals first: this waits for a code being exchanged right now,
+        # whose new session the next statement then sees.
+        conn.execute(
+            """
+            UPDATE oauth_requests SET expires=clock_timestamp()
+            WHERE workspace_id=%s AND consumed IS NULL
+              AND record->'consent'->>'actor'=%s
+            """,
+            (self.workspace, actor),
+        )
+        conn.execute(
+            "UPDATE auth_sessions SET revoked=clock_timestamp() "
+            "WHERE workspace_id=%s AND actor=%s AND revoked IS NULL",
+            (self.workspace, actor),
+        )
 
     def connections_apply(self, token, records, dry_run, impact=None):
         if not isinstance(records, list) or not records:

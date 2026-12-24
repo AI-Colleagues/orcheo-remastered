@@ -553,6 +553,90 @@ def test_replaying_any_used_refresh_token_ends_the_session(api):
 
 
 @needs_db
+@pytest.mark.parametrize(
+    "change, back",
+    [
+        ({"email": "new@example.com"}, {"email": "ada@example.com"}),
+        (
+            {"credential": "ada-second-grant-token"},
+            {"credential": "ada-first-grant-token"},
+        ),
+    ],
+)
+def test_changing_a_grant_email_or_token_ends_its_sessions(api, change, back):
+    service, client, mailbox, token, _ = api
+    service.change_grant(
+        token, "ada", ["read"], "ada-first-grant-token", "ada@example.com"
+    )
+    session = sign_in(client, mailbox, "ada@example.com", 1)
+    agents = []
+    # Approved by the person signed in by email, and with the grant token.
+    for approver in (session["accessToken"], "ada-first-grant-token"):
+        exchange = approve_agent(client, approver, "read")
+        status, tokens, _ = client.raw("POST", "/oauth/token", exchange, form=True)
+        assert status == 200, tokens
+        agents.append((exchange["client_id"], tokens))
+    # Approved, but the code not exchanged yet.
+    pending = approve_agent(client, "ada-first-grant-token", "read")
+
+    # A change that leaves the email and token alone ends nothing.
+    service.change_grant(token, "ada", ["read", "execute"])
+    assert client.call("GET", "/workspace", token=session["accessToken"])
+    assert len(client.call("GET", "/auth/agents", token=token)) == 2
+
+    for values in (change, back):  # changing back revives nothing
+        service.change_grant(token, "ada", None, **values)
+        with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+            client.call("GET", "/workspace", token=session["accessToken"])
+        with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+            client.call(
+                "POST", "/auth/refresh", {"refreshToken": session["refreshToken"]}
+            )
+        for client_id, tokens in agents:
+            assert client.mcp(tokens["access_token"], "tools/list")[0] == 401
+            status, problem, _ = client.raw(
+                "POST",
+                "/oauth/token",
+                {
+                    "grant_type": "refresh_token",
+                    "refresh_token": tokens["refresh_token"],
+                    "client_id": client_id,
+                },
+                form=True,
+            )
+            assert status == 400 and problem["error"] == "invalid_grant"
+        assert client.call("GET", "/auth/agents", token=token) == []
+        status, problem, _ = client.raw("POST", "/oauth/token", pending, form=True)
+        assert status == 400 and problem["error"] == "invalid_grant"
+
+
+@needs_db
+def test_a_session_renewing_during_a_grant_change_does_not_fail_it(api, monkeypatch):
+    service, client, mailbox, token, auth = api
+    service.change_grant(token, "ada", ["read"], email="ada@example.com")
+    session = sign_in(client, mailbox, "ada@example.com", 1)
+    renewed = []
+    authorize_grant = service.authorize
+
+    def authorize_then_renew(conn, caller, permission):
+        actor = authorize_grant(conn, caller, permission)
+        # The agent's renewal commits while the change is under way.
+        with auth.db() as other:
+            renewed.append(auth.rotate(other, session["refreshToken"]))
+        return actor
+
+    monkeypatch.setattr(service, "authorize", authorize_then_renew)
+    service.change_grant(token, "ada", ["read"], email="new@example.com")
+    monkeypatch.undo()
+    _, access, _ = renewed[0]
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        client.call("GET", "/workspace", token=access)
+    service.change_grant(token, "ada", ["read"], email="ada@example.com")
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        client.call("GET", "/workspace", token=access)
+
+
+@needs_db
 def test_email_sign_in_is_rate_limited(api):
     _, client, _, _, _ = api
     for _ in range(5):
@@ -850,9 +934,9 @@ def test_agent_authorizes_with_oauth(api):
     assert parse_qs(urlsplit(decision["redirect"]).query)["error"] == ["access_denied"]
 
 
-@needs_db
-def test_a_narrower_refresh_leaves_the_session_its_scope(api):
-    _, client, _, token, _ = api
+def approve_agent(client, approver, scope=None):
+    """Register a client and have approver consent to it. Returns the form that
+    exchanges the authorization code."""
     redirect = "http://127.0.0.1:41000/cb"
     _, registered, _ = client.raw(
         "POST",
@@ -865,27 +949,28 @@ def test_a_narrower_refresh_leaves_the_session_its_scope(api):
     )
     client_id = registered["client_id"]
     verifier, challenge = pkce()
-    request_id = consent_request(
-        authorize(client, client_id, challenge, scope="read execute")
-    )
+    request_id = consent_request(authorize(client, client_id, challenge, scope=scope))
     decision = client.call(
         "POST",
         f"/oauth/requests/{request_id}/decision",
         {"approve": True},
-        token=token,
+        token=approver,
     )
-    status, tokens, _ = client.raw(
-        "POST",
-        "/oauth/token",
-        {
-            "grant_type": "authorization_code",
-            "code": parse_qs(urlsplit(decision["redirect"]).query)["code"][0],
-            "redirect_uri": redirect,
-            "client_id": client_id,
-            "code_verifier": verifier,
-        },
-        form=True,
-    )
+    return {
+        "grant_type": "authorization_code",
+        "code": parse_qs(urlsplit(decision["redirect"]).query)["code"][0],
+        "redirect_uri": redirect,
+        "client_id": client_id,
+        "code_verifier": verifier,
+    }
+
+
+@needs_db
+def test_a_narrower_refresh_leaves_the_session_its_scope(api):
+    _, client, _, token, _ = api
+    exchange = approve_agent(client, token, "read execute")
+    client_id = exchange["client_id"]
+    status, tokens, _ = client.raw("POST", "/oauth/token", exchange, form=True)
     assert status == 200, tokens
 
     def renew(tokens, **scope):

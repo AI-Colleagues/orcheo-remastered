@@ -713,6 +713,10 @@ Run local `orcheo` commands as in [Installation](#installation).
    systemctl start orcheo-worker@default
    ```
 
+Triggers can stay as they are meanwhile. Their firings and deliveries are
+refused while execution is paused, and recording that doesn't disturb a check.
+A revision published or a connection changed during a check does: run it again.
+
 The runtime check runs the raw MCP contract cases and stored revision
 fixtures, including affected disabled connections. A failing combination
 blocks execution without changing the revision's pins. Approving a server

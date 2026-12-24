@@ -52,6 +52,38 @@ def check_contract(service, binding, step, contract, *, synthetic=False):
             session.close()
 
 
+def check_context(service, conn, state):
+    """What a check's verdict rests on. The rest of the history, such as the
+    firings and deliveries refused while execution is paused, may change while
+    the check runs."""
+
+    def rows(query):
+        return conn.execute(query, (service.workspace,)).fetchall()
+
+    [resumed] = rows(
+        "SELECT count(*) AS n FROM audit WHERE workspace_id=%s AND record->>'action'='resume'"
+    )
+    return {
+        # A loss acknowledged, or execution resumed, even if paused again.
+        "epoch": state["committed"]["epoch"],
+        "resumes": resumed["n"],
+        "connections": {
+            row["id"]: row["record"]
+            for row in rows("SELECT id,record FROM connections WHERE workspace_id=%s")
+        },
+        "revisions": {
+            (row["recipe"], row["id"])
+            for row in rows("SELECT recipe,id FROM revisions WHERE workspace_id=%s")
+        },
+        "recommended": {
+            row["package"]: row["version"]
+            for row in rows(
+                "SELECT package,version FROM recommendations WHERE workspace_id=%s"
+            )
+        },
+    }
+
+
 def runtime_check(
     service, token, *, synthetic=False, profile_name=None, candidate_build=None
 ):
@@ -67,14 +99,8 @@ def runtime_check(
                 raise conflict("WORKSPACE_PAUSE_REQUIRED")
             catalog = service.catalog(conn)
             records = service.revisions(conn)
-            bindings = {
-                row["id"]: row["record"]
-                for row in conn.execute(
-                    "SELECT id,record FROM connections WHERE workspace_id=%s",
-                    (service.workspace,),
-                )
-            }
-            baseline = state["committed"]
+            baseline = check_context(service, conn, state)
+            bindings = baseline["connections"]
         selected = {
             id: {**binding, "build": candidate_build}
             if candidate_build and binding.get("profile") == profile_name
@@ -163,7 +189,7 @@ def runtime_check(
                 blocked.append(record["revision"])
         with storage.transaction(write=True) as (conn, state, _):
             service.authorize(conn, token, "administer")
-            if state["committed"] != baseline or not state["paused"]:
+            if not state["paused"] or check_context(service, conn, state) != baseline:
                 raise conflict("COMPATIBILITY_CONTEXT_CHANGED")
             for key, passed in contract_results.items():
                 service.set_evidence(conn, "contract", key, passed)

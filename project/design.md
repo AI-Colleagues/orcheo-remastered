@@ -1553,6 +1553,13 @@ every revision.
   therefore cannot expose an untested combination. Recheck the evidence
   at activation and before dispatch. Runtime fingerprint checks still
   block any contract drift.
+- A check records and activates nothing, and fails with
+  `COMPATIBILITY_CONTEXT_CHANGED`, if what it read changed while it ran: a
+  revision was published, a connection or a recommended package version
+  changed, execution was resumed, even if paused again, or a loss was
+  acknowledged. Other history, such as the firings and webhook deliveries
+  refused while execution is paused, doesn't disturb it, so triggers can stay
+  as they are during an upgrade.
 - A compatible new server build can serve the existing package version
   without changing its pins or policy version.
 - A remote server has no build, so no upgrade, approval or compatibility
@@ -2244,7 +2251,7 @@ that introduces it.
 | `HISTORY_NOT_LOST` | A loss can be acknowledged only while history is unverified and paused. |
 | `LOSS_REASON_REQUIRED` | A loss acknowledgment needs a reason. |
 | `HISTORY_LOSS` | A run or trigger was affected by an acknowledged loss of history. |
-| `COMPATIBILITY_CONTEXT_CHANGED` | The workspace changed or resumed during a compatibility check. |
+| `COMPATIBILITY_CONTEXT_CHANGED` | Execution resumed, or a revision, connection or recommendation changed, during a compatibility check. |
 | `DATABASE_ENCODING_UNSUPPORTED` | The database doesn't use UTF-8. |
 | `WORKER_SLOT_HELD` | Another worker or check holds the host's execution slot. |
 | `WORKER_SESSION_HELD` | Another database session holds the workspace's worker lock. |

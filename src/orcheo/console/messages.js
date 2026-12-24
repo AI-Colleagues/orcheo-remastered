@@ -9,7 +9,7 @@ const MESSAGES = {
   ACCESS_REVOKED: ["Access was revoked", "The actor that submitted the run lost execute access before this step was sent."],
   AGENT_NOT_FOUND: ["Agent not found", "It was already disconnected, or it isn't yours to disconnect."],
   AUDIT_EVENT_NOT_FOUND: ["Audit event not found", "The page anchor no longer exists. Reload the audit log."],
-  COMPATIBILITY_CONTEXT_CHANGED: ["The workspace changed during the check", "Another change was committed while the check ran. Run the check again."],
+  COMPATIBILITY_CONTEXT_CHANGED: ["The workspace changed during the check", "Execution resumed, or a revision or connection changed, while the check ran. Run the check again."],
   CONNECTION_UNAVAILABLE: ["A pinned connection is unavailable", "The connection this revision is bound to no longer exists in the workspace."],
   CONTRACT_EVIDENCE_REQUIRED: ["Contract evidence is missing", `No passing contract test is recorded for the active runtime and server build. ${RUNTIME_CHECK}`],
   CONTRACT_PACKAGE_MISMATCH: ["Tool contract mismatch", "The server's reviewed tool contract differs from the package version."],

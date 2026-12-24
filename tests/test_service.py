@@ -911,6 +911,107 @@ def test_raw_contract_regression_blocks_candidate_runtime(tmp_path):
         submit(service, published)
 
 
+def paused_check(tmp_path, monkeypatch, meanwhile):
+    """Run a compatibility check of a published revision, calling `meanwhile`
+    while its fixtures run. Returns what the check reported."""
+    import asyncio
+
+    import orcheo.compatibility
+
+    service, connections, _ = environment(tmp_path)
+    published = publish(service)
+    compatibility(service)
+    admin = lambda conn: service.authorize(conn, TOKEN, "administer")  # noqa: E731
+    service.storage.pause(admin, True)
+    fixtures_run = orcheo.compatibility.test_fixtures
+
+    async def during(*args):
+        # On its own thread, because publishing runs fixtures of its own.
+        monkeypatch.setattr(orcheo.compatibility, "test_fixtures", fixtures_run)
+        await asyncio.to_thread(meanwhile, service, connections, published)
+        return await fixtures_run(*args)
+
+    monkeypatch.setattr(orcheo.compatibility, "test_fixtures", during)
+    return service, published, runtime_check(service, TOKEN, synthetic=True)
+
+
+def test_firings_and_deliveries_leave_a_compatibility_check_standing(
+    tmp_path, monkeypatch
+):
+    from datetime import datetime, timedelta, timezone
+
+    recorded = []
+
+    def arrive(service, connections, published):
+        reviewed = approval(
+            service.workspace, RECIPE, published["revision"], published["planDigest"]
+        )
+        base = {
+            "recipe": RECIPE,
+            "revision": published["revision"],
+            "approval": reviewed,
+        }
+        hook = service.triggers.create(
+            TOKEN,
+            {
+                **base,
+                "inputs": INPUTS,
+                "webhook": {"scheme": "bearer"},
+            },
+        )
+        service.triggers.create(
+            TOKEN,
+            {**base, "inputs": INPUTS, "schedule": {"cron": "* * * * *"}},
+        )
+        recorded.extend(
+            service.triggers.fire_due(
+                datetime.now(timezone.utc) + timedelta(seconds=61)
+            )
+        )
+        recorded.append(
+            service.triggers.deliver(
+                hook["id"], {"Authorization": f"Bearer {hook['secret']}"}, b"{}"
+            )[0]
+        )
+
+    service, published, result = paused_check(tmp_path, monkeypatch, arrive)
+    assert [recorded[0]["code"], recorded[1]] == ["WORKSPACE_PAUSED", 503]
+    assert result["blocked"] == [] and result["contractTestsPassed"]
+    assert result["checkedRevisions"] == [published["revision"]]
+
+
+def resume_and_pause(service, connections, published):
+    admin = lambda conn: service.authorize(conn, TOKEN, "administer")  # noqa: E731
+    service.storage.pause(admin, False)
+    service.storage.pause(admin, True)
+
+
+def change_a_connection(service, connections, published):
+    changed = [connections[0], {**connections[1], "enabled": False}]
+    dry = service.connections_apply(TOKEN, changed, True)
+    service.connections_apply(TOKEN, changed, False, dry["impactDigest"])
+
+
+def publish_another_revision(service, connections, published):
+    publish(
+        service,
+        SOURCE + "\n# reviewed again\n",
+        published["revision"],
+        published["lock"],
+        accepted=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "change", [resume_and_pause, change_a_connection, publish_another_revision]
+)
+def test_a_change_during_a_compatibility_check_refuses_it(
+    tmp_path, monkeypatch, change
+):
+    with pytest.raises(Diagnostic, match="COMPATIBILITY_CONTEXT_CHANGED"):
+        paused_check(tmp_path, monkeypatch, change)
+
+
 def test_payload_retention_preserves_idempotency(tmp_path):
     service, _, _ = environment(tmp_path)
     published = publish(service)

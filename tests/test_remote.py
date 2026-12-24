@@ -1174,6 +1174,7 @@ def test_cancellation_after_a_committed_reservation_withholds_the_send(tmp_path,
 @needs_database
 def test_no_publication_upgrade_or_check_contacts_the_server(tmp_path):
     from orcheo.compatibility import runtime_check
+    from orcheo.mcp import build_digest
 
     service = workspace(tmp_path)
     with RemoteServer() as server:
@@ -1193,8 +1194,16 @@ def test_no_publication_upgrade_or_check_contacts_the_server(tmp_path):
         # server build has passed anything either.
         assert checked["blocked"] == [] and checked["contractTestsPassed"]
         service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), True)
+        # A configured server build that no connection uses has nothing to pass.
+        artifact = tmp_path / "server-build"
+        artifact.write_text("unused")
+        service.profiles["github"] = {"artifacts": [str(artifact)]}
         approval_of_nothing = runtime_check(
-            service, TOKEN, synthetic=True, profile_name="github", candidate_build="0" * 64
+            service,
+            TOKEN,
+            synthetic=True,
+            profile_name="github",
+            candidate_build=build_digest(service.profiles["github"]),
         )
         service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), False)
         assert approval_of_nothing["approved"] is False

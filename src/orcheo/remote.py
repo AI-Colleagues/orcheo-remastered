@@ -29,7 +29,7 @@ from jsonschema.validators import validator_for
 
 from . import __version__
 from .core import MAX_BYTES, Diagnostic, canonical, digest, parse_json
-from .schemas import first_error, refers_outside
+from .schemas import INSTANCE_KEYWORDS, NAME_MAPS, first_error, refers_outside
 
 MODERN = "2026-07-28"
 LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26")
@@ -211,7 +211,7 @@ def inline_refs(schema, limit=MAX_BYTES):
 
     budget = [limit]
 
-    def walk(node, stack):
+    def walk(node, stack, names=False):
         budget[0] -= 1
         if budget[0] < 0:
             raise OverflowError
@@ -219,13 +219,23 @@ def inline_refs(schema, limit=MAX_BYTES):
             return [walk(item, stack) for item in node]
         if not isinstance(node, dict):
             return node
-        reference = node.get("$ref")
-        rest = {
-            key: walk(value, stack)
-            for key, value in node.items()
-            if key != "$ref" and not (node is root and key in ("$defs", "definitions"))
-        }
+        # In a map of names, such as `properties`, `$ref` is only a name.
+        reference = None if names else node.get("$ref")
         if not isinstance(reference, str):
+            reference = None
+        rest = {}
+        for key, value in node.items():
+            if key == "$ref" and reference is not None:
+                continue
+            if node is root and key in ("$defs", "definitions"):
+                continue
+            if names:
+                rest[key] = walk(value, stack)
+            elif key in INSTANCE_KEYWORDS:
+                rest[key] = value
+            else:
+                rest[key] = walk(value, stack, key in NAME_MAPS)
+        if reference is None:
             return rest
         if reference in stack or len(stack) >= 32:
             inlined = {}
@@ -950,11 +960,17 @@ def parse_challenge(value):
 
 
 def probe(url, *, timeout=DEFAULT_TIMEOUT):
-    """Connect without credentials. Returns `("oauth", challenge)` when the
-    server asks for sign-in, else `("open", session)` with the session
-    still open, or raises."""
+    """Connect and list the tools without credentials. Returns `("oauth",
+    challenge)` when the server answers either with `401`, else `("open",
+    session)` with the session still open and its `tools` listed, or raises.
+    A server may answer discovery and still require sign-in to list."""
     try:
         session = HTTPSession(url, None, timeout=timeout, lifetime=timeout * 4)
+        try:
+            session.tools = session.list_tools()
+        except BaseException:
+            session.close()
+            raise
     except Unauthorized as exc:
         return "oauth", parse_challenge(exc.challenge)
     return "open", session

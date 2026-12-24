@@ -959,6 +959,11 @@ existing database, and follow the same rules.
   permissions. It ends when it is signed out or disconnected, when the grant's
   email or token changes, or when the restore epoch changes. Sessions sit
   outside the fenced history, so signing in never advances the history head.
+- Anyone can register a client and start an authorization, so what that
+  stores is bounded. Authorization requests are limited per client address, a
+  client has at most 20 that nobody has answered, a new one taking the place
+  of the oldest, and expired requests, codes and sessions are removed a day
+  later, whenever a sign-in code is requested or an authorization starts.
 - The API is the agents' protected resource and authorization server. It
   publishes RFC 9728 and RFC 8414 metadata, registers clients dynamically,
   requires PKCE with S256, and accepts only `/mcp` as the resource. A
@@ -992,10 +997,12 @@ browser.
 
 - **Add.** The administrator enters the server's HTTPS URL, a package name
   (proposed from the server's reported name, and distinct from every
-  curated package) and an alias. Orcheo sends an unauthenticated request.
-  A `401` answer with protected resource metadata starts OAuth. Otherwise
-  the form asks for a static token, such as a personal access token, or
-  connects without one when the server lists tools without sign-in.
+  curated package) and an alias. Orcheo connects and lists the tools
+  without credentials. A `401` answer to either, with protected resource
+  metadata, starts OAuth; a server may answer discovery and still require
+  sign-in to list. Otherwise the form asks for a static token, such as a
+  personal access token, or connects without one when the server lists tools
+  without sign-in.
 - **OAuth.** Discover the authorization server's metadata and register in
   the way it supports: with a client ID metadata document served at
   `ORCHEO_PUBLIC_URL/oauth/client-metadata.json`, or by dynamic
@@ -1214,9 +1221,10 @@ than a surprise after one.
    hint, and nothing else, so a reworded description blocks nothing.
    Descriptions are untrusted text that agents see as data. A schema with a
    `$ref`, `$dynamicRef` or `$recursiveRef` that leaves the schema makes the
-   listing invalid. Orcheo never retrieves a reference, for any schema it
-   checks a value against: one that doesn't resolve within the schema
-   accepts nothing.
+   listing invalid. What `const`, `default`, `enum` and `examples` hold is a
+   value, not a schema, so a `$ref` there is kept as written. Orcheo never
+   retrieves a reference, for any schema it checks a value against: one that
+   doesn't resolve within the schema accepts nothing.
 2. **Classify.** A tool whose `readOnlyHint` is `true` is a read. Every
    other tool is a write, which matches the protocol's default of `false`
    for an absent hint. No reply from a remote write is known to guarantee
@@ -1332,9 +1340,11 @@ failure.
   its first occurrence, so an hourly schedule skips the repeated hour. When
   both day fields are restricted, either may match, and otherwise both must,
   as in Vixie cron: a field that starts with `*`, such as `*/2`, isn't
-  restricted, so `0 9 */2 * mon` fires on Mondays with odd dates. A
-  firing is skipped while the trigger's previous run is unfinished, while
-  execution is paused or history unverified, and while the service is down.
+  restricted, so `0 9 */2 * mon` fires on Mondays with odd dates. Due times
+  may be years apart; only an expression that no date ever matches, such as
+  30 February, is refused. A firing is skipped while the trigger's previous
+  run is unfinished, while execution is paused or history unverified, and
+  while the service is down.
   The scheduler looks for due schedules every five seconds; a firing found
   more than a minute after its due time is recorded as missed. Missed
   firings are never made up; the next due time runs. Resuming a paused
@@ -1365,10 +1375,12 @@ failure.
 - **Pause.** A trigger pauses itself, and the transaction records a
   `trigger.paused` event with the reason, when one of its runs of its
   current revision fails, when any of its runs ends `unknown`, when a firing
-  finds its revision not executable, when its owner lacks execute access and
-  when a loss is acknowledged. Pausing by hand records no event. A run that a
-  person cancels doesn't pause it. Pausing stops a broken recipe from
-  failing on every firing, and it keeps a write whose outcome is unknown
+  finds its revision not executable, when its owner lacks execute access,
+  when its next due time can't be worked out, such as for a time zone the
+  host no longer has (`INVALID_SCHEDULE`), which leaves other schedules
+  firing, and when a loss is acknowledged. Pausing by hand records no event.
+  A run that a person cancels doesn't pause it. Pausing stops a broken recipe
+  from failing on every firing, and it keeps a write whose outcome is unknown
   from being repeated before someone reconciles it. Resuming, and pointing
   the trigger at another revision, which also resumes it, need execute
   access.
@@ -1849,13 +1861,13 @@ metadata document, `/oauth/register`, `/oauth/authorize`, `/oauth/token`,
 which verifies its own secret. `/mcp` answers a request
 without a token with `401` and its resource metadata. Every other route
 requires a token and checks its permissions. Requests for codes, code
-checks, client registrations, token exchanges, failed bearer-token
-checks and webhook deliveries that fail verification are limited per
-client address; denied tokens and failed verifications together allow 60
-per address in five minutes, after which the API answers `429`. A request
-refused only because the grant lacks a permission doesn't count. Anyone can
-register an OAuth client, so the consent page shows the client's redirect
-host and warns that a client chooses its own name.
+checks, client registrations, authorization requests, token exchanges,
+failed bearer-token checks and webhook deliveries that fail verification
+are limited per client address; denied tokens and failed verifications
+together allow 60 per address in five minutes, after which the API answers
+`429`. A request refused only because the grant lacks a permission doesn't
+count. Anyone can register an OAuth client, so the consent page shows the
+client's redirect host and warns that a client chooses its own name.
 
 The [operator guide](../deploy/README.md) gains a proxy configuration that
 meets these rules, and the release acceptance checks them against the

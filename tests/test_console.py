@@ -248,4 +248,7 @@ def test_each_diagnostic_has_one_console_message():
         "CLIENT_REGISTRATION_UNSUPPORTED",
         "PUBLIC_URL_REQUIRED",
         "SERVICE_BUSY",
+        "MCP_CONNECT_FAILED",
+        "MCP_HTTP_ERROR",
+        "MCP_INVALID_TOOL_LIST",
     } <= set(codes)

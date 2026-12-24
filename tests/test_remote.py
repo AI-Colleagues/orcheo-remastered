@@ -23,6 +23,7 @@ from orcheo.remote import (
     HTTPSession,
     check_provider_url,
     check_tool,
+    contract,
     decode,
     fingerprint,
     manifest,
@@ -119,6 +120,30 @@ def test_a_schema_that_refers_outside_itself_is_refused(keyword):
         "properties": {"key": {"$ref": "#/$defs/key"}},
     }
     assert check_tool({**DEFAULT_TOOLS["get_issue"], "inputSchema": within})
+
+
+def test_a_ref_that_is_only_a_value_or_a_name_is_kept():
+    value = {"$ref": "components/schemas/User"}
+    schema = {
+        "type": "object",
+        "properties": {
+            "body": {"type": "object", "examples": [value], "default": value},
+            "kind": {"const": value},
+            "either": {"enum": [value]},
+            "$ref": {"type": "string"},
+        },
+        "required": ["$ref"],
+    }
+    tool = check_tool({**DEFAULT_TOOLS["get_issue"], "inputSchema": schema})
+    # Nothing is dropped or emptied on the way into the generated contract.
+    assert contract(tool, "tracker.get_issue", "tracker")["arguments"] == schema
+    assert first_error({"$ref": "x", "kind": value, "either": value}, schema) is None
+
+    # An argument with a keyword's name is still a schema.
+    for name in ("default", "examples", "$ref"):
+        outside = {"type": "object", "properties": {name: {"$ref": "other.json"}}}
+        with pytest.raises(ValueError):
+            check_tool({**DEFAULT_TOOLS["get_issue"], "inputSchema": outside})
 
 
 @pytest.mark.parametrize("keyword", ["$ref", "$dynamicRef"])
@@ -1711,3 +1736,29 @@ def test_an_agent_sees_a_changed_tool_as_soon_as_it_resolves_with_a_refresh(tmp_
         instance.shutdown()
         instance.server_close()
         thread.join(timeout=5)
+
+
+@needs_database
+@pytest.mark.parametrize("mode", ["modern", "legacy"])
+def test_a_server_that_needs_sign_in_only_to_list_offers_it(tmp_path, mode):
+    service = workspace(tmp_path)
+    with RemoteServer(mode=mode, auth="oauth", open_discovery=True) as server:
+        assert service.remotes.probe(TOKEN, server.url)["signIn"] == "oauth"
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        assert added["auth"] == "oauth"
+        _, _, finished = sign_in(service, added["id"])
+        assert "listing" not in finished
+        assert finished["connection"]["snapshot"]["tools"] == 4
+
+
+@needs_database
+def test_a_server_that_needs_a_token_only_to_list_asks_for_one(tmp_path):
+    service = workspace(tmp_path)
+    with RemoteServer(auth="token", open_discovery=True) as server:
+        assert service.remotes.probe(TOKEN, server.url)["signIn"] == "token"
+        with pytest.raises(Diagnostic, match="TOKEN_REQUIRED"):
+            service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        added = service.remotes.add(
+            TOKEN, server.url, "tracker", "tracker", server.static_token
+        )
+        assert added["auth"] == "token" and added["snapshot"]["tools"] == 4

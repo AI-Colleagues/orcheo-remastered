@@ -410,3 +410,19 @@ def test_database_must_use_utf8(monkeypatch, tmp_path):
     assert err.value.data["found"] == "SQL_ASCII" and opened[-1].closed
     encoding = "UTF8"
     assert store.connect() is opened[-1] and not opened[-1].closed
+
+
+@pytest.mark.parametrize("separator", ["\x0c", "\x0c\n", "\r\n"])
+def test_columns_count_only_the_lines_python_ends(separator):
+    source = SOURCE.replace("content=state.fetch.body", "contents=state.fetch.body")
+    # A blank line above the bad one, so that taking the wrong line shows.
+    source = source.replace('graph.add_node("save"', '\ngraph.add_node("save"')
+    with pytest.raises(Diagnostic) as plain:
+        compile_source(source, "release.py", Catalog())
+    assert plain.value.data["source"]["column"] == 62
+    # A separator before the first statement, then the recipe as it was.
+    with pytest.raises(Diagnostic) as shifted:
+        compile_source(separator + source, "release.py", Catalog())
+    expected = dict(plain.value.data["source"])
+    expected["line"] += separator.count("\n")
+    assert shifted.value.data["source"] == expected

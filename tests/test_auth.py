@@ -18,6 +18,8 @@ import pytest
 
 from orcheo.api import create_server
 from orcheo.auth import (
+    AUTHORIZATIONS,
+    PENDING_REQUESTS,
     Auth,
     OAuthError,
     RateLimiter,
@@ -675,3 +677,54 @@ def test_confidential_clients_authenticate(api):
         headers={"Authorization": f"Basic {right}"},
     )
     assert status == 200 and "refresh_token" not in tokens and tokens["scope"] == "read"
+
+
+@needs_db
+def test_authorization_requests_are_bounded_without_email(api):
+    service, client, _, _, auth = api
+    # Without SMTP nothing else ever removes what has expired.
+    auth.mailer = None
+    status, registered, _ = client.raw(
+        "POST",
+        "/oauth/register",
+        {
+            "redirect_uris": ["http://127.0.0.1/cb"],
+            "token_endpoint_auth_method": "none",
+        },
+    )
+    assert status == 201
+    _, challenge = pkce()
+
+    def request():
+        return consent_request(authorize(client, registered["client_id"], challenge))
+
+    def stored():
+        with auth.db() as conn:
+            return [
+                row["id"]
+                for row in conn.execute(
+                    "SELECT id FROM oauth_requests WHERE workspace_id=%s ORDER BY created",
+                    (service.workspace,),
+                )
+            ]
+
+    first = [request() for _ in range(PENDING_REQUESTS)]
+    assert stored() == first
+    # One more than a client may have replaces its oldest.
+    newer = request()
+    assert stored() == first[1:] + [newer]
+
+    with auth.db() as conn:
+        conn.execute(
+            "UPDATE oauth_requests SET expires = clock_timestamp() - interval '2 days' "
+            "WHERE workspace_id=%s",
+            (service.workspace,),
+        )
+    last = request()
+    assert stored() == [last]
+
+    for _ in range(AUTHORIZATIONS[0] - PENDING_REQUESTS - 2):
+        request()
+    status, body, _ = client.raw("GET", "/oauth/authorize")
+    assert status == 429 and body["error"] == "slow_down"
+    assert len(stored()) == PENDING_REQUESTS

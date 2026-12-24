@@ -12,6 +12,18 @@ from referencing import Registry
 from referencing.exceptions import Unresolvable
 
 REFERENCES = ("$ref", "$dynamicRef", "$recursiveRef")
+# Keywords whose values are instances, not schemas.
+INSTANCE_KEYWORDS = ("const", "default", "enum", "examples")
+# Keywords whose values map names to schemas, so that a key there is a name,
+# whatever it spells.
+NAME_MAPS = (
+    "$defs",
+    "definitions",
+    "dependencies",
+    "dependentSchemas",
+    "patternProperties",
+    "properties",
+)
 
 
 def first_error(value, schema, validator=Draft202012Validator):
@@ -25,15 +37,22 @@ def first_error(value, schema, validator=Draft202012Validator):
 
 
 def refers_outside(schema):
-    """Whether a reference anywhere in `schema` leaves the schema."""
-    pending = [schema]
+    """Whether a reference in `schema`, or in a schema inside it, leaves it.
+    A `$ref` that is only part of a value, such as an example, isn't one."""
+    pending = [(schema, False)]
     while pending:
-        node = pending.pop()
-        if isinstance(node, dict):
-            for key in REFERENCES:
-                if isinstance(node.get(key), str) and not node[key].startswith("#"):
+        node, names = pending.pop()
+        if isinstance(node, list):
+            pending.extend((item, False) for item in node)
+        if not isinstance(node, dict):
+            continue
+        if names:
+            pending.extend((value, False) for value in node.values())
+            continue
+        for key, value in node.items():
+            if key in REFERENCES and isinstance(value, str):
+                if not value.startswith("#"):
                     return True
-            pending.extend(node.values())
-        elif isinstance(node, list):
-            pending.extend(node)
+            elif key not in INSTANCE_KEYWORDS:
+                pending.append((value, key in NAME_MAPS))
     return False

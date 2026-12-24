@@ -58,6 +58,9 @@ PREFIX = re.compile(r"[ -~]{0,32}")
 INPUT_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 SECRET_ENV = re.compile(r"[ -~]{16,256}")
 MAX_CONDITIONS = 16
+# The Gregorian calendar, weekdays included, repeats after this many days, so
+# a schedule with no due time within them has none at all.
+CALENDAR_CYCLE = 146_097
 
 
 def now_utc():
@@ -158,7 +161,8 @@ class Cron:
         """
         local = after.astimezone(tz).replace(tzinfo=None, second=0, microsecond=0)
         day = local.date()
-        for _ in range(366 * 5):
+        # Due times can be years apart: a Monday 1 February is up to eleven.
+        for _ in range(CALENDAR_CYCLE + 1):
             if self.matches(day):
                 for hour in self.hours:
                     for minute in self.minutes:
@@ -891,14 +895,26 @@ class Triggers:
             try:
                 firing = self.fire_schedule(trigger_id, moment)
             except Diagnostic as exc:
-                if exc.data["code"] == "HISTORY_UNVERIFIED":
+                code = exc.data["code"]
+                if code == "HISTORY_UNVERIFIED":
                     # Nothing is recorded until history is recovered. The
                     # due time will then have passed and count as missed.
                     break
-                raise
+                if code != "INVALID_SCHEDULE":
+                    raise
+                # This trigger's own fault, such as a time zone the host no
+                # longer has: pause it, so that the others still fire.
+                self.pause_unschedulable(trigger_id, code)
+                continue
             if firing is not None:
                 fired.append(firing)
         return fired
+
+    def pause_unschedulable(self, trigger_id, code):
+        with self.storage.transaction(write=True) as (conn, _, _):
+            trigger = load(conn, self.workspace, trigger_id, lock=True)
+            if trigger is not None:
+                pause(conn, self.workspace, trigger, code)
 
     def fire_schedule(self, trigger_id, moment):
         with self.storage.transaction(write=True) as (conn, state, _):

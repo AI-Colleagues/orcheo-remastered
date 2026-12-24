@@ -198,7 +198,9 @@ class Compiler:
         self.source_map = {}
 
     def location(self, node):
-        line = self.source.splitlines()[node.lineno - 1]
+        # Split where Python's parser ends a line. splitlines() also splits
+        # on form feeds and other separators, which would shift the line.
+        line = re.split(r"\r\n?|\n", self.source)[node.lineno - 1]
         column = len(line.encode()[: node.col_offset].decode("utf-8")) + 1
         return {"file": self.filename, "line": node.lineno, "column": column}
 

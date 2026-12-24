@@ -908,3 +908,46 @@ def test_redeliveries_after_repointing_and_secrets_stay_hidden(hooks, caplog):
         )
     for value in (secret, rotated):
         assert value not in stored
+
+
+def test_due_times_years_apart_are_found():
+    # 1 February is a Monday in 2027 and next in 2038.
+    cron = Cron("0 9 */31 2 mon")
+    assert cron.next_after(at("2027-02-01T09:00:00+00:00"), UTC) == at(
+        "2038-02-01T09:00:00+00:00"
+    )
+
+
+@needs_database
+def test_one_schedule_never_stops_the_others(tmp_path):
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2027-01-31T10:00:00+00:00")
+    sparse = schedule(service, published, reviewed, cron="0 9 */31 2 mon")
+    daily = schedule(service, published, reviewed, cron="30 9 * * *")
+    clock.moment = at("2027-02-01T09:00:05+00:00")
+    [firing] = service.triggers.fire_due(clock.moment)
+    assert firing["outcome"] == "started"
+    assert service.triggers.get(TOKEN, sparse["id"])["schedule"]["next"] == (
+        "2038-02-01T09:00:00+00:00"
+    )
+    clock.moment = at("2027-02-01T09:30:05+00:00")
+    [firing] = service.triggers.fire_due(clock.moment)
+    assert firing["outcome"] == "started"
+
+    # A time zone the host no longer has pauses its own trigger only.
+    with service.storage.connect() as conn:
+        conn.execute(
+            "UPDATE triggers SET record=jsonb_set(record, '{schedule,timezone}', "
+            "'\"Mars/Olympus\"') WHERE workspace_id=%s AND id=%s",
+            (service.workspace, daily["id"]),
+        )
+    clock.moment = at("2027-02-02T09:00:00+00:00")
+    later = schedule(service, published, reviewed, cron="45 9 * * *")
+    clock.moment = at("2027-02-02T09:45:05+00:00")
+    [firing] = service.triggers.fire_due(clock.moment)
+    assert firing["outcome"] == "started"
+    assert service.triggers.get(TOKEN, later["id"])["lastRun"] == firing["run"]
+    broken = service.triggers.get(TOKEN, daily["id"])
+    assert broken["state"] == "paused" and broken["pausedReason"] == "INVALID_SCHEDULE"
+    [event] = events(service)
+    assert event["trigger"] == daily["id"]

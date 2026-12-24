@@ -609,7 +609,7 @@ class Remotes:
             }
         try:
             name = value.server_info.get("name")
-            tools = len(value.list_tools())
+            tools = len(value.tools)
         finally:
             value.close()
         return {
@@ -671,8 +671,7 @@ class Remotes:
             else:
                 record["auth"] = "none"
                 try:
-                    tools = value.list_tools()
-                    snapshot = self.snapshot(record, alias, tools, value)
+                    snapshot = self.snapshot(record, alias, value.tools, value)
                 finally:
                     value.close()
         with self.storage.transaction(write=True) as (conn, state, _):

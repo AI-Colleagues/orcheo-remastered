@@ -188,8 +188,9 @@ get `429` with `STREAM_LIMIT`.
 Failed token checks and webhook deliveries that fail verification are
 limited to 60 per client address in five minutes, after which the API
 answers `429`. A request that a recognized token isn't permitted to make
-doesn't count. Run one API process per workspace: rate limits and event
-fan-out are kept in its memory.
+doesn't count. Agents' authorization requests are limited to 60 per client
+address in 15 minutes. Run one API process per workspace: rate limits and
+event fan-out are kept in its memory.
 
 ### Remote access and grants
 

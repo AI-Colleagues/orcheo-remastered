@@ -77,9 +77,19 @@ def b64(data):
 
 
 class RemoteServer:
-    def __init__(self, *, mode="modern", auth="none", static_token="static-remote-token", port=0):
+    def __init__(
+        self,
+        *,
+        mode="modern",
+        auth="none",
+        static_token="static-remote-token",
+        port=0,
+        open_discovery=False,
+    ):
         self.mode = mode
         self.auth = auth
+        # Answer the handshake without sign-in, and everything else only with it.
+        self.open_discovery = open_discovery
         self.static_token = static_token
         self.tools = copy.deepcopy(DEFAULT_TOOLS)
         self.page_size = 2
@@ -304,7 +314,14 @@ class RemoteServer:
                     return self.reply(404, {"error": "not_found"})
                 if outer.redirect and "?" not in self.path:
                     return self.reply(307, headers=[("Location", outer.redirect)])
-                if not outer.authorized(self.headers.get("Authorization", "")):
+                handshake = outer.open_discovery and (entry["body"] or {}).get("method") in (
+                    "server/discover",
+                    "initialize",
+                    "notifications/initialized",
+                )
+                if not handshake and not outer.authorized(
+                    self.headers.get("Authorization", "")
+                ):
                     challenge = "Bearer"
                     if outer.auth == "oauth":
                         challenge += (

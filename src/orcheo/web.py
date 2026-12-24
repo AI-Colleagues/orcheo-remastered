@@ -551,7 +551,7 @@ class API:
                 return json_reply(200, auth.authorization_server())
             if path == "/oauth/authorize" and method == "GET":
                 query = target_text.partition("?")[2]
-                location, problem = auth.authorize(query)
+                location, problem = auth.authorize(query, self.ip(request))
                 if problem:
                     raise problem
                 return Reply(

@@ -45,6 +45,11 @@ CLIENT_SESSION_SECONDS = 30 * 24 * 3600
 REQUEST_SECONDS = 10 * 60
 GRANT_CODE_SECONDS = 5 * 60
 UNUSED_CLIENT_SECONDS = 24 * 3600
+# Starting an authorization is unauthenticated and stores a request, so both
+# their rate from one address, as (number, seconds), and how many of one
+# client's can await an answer are bounded.
+AUTHORIZATIONS = (60, 15 * 60)
+PENDING_REQUESTS = 20
 SCOPES = PERMISSIONS
 MCP_PATH = "/mcp"
 CONSENT_PATH = "/ui/#/oauth/consent"
@@ -936,12 +941,18 @@ class Auth:
         ).fetchone()
         return row
 
-    def authorize(self, query):
+    def authorize(self, query, ip):
         """Validate an authorization request and send the browser to consent.
 
         Returns (redirect URL, None) or (None, OAuthError) when the error
         can't be sent to the client's redirect URI.
         """
+        try:
+            self.limit(("authorize-ip", ip), *AUTHORIZATIONS)
+        except Diagnostic:
+            return None, OAuthError(
+                "slow_down", "Too many authorization requests", 429
+            )
         try:
             params = {
                 k: v[0]
@@ -994,6 +1005,26 @@ class Auth:
                 return fail(exc.error, exc.description)
             if not set(scopes) <= set(record["scope"].split()):
                 return fail("invalid_scope", "The client didn't register these scopes")
+            # Here rather than only at email sign-in, which a workspace may
+            # not use.
+            self.prune(conn)
+            # The new request takes the place of the client's oldest
+            # unanswered one once it has as many as it may.
+            conn.execute(
+                """
+                DELETE FROM oauth_requests WHERE workspace_id=%s AND id IN (
+                    SELECT id FROM oauth_requests
+                    WHERE workspace_id=%s AND client_id=%s AND decided IS NULL
+                    ORDER BY created DESC, id OFFSET %s
+                )
+                """,
+                (
+                    self.workspace,
+                    self.workspace,
+                    record["client_id"],
+                    PENDING_REQUESTS - 1,
+                ),
+            )
             request_id = secrets.token_urlsafe(24)
             conn.execute(
                 """

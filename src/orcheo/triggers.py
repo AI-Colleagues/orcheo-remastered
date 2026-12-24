@@ -694,6 +694,15 @@ class Triggers:
             actor = self.service.authorize(conn, token, "execute")
             if load(conn, self.workspace, trigger_id) is None:
                 raise conflict("TRIGGER_NOT_FOUND")
+            # Nothing could resume a deleted trigger, or hold these runs back.
+            queued = conn.execute(
+                "SELECT record FROM runs WHERE workspace_id=%s AND record->>'trigger'=%s AND record->>'state'='queued' ORDER BY created",
+                (self.workspace, trigger_id),
+            ).fetchall()
+            for row in queued:
+                run = row["record"]
+                self.service.finish_run(run, "cancelled", {"code": "TRIGGER_DELETED"})
+                self.service.update_run(conn, run)
             conn.execute(
                 "DELETE FROM firings WHERE workspace_id=%s AND trigger_id=%s",
                 (self.workspace, trigger_id),

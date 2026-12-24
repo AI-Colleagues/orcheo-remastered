@@ -19,6 +19,7 @@ from orcheo.api import create_server
 from orcheo.compiler import approval
 from orcheo.core import Diagnostic, new_id
 from orcheo.service import MCPToken
+from orcheo.worker import Worker
 from orcheo.triggers import Cron, evaluate, resolve_pointer
 from test_service import (
     INPUTS,
@@ -29,6 +30,7 @@ from test_service import (
     environment,
     fixtures,
     publish,
+    submit,
     work,
 )
 
@@ -578,6 +580,99 @@ def test_webhook_queue_limit_pause_and_failed_checks(hooks, monkeypatch):
     for _ in range(3):
         deliver(server, trigger["id"], RELEASE, "wrong", "q-7")
     assert deliver(server, trigger["id"], RELEASE, rotated, "q-7")[0] == 429
+
+
+def queued_deliveries(service, published, reviewed, count):
+    """A webhook trigger with `count` deliveries waiting for the worker."""
+    trigger = webhook(
+        service,
+        published,
+        reviewed,
+        config={"scheme": "bearer", "inputs": {"repo": "/repo"}},
+    )
+    runs = []
+    for number in range(count):
+        status, firing = service.triggers.deliver(
+            trigger["id"],
+            {"Authorization": f"Bearer {trigger['secret']}"},
+            json.dumps({"repo": "widget", "delivery": number}).encode(),
+        )
+        assert status == 202
+        runs.append(firing["run"])
+    return trigger, runs
+
+
+def claimed(service):
+    """One turn of the worker: whether it found a run to claim."""
+    worker = Worker(service, synthetic=True)
+    with worker.ownership():
+        return worker.run_once()
+
+
+@needs_database
+def test_queued_runs_of_a_paused_trigger_wait_for_it(tmp_path):
+    service, _, exports = environment(tmp_path, mode="lost-once")
+    published = publish(service)
+    compatibility(service)
+    reviewed = approval(
+        service.workspace, RECIPE, published["revision"], published["planDigest"]
+    )
+    trigger, [first, second, third] = queued_deliveries(
+        service, published, reviewed, 3
+    )
+    by_hand, _, _ = submit(service, published)
+
+    def state(run):
+        return service.get_run(TOKEN, run)["state"]
+
+    def writes():
+        return len((exports / "attempts").read_text().splitlines())
+
+    assert claimed(service)
+    assert state(first) == "unknown"
+    paused = service.triggers.get(TOKEN, trigger["id"])
+    assert paused["pausedReason"] == "WRITE_OUTCOME_UNKNOWN"
+    # The queued deliveries would write again before anyone has looked, so
+    # they wait, without holding back the runs queued after them.
+    assert claimed(service)
+    assert state(by_hand["id"]) == "succeeded"
+    assert not claimed(service)
+    assert [state(second), state(third)] == ["queued", "queued"] and writes() == 2
+
+    service.triggers.update(TOKEN, trigger["id"], {"paused": False})
+    assert claimed(service)
+    assert state(second) == "succeeded" and writes() == 3
+
+    # A pause by hand holds them too, and re-pointing the trigger resumes it:
+    # what waited runs the revision it was accepted for.
+    service.triggers.update(TOKEN, trigger["id"], {"paused": True})
+    assert not claimed(service)
+    assert state(third) == "queued" and writes() == 3
+    service.triggers.update(
+        TOKEN,
+        trigger["id"],
+        {"revision": published["revision"], "approval": reviewed},
+    )
+    assert claimed(service)
+    assert state(third) == "succeeded" and writes() == 4
+
+
+@needs_database
+def test_deleting_a_trigger_cancels_its_queued_runs(tmp_path):
+    service, published, reviewed = setup(tmp_path)
+    trigger, [first, second] = queued_deliveries(service, published, reviewed, 2)
+    by_hand, _, _ = submit(service, published)
+    work(service)
+    service.triggers.delete(TOKEN, trigger["id"])
+    cancelled = service.get_run(TOKEN, second)
+    assert cancelled["state"] == "cancelled"
+    assert [d["code"] for d in cancelled["diagnostics"]] == ["TRIGGER_DELETED"]
+    assert service.get_run(TOKEN, first)["state"] == "succeeded"
+    assert service.get_run(TOKEN, by_hand["id"])["state"] == "queued"
+    [event] = [
+        e for e in service.list_events(TOKEN)["events"] if e.get("run") == second
+    ]
+    assert (event["state"], event["code"]) == ("cancelled", "TRIGGER_DELETED")
 
 
 @needs_database

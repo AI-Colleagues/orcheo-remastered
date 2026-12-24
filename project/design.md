@@ -1418,6 +1418,13 @@ failure.
   from being repeated before someone reconciles it. Resuming, and pointing
   the trigger at another revision, which also resumes it, need execute
   access.
+- **Queued runs.** While a trigger is paused, its runs that are still queued
+  wait: the worker passes over them and claims the runs behind them. They
+  count toward the trigger's unfinished runs and start once it is resumed or
+  pointed at another revision, each with the revision and approval it was
+  accepted with, so whoever resumes it cancels first those that shouldn't
+  run. A run already running finishes. Deleting a trigger cancels its queued
+  runs with `TRIGGER_DELETED` and keeps its other runs.
 - **Secrets.** Orcheo generates a webhook secret, encrypts it with the
   credential key and shows it once in the console when a person creates
   the trigger or rotates the secret. The CLI instead reads a secret from an
@@ -1596,7 +1603,7 @@ dispatch. The supervisor must first confirm cleanup. A replacement then
 acquires the lock, recovers interrupted runs and begins taking queued work.
 
 1. With verified history and execution unpaused, claim the oldest queued
-   run in a short transaction. If the actor's grant, a pinned binding, the
+   run in a short transaction, passing over the runs of paused triggers. If the actor's grant, a pinned binding, the
    IR version or compatibility evidence for the active runtime and server
    builds no longer allows it, mark it `failed` with a
    diagnostic that names the blocker and claim the next. Otherwise mark it
@@ -2194,6 +2201,7 @@ that introduces it.
 | `INVALID_DELIVERY` | A verified delivery's body isn't valid JSON. |
 | `DELIVERY_FIELD_MISSING` | A delivery lacks a field that the mapping reads. |
 | `PAUSED_BY_CALLER` | A person or agent paused the trigger. |
+| `TRIGGER_DELETED` | A queued run was cancelled because its trigger was deleted. |
 | `INVALID_EVENT_CURSOR` | The event cursor doesn't have the required form. |
 | `EVENT_CURSOR_STALE` | The event cursor is from an earlier restore epoch. |
 

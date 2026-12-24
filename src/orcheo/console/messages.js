@@ -56,6 +56,7 @@ const MESSAGES = {
   OAUTH_REQUEST_NOT_FOUND: ["This connection request isn't available", "It expired, was already answered or never existed. Start connecting again from your agent."],
   OPERATIONAL_FAILURE: ["The server hit an internal error", "Check the API service logs on the host."],
   PAUSED_BY_CALLER: ["Paused by hand"],
+  TRIGGER_DELETED: ["Trigger deleted", "The run's trigger was deleted while the run was queued, so nothing was sent."],
   PAYLOAD_LIMIT: ["Payload too large"],
   SCHEMA_CHECK_LIMIT: ["The check takes too long", "Checking a value against a tool's schema or a recipe's input pattern didn't finish within its limits, so it was refused."],
   ALIAS_IN_USE: ["That alias is taken", "Another connection already uses this alias. Choose another."],

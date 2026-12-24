@@ -650,9 +650,12 @@ ID starts at most one run, so a sender's retries are safe.
 A trigger pauses itself, and records a `trigger.paused` event, when one of
 its runs fails or ends with an unknown outcome, when its revision can no
 longer run, when its owner loses execute access and when a loss is
-acknowledged. Read the run before resuming with
-`orcheo triggers update <trigger> --resume`: a run with an unknown outcome
-may have written. Point a trigger at a fixed revision with
+acknowledged. While a trigger is paused, the runs it has queued wait, and the
+worker goes on with other runs. Read the run that paused it before resuming
+with `orcheo triggers update <trigger> --resume`: a run with an unknown
+outcome may have written, and the queued runs start once the trigger resumes,
+so first cancel with `orcheo runs cancel <run>` those that shouldn't.
+Deleting a trigger cancels its queued runs. Point a trigger at a fixed revision with
 `--revision <revision> --approval-file approval.json`, which also resumes
 it. `orcheo triggers firings <trigger>` lists what each firing did; firing
 records are kept for 30 days. Whoever creates a trigger, re-points it,

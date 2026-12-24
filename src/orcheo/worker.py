@@ -389,8 +389,20 @@ class Worker:
             with self.service.storage.transaction(
                 execution=True, session=self.session, locked=True
             ) as (conn, _, _):
+                # A trigger's queued runs wait while it is paused, so that no
+                # write is repeated before someone has looked. They don't hold
+                # back the runs queued after them.
                 row = conn.execute(
-                    "SELECT record FROM runs WHERE workspace_id=%s AND record->>'state'='queued' ORDER BY created LIMIT 1",
+                    """
+                    SELECT record FROM runs r WHERE workspace_id=%s
+                      AND record->>'state'='queued'
+                      AND (record->>'trigger' IS NULL OR EXISTS (
+                        SELECT 1 FROM triggers t
+                        WHERE t.workspace_id=r.workspace_id
+                          AND t.id=r.record->>'trigger'
+                          AND t.record->>'state'='active'))
+                    ORDER BY created LIMIT 1
+                    """,
                     (self.service.workspace,),
                 ).fetchone()
             if not row:

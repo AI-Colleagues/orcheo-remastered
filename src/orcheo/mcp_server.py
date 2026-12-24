@@ -929,7 +929,8 @@ def create_schedule(server, args, cancelled):
     "Doing that, or changing its inputs, cron or timezone, makes you its "
     "owner: its runs then act as you and need your execute access. Read the "
     "run that paused a trigger before resuming it: a run that ended unknown "
-    "may have written, and resuming repeats it.",
+    "may have written, and resuming repeats it. A paused trigger's queued "
+    "runs wait and start once it resumes, so cancel any that shouldn't.",
     {
         "trigger_id": TRIGGER,
         "paused": {"type": "boolean"},
@@ -964,8 +965,9 @@ def update_trigger(server, args, cancelled):
     "delete_trigger",
     "Delete trigger",
     "execute",
-    "Delete a schedule or webhook and its firing records. Runs it started "
-    "are kept. A deleted webhook's URL stops accepting deliveries.",
+    "Delete a schedule or webhook and its firing records, and cancel its "
+    "queued runs. Its other runs are kept. A deleted webhook's URL stops "
+    "accepting deliveries.",
     {"trigger_id": TRIGGER},
     ["trigger_id"],
     changes(destructive=True, idempotent=False),

@@ -155,6 +155,7 @@ export function mount(root, ctx) {
         trigger.lastRun
           ? h("p", null, "Read ", h("a", { href: href.run(trigger.lastRun) }, "its last run"), " first. A run that ended with an unknown outcome may have written; resuming can repeat that write.")
           : null,
+        h("p", null, "Runs it has queued start once it resumes. Cancel first any that shouldn't run."),
         trigger.kind === "schedule" ? h("p", null, "Firings missed while paused aren't made up.") : null,
       ),
       confirmLabel: "Resume",
@@ -181,7 +182,7 @@ export function mount(root, ctx) {
   async function remove(trigger) {
     const ok = await confirmDialog({
       title: "Delete this trigger?",
-      body: h("p", null, "Its firing records are deleted too. Runs it started are kept.", trigger.kind === "webhook" ? " Its URL stops accepting deliveries." : ""),
+      body: h("p", null, "Its firing records are deleted too, and its queued runs are cancelled. Its other runs are kept.", trigger.kind === "webhook" ? " Its URL stops accepting deliveries." : ""),
       confirmLabel: "Delete",
       tone: "danger",
     });

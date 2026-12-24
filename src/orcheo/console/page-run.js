@@ -39,6 +39,8 @@ export function mount(root, ctx) {
   let run = null;
   let plan = null;
   let planLoaded = false;
+  // The trigger of a queued run, which waits while that trigger is paused.
+  let trigger = null;
   let cancelling = false;
   // Expanded argument lists stay open across automatic refreshes.
   const expanded = new Set();
@@ -55,6 +57,15 @@ export function mount(root, ctx) {
         } catch {
           // Step details are optional; the run record is still complete.
           plan = null;
+        }
+        if (!ctx.alive()) return;
+      }
+      if (run.state === "queued" && run.trigger) {
+        try {
+          const { triggers } = await api.triggers({ signal: ctx.signal });
+          trigger = triggers.find((item) => item.id === run.trigger) ?? null;
+        } catch {
+          trigger = null;
         }
         if (!ctx.alive()) return;
       }
@@ -99,7 +110,7 @@ export function mount(root, ctx) {
         ),
         actions,
       }),
-      stateCallouts(run, ctx.status, plan),
+      stateCallouts(run, ctx.status, plan, trigger),
       h(
         "div",
         { class: "grid-main" },
@@ -147,7 +158,7 @@ function changedNothing(run, plan) {
   });
 }
 
-function stateCallouts(run, status, plan) {
+function stateCallouts(run, status, plan, trigger) {
   const items = [];
   if (run.recoveryStatus === "unverified_snapshot") {
     items.push(callout("warning", "Restored snapshot", h("p", null, "History is unverified, so this record may be older than the real outcome. Outputs are hidden until the history is verified.")));
@@ -180,6 +191,15 @@ function stateCallouts(run, status, plan) {
         "Run cancelled",
         h("p", null, "Steps that never ran are marked skipped."),
         changedNothing(run, plan) ? h("p", null, "No write was sent, so nothing outside Orcheo changed.") : null,
+      ),
+    );
+  } else if (run.state === "queued" && trigger?.state === "paused") {
+    items.push(
+      callout(
+        "warning",
+        "Waiting for its trigger",
+        h("p", null, "Its trigger is paused, so the worker passes over this run. Resuming the trigger lets it start, so cancel it first if it shouldn't."),
+        h("p", null, h("a", { href: "#/triggers" }, "Open triggers")),
       ),
     );
   } else if (run.state === "queued") {

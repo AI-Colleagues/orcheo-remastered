@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from psycopg.types.json import Jsonb
 
 from .compiler import approval as approval_for
-from .compiler import validate_value, write_set
+from .compiler import validate_inputs, write_set
 from .core import (
     Diagnostic,
     PermissionDenied,
@@ -30,6 +30,7 @@ from .core import (
     parse_json,
 )
 from .events import record_event, run_finished, trigger_paused
+from .schemas import caller_checks
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS triggers (
@@ -471,7 +472,7 @@ class Triggers:
         if not isinstance(inputs, dict):
             raise Diagnostic("INVALID_INPUT", path="/inputs")
         if kind == "schedule":
-            validate_value(inputs, plan["inputs"], "INVALID_INPUT", "/inputs")
+            validate_inputs(inputs, plan["inputs"])
             return
         properties = plan["inputs"].get("properties", {})
         for name in webhook["inputs"]:
@@ -530,6 +531,12 @@ class Triggers:
                 raise conflict("TRIGGER_NOT_FOUND")
             return view(trigger)
 
+    def unlocked(self, trigger_id):
+        """The trigger as last committed, read without the workspace lock: only
+        good for getting a check of its inputs done ahead of the lock."""
+        with self.storage.connect() as conn:
+            return load(conn, self.workspace, trigger_id)
+
     def create(self, token, body):
         if not isinstance(body, dict):
             raise Diagnostic("INVALID_REQUEST")
@@ -547,6 +554,10 @@ class Triggers:
         ):
             raise Diagnostic("INVALID_WEBHOOK_SECRET")
         inputs = body.get("inputs", {})
+        if kind == "schedule":
+            self.service.check_ahead(
+                body.get("recipe"), body.get("revision"), inputs, token
+            )
         with self.storage.transaction(write=True) as (conn, _, _):
             actor = self.service.authorize(conn, token, "execute")
             record, writes = self.target(
@@ -601,6 +612,17 @@ class Triggers:
             raise Diagnostic("INVALID_REQUEST")
         if "paused" in body and not isinstance(body["paused"], bool):
             raise Diagnostic("INVALID_REQUEST")
+        # A schedule's inputs are matched again only when they, or the revision
+        # they are matched against, change: pausing one must not wait for that.
+        rematches = bool({"inputs", "revision"} & body.keys())
+        current = self.unlocked(trigger_id) if rematches else None
+        if current is not None and current["kind"] == "schedule":
+            self.service.check_ahead(
+                current["recipe"],
+                body.get("revision", current["revision"]),
+                body.get("inputs", current["inputs"]),
+                token,
+            )
         with self.storage.transaction(write=True) as (conn, _, _):
             actor = self.service.authorize(conn, token, "execute")
             trigger = load(conn, self.workspace, trigger_id, lock=True)
@@ -641,9 +663,10 @@ class Triggers:
                 # Each firing acts as the owner, so whoever changes what or
                 # when it runs becomes the owner, as a re-point does.
                 trigger["owner"] = actor
-            self.check_inputs(
-                plan, trigger["kind"], trigger["inputs"], trigger.get("webhook")
-            )
+            if trigger["kind"] == "webhook" or rematches:
+                self.check_inputs(
+                    plan, trigger["kind"], trigger["inputs"], trigger.get("webhook")
+                )
             resume = repoint or body.get("paused") is False
             if body.get("paused") is True:
                 pause(conn, self.workspace, trigger, "PAUSED_BY_CALLER", event=False)
@@ -725,10 +748,11 @@ class Triggers:
         )
         if problem is None:
             try:
-                validate_value(
-                    inputs, record["lock"]["plan"]["inputs"], "INVALID_INPUT", "/inputs"
-                )
+                with caller_checks():
+                    validate_inputs(inputs, record["lock"]["plan"]["inputs"])
             except Diagnostic as exc:
+                if exc.data["code"] == "SERVICE_BUSY":
+                    raise
                 problem = exc.data
         lowered = {key.lower(): value for key, value in headers.items()}
         named = webhook["deliveryHeader"]
@@ -835,10 +859,12 @@ class Triggers:
             pause(conn, self.workspace, trigger, exc.data["code"])
             return self.record(conn, trigger, key, "refused", exc.data["code"], **details)
         try:
-            validate_value(
-                inputs, record["lock"]["plan"]["inputs"], "INVALID_INPUT", "/inputs"
-            )
+            validate_inputs(inputs, record["lock"]["plan"]["inputs"])
         except Diagnostic as exc:
+            if exc.data["code"] == "SERVICE_BUSY":
+                # Nothing is known about the inputs: leave the firing to be
+                # tried again.
+                raise
             return self.record(
                 conn,
                 trigger,
@@ -900,6 +926,9 @@ class Triggers:
                     # Nothing is recorded until history is recovered. The
                     # due time will then have passed and count as missed.
                     break
+                if code == "SERVICE_BUSY":
+                    # Still due, so the next tick tries it again.
+                    continue
                 if code != "INVALID_SCHEDULE":
                     raise
                 # This trigger's own fault, such as a time zone the host no
@@ -917,6 +946,11 @@ class Triggers:
                 pause(conn, self.workspace, trigger, code)
 
     def fire_schedule(self, trigger_id, moment):
+        current = self.unlocked(trigger_id)
+        if current is not None and current["state"] == "active":
+            self.service.check_ahead(
+                current["recipe"], current["revision"], current["inputs"]
+            )
         with self.storage.transaction(write=True) as (conn, state, _):
             trigger = load(conn, self.workspace, trigger_id, lock=True)
             if trigger is None or trigger["state"] != "active":
@@ -972,7 +1006,16 @@ class Triggers:
         identifier = delivery_id(webhook, headers, body)
         key = "delivery:" + identifier
         details = {"delivery": identifier}
+        current = row["record"]
         try:
+            if delivery is not None and current["state"] == "active":
+                matched, _, inputs, problem = evaluate(
+                    webhook, current["inputs"], delivery
+                )
+                if matched and problem is None:
+                    self.service.check_ahead(
+                        current["recipe"], current["revision"], inputs
+                    )
             with self.storage.transaction(write=True) as (conn, state, _):
                 trigger = load(conn, self.workspace, trigger_id, lock=True)
                 if trigger is None:
@@ -1021,7 +1064,8 @@ class Triggers:
                 status = {"started": 202, "rejected": 422}.get(firing["outcome"], 503)
                 return status, firing
         except Diagnostic as exc:
-            if exc.data["code"] == "HISTORY_UNVERIFIED":
+            # The sender delivers again later.
+            if exc.data["code"] in ("HISTORY_UNVERIFIED", "SERVICE_BUSY"):
                 return 503, None
             raise
 

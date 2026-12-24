@@ -31,6 +31,7 @@ from .cli import api, local_catalog
 from .compiler import Compiler, compile_locked, compile_source, preview, write_set
 from .core import MAX_BYTES, Diagnostic, digest, new_id, parse_json
 from .runtime import test_fixtures
+from .schemas import caller_checks
 from .service import RUN_STATES
 
 MODERN_VERSIONS = ("2026-07-28",)
@@ -163,7 +164,8 @@ HINTS = {
     "WEBHOOK_REQUIRES_CONSOLE": "Webhooks and their secrets are managed in the console or with the CLI. Agents can create schedules and pause, resume, re-point or delete any trigger.",
     "INVALID_SCHEDULE": "Use a five-field cron expression and an IANA timezone, as reason explains.",
     "TOOL_CONTRACT_CHANGED": "The remote server changed this tool's schema or read-only hint since the revision pinned it, so the step wasn't sent. Resolve with refresh_steps naming the step, update the recipe if its arguments changed, review the new plan and publish.",
-    "SCHEMA_CHECK_LIMIT": "Checking a value against this remote tool's schema didn't finish within its limits. The schema is the server's: use another tool, or ask an administrator about the server.",
+    "SCHEMA_CHECK_LIMIT": "Checking a value didn't finish within its limits. For an input, simplify its pattern in the recipe. For an argument or a result, the schema is the remote server's: use another tool, or ask an administrator about the server.",
+    "SERVICE_BUSY": "Too many schema checks or connections are in progress. Try again in a few seconds.",
     "SIGN_IN_REQUIRED": "The remote connection's sign-in or access token expired or was refused. An administrator must sign in again, or replace the token, on the console's Connections page; the revision needs no change.",
     "MCP_UNAUTHORIZED": "The remote server answered 401. An administrator must check the connection on the console's Connections page. A write that was already sent may have happened: check the provider before retrying.",
     "STREAM_LIMIT": "Too many requests are already waiting. Call again without wait_seconds, or once another wait has ended.",
@@ -1441,7 +1443,10 @@ class Server:
                 }
             )
         try:
-            return tool_result(entry.handler(self, arguments, cancelled))
+            # A tool that needs no permission works on a recipe and values that
+            # are all the caller's, so what it checks is limited together.
+            with caller_checks() if entry.permission is None else nullcontext():
+                return tool_result(entry.handler(self, arguments, cancelled))
         except Diagnostic as exc:
             return failure(exc.data)
         except (KeyError, TypeError, ValueError):

@@ -112,6 +112,13 @@ class RemoteServer(Server):
     def visible(self):
         return listing({"token", *self.caller.permissions})
 
+    def lock(self, value):
+        # A lock names the schemas its recipe is checked against, and this
+        # process does the checking: a caller can't write one itself.
+        if isinstance(value, dict) and not self.service.issued(value):
+            raise Diagnostic("LOCK_NOT_ISSUED_BY_SERVICE")
+        return super().lock(value)
+
     def waiting(self):
         # A wait here holds one of the API's threads.
         return self.service.waits.hold(self.caller.actor)

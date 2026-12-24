@@ -189,6 +189,13 @@ threads until it returns. At most half of `ORCHEO_API_THREADS` wait at once,
 and for each actor as many as `ORCHEO_MAX_STREAMS_PER_ACTOR`, up to 7; others
 get `429` with `STREAM_LIMIT`.
 
+A recipe's input pattern, like a [remote tool's schema](#remote-mcp-servers),
+can take hours or gigabytes to check a value against. Such checks run in child
+processes, at most two at once, each killed after five seconds and limited to
+256 MiB of address space, which leaves room for both within the API unit's
+`MemoryMax`. A request that finds no place gets `503` with `SERVICE_BUSY`. A
+webhook sender retries, and a due schedule fires on a later tick.
+
 Failed token checks and webhook deliveries that fail verification are
 limited to 60 per client address in five minutes, after which the API
 answers `429`. A request that a recognized token isn't permitted to make
@@ -565,7 +572,7 @@ refreshing that step's pin, and publish. A change to a tool the run doesn't
 use doesn't stop it. **List again** on the connection shows which published
 steps a change affects.
 
-A tool whose schema takes more than five seconds, or too much memory, to
+A tool whose schema takes more than five seconds, or more than 256 MiB, to
 check a value against fails with `SCHEMA_CHECK_LIMIT`. Before a call, nothing
 is sent. On a reply, the step stays succeeded and the run fails.
 

@@ -42,6 +42,21 @@ def canonical(value: Any) -> bytes:
     ).encode()
 
 
+def exceeds(value: Any, limit: int = MAX_BYTES) -> bool:
+    """Whether `value`'s canonical form is over `limit` bytes, found without
+    building it whole: a value that names one large string many times holds
+    little memory, and its canonical form holds a copy for each."""
+    encoder = json.JSONEncoder(
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+    size = 0
+    for chunk in encoder.iterencode(value):
+        size += len(chunk.encode())
+        if size > limit:
+            return True
+    return False
+
+
 def digest(value: Any) -> str:
     return hashlib.sha256(canonical(value)).hexdigest()
 

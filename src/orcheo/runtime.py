@@ -9,8 +9,14 @@ from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 
 from .catalog import Catalog
-from .compiler import children, reference, server_validator, validate_value
-from .core import Diagnostic, IR_VERSION, MAX_BYTES, canonical, pointer
+from .compiler import (
+    children,
+    reference,
+    server_validator,
+    validate_inputs,
+    validate_value,
+)
+from .core import Diagnostic, IR_VERSION, canonical, exceeds, pointer
 
 
 def resolve_value(expr, state, step, path):
@@ -41,7 +47,7 @@ def resolve_value(expr, state, step, path):
 
 
 def check_arguments(contract, args, step):
-    if len(canonical(args)) > MAX_BYTES:
+    if exceeds(args):
         raise Diagnostic("PAYLOAD_LIMIT", step=step, path=f"/steps/{step}/args")
     path = f"/steps/{step}/args"
     server = server_validator(contract)
@@ -60,7 +66,7 @@ def check_arguments(contract, args, step):
 
 
 def check_result(contract, result, step):
-    if len(canonical(result)) > MAX_BYTES:
+    if exceeds(result):
         raise Diagnostic("PAYLOAD_LIMIT", step=step, path=f"/steps/{step}/result")
     validate_value(
         result,
@@ -83,8 +89,8 @@ class Executor:
 async def execute(plan, manifests, inputs, executor):
     if plan["version"] != IR_VERSION:
         raise Diagnostic("UNSUPPORTED_IR")
-    validate_value(inputs, plan["inputs"], "INVALID_INPUT", "/inputs")
-    if len(canonical(inputs)) > MAX_BYTES:
+    validate_inputs(inputs, plan["inputs"])
+    if exceeds(inputs):
         raise Diagnostic("PAYLOAD_LIMIT")
     catalog = Catalog(manifests)
     names = {
@@ -139,7 +145,7 @@ async def execute(plan, manifests, inputs, executor):
             )
         state = {name: result[key] for name, key in names.items() if key in result}
         output = resolve_value(plan["output"], state, None, "/output")
-        if len(canonical(output)) > MAX_BYTES:
+        if exceeds(output):
             raise Diagnostic("PAYLOAD_LIMIT", path="/output")
         return output
     finally:
@@ -218,8 +224,10 @@ async def test_fixture(plan, manifests, fixture):
     outputs = None
     outcome = "succeeded"
     try:
-        validate_value(fixture["inputs"], plan["inputs"], "INVALID_INPUT", "/inputs")
+        validate_inputs(fixture["inputs"], plan["inputs"])
     except Diagnostic as exc:
+        if exc.data["code"] == "SERVICE_BUSY":
+            raise
         return {
             "ok": False,
             "observedCalls": [],
@@ -230,6 +238,9 @@ async def test_fixture(plan, manifests, fixture):
     try:
         outputs = await execute(plan, manifests, fixture["inputs"], runner)
     except Diagnostic as exc:
+        # Says nothing about the fixture, so it isn't the fixture's failure.
+        if exc.data["code"] == "SERVICE_BUSY":
+            raise
         workflow_diagnostics.append(exc.data)
         outcome = "failed"
     if runner.calls != fixture["expectCalls"]:
@@ -262,6 +273,8 @@ async def test_fixtures(plan, manifests, fixtures):
         try:
             result = await test_fixture(plan, manifests, fixture)
         except Diagnostic as exc:
+            if exc.data["code"] == "SERVICE_BUSY":
+                raise
             result = {
                 "ok": False,
                 "observedCalls": [],

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from array import array
 import ast
 import difflib
+from itertools import accumulate
 import keyword
 import re
 from dataclasses import dataclass
@@ -18,6 +20,7 @@ from .core import (
     MAX_BYTES,
     MAX_STEPS,
     canonical,
+    exceeds,
     conflict,
     digest,
     plan_digest,
@@ -28,6 +31,8 @@ from .schemas import bounded_error, first_error, schema_validator
 
 START = "__start__"
 END = "__end__"
+# What a preview's calls, with the inputs written into them, may take.
+PREVIEW_BYTES = 4 * MAX_BYTES
 TYPES = {
     "str": "string",
     "int": "integer",
@@ -105,12 +110,12 @@ def server_validator(contract, side="arguments"):
     return schema_validator(contract[side])
 
 
-def validation_error(value, schema, server=None):
-    if server is None:
+def validation_error(value, schema, limited=None):
+    if limited is None:
         error = first_error(value, schema)
     else:
-        # The schema is a server's, so checking against it has limits.
-        error = bounded_error(value, schema, server)
+        # A server or a recipe wrote the schema, so checking has limits.
+        error = bounded_error(value, schema, limited)
     if error is not None:
         return error
     if not isinstance(schema, dict):
@@ -128,15 +133,29 @@ def validation_error(value, schema, server=None):
     return None
 
 
-def validate_value(value, schema, code, path, step=None, server=None):
+def validate_value(value, schema, code, path, step=None, limited=None):
     where = {} if step is None else {"step": step}
     try:
-        error = validation_error(value, schema, server)
+        error = validation_error(value, schema, limited)
     except Diagnostic as exc:
-        raise Diagnostic(exc.data["code"], path=path, **where) from None
+        raise Diagnostic(
+            exc.data["code"], exit_code=exc.exit_code, path=path, **where
+        ) from None
     if error is not None:
         path += "".join("/" + pointer(part) for part in error)
         raise Diagnostic(code, path=path, **where)
+
+
+def validate_inputs(inputs, schema):
+    """Check run inputs against a recipe's input schema. The recipe's author
+    wrote its patterns, so the check has limits."""
+    validate_value(
+        inputs,
+        schema,
+        "INVALID_INPUT",
+        "/inputs",
+        limited=Draft202012Validator,
+    )
 
 
 def schema_types(schema):
@@ -255,13 +274,30 @@ class Compiler:
         self.diagnostics = []
         self.manifests = {}
         self.source_map = {}
+        self.lines = None
+        self.columns = {}
 
     def location(self, node):
-        # Split where Python's parser ends a line. splitlines() also splits
-        # on form feeds and other separators, which would shift the line.
-        line = re.split(r"\r\n?|\n", self.source)[node.lineno - 1]
-        column = len(line.encode()[: node.col_offset].decode("utf-8")) + 1
-        return {"file": self.filename, "line": node.lineno, "column": column}
+        # A recipe has a position for every input and argument, so the source
+        # is split once and each line is counted once.
+        if self.lines is None:
+            # Split where Python's parser ends a line. splitlines() also splits
+            # on form feeds and other separators, which would shift the line.
+            self.lines = [
+                line.encode() for line in re.split(r"\r\n?|\n", self.source)
+            ]
+        line = self.lines[node.lineno - 1]
+        column = node.col_offset
+        if not line.isascii():
+            starts = self.columns.get(node.lineno)
+            if starts is None:
+                # The characters that start before each byte offset.
+                starts = self.columns[node.lineno] = array(
+                    "L",
+                    accumulate((byte & 0xC0 != 0x80 for byte in line), initial=0),
+                )
+            column = starts[column]
+        return {"file": self.filename, "line": node.lineno, "column": column + 1}
 
     def fail(self, code, node, **details):
         raise Diagnostic(code, severity="error", source=self.location(node), **details)
@@ -773,6 +809,8 @@ class Compiler:
             try:
                 error = validation_error(literal_value(expr), expected, server)
             except Diagnostic as exc:
+                if exc.data["code"] == "SERVICE_BUSY":
+                    raise
                 self.fail(exc.data["code"], node, step=step, path=path)
             if error is not None:
                 self.fail("INVALID_ARGUMENT_VALUE", node, step=step, path=path)
@@ -1010,7 +1048,7 @@ def preview(compilation, inputs=None, lock=None):
 
     plan = compilation.plan
     if inputs is not None:
-        validate_value(inputs, plan["inputs"], "INVALID_INPUT", "/inputs")
+        validate_inputs(inputs, plan["inputs"])
     calls = []
     for step in plan["route"]:
         definition = plan["steps"][step]
@@ -1028,6 +1066,9 @@ def preview(compilation, inputs=None, lock=None):
                 "bindingResolved": bool(definition["pin"].get("connectionId")),
             }
         )
+    # An input named by many arguments is written out in full for each.
+    if exceeds(calls, PREVIEW_BYTES):
+        raise Diagnostic("PAYLOAD_LIMIT", path="/inputs")
     data = {
         "recipe": compilation.recipe,
         "planDigest": compilation.digest,

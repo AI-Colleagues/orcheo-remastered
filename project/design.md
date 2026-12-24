@@ -460,7 +460,9 @@ Schema returns the generated input contract. Search returns a bounded page
 of IDs, summaries and effects. Show returns one contract, a copyable step
 example and policy requirements. Preview emits an
 ordered call list and marks unresolved bindings. It cannot certify current
-access. Preview and run read their inputs from a file such as `input.json`,
+access. A call list over 8 MiB, which an input named by many arguments can
+reach, is refused with `PAYLOAD_LIMIT`. Preview and run read their inputs
+from a file such as `input.json`,
 here `{"owner":"acme","repo":"widget"}`. A test takes its inputs from the
 fixture instead, so a stored fixture reproduces the test exactly.
 `--fixture` accepts a fixture file or a directory of them and can be
@@ -782,7 +784,9 @@ it does for the CLI. It has two transports:
 Tools exchange content instead of paths. Recipe source and fixtures travel
 in the arguments. A lock returned by resolve, get or publish becomes a handle
 derived from its digest, which later calls accept in place of the lock file
-for as long as the server runs. The complete lock is accepted too. Errors are
+for as long as the server runs. The complete lock is accepted too, but at
+`/mcp` only as the service signed it (`LOCK_NOT_ISSUED_BY_SERVICE`): a lock
+carries the schemas that the API then checks values against. Errors are
 tool results that carry the CLI's diagnostic codes, each with a hint toward
 the next step. The tool list follows the caller's permissions, so a
 read-only agent never sees publish or execute tools. The stdio server computes
@@ -1260,14 +1264,10 @@ than a surprise after one.
 3. **Decode.** Check arguments against the input schema at compilation and
    again before dispatch, before the workspace lock is taken. A server can
    write a small schema that takes hours to check against, so checking a
-   value against a remote tool's schema has limits, at compilation, on
-   fixtures, before dispatch and on a reply. A schema with a reference, a
-   `pattern`, `patternProperties`, `uniqueItems` or an `unevaluated` keyword,
-   or one whose size in bytes times the value's is over 10^8, is checked in a
-   child process that is killed after five seconds, or the run's remaining
-   time if less, and may use 512 MiB where the host can enforce it, as Linux
-   can. A check that doesn't finish fails with `SCHEMA_CHECK_LIMIT`. A reply's
-   result is its `structuredContent`, validated against the output schema when
+   value against a remote tool's schema has
+   [limits](#serving-the-public-internet), at compilation, on fixtures, before
+   dispatch, where the run's remaining time also bounds it, and on a reply. A
+   reply's result is its `structuredContent`, validated against the output schema when
    one is declared. Without structured content, a single text block is the
    result, parsed as JSON when it is valid JSON and kept as a string
    otherwise; several text blocks become a list of strings. Other content
@@ -1394,8 +1394,9 @@ failure.
   `X-GitHub-Delivery`, or else taken as the digest of the body, and starts at
   most one run. Each accepted delivery queues its own run, up to ten
   unfinished runs per trigger, after which the API answers `429`. While
-  execution is paused or history unverified the API answers `503`, so the
-  sender retries later. A started run or a non-matching delivery answers
+  execution is paused, history is unverified or no
+  [schema check](#serving-the-public-internet) can start, the API answers
+  `503`, so the sender retries later. A started run or a non-matching delivery answers
   `202`, a repeated delivery `200` with its first outcome, a missing field
   or invalid input `422`, a body that isn't JSON `400`, a failed
   verification `401` and an unknown trigger `404`. The answer names the
@@ -1877,6 +1878,30 @@ start when a setting isn't a positive whole number.
 | Lifetime of one event stream, after which the client reconnects with its cursor | API | `ORCHEO_STREAM_LIFETIME` | 1 hour |
 | Threads for synchronous operations | API | `ORCHEO_API_THREADS` | 32 |
 
+**Costly checks.** A remote server writes its tools' schemas and a recipe's
+author writes input patterns, and either can be small and take hours or
+gigabytes to check a value against. A regular expression can't be interrupted
+and holds the interpreter, so such a check runs in a child process that is
+killed after five seconds and may use 256 MiB where the host can enforce it,
+as Linux can. That covers a schema with a reference, a `pattern`,
+`patternProperties`, `uniqueItems` or an `unevaluated` keyword, or one whose
+size in bytes times the value's is over 10^8. A check that doesn't finish
+fails with `SCHEMA_CHECK_LIMIT`.
+
+- A process runs at most two checks at once. Checks of values that a caller is
+  only trying out (`validate_recipe`, `preview_recipe`, `test_recipe`, a
+  revision preview and a test delivery) hold at most one of them, so runs,
+  deliveries and publications keep the other. Those checks take at most 30
+  seconds for one request and wait a second for a place; others wait as long
+  as a check may take. Without a place, the request fails with `SERVICE_BUSY`
+  and `503`. Nothing is recorded for a webhook delivery, which its sender
+  retries, and a due schedule stays due.
+- Starting a run, creating or changing a schedule and accepting a delivery
+  check the inputs before they take the workspace lock. Pausing or resuming a
+  trigger doesn't check them again. The process remembers
+  recent verdicts, and one that didn't finish for a minute, so the check made
+  again under the lock doesn't repeat the work.
+
 **Proxy.** Terminate TLS with HSTS. Pass `X-Forwarded-For` and
 `X-Forwarded-Proto`, cap request bodies and connections per client, and
 don't buffer `text/event-stream` responses; the API sets
@@ -2115,8 +2140,8 @@ that introduces it.
 | `UNKNOWN_DECODER` | A package names a result decoder that this build lacks. |
 | `INVALID_NODE_RESULT` | A tool's result breaks its result schema. |
 | `MISSING_STATE_VALUE` | A value read from state isn't there. |
-| `PAYLOAD_LIMIT` | A source, request, message or payload exceeds the size limit. |
-| `SCHEMA_CHECK_LIMIT` | Checking a value against a remote tool's schema didn't finish within its time and memory limits. |
+| `PAYLOAD_LIMIT` | A source, request, message, payload or preview exceeds the size limit. |
+| `SCHEMA_CHECK_LIMIT` | Checking a value against a remote tool's schema or a recipe's input pattern didn't finish within its time and memory limits. |
 
 ### Runs and dispatch
 
@@ -2186,7 +2211,7 @@ that introduces it.
 | `UNKNOWN_API_OPERATION` | The API has no such operation. |
 | `NOT_FOUND` | The server has no such file. |
 | `REQUEST_TIMEOUT` | A request arrived too slowly, or the console stopped waiting for its reply. |
-| `SERVICE_BUSY` | The server is at its connection limit. |
+| `SERVICE_BUSY` | The server is at its connection limit, or is running as many schema checks as it allows at once. |
 | `STREAM_LIMIT` | Too many event streams are open, or too many requests are waiting. |
 | `OPERATIONAL_FAILURE` | Something failed unexpectedly, or a run ended without a safe code. |
 

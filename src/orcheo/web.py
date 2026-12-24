@@ -644,6 +644,9 @@ class API:
             if exc.data["code"] == "STREAM_LIMIT":
                 status = 429
                 headers.append(("Retry-After", "5"))
+            if exc.data["code"] == "SERVICE_BUSY":
+                status = 503
+                headers.append(("Retry-After", "5"))
         except (KeyError, TypeError, ValueError):
             response = {
                 **envelope(diagnostics=[{"code": "INVALID_REQUEST"}], ok=False),

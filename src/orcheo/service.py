@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from cryptography.fernet import Fernet
+import psycopg
 from psycopg.types.json import Jsonb
 
 from .catalog import Catalog
@@ -23,7 +24,7 @@ from .compiler import (
     compile_locked,
     compile_source,
     preview,
-    validate_value,
+    validate_inputs,
     write_set,
 )
 from .core import (
@@ -48,6 +49,7 @@ from .events import (
 )
 from .remotes import Remotes, is_remote, safe_remote
 from .runtime import test_fixtures
+from .schemas import caller_checks
 from .storage import Storage
 from .triggers import Triggers, pause_for_run
 from .triggers import expired as firings_expired
@@ -243,6 +245,14 @@ class Service:
             key: value for key, value in lock.items() if key != "serviceSignature"
         }
         return hmac.new(self.lock_key, canonical(unsigned), hashlib.sha256).hexdigest()
+
+    def issued(self, lock):
+        """Whether this service signed `lock`, so that its manifests and plan
+        are ones the workspace made."""
+        signature = lock.get("serviceSignature")
+        return isinstance(signature, str) and hmac.compare_digest(
+            signature.encode(), self.sign_lock(lock).encode()
+        )
 
     def register_package(self, token, manifest, recommend=False):
         from jsonschema import Draft202012Validator
@@ -449,8 +459,11 @@ class Service:
                 readiness = {"executable": False, "blocked": exc.data}
             head = self.head(conn, recipe)
         compiled = compile_locked(record["source"], "recipe.py", record["lock"])
+        # The caller chooses the inputs matched against the recipe's patterns.
+        with caller_checks():
+            previewed = preview(compiled, inputs, record["lock"])
         return {
-            **preview(compiled, inputs, record["lock"]),
+            **previewed,
             "revision": revision,
             "head": head == revision,
             "readiness": readiness,
@@ -683,9 +696,7 @@ class Service:
         self, token, recipe, source, base, lock, accepted, fixtures, client_digest
     ):
         check_lock(lock)
-        if not isinstance(lock.get("serviceSignature"), str) or not hmac.compare_digest(
-            lock["serviceSignature"], self.sign_lock(lock)
-        ):
+        if not self.issued(lock):
             raise conflict("LOCK_NOT_ISSUED_BY_SERVICE")
         if (
             lock["workspace"] != self.workspace
@@ -913,11 +924,32 @@ class Service:
             or len(writes) != len(set(writes))
         ):
             raise Diagnostic("INVALID_WRITE_SET")
+        self.check_ahead(recipe, revision, inputs, token)
         with self.storage.transaction(write=True, execution=True) as (conn, state, _):
             actor = self.authorize(conn, token, "execute")
             return self.queue_run(
                 conn, state, actor, recipe, revision, inputs, writes, reviewed, key
             )
+
+    def check_ahead(self, recipe, revision, inputs, token=None):
+        """Match inputs against a revision's input schema before the caller
+        takes the workspace lock: the recipe's author wrote its patterns, and
+        one can take seconds. A revision never changes, so the check made under
+        the lock finds the verdict remembered, and reports it in its usual
+        place. Only `SERVICE_BUSY` is reported here, so that no one waits for a
+        check process while holding the lock. A `token` must be allowed to
+        execute."""
+        try:
+            with self.storage.connect() as conn:
+                if token is not None:
+                    self.authorize(conn, token, "execute")
+                record = self.revision(conn, recipe, revision)
+            validate_inputs(inputs, record["lock"]["plan"]["inputs"])
+        except Diagnostic as exc:
+            if exc.data["code"] == "SERVICE_BUSY":
+                raise
+        except (psycopg.Error, TypeError, ValueError):
+            pass  # The check made under the lock meets this and reports it.
 
     def queue_run(
         self,
@@ -956,7 +988,7 @@ class Service:
         record = self.revision(conn, recipe, revision)
         builds = self.executable(conn, record)
         plan = record["lock"]["plan"]
-        validate_value(inputs, plan["inputs"], "INVALID_INPUT", "/inputs")
+        validate_inputs(inputs, plan["inputs"])
         if sorted(writes) != sorted(write_set(plan)):
             raise conflict("WRITE_SET_NOT_AUTHORIZED", expected=write_set(plan))
         if writes and reviewed != approval(

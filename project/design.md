@@ -910,6 +910,9 @@ receive read and publish access alone, and never needs administer access.
 The server checks authorization on every operation. The write flag and the
 write approval record intent and grant no permissions.
 
+The CLI and `orcheo mcp` call the API at `ORCHEO_URL`, or without it at the
+loopback port in `ORCHEO_PORT`, 8745 by default, which `orcheo serve` binds.
+
 | API operation | Responsibility |
 | --- | --- |
 | `GET /connections` | List accessible aliases, connection IDs, package IDs, capabilities and, for a remote connection, its URL and whether it needs sign-in. Omit credential references, sign-in tokens and launch settings. |

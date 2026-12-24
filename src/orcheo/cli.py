@@ -411,8 +411,8 @@ AI agents can use the same authoring and operating steps as MCP tools:
     )
     mcp.epilog = (
         "Offline tools need nothing else. Tools that reach the workspace use "
-        "ORCHEO_URL and ORCHEO_TOKEN like other commands, and the server lists "
-        "only those the token's grant allows. With --channel, the server "
+        "ORCHEO_URL, or ORCHEO_PORT on this host, and ORCHEO_TOKEN like other "
+        "commands, and the server lists only those the token's grant allows. With --channel, the server "
         "declares the claude/channel capability to clients that use "
         "initialize and forwards each event it receives."
     )
@@ -573,11 +573,28 @@ def revision_parts(value):
     return recipe, revision
 
 
+def api_port():
+    """The workspace's loopback port, which `serve` binds and clients call."""
+    try:
+        port = int(os.environ.get("ORCHEO_PORT", "8745"))
+    except ValueError:
+        raise Diagnostic("SERVICE_CONFIGURATION_REQUIRED", exit_code=1) from None
+    if not 0 < port < 65536:
+        raise Diagnostic("INVALID_PORT", exit_code=2)
+    return port
+
+
+def api_url():
+    """ORCHEO_URL, or else this host's API at the workspace's port."""
+    url = os.environ.get("ORCHEO_URL") or f"http://127.0.0.1:{api_port()}"
+    return url.rstrip("/")
+
+
 def api(method, path, body=None, *, timeout=120):
     token = os.environ.get("ORCHEO_TOKEN")
     if not token:
         raise Diagnostic("CREDENTIAL_REQUIRED", exit_code=3)
-    url = os.environ.get("ORCHEO_URL", "http://127.0.0.1:8745").rstrip("/") + path
+    url = api_url() + path
     req = Request(
         url,
         method=method,
@@ -984,14 +1001,7 @@ def command(args):
     if name == "serve":
         from .api import serve
 
-        port = args.port
-        if port is None:
-            try:
-                port = int(os.environ.get("ORCHEO_PORT", "8745"))
-            except ValueError:
-                raise Diagnostic(
-                    "SERVICE_CONFIGURATION_REQUIRED", exit_code=1
-                ) from None
+        port = api_port() if args.port is None else args.port
         if not 0 < port < 65536:
             raise Diagnostic("INVALID_PORT", exit_code=2)
         serve(service, port=port, synthetic=args.synthetic)

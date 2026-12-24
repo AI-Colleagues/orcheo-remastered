@@ -27,7 +27,7 @@ from jsonschema.exceptions import best_match
 
 from . import __version__
 from .catalog import Catalog
-from .cli import api, local_catalog
+from .cli import api, api_url, local_catalog
 from .compiler import Compiler, compile_locked, compile_source, preview, write_set
 from .core import MAX_BYTES, Diagnostic, digest, new_id, parse_json
 from .runtime import test_fixtures
@@ -138,7 +138,7 @@ under test."""
 
 HINTS = {
     "ACCESS_DENIED": "The token's grant doesn't allow this operation. workspace_status lists its permissions.",
-    "SERVICE_UNAVAILABLE": "The Orcheo API didn't answer, or something else answered for it. Check that it is running and that ORCHEO_URL points to it.",
+    "SERVICE_UNAVAILABLE": "The Orcheo API didn't answer, or something else answered for it. Check that it is running and that ORCHEO_URL, or ORCHEO_PORT without it, points to it.",
     "WORKSPACE_PAUSED": "Execution is paused. Until an administrator resumes it, new request keys and runs are refused and queued runs wait.",
     "HISTORY_UNVERIFIED": "The workspace history can't be verified, for example after a database restore. An operator must recover it on the host.",
     "HISTORY_STATE_UNREADABLE": "The workspace's state file can't be read. An operator must fix its ownership, permissions or disk on the host.",
@@ -1042,13 +1042,12 @@ def stream_events(after, stop, on_event, on_cursor):
     from urllib.request import Request, urlopen
 
     token = os.environ.get("ORCHEO_TOKEN")
-    base = os.environ.get("ORCHEO_URL", "http://127.0.0.1:8745").rstrip("/")
     cursor = after
     backoff = 1
     while not stop.is_set():
-        url = base + "/events/stream?" + urlencode({"after": cursor})
-        request = Request(url, headers={"Authorization": f"Bearer {token}"})
         try:
+            url = api_url() + "/events/stream?" + urlencode({"after": cursor})
+            request = Request(url, headers={"Authorization": f"Bearer {token}"})
             with urlopen(request, timeout=60) as response:
                 backoff = 1
                 kind, data, last = None, [], None

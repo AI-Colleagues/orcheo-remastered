@@ -86,11 +86,23 @@ nothing, so it is safe beside running services. A failed check names its
 diagnostic code with a hint, and any failure exits with code `1`. Run it again
 after every upgrade or restore.
 
-The API listens on the loopback port in `ORCHEO_PORT`, 8745 by default. To
-serve several workspaces from one host, give each workspace's environment
-file its own port. To rotate a provider token later, change it at its
-credential handle, then pause execution, confirm the worker has stopped and
-restart the API and worker.
+The API listens on the loopback port in `ORCHEO_PORT`, 8745 by default, and
+the CLI and `orcheo mcp` call it there unless `ORCHEO_URL` is set. To rotate a
+provider token later, change it at its credential handle, then pause execution,
+confirm the worker has stopped and restart the API and worker.
+
+To serve several workspaces from one host, give each a name, such as `acme`,
+for its `orcheo-api@acme` and `orcheo-worker@acme` units and its
+`/etc/orcheo/acme.env`. In that file set:
+
+- `ORCHEO_WORKSPACE=acme`, the same name. The units set it from their instance
+  name, but `orcheo init`, `orcheo doctor` and other commands run by hand only
+  read the file, and would act on `default` without it.
+- its own `ORCHEO_PORT`;
+- `ORCHEO_PUBLIC_URL` to match: `http://localhost:<port>` for loopback access,
+  or the workspace's own hostname behind the proxy.
+
+Where this guide names `default.env` or a `@default` unit, use that workspace's.
 
 ### Worker supervision
 

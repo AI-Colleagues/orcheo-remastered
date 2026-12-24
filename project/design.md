@@ -1315,7 +1315,11 @@ than a surprise after one.
    policy and cancellation checks that guard a local call guard a remote
    one the same way, synchronized with the send. Bound each request by the
    connection's timeout, 30 seconds by default, and its reply by the
-   payload size limit. Refuse sampling, elicitation and roots requests, and
+   payload size limit. The timeout is a deadline for the whole request, from
+   connecting to the last byte of the reply, so bytes that keep trickling in
+   don't extend it, and no request outlasts the run's deadline. Sign-in and
+   metadata requests are bounded the same way, and closing a session ends
+   its subscription. Refuse sampling, elicitation and roots requests, and
    never advertise those capabilities. A lost reply, a timeout or an error
    after a write is sent leaves its outcome `unknown`.
 

@@ -4,20 +4,26 @@ writes, against a synthetic Streamable HTTP server and OAuth provider."""
 from __future__ import annotations
 
 import copy
-import http.client
+import ipaddress
 import json
 import os
 import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from cryptography import x509
 from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 from orcheo import remote, schemas
 from orcheo.catalog import Catalog
@@ -29,6 +35,7 @@ from orcheo.remote import (
     check_tool,
     contract,
     decode,
+    fetch,
     fingerprint,
     inline_refs,
     manifest,
@@ -38,7 +45,7 @@ from orcheo.schemas import bounded_error, first_error
 from orcheo.service import MCPToken, Service, token_hash
 from orcheo.storage import Storage
 from orcheo.worker import Worker
-from remote_server import DEFAULT_TOOLS, RemoteServer
+from remote_server import DEFAULT_TOOLS, TRICKLES, RemoteServer
 
 TOKEN = "operator-token-for-remote-tests"
 READER = "reader-token-for-remote-tests"
@@ -642,6 +649,142 @@ def test_both_protocol_revisions_list_every_page_and_call():
                 session.close()
 
 
+def timed(expected, action, within=3):
+    """Run `action`, which must fail as `expected` within `within` seconds."""
+    started = time.monotonic()
+    with pytest.raises(Diagnostic, match=expected):
+        action()
+    assert time.monotonic() - started < within
+
+
+def get_issue_call(session, tools, args={"key": "A"}):
+    session.prepare({"tracker.get_issue": fingerprint(tools["get_issue"])})
+    handle = session.send_call("tracker.get_issue", args)
+    return session.call_result(handle, "tracker.get_issue")
+
+
+@pytest.mark.parametrize("limit", ["timeout", "lifetime"])
+@pytest.mark.parametrize("kind", sorted(TRICKLES))
+def test_a_reply_that_trickles_in_ends_at_the_deadline(kind, limit):
+    """Every byte arrives in time, but the reply as a whole must too."""
+    with RemoteServer() as server:
+        server.subscriptions = False
+        session = HTTPSession(server.url, **{"timeout": 30, limit: 1})
+        try:
+            tools = session.list_tools()
+            server.trickles["tools/call"] = kind
+            timed("MCP_CALL_TIMEOUT", lambda: get_issue_call(session, tools))
+        finally:
+            session.close()
+
+
+@pytest.mark.parametrize("method", ["server/discover", "tools/list"])
+def test_a_slow_handshake_or_listing_page_ends_at_the_deadline(method):
+    with RemoteServer() as server:
+        server.page_size = 1
+        server.trickles[method] = "json"
+        timed("MCP_CALL_TIMEOUT", lambda: HTTPSession(server.url, timeout=1).list_tools())
+
+
+def test_a_slow_sign_in_request_ends_at_the_deadline():
+    with RemoteServer(auth="oauth") as server:
+        path = "/.well-known/oauth-protected-resource"
+        for kind in sorted(TRICKLES):
+            server.trickles[path] = kind
+            url = server.base + path
+            timed(
+                "PROVIDER_UNAVAILABLE",
+                lambda: fetch("GET", url, server=server.url, timeout=1),
+            )
+
+
+def test_every_address_of_a_server_is_tried_within_one_deadline(monkeypatch):
+    def connect(sock, address):
+        # An address that answers nothing.
+        time.sleep(sock.gettimeout())
+        raise TimeoutError
+
+    address = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 443))
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [address] * 5)
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    timed(
+        "MCP_CONNECT_FAILED",
+        lambda: HTTPSession("https://tracker.test/mcp", timeout=1),
+        within=2,
+    )
+
+
+@pytest.mark.parametrize("kind", [None, "headers"], ids=["open", "unanswered"])
+def test_closing_a_session_ends_its_subscription(kind):
+    """The stream ends only when its connection does, so closing must too."""
+    with RemoteServer() as server:
+        if kind:
+            server.trickles["subscriptions/listen"] = kind
+        session = HTTPSession(server.url, timeout=1)
+        try:
+            session.prepare({})
+            assert (session.listener is None) == bool(kind)
+        finally:
+            session.close()
+        for thread in threading.enumerate():
+            if isinstance(thread, remote.Listener):
+                thread.join(timeout=2)
+                assert not thread.is_alive()
+
+
+def serve_tls(server, directory, monkeypatch):
+    """Put `server`, not yet started, behind TLS, with a certificate that
+    this process trusts."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    here = x509.IPAddress(ipaddress.ip_address("127.0.0.1"))
+    now = datetime.now(UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=1))
+        .add_extension(x509.SubjectAlternativeName([here]), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    path = directory / "server.pem"
+    path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        + certificate.public_bytes(serialization.Encoding.PEM)
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(path)
+    server.server.socket = context.wrap_socket(server.server.socket, server_side=True)
+    server.url = server.url.replace("http:", "https:")
+    monkeypatch.setenv("SSL_CERT_FILE", str(path))
+
+
+def test_calls_and_deadlines_work_over_tls(tmp_path, monkeypatch):
+    server = RemoteServer()
+    serve_tls(server, tmp_path, monkeypatch)
+    with server:
+        session = HTTPSession(server.url, timeout=1)
+        try:
+            tools = session.list_tools()
+            assert get_issue_call(session, tools)["key"] == "A"
+            listener = session.listener
+            assert listener is not None
+            for kind in sorted(TRICKLES):
+                server.trickles["tools/call"] = kind
+                timed("MCP_CALL_TIMEOUT", lambda: get_issue_call(session, tools))
+        finally:
+            session.close()
+        listener.join(timeout=2)
+        assert not listener.is_alive()
+
+
 def test_server_requests_are_refused_and_never_advertised():
     with RemoteServer() as server:
         server.elicit = True
@@ -739,7 +882,7 @@ def hosts_elsewhere(monkeypatch, answers):
         def close(self):
             pass
 
-    monkeypatch.setattr(http.client, "HTTPSConnection", Connection)
+    monkeypatch.setattr(remote, "TLSConnection", Connection)
 
 
 # With a database

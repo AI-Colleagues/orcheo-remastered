@@ -17,6 +17,7 @@ settles the reply.
 from __future__ import annotations
 
 import http.client
+import io
 import ipaddress
 import re
 import socket
@@ -430,11 +431,118 @@ def decode(reply):
 # Transport
 
 
-def server_events(response, budget, deadline, set_timeout):
+class Timed:
+    """An HTTP connection that is over at `deadline`, a monotonic time. A
+    socket timeout alone starts again with each read and write, so a reply
+    that trickles in would never time out. Here each one is given only what
+    is left until the deadline."""
+
+    def __init__(self, *args, deadline, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.deadline = deadline
+        self.aborted = False
+        # Our own reference, because http.client drops `sock` as soon as a
+        # reply is to close the connection, while that reply still reads it.
+        self.channel = None
+        self._create_connection = self.dial
+
+    def remaining(self):
+        left = self.deadline - time.monotonic()
+        if left <= 0 or self.aborted:
+            raise TimeoutError
+        return left
+
+    def allow(self):
+        self.channel.settimeout(self.remaining())
+
+    def dial(self, address, *ignored):
+        """`socket.create_connection`, but with one deadline for all of a
+        name's addresses instead of a whole timeout for each."""
+        failure = OSError()
+        for family, kind, protocol, _, where in socket.getaddrinfo(
+            *address, type=socket.SOCK_STREAM
+        ):
+            sock = None
+            try:
+                sock = socket.socket(family, kind, protocol)
+                sock.settimeout(self.remaining())
+                sock.connect(where)
+                # What is left then bounds a TLS handshake.
+                sock.settimeout(self.remaining())
+                return sock
+            except OSError as exc:
+                failure = exc
+                if sock is not None:
+                    sock.close()
+        raise failure
+
+    def connect(self):
+        super().connect()
+        self.channel = self.sock
+
+    def send(self, data):
+        if self.channel is not None:
+            self.allow()
+        super().send(data)
+
+    def response_class(self, sock, *args, **kwargs):
+        response = http.client.HTTPResponse(sock, *args, **kwargs)
+        response.fp = io.BufferedReader(TimedReader(response.fp.detach(), self))
+        return response
+
+    def abort(self):
+        """End the connection now, also under another thread's read."""
+        self.aborted = True
+        if self.channel is not None:
+            try:
+                self.channel.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+class TimedReader(io.RawIOBase):
+    """A reply's socket reader, held to its connection's deadline."""
+
+    def __init__(self, raw, connection):
+        self.raw = raw
+        self.connection = connection
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self.connection.allow()
+        return self.raw.readinto(buffer)
+
+    def close(self):
+        self.raw.close()
+        super().close()
+
+
+class PlainConnection(Timed, http.client.HTTPConnection):
+    pass
+
+
+class TLSConnection(Timed, http.client.HTTPSConnection):
+    pass
+
+
+def open_connection(parts, deadline):
+    """A connection, not yet made, to the server of a checked URL."""
+    if parts.scheme == "https":
+        return TLSConnection(
+            parts.hostname,
+            parts.port,
+            deadline=deadline,
+            context=ssl.create_default_context(),
+        )
+    return PlainConnection(parts.hostname, parts.port, deadline=deadline)
+
+
+def server_events(response, budget):
     """Yield the data of each server-sent event in `response`."""
     data = []
     while True:
-        set_timeout(deadline)
         try:
             line = response.readline(budget[0] + 1)
         except (socket.timeout, TimeoutError):
@@ -469,18 +577,11 @@ class Exchange:
         self.conn = conn
         self.response = None
 
-    def set_timeout(self, deadline):
-        remaining = max(0.05, deadline - time.monotonic())
-        sock = self.conn.sock
-        if sock is not None:
-            sock.settimeout(remaining)
-
-    def messages(self, deadline):
+    def messages(self):
         response = self.response
         kind = (response.getheader("Content-Type") or "").split(";")[0].strip().lower()
         budget = [MAX_BYTES]
         if kind == "application/json":
-            self.set_timeout(deadline)
             try:
                 data = response.read(MAX_BYTES + 1)
             except (socket.timeout, TimeoutError):
@@ -497,7 +598,7 @@ class Exchange:
             return
         if kind != "text/event-stream":
             raise Diagnostic("MCP_INVALID_MESSAGE")
-        for data in server_events(response, budget, deadline, self.set_timeout):
+        for data in server_events(response, budget):
             try:
                 yield parse_json(data)
             except (ValueError, UnicodeError):
@@ -552,17 +653,16 @@ class HTTPSession:
 
     # HTTP
 
-    def connect(self):
+    def until(self, seconds=None):
+        """The deadline of a request that starts now: the connection's
+        timeout from now, or `seconds`, and never after the session's."""
+        return min(self.deadline, time.monotonic() + (seconds or self.timeout))
+
+    def connect(self, deadline=None):
+        """A new connection for one request, over at `deadline`."""
         if time.monotonic() >= self.deadline:
             raise Diagnostic("MCP_SESSION_DEADLINE")
-        host, port = self.parts.hostname, self.parts.port
-        timeout = min(self.timeout, max(0.05, self.deadline - time.monotonic()))
-        if self.parts.scheme == "https":
-            conn = http.client.HTTPSConnection(
-                host, port, timeout=timeout, context=ssl.create_default_context()
-            )
-        else:
-            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conn = open_connection(self.parts, deadline or self.until())
         try:
             conn.connect()
         except (OSError, http.client.HTTPException):
@@ -600,10 +700,9 @@ class HTTPSession:
         except (OSError, http.client.HTTPException):
             raise Diagnostic("MCP_TRANSPORT_LOST") from None
 
-    def open(self, conn, deadline):
+    def open(self, conn):
         """Read the status line and headers of the answer on `conn`."""
         exchange = Exchange(self, conn)
-        exchange.set_timeout(deadline)
         try:
             exchange.response = conn.getresponse()
         except (socket.timeout, TimeoutError):
@@ -634,12 +733,12 @@ class HTTPSession:
         """Send one message and return the open answer, following
         same-origin 307 and 308 redirects."""
         path = self.path
+        deadline = self.until()
         for _ in range(REDIRECTS + 1):
-            conn = self.connect()
-            deadline = min(self.deadline, time.monotonic() + self.timeout)
+            conn = self.connect(deadline)
             try:
                 self.send(conn, "POST", message, authorization, path)
-                exchange = self.open(conn, deadline)
+                exchange = self.open(conn)
             except BaseException:
                 conn.close()
                 raise
@@ -650,7 +749,7 @@ class HTTPSession:
                 if exchange.response.status == 308:
                     self.path = path
                 continue
-            return exchange, deadline
+            return exchange
         raise Diagnostic("MCP_REDIRECT_REFUSED")
 
     def check_status(self, exchange):
@@ -683,11 +782,12 @@ class HTTPSession:
             message["id"] = id
         return message
 
-    def refuse(self, request):
+    def refuse(self, request, deadline):
         """Answer a server request for sampling, elicitation or roots with
-        an error. Best effort: the reply to our own request decides."""
+        an error. Best effort: the reply to our own request decides, and its
+        `deadline` holds for this too."""
         try:
-            conn = self.connect()
+            conn = self.connect(min(deadline, self.until(5)))
             try:
                 self.send(
                     conn,
@@ -699,26 +799,26 @@ class HTTPSession:
                     },
                     self.call_header if self.call_header else self.header(),
                 )
-                self.open(conn, time.monotonic() + min(self.timeout, 5))
+                self.open(conn)
             finally:
                 conn.close()
         except Exception:
             pass
 
-    def settle(self, exchange, id, deadline):
+    def settle(self, exchange, id):
         """Read the answer to request `id`, handling what the server sends
         before it. Returns the result object."""
         try:
             self.check_status(exchange)
             interactions = 0
-            for message in exchange.messages(deadline):
+            for message in exchange.messages():
                 if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
                     raise Diagnostic("MCP_INVALID_MESSAGE")
                 if "method" in message and "id" in message:
                     interactions += 1
                     if interactions > INTERACTIONS:
                         raise Diagnostic("MCP_UNSUPPORTED_INTERACTION")
-                    self.refuse(message)
+                    self.refuse(message, exchange.conn.deadline)
                     continue
                 if "method" in message:
                     self.notification(message)
@@ -746,10 +846,10 @@ class HTTPSession:
         id = self.next_id
         message = self.message(method, params, id)
         try:
-            exchange, deadline = self.post(message, authorization=self.header())
+            exchange = self.post(message, authorization=self.header())
             if method == "initialize":
                 self.session_id = exchange.response.getheader("Mcp-Session-Id")
-            return self.settle(exchange, id, deadline)
+            return self.settle(exchange, id)
         except Unauthorized:
             if self.auth is None or not retry:
                 raise
@@ -763,7 +863,7 @@ class HTTPSession:
                 raise Diagnostic("SIGN_IN_REQUIRED") from None
 
     def notify(self, method, params=None):
-        exchange, _ = self.post(
+        exchange = self.post(
             self.message(method, params or {}), authorization=self.header()
         )
         try:
@@ -955,6 +1055,8 @@ class HTTPSession:
         message = self.message(
             "tools/call", {"name": qualified.partition(".")[2], "arguments": args}, id
         )
+        # One deadline for sending the call and reading its reply.
+        conn.deadline = self.until()
         try:
             self.send(conn, "POST", message, self.call_header)
         except BaseException:
@@ -964,9 +1066,8 @@ class HTTPSession:
 
     def call_result(self, handle, qualified, contract=None):
         conn, id = handle
-        deadline = min(self.deadline, time.monotonic() + self.timeout)
         try:
-            exchange = self.open(conn, deadline)
+            exchange = self.open(conn)
         except BaseException:
             conn.close()
             raise
@@ -975,7 +1076,7 @@ class HTTPSession:
             exchange.close()
             raise Diagnostic("MCP_REDIRECT_REFUSED")
         try:
-            result = self.settle(exchange, id, deadline)
+            result = self.settle(exchange, id)
         except Unauthorized:
             raise Diagnostic("MCP_UNAUTHORIZED") from None
         return decode(result)
@@ -989,10 +1090,10 @@ class HTTPSession:
             self.listener.close()
         if self.session_id and not self.modern:
             try:
-                conn = self.connect()
+                conn = self.connect(self.until(min(self.timeout, 5)))
                 try:
                     self.send(conn, "DELETE", None, self.header())
-                    self.open(conn, time.monotonic() + min(self.timeout, 5))
+                    self.open(conn)
                 finally:
                     conn.close()
             except Exception:
@@ -1023,11 +1124,15 @@ class Listener(threading.Thread):
                 self.id,
             )
             self.conn = session.connect()
+            if self.stopped:  # `close` found no connection to end.
+                return
             session.send(self.conn, "POST", message, session.header())
-            exchange = session.open(self.conn, session.deadline)
+            # The stream stays open for as long as the session.
+            self.conn.deadline = session.deadline
+            exchange = session.open(self.conn)
             session.check_status(exchange)
             self.alive = True
-            for item in exchange.messages(session.deadline):
+            for item in exchange.messages():
                 if self.stopped:
                     break
                 if not isinstance(item, dict):
@@ -1058,14 +1163,9 @@ class Listener(threading.Thread):
     def close(self):
         self.stopped = True
         self.alive = False
-        conn = self.conn
-        if conn is not None and conn.sock is not None:
-            try:
-                conn.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-        if conn is not None:
-            conn.close()
+        # Ends a read the thread is in, and the thread then closes.
+        if self.conn is not None:
+            self.conn.abort()
 
 
 def parse_challenge(value):
@@ -1100,16 +1200,10 @@ def probe(url, *, timeout=DEFAULT_TIMEOUT):
 
 def fetch(method, url, *, server, form=None, body=None, headers=None, timeout=DEFAULT_TIMEOUT):
     """One request to an OAuth or metadata endpoint for the remote server at
-    `server`. Follows no redirect. Returns the status and the parsed JSON
-    answer, or None for another content type."""
+    `server`, over within `timeout` seconds. Follows no redirect. Returns the
+    status and the parsed JSON answer, or None for another content type."""
     parts = check_provider_url(url, server)
-    timeout = min(max(float(timeout), 1), 120)
-    if parts.scheme == "https":
-        conn = http.client.HTTPSConnection(
-            parts.hostname, parts.port, timeout=timeout, context=ssl.create_default_context()
-        )
-    else:
-        conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+    conn = open_connection(parts, time.monotonic() + min(max(float(timeout), 1), 120))
     sent = {"Accept": "application/json", "User-Agent": USER_AGENT, **(headers or {})}
     data = None
     if form is not None:

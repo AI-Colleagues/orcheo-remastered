@@ -76,6 +76,19 @@ def b64(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
+# Replies that never complete, though a byte arrives well within any socket
+# timeout: the start of the reply, then what is repeated after it.
+HEAD = b"HTTP/1.1 200 OK\r\n"
+EVENTS = HEAD + b"Content-Type: text/event-stream\r\n"
+TRICKLES = {
+    "headers": (HEAD + b"X-Slow: ", b"a"),
+    "json": (HEAD + b"Content-Type: application/json\r\nContent-Length: 1000\r\n\r\n", b" "),
+    "sse": (EVENTS + b"Connection: close\r\n\r\n", b": ping\n\n"),
+    "chunked": (EVENTS + b"Transfer-Encoding: chunked\r\n\r\n", b"8\r\n: ping\n\n\r\n"),
+}
+TRICKLE_SECONDS = 6
+
+
 class RemoteServer:
     def __init__(
         self,
@@ -94,6 +107,9 @@ class RemoteServer:
         self.tools = copy.deepcopy(DEFAULT_TOOLS)
         self.page_size = 2
         self.faults = {}
+        # By JSON-RPC method or GET path, a name in TRICKLES.
+        self.trickles = {}
+        self.closing = threading.Event()
         self.calls = []
         self.requests = []
         self.issues = {}
@@ -131,6 +147,7 @@ class RemoteServer:
         return self
 
     def __exit__(self, *exc):
+        self.closing.set()
         for listener in list(self.listeners):
             listener["closed"].set()
         self.server.shutdown()
@@ -228,6 +245,19 @@ class RemoteServer:
                 self.end_headers()
                 self.wfile.write(data)
 
+            def trickle(self, kind):
+                start, again = TRICKLES[kind]
+                end = time.monotonic() + TRICKLE_SECONDS
+                try:
+                    self.wfile.write(start)
+                    while time.monotonic() < end and not outer.closing.is_set():
+                        self.wfile.write(again)
+                        self.wfile.flush()
+                        time.sleep(0.02)
+                except OSError:
+                    pass
+                self.close_connection = True
+
             def read_body(self):
                 length = int(self.headers.get("Content-Length") or 0)
                 return self.rfile.read(length) if length else b""
@@ -249,6 +279,8 @@ class RemoteServer:
             def do_GET(self):
                 self.record(b"")
                 path = urlsplit(self.path).path
+                if path in outer.trickles:
+                    return self.trickle(outer.trickles[path])
                 if path.startswith("/.well-known/oauth-protected-resource"):
                     if outer.auth != "oauth":
                         return self.reply(404, {"error": "not_found"})
@@ -337,6 +369,8 @@ class RemoteServer:
                 method = message.get("method")
                 if "method" not in message:
                     return self.reply(202)
+                if method in outer.trickles:
+                    return self.trickle(outer.trickles[method])
                 if outer.mode == "legacy":
                     if method == "initialize":
                         session = secrets.token_hex(8)

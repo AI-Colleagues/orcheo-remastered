@@ -31,7 +31,7 @@ USERNS_SYSCTLS = {
         "sys/kernel/apparmor_restrict_unprivileged_userns"
     ),
 }
-SCHEMA_VERSIONS = {1, 2, 3, 4, 5}
+SCHEMA_VERSIONS = {1, 2, 3, 4, 5, 6}
 MIN_POSTGRESQL = 170000
 # Repairs for the worker's own profile diagnostics, raised by launch().
 PROFILE_HINTS = {

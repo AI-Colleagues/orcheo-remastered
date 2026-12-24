@@ -978,8 +978,10 @@ existing database, and follow the same rules.
   for `ORCHEO_SMTP_HOST` and verifies against the trusted roots of the API's
   host. `none` uses no TLS.
 - A session pairs a 15-minute access token with a refresh token that changes
-  on every use. Replaying a used refresh token ends the session. Console
-  sessions last 12 hours and agent sessions 30 days.
+  on every use. Replaying a used refresh token, however many renewals ago it
+  was used, ends the session: the digests of used tokens are kept until the
+  session is removed. Console sessions last 12 hours and agent sessions 30
+  days.
 - A session belongs to an actor and acts with the grant's current
   permissions. It ends when it is signed out or disconnected, when the grant's
   email or token changes, or when the restore epoch changes. Sessions sit

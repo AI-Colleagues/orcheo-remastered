@@ -1001,7 +1001,7 @@ def command(args):
     service = local_service()
     if name == "migrate":
         service.storage.migrate()
-        return {"schemaVersion": 5}, [], 0
+        return {"schemaVersion": 6}, [], 0
     if name == "init":
         from .service import token_hash
 

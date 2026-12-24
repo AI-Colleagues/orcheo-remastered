@@ -522,6 +522,37 @@ def test_email_sign_in_sessions(api):
 
 
 @needs_db
+def test_replaying_any_used_refresh_token_ends_the_session(api):
+    service, client, mailbox, token, auth = api
+    service.change_grant(token, "ada", ["read"], email="ada@example.com")
+
+    def renew(refresh_token):
+        return client.call("POST", "/auth/refresh", {"refreshToken": refresh_token})
+
+    stolen = sign_in(client, mailbox, "ada@example.com", 1)["refreshToken"]
+    thief = renew(renew(renew(stolen)["refreshToken"])["refreshToken"])
+    # The owner presents the copy the thief renewed three times over.
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        renew(stolen)
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        client.call("GET", "/workspace", token=thief["accessToken"])
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        renew(thief["refreshToken"])
+
+    # Used tokens are kept only as long as their session.
+    with auth.db() as conn:
+        used = "SELECT count(*) AS n FROM auth_used_refresh_tokens WHERE workspace_id=%s"
+        assert conn.execute(used, (service.workspace,)).fetchone()["n"] == 3
+        conn.execute(
+            "UPDATE auth_sessions SET expires=clock_timestamp() - interval '2 days' "
+            "WHERE workspace_id=%s",
+            (service.workspace,),
+        )
+        auth.prune(conn)
+        assert conn.execute(used, (service.workspace,)).fetchone()["n"] == 0
+
+
+@needs_db
 def test_email_sign_in_is_rate_limited(api):
     _, client, _, _, _ = api
     for _ in range(5):

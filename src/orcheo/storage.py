@@ -102,12 +102,19 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     epoch text NOT NULL, email text, token_hash text, client_id text,
     scopes jsonb, access_hash text NOT NULL UNIQUE,
     access_expires timestamptz NOT NULL, refresh_hash text NOT NULL UNIQUE,
-    previous_refresh_hash text,
     expires timestamptz NOT NULL,
     created timestamptz NOT NULL DEFAULT clock_timestamp(), revoked timestamptz,
     PRIMARY KEY(workspace_id, id),
     CHECK (email IS NOT NULL OR token_hash IS NOT NULL)
 );
+-- Refresh tokens already exchanged: presenting one again ends its session.
+CREATE TABLE IF NOT EXISTS auth_used_refresh_tokens (
+    workspace_id text, refresh_hash text, session_id text NOT NULL,
+    PRIMARY KEY(workspace_id, refresh_hash),
+    FOREIGN KEY(workspace_id, session_id) REFERENCES auth_sessions ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS auth_used_refresh_tokens_session
+    ON auth_used_refresh_tokens(workspace_id, session_id);
 CREATE TABLE IF NOT EXISTS oauth_clients (
     workspace_id text REFERENCES workspaces, id text, record jsonb NOT NULL,
     secret_hash text, created timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -242,7 +249,7 @@ class Storage:
             conn.execute(TRIGGERS_SCHEMA)
             conn.execute(REMOTES_SCHEMA)
             conn.execute(
-                "INSERT INTO schema_migrations(version) VALUES (1), (2), (3), (4), (5) ON CONFLICT DO NOTHING"
+                "INSERT INTO schema_migrations(version) VALUES (1), (2), (3), (4), (5), (6) ON CONFLICT DO NOTHING"
             )
 
     def initialize(self, actor, token_hash, permissions):

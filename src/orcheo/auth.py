@@ -455,7 +455,7 @@ class Auth:
         row = conn.execute(
             """
             UPDATE auth_sessions SET access_hash=%s, refresh_hash=%s,
-                previous_refresh_hash=refresh_hash, scopes=COALESCE(%s, scopes),
+                scopes=COALESCE(%s, scopes),
                 access_expires=LEAST(expires, clock_timestamp() + make_interval(secs => %s))
             WHERE workspace_id=%s AND refresh_hash=%s AND revoked IS NULL
               AND expires > clock_timestamp()
@@ -480,10 +480,16 @@ class Auth:
         if row is None:
             conn.execute(
                 "UPDATE auth_sessions SET revoked=clock_timestamp() "
-                "WHERE workspace_id=%s AND previous_refresh_hash=%s AND revoked IS NULL",
-                (self.workspace, hashed),
+                "WHERE workspace_id=%s AND revoked IS NULL AND id="
+                "(SELECT session_id FROM auth_used_refresh_tokens "
+                "WHERE workspace_id=%s AND refresh_hash=%s)",
+                (self.workspace, self.workspace, hashed),
             )
             return None
+        conn.execute(
+            "INSERT INTO auth_used_refresh_tokens VALUES (%s,%s,%s)",
+            (self.workspace, hashed, row["id"]),
+        )
         return row, access, new_refresh
 
     def end_session(self, conn, token, client_id=None):

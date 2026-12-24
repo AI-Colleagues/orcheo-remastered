@@ -488,6 +488,17 @@ environment file (see `workspace.env.example`) and restart the API. Without
 development only, `ORCHEO_AUTH_LOG_CODES=1` writes codes to the API's
 standard error instead of sending them.
 
+With `ORCHEO_SMTP_TLS` set to `starttls` (the default) or `ssl`, the API sends
+only to a mail server whose certificate is valid for `ORCHEO_SMTP_HOST`.
+Otherwise no code arrives, and the API logs `could not send a sign-in code:
+SSLCertVerificationError`. For a relay with a certificate from a private CA,
+add the CA to the host's trust store (on Debian or Ubuntu, copy it to
+`/usr/local/share/ca-certificates/` with a `.crt` name and run
+`update-ca-certificates`), then restart the API. `SSL_CERT_FILE` in the
+environment file also works, but it names the CA file for every connection the
+service makes, remote servers included, so that file needs the public roots
+too.
+
 A code has six digits, expires after 15 minutes, works once and allows five
 tries. The API answers a request for a code, and a wrong code, the same way
 whether or not the address has a grant, and it limits requests per address

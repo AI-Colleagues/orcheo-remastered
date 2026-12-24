@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import smtplib
+import ssl
 import sys
 import threading
 import time
@@ -183,10 +184,15 @@ class SmtpMailer:
         message["To"] = to
         message["Subject"] = subject
         message.set_content(body)
-        factory = smtplib.SMTP_SSL if self.tls == "ssl" else smtplib.SMTP
-        with factory(self.host, self.port, timeout=20) as smtp:
+        # Without a context, smtplib accepts any certificate.
+        context = ssl.create_default_context()
+        if self.tls == "ssl":
+            server = smtplib.SMTP_SSL(self.host, self.port, timeout=20, context=context)
+        else:
+            server = smtplib.SMTP(self.host, self.port, timeout=20)
+        with server as smtp:
             if self.tls == "starttls":
-                smtp.starttls()
+                smtp.starttls(context=context)
             if self.username:
                 smtp.login(self.username, self.password or "")
             smtp.send_message(message)

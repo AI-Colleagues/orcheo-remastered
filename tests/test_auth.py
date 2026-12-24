@@ -3,18 +3,27 @@
 from __future__ import annotations
 
 import base64
+import datetime
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import secrets
+import socketserver
+import ssl
 import threading
+from contextlib import contextmanager
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from orcheo.api import create_server
 from orcheo.auth import (
@@ -24,6 +33,7 @@ from orcheo.auth import (
     OAuthError,
     RateLimiter,
     RateLimited,
+    SmtpMailer,
     form_fields,
     normalize_email,
     pkce_matches,
@@ -127,6 +137,172 @@ def test_pkce_scopes_forms_and_limits():
     with pytest.raises(RateLimited) as caught:
         limiter.check("k", 2, 60)
     assert 1 <= caught.value.retry_after <= 60
+
+
+def certificates(directory, host):
+    """A private CA's certificate, and a certificate and key it issued to host."""
+
+    def issue(name, issuer, issuer_key, key, extensions):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        builder = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(issuer)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                    issuer_key.public_key()
+                ),
+                False,
+            )
+        )
+        for extension, critical in extensions:
+            builder = builder.add_extension(extension, critical)
+        return builder.sign(issuer_key, hashes.SHA256()).public_bytes(
+            serialization.Encoding.PEM
+        )
+
+    def named(common):
+        return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common)])
+
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    key = ec.generate_private_key(ec.SECP256R1())
+    usage = dict.fromkeys(
+        (
+            "digital_signature", "content_commitment", "key_encipherment",
+            "data_encipherment", "key_agreement", "key_cert_sign", "crl_sign",
+            "encipher_only", "decipher_only",
+        ),
+        False,
+    )
+    directory.mkdir()
+    paths = [directory / name for name in ("ca.pem", "server.pem", "server.key")]
+    paths[0].write_bytes(
+        issue(
+            named("test CA"), named("test CA"), ca_key, ca_key,
+            [
+                (x509.BasicConstraints(ca=True, path_length=None), True),
+                (x509.KeyUsage(**{**usage, "key_cert_sign": True}), True),
+            ],
+        )
+    )
+    paths[1].write_bytes(
+        issue(
+            named(host), named("test CA"), ca_key, key,
+            [
+                (
+                    x509.SubjectAlternativeName(
+                        [x509.IPAddress(ipaddress.ip_address(host))]
+                    ),
+                    False,
+                ),
+                (x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False),
+            ],
+        )
+    )
+    paths[2].write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    return paths
+
+
+@contextmanager
+def mail_server(certificate, key, implicit):
+    """A mail server that records the commands it is sent."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certificate, key)
+    commands = []
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            connection = self.request
+            connection.settimeout(10)
+            try:
+                if implicit:
+                    connection = context.wrap_socket(connection, server_side=True)
+                lines, body = connection.makefile("rb"), False
+                connection.sendall(b"220 mail\r\n")
+                while line := lines.readline():
+                    text = line.decode().rstrip("\r\n")
+                    if body:
+                        body = text != "."
+                        if not body:
+                            connection.sendall(b"250 ok\r\n")
+                        continue
+                    command = text.split(" ")[0].upper()
+                    commands.append(command)
+                    if command == "EHLO":
+                        connection.sendall(
+                            b"250-mail\r\n250-AUTH PLAIN\r\n250 STARTTLS\r\n"
+                        )
+                    elif command == "STARTTLS":
+                        connection.sendall(b"220 go\r\n")
+                        connection = context.wrap_socket(connection, server_side=True)
+                        lines = connection.makefile("rb")
+                    elif command == "AUTH":
+                        connection.sendall(b"235 ok\r\n")
+                    elif command == "DATA":
+                        body = True
+                        connection.sendall(b"354 go\r\n")
+                    elif command == "QUIT":
+                        connection.sendall(b"221 bye\r\n")
+                        return
+                    else:
+                        connection.sendall(b"250 ok\r\n")
+            except OSError:  # the client refused the certificate
+                pass
+
+    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield server.server_address[1], commands
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("tls", ["starttls", "ssl"])
+def test_mail_goes_only_to_a_server_with_a_verified_certificate(
+    tmp_path, monkeypatch, tls
+):
+    def send(host, port):
+        SmtpMailer(
+            host, port, "o@example.com", "orcheo", "smtp-password", tls
+        ).send("ada@example.com", "Your code", "123456")
+
+    ca, certificate, key = certificates(tmp_path / "relay", "127.0.0.1")
+    with mail_server(certificate, key, tls == "ssl") as (port, commands):
+        with pytest.raises(ssl.SSLCertVerificationError):
+            send("127.0.0.1", port)
+        # Neither the password nor the code was sent.
+        assert not {"AUTH", "MAIL", "DATA"} & set(commands)
+        # A private CA is trusted as OpenSSL is told to trust it.
+        monkeypatch.setenv("SSL_CERT_FILE", str(ca))
+        # A certificate for another name is still refused.
+        with pytest.raises(ssl.SSLCertVerificationError):
+            send("localhost", port)
+        send("127.0.0.1", port)
+        assert {"AUTH", "MAIL", "DATA"} <= set(commands)
+
+
+def test_mail_without_tls_needs_no_certificate(tmp_path):
+    _, certificate, key = certificates(tmp_path / "relay", "127.0.0.1")
+    with mail_server(certificate, key, False) as (port, commands):
+        SmtpMailer("127.0.0.1", port, "o@example.com", tls="none").send(
+            "ada@example.com", "Your code", "123456"
+        )
+        assert "DATA" in commands and "STARTTLS" not in commands
 
 
 def test_the_rate_limit_table_forgets_keys_that_fall_idle(monkeypatch):

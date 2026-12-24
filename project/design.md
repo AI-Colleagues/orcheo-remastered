@@ -973,6 +973,10 @@ existing database, and follow the same rules.
   tries. Requests for codes are limited per address and per client address,
   and neither their answer nor the answer to a wrong code reveals whether an
   address has a grant.
+- With `ORCHEO_SMTP_TLS` at `starttls`, the default, or `ssl`, a code and the
+  mail server's password are sent only to a server whose certificate is valid
+  for `ORCHEO_SMTP_HOST` and verifies against the trusted roots of the API's
+  host. `none` uses no TLS.
 - A session pairs a 15-minute access token with a refresh token that changes
   on every use. Replaying a used refresh token ends the session. Console
   sessions last 12 hours and agent sessions 30 days.

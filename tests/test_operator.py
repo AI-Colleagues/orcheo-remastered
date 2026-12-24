@@ -372,3 +372,9 @@ def test_connections_apply_refuses_remote_entries_it_could_not_keep(tmp_path):
     )
     with pytest.raises(Diagnostic, match="INVALID_NEW_CONNECTION_ID"):
         service.connections_apply(token, [reused], False)
+
+
+@pytest.mark.parametrize("code", ["UNKNOWN_REFRESH_STEP", "INVALID_FIXTURE_NAME"])
+def test_agents_get_a_hint_for_a_code_they_can_act_on(code):
+    result = mcp_server.failure({"code": code})["structuredContent"]
+    assert result["diagnostics"][0].get("hint")

@@ -253,12 +253,19 @@ def scope_list(value, default=SCOPES):
 def redirect_uri_problem(uri):
     if not isinstance(uri, str) or not uri or len(uri) > 2000:
         return "Redirect URIs must be non-empty strings"
+    if "\\" in uri or any(c.isspace() for c in uri):
+        # Neither belongs in a URI. A browser's parser strips or treats some
+        # of them differently than urlsplit does, which can disagree with
+        # the host this function and the one a browser navigates to.
+        return "Redirect URIs can't contain a backslash or whitespace"
     parts = urlsplit(uri)
     scheme = parts.scheme.lower()
     if not scheme or parts.fragment or "#" in uri:
         return "Redirect URIs need a scheme and no fragment"
     if scheme in FORBIDDEN_SCHEMES:
         return f"The {scheme} scheme is not allowed"
+    if parts.username or parts.password:
+        return "Redirect URIs can't carry a username or password"
     if scheme == "http" and not (parts.hostname and is_loopback(parts.hostname)):
         return "Plain http redirect URIs must be loopback"
     if scheme in ("http", "https") and not parts.hostname:
@@ -970,6 +977,12 @@ class Auth:
             redirect = params.get("redirect_uri")
             if redirect is None and len(record["redirect_uris"]) == 1:
                 redirect = record["redirect_uris"][0]
+            # The presented URI, not only the registered ones, ends up shown
+            # on the consent page and used for the final redirect, so it
+            # must pass the same checks even when it only loopback-matches
+            # a registered one.
+            if redirect is not None and redirect_uri_problem(redirect):
+                return None, OAuthError("invalid_request", "Invalid redirect URI")
             if not any(
                 redirect_matches(r, redirect)
                 for r in record["redirect_uris"]

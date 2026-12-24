@@ -26,6 +26,7 @@ from orcheo.remote import (
     contract,
     decode,
     fingerprint,
+    inline_refs,
     manifest,
 )
 from orcheo.schemas import first_error
@@ -144,6 +145,25 @@ def test_a_ref_that_is_only_a_value_or_a_name_is_kept():
         outside = {"type": "object", "properties": {name: {"$ref": "other.json"}}}
         with pytest.raises(ValueError):
             check_tool({**DEFAULT_TOOLS["get_issue"], "inputSchema": outside})
+
+
+def test_a_large_enum_referenced_many_times_stays_bounded():
+    """Keeping a `$ref` under `enum` (and the other instance keywords) as
+    data, rather than walking it, must not let a schema's size escape the
+    budget once it is inlined wherever that `$ref` is used."""
+    big = {"type": "string", "enum": [f"v{i:07d}" for i in range(10_000)]}
+    schema = {
+        "type": "object",
+        "$defs": {"big": big},
+        "properties": {f"p{i}": {"$ref": "#/$defs/big"} for i in range(3000)},
+    }
+    assert len(json.dumps(schema)) < 250_000  # the listing itself is modest
+    start = time.perf_counter()
+    assert inline_refs(schema) is None  # too large once every $ref is inlined
+    # Charging the shared enum's size once it is first seen, rather than
+    # only at the very end, keeps this from building the fully inlined
+    # (and far larger) structure before giving up.
+    assert time.perf_counter() - start < 0.5
 
 
 @pytest.mark.parametrize("keyword", ["$ref", "$dynamicRef"])

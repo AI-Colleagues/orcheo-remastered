@@ -210,6 +210,21 @@ def inline_refs(schema, limit=MAX_BYTES):
         return node
 
     budget = [limit]
+    # An instance-keyword value (see below) is copied in rather than walked,
+    # so its size never decrements the budget per node the way the rest of
+    # the walk does. Charge it once per distinct value, by its own size, so
+    # a value many `$ref`s point at is still bounded, and repeating that
+    # charge for the same object is cheap.
+    weighed = {}
+
+    def charge(value):
+        cost = weighed.get(id(value))
+        if cost is None:
+            cost = len(canonical(value))
+            weighed[id(value)] = cost
+        budget[0] -= cost
+        if budget[0] < 0:
+            raise OverflowError
 
     def walk(node, stack, names=False):
         budget[0] -= 1
@@ -232,6 +247,7 @@ def inline_refs(schema, limit=MAX_BYTES):
             if names:
                 rest[key] = walk(value, stack)
             elif key in INSTANCE_KEYWORDS:
+                charge(value)
                 rest[key] = value
             else:
                 rest[key] = walk(value, stack, key in NAME_MAPS)

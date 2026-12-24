@@ -84,6 +84,10 @@ def test_redirect_uri_rules():
         "file:///etc/passwd",
         "/relative",
         "myapp:",
+        "https://user:pw@client.example/cb",
+        "https://user@client.example/cb",
+        r"http://localhost:9\@127.0.0.1/cb",
+        r"https://evil.example\@client.example/cb",
     ):
         assert redirect_uri_problem(bad), bad
     assert redirect_matches("http://127.0.0.1/cb", "http://127.0.0.1:5123/cb")
@@ -728,3 +732,39 @@ def test_authorization_requests_are_bounded_without_email(api):
     status, body, _ = client.raw("GET", "/oauth/authorize")
     assert status == 429 and body["error"] == "slow_down"
     assert len(stored()) == PENDING_REQUESTS
+
+
+@needs_db
+def test_a_presented_redirect_uri_must_pass_the_same_checks(api):
+    """A loopback-matching presented redirect_uri still must be well-formed:
+    the presented string, not only the registered one, is what the consent
+    page shows and the final redirect uses."""
+    service, client, _, _, _ = api
+    status, registered, _ = client.raw(
+        "POST",
+        "/oauth/register",
+        {
+            "redirect_uris": ["http://127.0.0.1/cb"],
+            "token_endpoint_auth_method": "none",
+        },
+    )
+    assert status == 201
+    _, challenge = pkce()
+    status, body, _ = client.raw(
+        "GET",
+        "/oauth/authorize?"
+        + urlencode(
+            {
+                "response_type": "code",
+                "client_id": registered["client_id"],
+                # Loopback-matches the registered URI by hostname and path,
+                # as RFC 8252 allows for a different port, but carries a
+                # backslash a browser would read differently than Python's
+                # urlsplit does.
+                "redirect_uri": r"http://localhost:9\@127.0.0.1/cb",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+            }
+        ),
+    )
+    assert status == 400 and body["error"] == "invalid_request"

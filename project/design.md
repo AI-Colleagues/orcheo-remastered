@@ -1231,7 +1231,9 @@ than a surprise after one.
    listing invalid. What `const`, `default`, `enum` and `examples` hold is a
    value, not a schema, so a `$ref` there is kept as written. Orcheo never
    retrieves a reference, for any schema it checks a value against: one that
-   doesn't resolve within the schema accepts nothing.
+   doesn't resolve within the schema accepts nothing. A value kept this way
+   still counts toward the size an inlined schema may reach, so a `$ref`
+   many properties share can't be inlined once per use for free.
 2. **Classify.** A tool whose `readOnlyHint` is `true` is a read. Every
    other tool is a write, which matches the protocol's default of `false`
    for an absent hint. No reply from a remote write is known to guarantee
@@ -1874,7 +1876,10 @@ are limited per client address; denied tokens and failed verifications
 together allow 60 per address in five minutes, after which the API answers
 `429`. A request refused only because the grant lacks a permission doesn't
 count. Anyone can register an OAuth client, so the consent page shows the
-client's redirect host and warns that a client chooses its own name.
+client's redirect host and warns that a client chooses its own name. A
+redirect URI, registered or presented at `/oauth/authorize`, is refused if
+it carries a username or password or contains a backslash, so the host the
+page shows is the one a browser would actually navigate to.
 
 The [operator guide](../deploy/README.md) gains a proxy configuration that
 meets these rules, and the release acceptance checks them against the

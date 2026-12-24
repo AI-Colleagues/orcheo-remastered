@@ -52,7 +52,7 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
    [profiles.example.toml](profiles.example.toml) to the path in
    `ORCHEO_PROFILES`. Its reviewed values are completed during
    [server curation](#curate-server-builds). A host that uses only
-   [remote servers](#remote-servers) needs no profile file: remove the
+   [remote servers](#remote-mcp-servers) needs no profile file: remove the
    `ORCHEO_PROFILES` line from its environment file, and `orcheo doctor`
    skips the sandbox and profile checks.
 8. **Initialize the workspace,** once:
@@ -73,8 +73,15 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
     systemctl enable --now orcheo-api@default
     ```
 
-11. **Curate server builds** as the [next section](#curate-server-builds)
-    describes. It ends by checking the host again and starting the worker.
+11. **Start the worker;** runs stay queued until it runs. A host with local
+    servers first [curates their builds](#curate-server-builds), which ends by
+    checking the host again and starting the worker. A host that uses only
+    [remote servers](#remote-mcp-servers) has no builds to curate, so start it
+    now:
+
+    ```sh
+    systemctl enable --now orcheo-worker@default
+    ```
 
 `orcheo doctor` checks the platform, systemd, cgroup v2, a trial bubblewrap
 sandbox as the service account when a local server profile is configured, the

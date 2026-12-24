@@ -63,6 +63,13 @@ function parseHash() {
   return index < 0 ? { path: raw, query: new URLSearchParams() } : { path: raw.slice(0, index), query: new URLSearchParams(raw.slice(index + 1)) };
 }
 
+// The current page as a `next` link for signing in again.
+function currentRoute() {
+  const { path, query } = parseHash();
+  const search = query.toString();
+  return search ? `${path}?${search}` : path;
+}
+
 function decodeHashPath(hash) {
   const value = hash.replace(/^#/, "");
   return value.startsWith("/") ? value : "/";
@@ -147,8 +154,7 @@ async function render() {
     return;
   }
   if (!getToken()) {
-    const search = query.toString();
-    redirectToSignIn(search ? `${path}?${search}` : path);
+    redirectToSignIn(currentRoute());
     return;
   }
   if (!state.status) {
@@ -198,7 +204,10 @@ async function loadStatus() {
 
 function handleSessionError(error) {
   if (error.code === "ACCESS_DENIED") {
-    signOut("Your token is no longer accepted. Sign in again.");
+    // Signing in again returns to this page. A second refused request finds
+    // the sign-in page already there, holding the link.
+    const { path, query } = parseHash();
+    signOut("Your token is no longer accepted. Sign in again.", path === "/signin" ? query.get("next") : currentRoute());
     return;
   }
   destroyShell();
@@ -231,14 +240,14 @@ async function refreshStatus() {
   return state.status;
 }
 
-function signOut(message) {
+function signOut(message, next = null) {
   // End the server session too; a grant token stays valid.
   if (isSession()) api.logout().catch(() => {});
   clearToken();
   state.status = null;
   teardownPage();
   destroyShell();
-  redirectToSignIn(null, message);
+  redirectToSignIn(next, message);
 }
 
 function ensureShell() {

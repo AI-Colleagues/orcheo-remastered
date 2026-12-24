@@ -110,8 +110,11 @@ A recipe is one Python file:
     workflow = graph.compile(name="latest-release", output={"tag": state.fetch.tag_name})
 
 Arguments are literal JSON values or references such as state.<input> and
-state.<step>.<field>. Join a sequence with one edge between each adjacent
-pair of steps. Get each tool's arguments and result shape from show_node."""
+state.<step>.<field>. An argument whose name Python can't write as a
+keyword, such as reply-to or from, goes in a dictionary written in place:
+send(subject=state.subject, **{"reply-to": state.sender}). Join a sequence
+with one edge between each adjacent pair of steps. Get each tool's arguments
+and result shape from show_node."""
 
 FIXTURE_GUIDE = """\
 A fixture lists the calls that should occur, asserts each call's target and

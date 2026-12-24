@@ -193,6 +193,51 @@ def test_offline_validation_works_from_a_snapshot_with_the_network_disabled(monk
         compile_source(SOURCE.replace("key=state.key", "id=state.key"), "recipe.py", catalog)
 
 
+def test_names_python_cannot_write_are_passed_in_a_dictionary():
+    names = ["$ref", "filter.status", "from", "reply-to"]
+    tool = {
+        **DEFAULT_TOOLS["get_issue"],
+        "inputSchema": {
+            "type": "object",
+            "properties": {name: {"type": "string"} for name in names},
+            "required": names,
+        },
+    }
+    generated = manifest("tracker", "tracker", {"get_issue": tool})
+    catalog = Catalog([generated], {"tracker": generated["version"]})
+
+    def build(arguments):
+        source = f"""from orcheo import END, START, StateGraph, state, tool
+send = tool("tracker.get_issue")
+graph = StateGraph(inputs={{"who": str}})
+graph.add_node("send", send({arguments}))
+graph.add_edge(START, "send")
+graph.add_edge("send", END)
+workflow = graph.compile(name="send", output={{}})
+"""
+        return compile_source(source, "recipe.py", catalog)
+
+    written = build(
+        '**{"$ref": "a", "filter.status": "b", "from": "c", "reply-to": state.who}'
+    )
+    assert list(written.plan["steps"]["send"]["args"]) == names
+
+    # The diagnostics show how to write them.
+    with pytest.raises(Diagnostic) as missing:
+        build("")
+    assert missing.value.data["code"] == "MISSING_ARGUMENT"
+    assert (
+        "**{'$ref': ..., 'filter.status': ..., 'from': ..., 'reply-to': ...}"
+        in missing.value.data["hint"]
+    )
+    with pytest.raises(Diagnostic) as unknown:
+        build('reply_to="a"')
+    assert unknown.value.data["code"] == "UNKNOWN_ARGUMENT"
+    assert unknown.value.data["hint"].endswith(
+        "Rename reply_to to reply-to, written as **{'reply-to': ...}."
+    )
+
+
 def test_nullable_remote_arguments_and_results_compile():
     tools = {
         "get_issue": {
@@ -504,6 +549,31 @@ def test_a_remote_recipe_resolves_publishes_and_runs(tmp_path):
         assert result["outputs"] == {"issue": "ENG-1"}
         assert calls(server, "create_issue") == [
             {"name": "create_issue", "arguments": {"team": "eng", "title": "Fix it"}}
+        ]
+
+
+@needs_database
+def test_arguments_from_a_dictionary_reach_the_server_under_their_names(tmp_path):
+    service = workspace(tmp_path)
+    source = SOURCE.replace(
+        "title=state.fetch.title",
+        '**{"title": state.fetch.title, "reply-to": state.team, "from": "bot"}',
+    )
+    sent = {"team": "eng", "title": "Fix it", "reply-to": "eng", "from": "bot"}
+    with RemoteServer() as server:
+        properties = server.tools["create_issue"]["inputSchema"]["properties"]
+        properties["reply-to"] = properties["from"] = {"type": "string"}
+        service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        candidate = service.resolve(TOKEN, RECIPE, source, "new")
+        data = fixtures(candidate["lock"])
+        data["success.json"]["steps"]["file"]["expectArgs"] = sent
+        published, _ = publish(service, source, data=data)
+        run = submit(service, published)
+        work(service)
+        result = service.get_run(TOKEN, run["id"])
+        assert result["state"] == "succeeded", result
+        assert calls(server, "create_issue") == [
+            {"name": "create_issue", "arguments": sent}
         ]
 
 

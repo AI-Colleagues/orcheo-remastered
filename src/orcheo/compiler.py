@@ -156,6 +156,27 @@ def literal_value(expr):
     return expr
 
 
+def keyword_name(name):
+    """Whether Python can write an argument of this name as a keyword."""
+    return name.isidentifier() and not keyword.iskeyword(name)
+
+
+def unpacked(names):
+    """How a step call writes arguments that can't be keywords."""
+    return "**{" + ", ".join(f"{name!r}: ..." for name in names) + "}"
+
+
+def argument_site(call, name):
+    """The keyword, or the key in a ** dictionary, that names an argument."""
+    for item in call.keywords:
+        if item.arg == name:
+            return item
+        if item.arg is None:
+            for key in item.value.keys:
+                if key.value == name:
+                    return key
+
+
 def write_set(plan):
     return [step for step in plan["route"] if plan["steps"][step]["effect"] == "write"]
 
@@ -220,27 +241,41 @@ class Compiler:
             )
         result = {}
         for arg in expr.keywords:
-            if arg.arg is None:
+            if arg.arg is not None:
+                written = [(arg.arg, arg.value, arg)]
+            elif names is None and isinstance(arg.value, ast.Dict):
+                # A step call takes whatever names its tool has, so it may
+                # spell out in a dictionary those Python can't write.
+                values = self.mapping(arg.value)
+                for key in arg.value.keys:
+                    # Refuses, as for a value, a string that isn't valid text.
+                    self.expression(key)
+                written = zip(values, values.values(), arg.value.keys)
+            else:
                 self.fail(
                     "UNSUPPORTED_SYNTAX",
                     arg,
-                    hint="Pass each keyword argument by name, without **.",
+                    hint="Pass each keyword argument by name, without **."
+                    if names is not None
+                    else "Only a dictionary written out in place can follow **, "
+                    'such as **{"reply-to": state.sender}.',
                 )
-            if arg.arg in result:
-                self.fail(
-                    "UNSUPPORTED_SYNTAX", arg, hint="Pass each keyword argument once."
-                )
-            if names is not None and arg.arg not in names:
-                self.fail(
-                    "UNSUPPORTED_SYNTAX",
-                    arg,
-                    name=arg.arg,
-                    expected=sorted(names),
-                    hint=f"{label}(...) accepts the keywords {', '.join(sorted(names))}."
-                    if names
-                    else f"{label}(...) takes no keyword arguments.",
-                )
-            result[arg.arg] = arg.value
+            for name, value, site in written:
+                if name in result:
+                    self.fail(
+                        "UNSUPPORTED_SYNTAX", site, hint="Pass each argument once."
+                    )
+                if names is not None and name not in names:
+                    self.fail(
+                        "UNSUPPORTED_SYNTAX",
+                        site,
+                        name=name,
+                        expected=sorted(names),
+                        hint=f"{label}(...) accepts the keywords {', '.join(sorted(names))}."
+                        if names
+                        else f"{label}(...) takes no keyword arguments.",
+                    )
+                result[name] = value
         return result
 
     def name(self, expr):
@@ -786,17 +821,24 @@ class Compiler:
                         ],
                     }
                     if close:
+                        rename = close[0]
+                        if not keyword_name(rename):
+                            rename += f", written as {unpacked(close[:1])}"
                         details["hint"] = (
                             f"Run the catalog search and inspection in repairCommands to confirm "
-                            f"the reviewed arguments. Rename {key} to {close[0]}."
+                            f"the reviewed arguments. Rename {key} to {rename}."
                         )
-                    keyword_node = next(
-                        item for item in node.keywords if item.arg == key
-                    )
-                    self.fail("UNKNOWN_ARGUMENT", keyword_node, **details)
+                    self.fail("UNKNOWN_ARGUMENT", argument_site(node, key), **details)
             missing = set(contract["arguments"].get("required", [])) - args.keys()
             if missing:
-                self.fail("MISSING_ARGUMENT", node, step=step, expected=sorted(missing))
+                details = {"step": step, "expected": sorted(missing)}
+                odd = [name for name in sorted(missing) if not keyword_name(name)]
+                if odd:
+                    details["hint"] = (
+                        "Python can't write these as keywords. Pass them as "
+                        f"{unpacked(odd)}."
+                    )
+                self.fail("MISSING_ARGUMENT", node, **details)
             bound = {}
             for key, arg in args.items():
                 expr = self.expression(arg)

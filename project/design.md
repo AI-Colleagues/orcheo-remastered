@@ -205,6 +205,13 @@ Multiple nodes can use one definition with different argument bindings.
   made of lowercase letters, digits and hyphens, is the recipe ID within
   the workspace. Other compiled graphs are local subgraphs that can be
   referenced by later declarations in the same file.
+- A step call passes each argument as a keyword under the tool's own name.
+  One that Python can't write as a keyword, such as `reply-to`, `from` or
+  `$ref`, goes in a dictionary written in place:
+  `send(**{"reply-to": state.sender})`. Its keys are literal strings, and
+  its values follow the same rules as keyword values. Any argument may be
+  written either way, with the same plan, and naming one twice is an error.
+  `**` before anything else, or in any other call, is refused.
 - `state` is a symbolic reference local to the graph receiving the declaration.
   `state.pulls.items` means the JSON field named `items`. A literal subscript
   can select a non-identifier key or array index. There is no method dispatch.

@@ -426,3 +426,68 @@ def test_columns_count_only_the_lines_python_ends(separator):
     expected = dict(plain.value.data["source"])
     expected["line"] += separator.count("\n")
     assert shifted.value.data["source"] == expected
+
+
+def test_a_step_may_take_arguments_in_a_dictionary():
+    mixed = SOURCE.replace(
+        "content=state.fetch.body", '**{"content": state.fetch.body}'
+    )
+    assert mixed != SOURCE
+    plan = compile_source(mixed, "release.py", Catalog()).plan
+    assert plan == compile_source(SOURCE, "release.py", Catalog()).plan
+
+    # A mistake is reported at the key that makes it.
+    wrong = mixed.replace('"content"', '"contents"')
+    with pytest.raises(Diagnostic) as error:
+        compile_source(wrong, "release.py", Catalog())
+    assert error.value.data["code"] == "UNKNOWN_ARGUMENT"
+    line = wrong.splitlines()[error.value.data["source"]["line"] - 1]
+    assert error.value.data["source"]["column"] == line.index('"contents"') + 1
+
+
+@pytest.mark.parametrize(
+    "old,new,code,hint",
+    [
+        ("content=state.fetch.body", "**state.fetch", None, "written out in place"),
+        ("content=state.fetch.body", "**values", None, "written out in place"),
+        ("content=state.fetch.body", "**{**values}", None, "without **"),
+        (
+            "content=state.fetch.body",
+            "**{state.repo: state.fetch.body}",
+            "EXPECTED_LITERAL_STRING",
+            None,
+        ),
+        (
+            "content=state.fetch.body",
+            '**{"content": "a", "content": "b"}',
+            "DUPLICATE_KEY",
+            None,
+        ),
+        ("content=state.fetch.body", r'**{"\ud800": "x"}', "INVALID_LITERAL", None),
+        # Python's parser lets both of these name an argument twice.
+        (
+            "content=state.fetch.body",
+            'content="a", **{"content": "b"}',
+            None,
+            "once",
+        ),
+        (
+            "content=state.fetch.body",
+            '**{"content": "a"}, **{"content": "b"}',
+            None,
+            "once",
+        ),
+        # Only a step's call takes a dictionary.
+        ('version="1.0.0"', '**{"version": "1.0.0"}', None, "without **"),
+        ("min_length=1", '**{"min_length": 1}', None, "without **"),
+        ("inputs={", "**{'inputs': 1}, x={", None, "without **"),
+        ('name="release-notes"', '**{"name": "release-notes"}', None, "without **"),
+    ],
+)
+def test_other_uses_of_unpacking_are_refused(old, new, code, hint):
+    assert old in SOURCE
+    with pytest.raises(Diagnostic) as error:
+        compile_source(SOURCE.replace(old, new, 1), "release.py", Catalog())
+    assert error.value.data["code"] == (code or "UNSUPPORTED_SYNTAX")
+    if hint:
+        assert hint in error.value.data["hint"]

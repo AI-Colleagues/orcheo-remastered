@@ -40,6 +40,8 @@ RECIPE_HELP = """Recipe shape (replace the illustrative tool selector using node
   workflow = graph.compile(name="my-recipe", output={"result": state.read})
 
 Use literal JSON values and state.<input-or-step>.<field> references as arguments.
+Write an argument Python can't take as a keyword, such as reply-to or from, as
+  send(subject=state.subject, **{"reply-to": state.sender})
 For a sequence use one edge between each adjacent pair of steps.
 Inspect actual argument and result contracts with orcheo nodes show.
 """

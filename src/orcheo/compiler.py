@@ -24,7 +24,7 @@ from .core import (
     pointer,
     source_digest,
 )
-from .schemas import first_error
+from .schemas import bounded_error, first_error
 
 START = "__start__"
 END = "__end__"
@@ -97,8 +97,9 @@ HINTS = {
 PLANNED_IMPORTS = {"node": "custom_node", "each": "iteration", "item": "iteration"}
 
 
-def validation_error(value, schema):
-    error = first_error(value, schema)
+def validation_error(value, schema, remote=False):
+    # A remote tool's schema is its server's, so checking against it has limits.
+    error = (bounded_error if remote else first_error)(value, schema)
     if error is not None:
         return error
     if schema.get("x-nonblank") and isinstance(value, str) and not value.strip():
@@ -114,13 +115,15 @@ def validation_error(value, schema):
     return None
 
 
-def validate_value(value, schema, code, path, step=None):
-    error = validation_error(value, schema)
+def validate_value(value, schema, code, path, step=None, remote=False):
+    where = {} if step is None else {"step": step}
+    try:
+        error = validation_error(value, schema, remote)
+    except Diagnostic as exc:
+        raise Diagnostic(exc.data["code"], path=path, **where) from None
     if error is not None:
-        details = {"path": path + "".join("/" + pointer(part) for part in error)}
-        if step is not None:
-            details["step"] = step
-        raise Diagnostic(code, **details)
+        path += "".join("/" + pointer(part) for part in error)
+        raise Diagnostic(code, path=path, **where)
 
 
 def schema_types(schema):
@@ -709,7 +712,7 @@ class Compiler:
         if warning not in self.diagnostics:
             self.diagnostics.append(warning)
 
-    def check_expression(self, expr, inferred, expected, node, path, step):
+    def check_expression(self, expr, inferred, expected, node, path, step, remote):
         # Either side may list several types, as a nullable value does.
         actual = schema_types(inferred)
         accepted = schema_types(expected)
@@ -730,7 +733,11 @@ class Compiler:
         if expected.get("x-literal") and is_dynamic(expr):
             self.fail("LITERAL_ARGUMENT_REQUIRED", node, step=step, path=path)
         if not is_dynamic(expr):
-            if validation_error(literal_value(expr), expected) is not None:
+            try:
+                error = validation_error(literal_value(expr), expected, remote)
+            except Diagnostic as exc:
+                self.fail(exc.data["code"], node, step=step, path=path)
+            if error is not None:
                 self.fail("INVALID_ARGUMENT_VALUE", node, step=step, path=path)
         elif not reference(expr) and isinstance(expr, dict):
             properties = expected.get("properties", {})
@@ -755,6 +762,7 @@ class Compiler:
                     node,
                     f"{path}/{pointer(key)}",
                     step,
+                    remote,
                 )
         elif isinstance(expr, list):
             for index, value in enumerate(expr):
@@ -765,6 +773,7 @@ class Compiler:
                     node,
                     f"{path}/{index}",
                     step,
+                    remote,
                 )
 
     def compile(self):
@@ -845,7 +854,10 @@ class Compiler:
                 path = f"/steps/{step}/args/{pointer(key)}"
                 expected = properties[key]
                 inferred = self.inferred_schema(expr, available, arg, path, step)
-                self.check_expression(expr, inferred, expected, arg, path, step)
+                remote = contract.get("decoder") == "remote"
+                self.check_expression(
+                    expr, inferred, expected, arg, path, step, remote
+                )
                 bound[key] = expr
             steps[step] = {
                 "tool": tool,

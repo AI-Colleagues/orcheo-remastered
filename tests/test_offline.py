@@ -491,3 +491,36 @@ def test_other_uses_of_unpacking_are_refused(old, new, code, hint):
     assert error.value.data["code"] == (code or "UNSUPPORTED_SYNTAX")
     if hint:
         assert hint in error.value.data["hint"]
+
+
+def test_grants_apply_sends_only_what_it_was_given(monkeypatch):
+    from orcheo import cli as command_line
+
+    sent = []
+    monkeypatch.setattr(
+        command_line, "api", lambda method, path, body: sent.append(body) or {}
+    )
+    monkeypatch.setenv("NEW_TOKEN", "a-new-token")
+    monkeypatch.setenv("EMPTY_TOKEN", "")
+    monkeypatch.delenv("NEW_TOKNE", raising=False)
+
+    def apply(*args):
+        parsed = command_line.parser().parse_args(["grants", "apply", "editor", *args])
+        command_line.command(parsed)
+        return sent[-1]
+
+    assert apply("--token-env", "NEW_TOKEN") == {
+        "actor": "editor",
+        "permissions": None,
+        "credential": "a-new-token",
+        "email": None,
+    }
+    assert apply("--no-permissions")["permissions"] == []
+    assert apply("--permission", "read")["permissions"] == ["read"]
+    before = len(sent)
+    for variable in ("NEW_TOKNE", "EMPTY_TOKEN", ""):
+        with pytest.raises(Diagnostic, match="CREDENTIAL_REQUIRED"):
+            apply("--token-env", variable)
+    with pytest.raises(Diagnostic, match="INVALID_COMMAND"):
+        apply("--permission", "read", "--no-permissions")
+    assert len(sent) == before

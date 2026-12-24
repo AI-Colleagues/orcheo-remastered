@@ -8,6 +8,8 @@ import http.client
 import json
 import os
 import socket
+import subprocess
+import sys
 import threading
 import time
 import tracemalloc
@@ -17,6 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from cryptography.fernet import Fernet
 
+from orcheo import remote, schemas
 from orcheo.catalog import Catalog
 from orcheo.compiler import approval, compile_locked, compile_source
 from orcheo.core import Diagnostic, new_id
@@ -30,7 +33,8 @@ from orcheo.remote import (
     inline_refs,
     manifest,
 )
-from orcheo.schemas import first_error
+from orcheo.runtime import check_arguments, check_result
+from orcheo.schemas import bounded_error, first_error
 from orcheo.service import MCPToken, Service, token_hash
 from orcheo.storage import Storage
 from orcheo.worker import Worker
@@ -244,6 +248,107 @@ def test_checking_a_value_never_fetches_a_reference(keyword, tmp_path, monkeypat
     assert first_error({"key": 1}, within) == ["key"]
 
 
+def chain(depth, combine="allOf", leaf="string"):
+    """A small schema whose references double the work at every level."""
+    defs = {
+        f"d{i}": {combine: [{"$ref": f"#/$defs/d{i + 1}"}] * 2} for i in range(depth)
+    }
+    defs[f"d{depth}"] = {"type": leaf}
+    return {"$defs": defs, "$ref": "#/$defs/d0"}
+
+
+BACKTRACKING = {"type": "string", "pattern": "^(\\w+)*!$"}
+STALLS = "1" * 60
+DIALECT = "https://json-schema.org/draft/2020-12/schema"
+
+
+@pytest.mark.parametrize(
+    "value, schema",
+    [("x", chain(40)), (1, chain(40, "anyOf")), (STALLS, BACKTRACKING)],
+    ids=["references", "failing-anyOf", "pattern"],
+)
+def test_a_check_against_a_servers_schema_stops_in_time(value, schema):
+    start = time.monotonic()
+    with pytest.raises(Diagnostic, match="SCHEMA_CHECK_LIMIT"):
+        bounded_error(value, schema, seconds=1)
+    assert time.monotonic() - start < 10
+
+
+@pytest.mark.parametrize(
+    "value, schema",
+    [
+        ("x", chain(3)),
+        (1, chain(3)),
+        ("ab", {"type": "string", "pattern": "^a"}),
+        ("ba", {"type": "string", "pattern": "^a"}),
+        ({"k": [1, 2]}, {"properties": {"k": {"items": {"const": 1}, "uniqueItems": True}}}),
+    ],
+)
+def test_a_check_in_a_child_process_answers_as_one_in_this_process_does(value, schema):
+    assert bounded_error(value, schema) == first_error(value, schema)
+
+
+def test_a_cheap_check_starts_no_process(monkeypatch):
+    monkeypatch.setattr(
+        schemas.subprocess, "run", lambda *a, **k: pytest.fail("started a process")
+    )
+    # Here `pattern` names a property, and the reference is only an example.
+    schema = {
+        "type": "object",
+        "properties": {"pattern": {"type": "string"}},
+        "examples": [{"$ref": "x"}],
+    }
+    assert bounded_error({"pattern": 1}, schema) == ["pattern"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux limits address space")
+def test_a_check_in_a_child_process_is_held_to_its_memory_limit():
+    request = {"value": 1, "schema": chain(40, "anyOf"), "dialect": DIALECT}
+    done = subprocess.run(
+        [sys.executable, "-I", "-m", "orcheo.schemas", "60"],
+        input=json.dumps(request).encode(),
+        capture_output=True,
+        env={},
+        timeout=30,
+    )
+    assert done.returncode != 0
+
+
+def test_a_servers_pattern_cannot_stall_a_contract_check(monkeypatch):
+    monkeypatch.setattr(schemas, "CHECK_SECONDS", 1)
+    found = {
+        "name": "find",
+        "inputSchema": {"type": "object", "properties": {"q": BACKTRACKING}},
+        "outputSchema": BACKTRACKING,
+    }
+    package = manifest("tracker", "tracker", {"find": found})
+    generated = package["tools"]["find"]
+    for check, value, path in (
+        (check_arguments, {"q": STALLS}, "/steps/one/args"),
+        (check_result, STALLS, "/steps/one/result"),
+    ):
+        with pytest.raises(Diagnostic) as refused:
+            check(generated, value, "one")
+        assert refused.value.data == {
+            "code": "SCHEMA_CHECK_LIMIT",
+            "path": path,
+            "step": "one",
+        }
+    # A literal the recipe passes is checked when it compiles.
+    source = f"""from orcheo import END, START, StateGraph, state, tool
+find = tool("tracker.find")
+graph = StateGraph(inputs={{"q": str}})
+graph.add_node("one", find(q="{STALLS}"))
+graph.add_edge(START, "one")
+graph.add_edge("one", END)
+workflow = graph.compile(name="search", output={{"found": state.one}})
+"""
+    with pytest.raises(Diagnostic) as refused:
+        compile_source(source, catalog=Catalog([package]))
+    assert refused.value.data["code"] == "SCHEMA_CHECK_LIMIT"
+    assert refused.value.data["step"] == "one"
+
+
 def test_offline_validation_works_from_a_snapshot_with_the_network_disabled(monkeypatch):
     import socket
 
@@ -390,7 +495,10 @@ def test_both_protocol_revisions_list_every_page_and_call():
                 tools = session.list_tools()
                 assert sorted(tools) == sorted(DEFAULT_TOOLS)
                 assert len(server.mcp_requests("tools/list")) == 2
-                session.prepare({"tracker.get_issue": fingerprint(tools["get_issue"])})
+                session.prepare(
+                    {"tracker.get_issue": fingerprint(tools["get_issue"])},
+                    {"tracker.get_issue": {"key": "A"}},
+                )
                 session.validate_call("tracker.get_issue", {"key": "A"})
                 handle = session.send_call("tracker.get_issue", {"key": "A"})
                 assert session.call_result(handle, "tracker.get_issue") == {
@@ -1907,3 +2015,56 @@ def test_a_server_that_needs_a_token_only_to_list_asks_for_one(tmp_path):
             TOKEN, server.url, "tracker", "tracker", server.static_token
         )
         assert added["auth"] == "token" and added["snapshot"]["tools"] == 4
+
+
+@needs_database
+def test_arguments_are_checked_outside_the_workspace_lock(tmp_path, monkeypatch):
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+        service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        published, _ = publish(service)
+        run = submit(service, published)
+        check = remote.bounded_error
+
+        def cancel_while_checking(*args):
+            # Cancelling takes the workspace lock, so it can't be held here.
+            with ThreadPoolExecutor(1) as pool:
+                pool.submit(service.cancel, TOKEN, run["id"]).result(timeout=5)
+            return check(*args)
+
+        monkeypatch.setattr(remote, "bounded_error", cancel_while_checking)
+        work(service)
+        result = service.get_run(TOKEN, run["id"])
+        assert result["state"] == "cancelled", result
+        assert server.calls == []
+
+
+@needs_database
+@pytest.mark.parametrize(
+    "schema, code",
+    [
+        # Passing takes every branch; failing stops at the first.
+        (chain(40), "SCHEMA_CHECK_LIMIT"),
+        (chain(40, leaf="integer"), "MCP_INVALID_ARGUMENT"),
+    ],
+    ids=["too-costly", "invalid"],
+)
+def test_the_live_schema_check_fails_a_step_before_its_send(
+    tmp_path, monkeypatch, schema, code
+):
+    monkeypatch.setattr(remote, "CHECK_SECONDS", 1)
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+        live = server.tools["get_issue"]["inputSchema"]
+        live["$defs"] = schema["$defs"]
+        live["properties"]["key"] = {"$ref": schema["$ref"]}
+        service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        # Too large to inline, so only the live check sees it.
+        published, _ = publish(service)
+        run = submit(service, published)
+        work(service)
+        result = service.get_run(TOKEN, run["id"])
+        assert result["state"] == "failed", result
+        assert steps(result)["fetch"]["diagnostic"]["code"] == code
+        assert steps(result)["fetch"]["sent"] is False
+        assert server.calls == []

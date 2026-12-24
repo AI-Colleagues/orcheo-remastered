@@ -57,6 +57,7 @@ const MESSAGES = {
   OPERATIONAL_FAILURE: ["The server hit an internal error", "Check the API service logs on the host."],
   PAUSED_BY_CALLER: ["Paused by hand"],
   PAYLOAD_LIMIT: ["Payload too large"],
+  SCHEMA_CHECK_LIMIT: ["The tool's schema takes too long to check", "Checking a value against the server's schema didn't finish within its limits, so it was refused."],
   ALIAS_IN_USE: ["That alias is taken", "Another connection already uses this alias. Choose another."],
   AUTHORIZATION_SERVER_UNAVAILABLE: ["The sign-in server couldn't be read", "Orcheo couldn't get the authorization server's metadata. Try again shortly."],
   CLIENT_REGISTRATION_FAILED: ["Registration with the provider failed", "The provider refused to register Orcheo, or its answer couldn't be used. Try again, or check the provider's settings."],

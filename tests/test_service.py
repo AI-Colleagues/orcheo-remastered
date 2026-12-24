@@ -588,11 +588,11 @@ def test_cancellation_between_steps_withholds_writer(tmp_path, monkeypatch):
     reached, release = Event(), Event()
     original = LiveExecutor.prepare
 
-    def prepare(self, definition):
+    def prepare(self, definition, args):
         if definition["effect"] == "write":
             reached.set()
             assert release.wait(5)
-        return original(self, definition)
+        return original(self, definition, args)
 
     monkeypatch.setattr(LiveExecutor, "prepare", prepare)
     with ThreadPoolExecutor(1) as pool:
@@ -947,11 +947,11 @@ def test_access_revocation_between_read_and_writer(tmp_path, monkeypatch):
     reached, release = Event(), Event()
     original = LiveExecutor.prepare
 
-    def prepare(self, definition):
+    def prepare(self, definition, args):
         if definition["effect"] == "write":
             reached.set()
             assert release.wait(5)
-        return original(self, definition)
+        return original(self, definition, args)
 
     monkeypatch.setattr(LiveExecutor, "prepare", prepare)
     with ThreadPoolExecutor(1) as pool:
@@ -1153,3 +1153,34 @@ def test_a_state_file_that_cannot_be_read_is_left_as_it_is(tmp_path, monkeypatch
     # Readable again, the history verifies with nothing to acknowledge.
     status = service.workspace_status(TOKEN)
     assert status["verified"] and not status["paused"]
+
+
+def test_a_grant_change_keeps_what_it_leaves_out(tmp_path):
+    service, _, _ = environment(tmp_path)
+    service.change_grant(
+        TOKEN, "runner", ["read", "execute"], "runner-token-for-grant-tests"
+    )
+    replacement = "replacement-token-for-grant-tests"
+    changed = service.change_grant(TOKEN, "runner", None, replacement)
+    assert changed["permissions"] == ["read", "execute"]
+    assert service.epoch(replacement)["epoch"]
+    assert service.change_grant(TOKEN, "runner", [])["permissions"] == []
+    # A new actor given no permissions has none.
+    added = service.change_grant(TOKEN, "new", None, "new-token-for-grant-tests")
+    assert added["permissions"] == []
+
+
+def test_the_last_administrator_with_a_token_keeps_administer(tmp_path):
+    service, _, _ = environment(tmp_path)
+    # Grants are changed from the CLI, so an email sign-in doesn't count.
+    service.change_grant(TOKEN, "mailer", ["administer"], None, "mail@example.test")
+    for permissions in ([], ["read"]):
+        with pytest.raises(Diagnostic, match="LAST_ADMINISTRATOR"):
+            service.change_grant(TOKEN, "operator", permissions)
+    rotated = "rotated-operator-token-for-tests"
+    changed = service.change_grant(TOKEN, "operator", None, rotated)
+    assert changed["permissions"] == ["read", "publish", "execute", "administer"]
+    second = "second-administrator-token-for-tests"
+    service.change_grant(rotated, "second", ["administer"], second)
+    changed = service.change_grant(second, "operator", ["read"])
+    assert changed["permissions"] == ["read"]

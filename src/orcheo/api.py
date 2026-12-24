@@ -373,7 +373,7 @@ def _change_grant(call):
     return call.service.change_grant(
         call.token,
         body["actor"],
-        body["permissions"],
+        body.get("permissions"),
         body.get("credential"),
         body.get("email"),
     )

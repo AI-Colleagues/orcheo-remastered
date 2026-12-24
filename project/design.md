@@ -1093,6 +1093,12 @@ administer access. `orcheo runs list` and `orcheo recipes list` page through
 Administrators can also review access and past administrative actions.
 `GET /grants` (`orcheo grants list`) lists each actor's permissions, email
 address and whether it has a token, never a token or its digest.
+`POST /grants` (`orcheo grants apply`) changes them. Whatever a request
+leaves out keeps its value, so replacing a token keeps the permissions, and
+removing every permission takes `--no-permissions`. `--token-env` must name a
+variable that is set. Grants are changed from the CLI, which signs in with a
+token, so a change that would leave no administrator with one is refused
+with `LAST_ADMINISTRATOR`.
 `GET /audit` (`orcheo audit list`) lists recorded administrative actions
 newest first with their actor, time and details, filtered by action and paged
 like `GET /runs`. Both read a marked snapshot while history is unverified.
@@ -1245,14 +1251,22 @@ than a surprise after one.
    disables it, which issues a new policy version, as for local connections.
    A tool that appears after the connection was added is allowed too.
 3. **Decode.** Check arguments against the input schema at compilation and
-   again before dispatch. A reply's result is its `structuredContent`,
-   validated against the output schema when one is declared. Without
-   structured content, a single text block is the result, parsed as JSON
-   when it is valid JSON and kept as a string otherwise; several text
-   blocks become a list of strings. Other content types are dropped, and a
-   reply without any text becomes `null`. A
-   reply that isn't an error therefore always decodes, so a successful
-   write never becomes `unknown` because of its shape. Structured content
+   again before dispatch, before the workspace lock is taken. A server can
+   write a small schema that takes hours to check against, so checking a
+   value against a remote tool's schema has limits, at compilation, on
+   fixtures, before dispatch and on a reply. A schema with a reference, a
+   `pattern`, `patternProperties`, `uniqueItems` or an `unevaluated` keyword,
+   or one whose size in bytes times the value's is over 10^8, is checked in a
+   child process that is killed after five seconds, or the run's remaining
+   time if less, and may use 512 MiB where the host can enforce it, as Linux
+   can. A check that doesn't finish fails with `SCHEMA_CHECK_LIMIT`. A reply's
+   result is its `structuredContent`, validated against the output schema when
+   one is declared. Without structured content, a single text block is the
+   result, parsed as JSON when it is valid JSON and kept as a string
+   otherwise; several text blocks become a list of strings. Other content
+   types are dropped, and a reply without any text becomes `null`. A reply
+   that isn't an error therefore always decodes, so a successful write never
+   becomes `unknown` because of its shape. Structured content
    that fails a declared output schema records the step as succeeded,
    since the call took effect, and then fails the run. A path into a result
    without an output schema is checked when a later step or the output
@@ -2095,6 +2109,7 @@ that introduces it.
 | `INVALID_NODE_RESULT` | A tool's result breaks its result schema. |
 | `MISSING_STATE_VALUE` | A value read from state isn't there. |
 | `PAYLOAD_LIMIT` | A source, request, message or payload exceeds the size limit. |
+| `SCHEMA_CHECK_LIMIT` | Checking a value against a remote tool's schema didn't finish within its time and memory limits. |
 
 ### Runs and dispatch
 
@@ -2150,6 +2165,7 @@ that introduces it.
 | `ACCESS_DENIED` | The token or session is missing, invalid or lacks the permission. |
 | `INVALID_PERMISSIONS` | A grant names an actor or permission that isn't valid. |
 | `CREDENTIAL_REQUIRED` | A needed token or secret wasn't given, or a grant has neither a token nor an email. |
+| `LAST_ADMINISTRATOR` | A grant change would leave no administrator with a token. |
 | `CREDENTIAL_IN_USE` | Another grant has that token or email. |
 | `EMAIL_SIGN_IN_DISABLED` | No mail server is configured. |
 | `INVALID_EMAIL` | The email address isn't valid. |

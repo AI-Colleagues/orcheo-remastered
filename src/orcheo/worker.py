@@ -130,7 +130,7 @@ class LiveExecutor(Executor):
         with self.send_lock:
             self.stopped.set()
 
-    def prepare(self, definition):
+    def prepare(self, definition, args):
         pin = definition["pin"]
         connection_id = pin["connectionId"]
         with self.service.storage.transaction(
@@ -140,7 +140,7 @@ class LiveExecutor(Executor):
             self.gate(conn, run)
             binding = self.service.check_pin(conn, definition)
         if binding.get("kind") == "remote":
-            return self.prepare_remote(definition, binding)
+            return self.prepare_remote(definition, binding, args)
         expected = {
             step["tool"]: step["pin"]["contractFingerprint"]
             for step in self.record["lock"]["plan"]["steps"].values()
@@ -162,10 +162,11 @@ class LiveExecutor(Executor):
         session.prepare(expected)
         return session
 
-    def prepare_remote(self, definition, binding):
+    def prepare_remote(self, definition, binding, args):
         """One transport session per connection per run. Before each call,
         compare the step's own tool with its pinned fingerprint, listing
-        again unless an acknowledged subscription shows no change."""
+        again unless an acknowledged subscription shows no change, and check
+        the arguments against the live input schema."""
         connection_id = binding["id"]
         session = self.sessions.get(connection_id)
         if session is None:
@@ -173,7 +174,8 @@ class LiveExecutor(Executor):
                 binding, lifetime=max(1, self.deadline - time.monotonic())
             )
             self.sessions[connection_id] = session
-        session.prepare({definition["tool"]: definition["pin"]["contractFingerprint"]})
+        tool = definition["tool"]
+        session.prepare({tool: definition["pin"]["contractFingerprint"]}, {tool: args})
         return session
 
     def gate(self, conn, run):
@@ -201,7 +203,7 @@ class LiveExecutor(Executor):
         sending = False
         answered = False
         try:
-            session = self.prepare(definition)
+            session = self.prepare(definition, args)
             with storage.lock():
                 with storage.transaction(
                     write=True, execution=True, session=self.worker.session, locked=True

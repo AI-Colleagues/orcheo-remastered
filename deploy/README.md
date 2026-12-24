@@ -204,7 +204,11 @@ orcheo grants apply editor --permission read --permission publish --token-env ED
 orcheo grants apply runner --permission read --permission execute --token-env RUNNER_TOKEN
 ```
 
-Revocation uses the same command with the desired remaining permissions.
+Revocation uses the same command with the permissions that remain, or
+`--no-permissions`. Whatever a command leaves out keeps its value, so
+`orcheo grants apply editor --token-env EDITOR_TOKEN` replaces only the token.
+A variable that is unset or empty is an error (`CREDENTIAL_REQUIRED`), and the
+last administrator with a token keeps `administer` (`LAST_ADMINISTRATOR`).
 Review who has access with `orcheo grants list --json`, which shows each
 actor's permissions, email address and whether it has a token, never the
 token itself. Administrative actions, including grant and connection
@@ -556,6 +560,10 @@ still match the pin. If the server changed them, the step fails with
 refreshing that step's pin, and publish. A change to a tool the run doesn't
 use doesn't stop it. **List again** on the connection shows which published
 steps a change affects.
+
+A tool whose schema takes more than five seconds, or too much memory, to
+check a value against fails with `SCHEMA_CHECK_LIMIT`. Before a call, nothing
+is sent. On a reply, the step stays succeeded and the run fails.
 
 Orcheo refreshes access tokens before they expire and once after a refused
 request. If the provider refuses the refresh, runs that use the connection

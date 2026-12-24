@@ -163,6 +163,7 @@ HINTS = {
     "WEBHOOK_REQUIRES_CONSOLE": "Webhooks and their secrets are managed in the console or with the CLI. Agents can create schedules and pause, resume, re-point or delete any trigger.",
     "INVALID_SCHEDULE": "Use a five-field cron expression and an IANA timezone, as reason explains.",
     "TOOL_CONTRACT_CHANGED": "The remote server changed this tool's schema or read-only hint since the revision pinned it, so the step wasn't sent. Resolve with refresh_steps naming the step, update the recipe if its arguments changed, review the new plan and publish.",
+    "SCHEMA_CHECK_LIMIT": "Checking a value against this remote tool's schema didn't finish within its limits. The schema is the server's: use another tool, or ask an administrator about the server.",
     "SIGN_IN_REQUIRED": "The remote connection's sign-in or access token expired or was refused. An administrator must sign in again, or replace the token, on the console's Connections page; the revision needs no change.",
     "MCP_UNAUTHORIZED": "The remote server answered 401. An administrator must check the connection on the console's Connections page. A write that was already sent may have happened: check the provider before retrying.",
     "STREAM_LIMIT": "Too many requests are already waiting. Call again without wait_seconds, or once another wait has ended.",

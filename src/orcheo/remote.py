@@ -9,8 +9,9 @@ stateless 2026-07-28 revision or an earlier one from 2025-03-26 on.
 
 The session mirrors the stdio session's interface, so the worker's
 reservation, send lock and outcome rules apply unchanged: `prepare` lists
-or checks the subscription outside any lock, `validate_call` and
-`send_call` run under the send lock, and `call_result` settles the reply.
+or checks the subscription and checks the arguments outside any lock,
+`validate_call` and `send_call` run under the send lock, and `call_result`
+settles the reply.
 """
 
 from __future__ import annotations
@@ -29,7 +30,13 @@ from jsonschema.validators import validator_for
 
 from . import __version__
 from .core import MAX_BYTES, Diagnostic, canonical, digest, parse_json
-from .schemas import INSTANCE_KEYWORDS, NAME_MAPS, first_error, refers_outside
+from .schemas import (
+    CHECK_SECONDS,
+    INSTANCE_KEYWORDS,
+    NAME_MAPS,
+    bounded_error,
+    refers_outside,
+)
 
 MODERN = "2026-07-28"
 LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26")
@@ -472,6 +479,7 @@ class HTTPSession:
         self.tools = {}
         self.listed_changes = None
         self.expected = {}
+        self.checked = {}
         self.call = None
         self.call_header = None
         self.lock = threading.Lock()
@@ -812,10 +820,12 @@ class HTTPSession:
             and listener.changes == self.listed_changes
         )
 
-    def prepare(self, expected):
-        """Check the step's tools against the live list, and get ready to
-        send. Runs outside the workspace lock: it may list, refresh a token
-        and open the connection the call will use."""
+    def prepare(self, expected, arguments=None):
+        """Check the step's tools against the live list and the `arguments`
+        of its call, by tool, against the live input schema, then get ready
+        to send. Runs outside the workspace lock: it may list, check for a
+        few seconds, refresh a token and open the connection the call will
+        use."""
         if self.closed:
             raise Diagnostic("MCP_VERIFICATION_INVALIDATED")
         if not self.subscribed:
@@ -832,6 +842,11 @@ class HTTPSession:
                 raise Diagnostic("TOOL_CONTRACT_CHANGED", tool=qualified)
         self.expected = dict(expected)
         self.drop_call()
+        # Before connecting, so the connection doesn't idle through a check.
+        self.checked = {
+            qualified: self.check_input(qualified, args)
+            for qualified, args in (arguments or {}).items()
+        }
         self.call_header = self.header()
         self.call = self.connect()
 
@@ -840,19 +855,35 @@ class HTTPSession:
             self.call.close()
             self.call = None
 
+    def check_input(self, qualified, args):
+        """Check `args` against the tool's live input schema. Returns their
+        digest, by which `validate_call` knows them again."""
+        schema = self.tools[qualified.partition(".")[2]]["inputSchema"]
+        seconds = min(CHECK_SECONDS, self.deadline - time.monotonic())
+        if seconds <= 0:
+            raise Diagnostic("MCP_SESSION_DEADLINE")
+        if (
+            bounded_error(args, schema, schema_validator(schema), seconds)
+            is not None
+        ):
+            raise Diagnostic("MCP_INVALID_ARGUMENT")
+        return digest(args)
+
     def validate_call(self, qualified, args):
-        """Under the send lock: no network, only checks that the listing
-        still holds and the arguments fit the live input schema."""
+        """Under the send lock: no network and no schema check, only that the
+        listing still holds and `prepare` checked these arguments."""
         name = qualified.partition(".")[2]
-        if qualified not in self.expected or name not in self.tools or self.call is None:
+        if (
+            qualified not in self.expected
+            or name not in self.tools
+            or self.call is None
+            or self.checked.get(qualified) != digest(args)
+        ):
             raise Diagnostic("MCP_TOOL_NOT_VERIFIED")
         if self.listener is not None and not self.current():
             raise Diagnostic("MCP_VERIFICATION_INVALIDATED")
         if time.monotonic() >= self.deadline:
             raise Diagnostic("MCP_SESSION_DEADLINE")
-        schema = self.tools[name]["inputSchema"]
-        if first_error(args, schema, schema_validator(schema)) is not None:
-            raise Diagnostic("MCP_INVALID_ARGUMENT")
 
     def send_call(self, qualified, args):
         """Begin sending the call on the prepared connection. Anything that

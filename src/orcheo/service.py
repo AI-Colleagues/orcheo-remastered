@@ -1276,15 +1276,19 @@ class Service:
         """Create or change an actor's grant.
 
         A grant needs a token, an email address for emailed sign-in codes,
-        or both. Omitted ones keep their current values.
+        or both. Whatever is omitted keeps its current value, permissions
+        included; an empty list removes them all.
         """
         from .auth import normalize_email
 
         if (
             not isinstance(actor, str)
             or not actor
-            or not isinstance(permissions, list)
-            or not set(permissions) <= set(PERMISSIONS)
+            or permissions is not None
+            and (
+                not isinstance(permissions, list)
+                or not set(permissions) <= set(PERMISSIONS)
+            )
         ):
             raise Diagnostic("INVALID_PERMISSIONS")
         if email is not None:
@@ -1292,9 +1296,19 @@ class Service:
         with self.storage.transaction(write=True) as (conn, _, _):
             admin = self.authorize(conn, token, "administer")
             row = conn.execute(
-                "SELECT token_hash, email FROM grants WHERE workspace_id=%s AND actor=%s",
+                "SELECT token_hash, email, permissions FROM grants WHERE workspace_id=%s AND actor=%s",
                 (self.workspace, actor),
             ).fetchone()
+            current = row["permissions"] if row else []
+            if permissions is None:
+                permissions = current
+            if "administer" in current and "administer" not in permissions:
+                # Grants are changed from the CLI, which signs in with a token.
+                if not conn.execute(
+                    "SELECT 1 FROM grants WHERE workspace_id=%s AND actor<>%s AND token_hash IS NOT NULL AND permissions @> %s",
+                    (self.workspace, actor, Jsonb(["administer"])),
+                ).fetchone():
+                    raise conflict("LAST_ADMINISTRATOR")
             hashed = token_hash(credential) if credential else row and row["token_hash"]
             email = email or (row and row["email"])
             if not hashed and not email:

@@ -336,11 +336,19 @@ AI agents can use the same authoring and operating steps as MCP tools:
     grant = sub(
         grants,
         "apply",
-        "Set permissions, a token read from an environment variable, an email "
-        "address for emailed sign-in codes, or both",
+        "Change an actor's permissions, token (read from an environment "
+        "variable) or email address; what you leave out stays as it is",
     )
     grant.add_argument("actor")
-    grant.add_argument("--permission", action="append", default=[])
+    permissions = grant.add_mutually_exclusive_group()
+    permissions.add_argument(
+        "--permission",
+        action="append",
+        help="Replace the actor's permissions with those given",
+    )
+    permissions.add_argument(
+        "--no-permissions", action="store_true", help="Remove every permission"
+    )
     grant.add_argument("--token-env")
     grant.add_argument(
         "--email", help="Let this address sign in to the console with emailed codes"
@@ -920,10 +928,10 @@ def command(args):
                 "/grants",
                 {
                     "actor": args.actor,
-                    "permissions": args.permission,
-                    "credential": os.environ.get(args.token_env)
-                    if args.token_env
-                    else None,
+                    "permissions": [] if args.no_permissions else args.permission,
+                    "credential": None
+                    if args.token_env is None
+                    else secret_from(args.token_env),
                     "email": args.email,
                 },
             ),

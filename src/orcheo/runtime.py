@@ -44,7 +44,10 @@ def check_arguments(contract, args, step):
     if len(canonical(args)) > MAX_BYTES:
         raise Diagnostic("PAYLOAD_LIMIT", step=step, path=f"/steps/{step}/args")
     path = f"/steps/{step}/args"
-    validate_value(args, contract["arguments"], "INVALID_ARGUMENT_VALUE", path, step)
+    remote = contract.get("decoder") == "remote"
+    validate_value(
+        args, contract["arguments"], "INVALID_ARGUMENT_VALUE", path, step, remote
+    )
     for key, value in args.items():
         validate_value(
             value,
@@ -52,6 +55,7 @@ def check_arguments(contract, args, step):
             "INVALID_ARGUMENT_VALUE",
             f"{path}/{pointer(key)}",
             step,
+            remote,
         )
 
 
@@ -59,7 +63,12 @@ def check_result(contract, result, step):
     if len(canonical(result)) > MAX_BYTES:
         raise Diagnostic("PAYLOAD_LIMIT", step=step, path=f"/steps/{step}/result")
     validate_value(
-        result, contract["result"], "INVALID_NODE_RESULT", f"/steps/{step}/result", step
+        result,
+        contract["result"],
+        "INVALID_NODE_RESULT",
+        f"/steps/{step}/result",
+        step,
+        contract.get("decoder") == "remote",
     )
 
 

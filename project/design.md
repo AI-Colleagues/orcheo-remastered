@@ -1231,9 +1231,12 @@ than a surprise after one.
    listing invalid. What `const`, `default`, `enum` and `examples` hold is a
    value, not a schema, so a `$ref` there is kept as written. Orcheo never
    retrieves a reference, for any schema it checks a value against: one that
-   doesn't resolve within the schema accepts nothing. A value kept this way
-   still counts toward the size an inlined schema may reach, so a `$ref`
-   many properties share can't be inlined once per use for free.
+   doesn't resolve within the schema accepts nothing. A schema is inlined
+   only while the result stays within 2 MiB, counting every key and value
+   once for each copy, so what many `$ref`s share can't be copied for free.
+   Past that, the package keeps only the argument names, and the live schema
+   still checks each call. A listing whose tools, or whose generated package,
+   exceed 8 MiB is refused with `MCP_TOOL_LIST_LIMIT`.
 2. **Classify.** A tool whose `readOnlyHint` is `true` is a read. Every
    other tool is a write, which matches the protocol's default of `false`
    for an absent hint. No reply from a remote write is known to guarantee
@@ -1878,8 +1881,10 @@ together allow 60 per address in five minutes, after which the API answers
 count. Anyone can register an OAuth client, so the consent page shows the
 client's redirect host and warns that a client chooses its own name. A
 redirect URI, registered or presented at `/oauth/authorize`, is refused if
-it carries a username or password or contains a backslash, so the host the
-page shows is the one a browser would actually navigate to.
+it isn't ASCII, contains a backslash or whitespace, carries a username or
+password, or percent-encodes its host, so a browser doesn't read a different
+host from the one the page shows. An internationalized domain is written, and
+shown, in its punycode form.
 
 The [operator guide](../deploy/README.md) gains a proxy configuration that
 meets these rules, and the release acceptance checks them against the
@@ -2074,7 +2079,7 @@ that introduces it.
 | `MCP_NOTIFICATION_LIMIT` | A local server sent too many notifications. |
 | `MCP_INVALID_TOOL_LIST` | The server's tool list or one of its tools isn't valid. |
 | `MCP_INCONSISTENT_PAGINATION` | The tool list's pages repeat or disagree. |
-| `MCP_TOOL_LIST_LIMIT` | The tool list has too many pages. |
+| `MCP_TOOL_LIST_LIMIT` | The tool list has too many pages, or a remote server's tools or generated package are too large. |
 | `MCP_CONTRACT_DRIFT` | A local server's tool differs from the pinned contract. |
 | `TOOL_CONTRACT_CHANGED` | A remote tool changed or disappeared since it was pinned. |
 | `MCP_VERIFICATION_INVALIDATED` | The tool check stopped holding before the send. |

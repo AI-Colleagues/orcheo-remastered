@@ -253,12 +253,15 @@ def scope_list(value, default=SCOPES):
 def redirect_uri_problem(uri):
     if not isinstance(uri, str) or not uri or len(uri) > 2000:
         return "Redirect URIs must be non-empty strings"
-    if "\\" in uri or any(c.isspace() for c in uri):
-        # Neither belongs in a URI. A browser's parser strips or treats some
-        # of them differently than urlsplit does, which can disagree with
-        # the host this function and the one a browser navigates to.
-        return "Redirect URIs can't contain a backslash or whitespace"
-    parts = urlsplit(uri)
+    if not uri.isascii() or "\\" in uri or any(c.isspace() for c in uri):
+        # A URI is ASCII and holds neither of the others. A browser maps,
+        # strips or reinterprets them in ways urlsplit doesn't, so the host
+        # the consent page shows could differ from the one it navigates to.
+        return "Redirect URIs must be ASCII, without backslashes or whitespace"
+    try:
+        parts = urlsplit(uri)
+    except ValueError:
+        return "Redirect URIs must be well-formed"
     scheme = parts.scheme.lower()
     if not scheme or parts.fragment or "#" in uri:
         return "Redirect URIs need a scheme and no fragment"
@@ -266,6 +269,9 @@ def redirect_uri_problem(uri):
         return f"The {scheme} scheme is not allowed"
     if parts.username or parts.password:
         return "Redirect URIs can't carry a username or password"
+    if "%" in parts.netloc:
+        # A browser decodes a host that the consent page would show encoded.
+        return "Redirect URIs can't percent-encode the host"
     if scheme == "http" and not (parts.hostname and is_loopback(parts.hostname)):
         return "Plain http redirect URIs must be loopback"
     if scheme in ("http", "https") and not parts.hostname:

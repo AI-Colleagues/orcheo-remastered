@@ -10,6 +10,7 @@ import os
 import socket
 import threading
 import time
+import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qs, urlsplit
 
@@ -147,23 +148,77 @@ def test_a_ref_that_is_only_a_value_or_a_name_is_kept():
             check_tool({**DEFAULT_TOOLS["get_issue"], "inputSchema": outside})
 
 
-def test_a_large_enum_referenced_many_times_stays_bounded():
-    """Keeping a `$ref` under `enum` (and the other instance keywords) as
-    data, rather than walking it, must not let a schema's size escape the
-    budget once it is inlined wherever that `$ref` is used."""
-    big = {"type": "string", "enum": [f"v{i:07d}" for i in range(10_000)]}
+# What one `$defs` entry can hold to make each copy of it large.
+SHARED = {
+    "enum": {"enum": [f"v{i:07d}" for i in range(10_000)]},
+    "description": {"description": "x" * 150_000},
+    "pattern": {"pattern": "x" * 150_000},
+    "vendor keyword": {"x-docs": ["x" * 150_000]},
+    "property name": {"properties": {"k" * 150_000: {}}},
+    "numbers": {"x-limits": [10**4000 - 1] * 40},
+}
+
+
+@pytest.mark.parametrize("shared", SHARED.values(), ids=SHARED)
+def test_what_many_refs_share_stays_bounded(shared):
+    """Each `$ref` puts another copy in the inlined schema, so whatever is
+    shared counts once for each, before the copies are ever serialized."""
     schema = {
         "type": "object",
-        "$defs": {"big": big},
-        "properties": {f"p{i}": {"$ref": "#/$defs/big"} for i in range(3000)},
+        "$defs": {"big": shared},
+        "properties": {f"p{i}": {"$ref": "#/$defs/big"} for i in range(1000)},
     }
     assert len(json.dumps(schema)) < 250_000  # the listing itself is modest
-    start = time.perf_counter()
-    assert inline_refs(schema) is None  # too large once every $ref is inlined
-    # Charging the shared enum's size once it is first seen, rather than
-    # only at the very end, keeps this from building the fully inlined
-    # (and far larger) structure before giving up.
-    assert time.perf_counter() - start < 0.5
+    tracemalloc.start()
+    try:
+        assert inline_refs(schema) is None  # too large once all are inlined
+        assert tracemalloc.get_traced_memory()[1] < 20_000_000
+    finally:
+        tracemalloc.stop()
+
+
+def test_following_a_long_ref_counts_toward_the_limit():
+    """A reference that adds nothing still has to be read each time."""
+    schema = {
+        "type": "object",
+        "$defs": {"a": {"$ref": "#/" + "x" * 100_000}},
+        "properties": {f"p{i}": {"$ref": "#/$defs/a"} for i in range(100)},
+    }
+    assert inline_refs(schema) is None
+
+
+def test_a_listing_is_refused_once_its_package_grows_too_large():
+    def tool(name):
+        # Inlines to just under the limit for one schema.
+        shared = {"type": "string", "description": "x" * 100_000}
+        properties = {f"p{i}": {"$ref": "#/$defs/s"} for i in range(19)}
+        schema = {"type": "object", "$defs": {"s": shared}, "properties": properties}
+        return {"name": name, "inputSchema": schema}
+
+    four = {name: tool(name) for name in "abcd"}
+    assert len(manifest("tracker", "tracker", four)["tools"]) == 4
+    with pytest.raises(Diagnostic, match="MCP_TOOL_LIST_LIMIT"):
+        manifest("tracker", "tracker", {**four, "e": tool("e")})
+
+
+def test_listing_stops_once_the_tools_grow_too_large():
+    with RemoteServer() as server:
+        server.page_size = 1
+        schema = {"type": "object", "description": "x" * 1_800_000}
+        server.tools = {
+            name: {"name": name, "inputSchema": schema} for name in "abcdefg"
+        }
+        session = HTTPSession(server.url)
+        try:
+            with pytest.raises(Diagnostic, match="MCP_TOOL_LIST_LIMIT"):
+                session.list_tools()
+            # The fifth page passes the limit, so no more are asked for.
+            assert len(server.mcp_requests("tools/list")) == 5
+            for name in "efg":
+                del server.tools[name]
+            assert len(session.list_tools()) == 4
+        finally:
+            session.close()
 
 
 @pytest.mark.parametrize("keyword", ["$ref", "$dynamicRef"])

@@ -46,6 +46,7 @@ const MESSAGES = {
   MCP_HTTP_ERROR: ["The server answered with an HTTP error", "Check that the address is the server's MCP endpoint, or try again later."],
   MCP_INVALID_TOOL_LIST: ["The server's tool list can't be used", "A tool in it has an invalid name or schema, or a schema that refers outside itself."],
   MCP_LAUNCH_FAILED: ["The MCP server couldn't start"],
+  MCP_TOOL_LIST_LIMIT: ["The server's tool list is too large", "It has too many pages, or its tools take more room than Orcheo keeps."],
   MCP_TOOL_ERROR: ["The tool reported an error", "The server answered the call with an error result."],
   MCP_TRANSPORT_LOST: ["Lost the connection to the MCP server"],
   MCP_VERIFICATION_INVALIDATED: ["Tool verification was invalidated", "The server announced a tool-list change, so later calls were blocked."],

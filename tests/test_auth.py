@@ -73,6 +73,8 @@ def test_redirect_uri_rules():
         "http://[::1]:5000/cb",
         "com.example.app:/oauth",
         "cursor://anysphere.cursor-retrieval/oauth/callback",
+        "https://xn--clude-5ve.ai/cb",
+        "https://client.example/a%20b?next=%40",
     ):
         assert redirect_uri_problem(good) is None, good
     for bad in (
@@ -88,6 +90,12 @@ def test_redirect_uri_rules():
         "https://user@client.example/cb",
         r"http://localhost:9\@127.0.0.1/cb",
         r"https://evil.example\@client.example/cb",
+        # Hosts a browser reads as something other than what is shown.
+        "https://cl\u0430ude.ai/cb",  # a Cyrillic a, not claude.ai
+        "https://client.example\u3002evil.test/cb",
+        "https://%65vil.test/cb",
+        "com.example.app://caf\u00e9/cb",
+        "http://[",
     ):
         assert redirect_uri_problem(bad), bad
     assert redirect_matches("http://127.0.0.1/cb", "http://127.0.0.1:5123/cb")

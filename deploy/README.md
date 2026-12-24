@@ -539,6 +539,10 @@ alias. Every tool the server lists is available; uncheck any you don't want
 used. A tool is a write unless the server marks it read-only, and a run of a
 recipe that uses it needs a write approval.
 
+A server whose tools take more than 8 MiB, as listed or once their schemas'
+references are filled in, can't be added or refreshed
+(`MCP_TOOL_LIST_LIMIT`).
+
 ```python
 create_issue = tool("linear.create_issue")
 ```

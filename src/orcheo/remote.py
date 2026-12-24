@@ -42,6 +42,9 @@ USER_AGENT = f"orcheo/{__version__}"
 TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 PACKAGE = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 PAGES = 100
+# The most one server's tools may take, and so may the package generated from
+# them, which inlining `$ref`s can make far larger than the listing.
+LISTING_BYTES = 4 * MAX_BYTES
 REDIRECTS = 3
 # Server requests (sampling, elicitation, roots) refused during one reply.
 INTERACTIONS = 8
@@ -210,30 +213,32 @@ def inline_refs(schema, limit=MAX_BYTES):
         return node
 
     budget = [limit]
-    # An instance-keyword value (see below) is copied in rather than walked,
-    # so its size never decrements the budget per node the way the rest of
-    # the walk does. Charge it once per distinct value, by its own size, so
-    # a value many `$ref`s point at is still bounded, and repeating that
-    # charge for the same object is cheap.
-    weighed = {}
+    # The budget is spent on what the serialized result would hold: one for
+    # each object or list, and the size of every key and value copied in, each
+    # time it is copied. Counting nodes alone would let what many `$ref`s
+    # share be serialized once per use before its size was ever checked.
+    sizes = {}
 
-    def charge(value):
-        cost = weighed.get(id(value))
-        if cost is None:
-            cost = len(canonical(value))
-            weighed[id(value)] = cost
+    def spend(cost):
         budget[0] -= cost
         if budget[0] < 0:
             raise OverflowError
 
+    def charge(value):
+        # Sized once per object, so charging it again is cheap.
+        size = sizes.get(id(value))
+        if size is None:
+            size = sizes[id(value)] = len(canonical(value))
+        spend(size)
+
     def walk(node, stack, names=False):
-        budget[0] -= 1
-        if budget[0] < 0:
-            raise OverflowError
         if isinstance(node, list):
+            spend(1)
             return [walk(item, stack) for item in node]
         if not isinstance(node, dict):
+            charge(node)
             return node
+        spend(1)
         # In a map of names, such as `properties`, `$ref` is only a name.
         reference = None if names else node.get("$ref")
         if not isinstance(reference, str):
@@ -244,6 +249,7 @@ def inline_refs(schema, limit=MAX_BYTES):
                 continue
             if node is root and key in ("$defs", "definitions"):
                 continue
+            charge(key)
             if names:
                 rest[key] = walk(value, stack)
             elif key in INSTANCE_KEYWORDS:
@@ -253,6 +259,8 @@ def inline_refs(schema, limit=MAX_BYTES):
                 rest[key] = walk(value, stack, key in NAME_MAPS)
         if reference is None:
             return rest
+        # Following it reads the whole string, however little it adds.
+        charge(reference)
         if reference in stack or len(stack) >= 32:
             inlined = {}
         else:
@@ -313,14 +321,16 @@ def contract(tool, qualified, alias):
 def manifest(package, alias, tools):
     """A generated package for one listing. Its version is the digest of its
     content, so each distinct listing is its own immutable package."""
-    body = {
-        "package": package,
-        "kind": "remote",
-        "tools": {
-            tool["name"]: contract(tool, f"{package}.{tool['name']}", alias)
-            for tool in sorted(tools.values(), key=lambda item: item["name"])
-        },
-    }
+    contracts = {}
+    size = 0
+    for tool in sorted(tools.values(), key=lambda item: item["name"]):
+        entry = contract(tool, f"{package}.{tool['name']}", alias)
+        # Checked tool by tool, so an oversized package is never built whole.
+        size += len(canonical(entry))
+        if size > LISTING_BYTES:
+            raise Diagnostic("MCP_TOOL_LIST_LIMIT")
+        contracts[tool["name"]] = entry
+    body = {"package": package, "kind": "remote", "tools": contracts}
     return {**body, "version": "remote-" + digest(body)[:16]}
 
 
@@ -738,6 +748,7 @@ class HTTPSession:
 
     def enumerate(self):
         tools = {}
+        size = 0
         cursors = set()
         cursor = None
         for _ in range(PAGES):
@@ -752,6 +763,9 @@ class HTTPSession:
                     raise Diagnostic("MCP_INVALID_TOOL_LIST") from None
                 if tool["name"] in tools:
                     raise Diagnostic("MCP_INCONSISTENT_PAGINATION")
+                size += len(canonical(tool))
+                if size > LISTING_BYTES:
+                    raise Diagnostic("MCP_TOOL_LIST_LIMIT")
                 tools[tool["name"]] = tool
             cursor = result.get("nextCursor")
             if not cursor:

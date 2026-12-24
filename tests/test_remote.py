@@ -465,6 +465,63 @@ def test_a_schema_shape_still_refuses_what_it_refuses(schema, value, code):
     assert refused.value.data["code"] == code
 
 
+def test_a_number_may_feed_an_integer_argument_if_it_is_whole():
+    """JSON Schema counts a number with no fraction as an integer, so only
+    the value can tell, at compilation for a literal and later otherwise."""
+    number = {"type": "number"}
+    tools = {
+        "make": {
+            "name": "make",
+            "inputSchema": {"type": "object"},
+            "outputSchema": {
+                "type": "object",
+                "properties": {"id": number, "other": {"type": ["number", "null"]}},
+                "required": ["id", "other"],
+            },
+        },
+        "take": {
+            "name": "take",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"v": {"type": "integer"}},
+                "required": ["v"],
+            },
+        },
+    }
+    package = manifest("t", "t", {n: check_tool(tool) for n, tool in tools.items()})
+
+    def compiled(value):
+        source = f"""from orcheo import END, START, StateGraph, state, tool
+make = tool("t.make")
+take = tool("t.take")
+graph = StateGraph(inputs={{"q": float}})
+graph.add_node("a", make())
+graph.add_node("b", take(v={value}))
+graph.add_edge(START, "a")
+graph.add_edge("a", "b")
+graph.add_edge("b", END)
+workflow = graph.compile(name="r", output={{}})
+"""
+        return compile_source(source, catalog=Catalog([package]))
+
+    def flagged(value):
+        return [
+            item
+            for item in compiled(value).diagnostics
+            if item["code"] == "RUNTIME_STATE_CHECK"
+        ]
+
+    for value in ("state.a.id", "state.a.other", "state.q"):
+        assert [item["path"] for item in flagged(value)] == ["/steps/b/args/v"]
+    check_arguments(package["tools"]["take"], {"v": 2.0}, "b")
+    with pytest.raises(Diagnostic, match="INVALID_ARGUMENT_VALUE"):
+        check_arguments(package["tools"]["take"], {"v": 2.5}, "b")
+    # A literal is known to be whole or not, so nothing is left to check.
+    assert flagged("2.0") == []
+    with pytest.raises(Diagnostic, match="INVALID_ARGUMENT_TYPE"):
+        compiled("2.5")
+
+
 def test_only_a_composed_schema_changes_the_generated_arguments():
     schema = {
         "type": "object",

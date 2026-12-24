@@ -768,6 +768,9 @@ class Compiler:
             bool: "boolean",
             type(None): "null",
         }[type(expr)]
+        # JSON Schema counts a number with no fraction, such as 3.0, as one.
+        if kind == "number" and expr.is_integer():
+            kind = "integer"
         return {"type": kind}
 
     def runtime_check(self, node, path, step):
@@ -792,7 +795,10 @@ class Compiler:
         if actual and accepted:
             if "number" in accepted:
                 accepted = accepted | {"integer"}
-            if not actual & accepted:
+            # A number read from state may turn out to be whole, as an
+            # integer argument needs. The value check settles it.
+            whole = "integer" in accepted and "number" in actual and reference(expr)
+            if not (actual & accepted or whole):
                 self.fail(
                     "INVALID_ARGUMENT_TYPE",
                     node,

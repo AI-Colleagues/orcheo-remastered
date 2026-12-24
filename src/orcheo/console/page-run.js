@@ -135,8 +135,13 @@ export function mount(root, ctx) {
     cancelling = true;
     render();
     try {
-      run = await api.cancel(id, { signal: ctx.signal });
-      toast(run.state === "cancelled" ? "Run cancelled" : "Cancellation requested", "success");
+      // The run may have finished while the dialog was open.
+      const { state } = await api.cancel(id, { signal: ctx.signal });
+      if (state === "cancelled") toast("Run cancelled", "success");
+      else if (ACTIVE_STATES.has(state)) toast("Cancellation requested", "success");
+      else toast("The run had already finished", "info");
+      // The reply to a cancellation carries no outputs, so read the run again.
+      await load({ quiet: true });
     } catch (error) {
       if (ctx.alive()) toast(`${describe(error.code).title} (${error.code})`, "danger", 6000);
     } finally {

@@ -20,7 +20,15 @@ from orcheo import schemas
 from orcheo.api import create_server
 from orcheo.catalog import Catalog
 from orcheo.compiler import Compiler, approval, compile_source, preview
-from orcheo.core import MAX_BYTES, Diagnostic, canonical, digest, exceeds, new_id
+from orcheo.core import (
+    MAX_BYTES,
+    Diagnostic,
+    canonical,
+    digest,
+    exceeds,
+    new_id,
+    parse_json,
+)
 from orcheo.runtime import test_fixtures as run_fixtures
 from test_service import (
     INPUTS,
@@ -159,8 +167,21 @@ def test_a_verdict_is_reused(monkeypatch):
     assert len(started) == 3
 
 
+def deeply_nested():
+    """A value that parses and serializes, nested past Python's recursion."""
+    return parse_json('{"a":' + "[" * 3000 + "]" * 3000 + "}")
+
+
 def test_a_size_check_does_not_build_the_value():
-    for value in ({"a": "é" * 10}, ["x", 1.5, None, True], "x"):
+    for value in (
+        {"a": "é" * 10},
+        ["x", 1.5, None, True],
+        "x",
+        {},
+        [],
+        {"b": [[], {}, [1, {"c": -2e30}]], 'q"\n': {"d": False, "e": 10**30}},
+        deeply_nested(),
+    ):
         size = len(canonical(value))
         assert not exceeds(value, size) and exceeds(value, size - 1)
     large = "x" * (MAX_BYTES // 2)
@@ -172,11 +193,11 @@ def test_a_size_check_does_not_build_the_value():
         tracemalloc.stop()
 
 
-def test_an_output_naming_a_large_input_often_is_refused_in_little_memory():
-    refs = "{" + ", ".join(f'"k{i}": state.q' for i in range(200)) + "}"
+def run_recipe(inputs, output, value, expected):
+    """Test a one-step recipe on a fixture that gives it `value` as `q`."""
     manifest = Catalog().resolve("github.get_latest_release")[0]
     compiled = compile_source(
-        recipe('"q": str', refs),
+        recipe(inputs, output),
         resolve_pin=lambda step, selector: {
             "version": manifest["version"],
             "manifestDigest": digest(manifest),
@@ -185,7 +206,7 @@ def test_an_output_naming_a_large_input_often_is_refused_in_little_memory():
         },
     )
     fixture = {
-        "inputs": {"q": "x" * 1_000_000},
+        "inputs": {"q": value},
         "steps": {
             "one": {
                 "expectTarget": {
@@ -199,17 +220,29 @@ def test_an_output_naming_a_large_input_often_is_refused_in_little_memory():
             }
         },
         "expectCalls": ["one"],
-        "expectOutputs": {},
+        "expectOutputs": expected,
     }
+    return asyncio.run(
+        run_fixtures(compiled.plan, compiled.manifests, {"a.json": fixture})
+    )[0]
+
+
+def test_a_deeply_nested_input_runs_through_to_the_output():
+    value = deeply_nested()
+    result = run_recipe('"q": dict', '{"o": state.q}', value, {"o": value})
+    assert result["ok"], result
+    assert result["workflowOutcome"] == "succeeded"
+
+
+def test_an_output_naming_a_large_input_often_is_refused_in_little_memory():
+    refs = "{" + ", ".join(f'"k{i}": state.q' for i in range(200)) + "}"
     tracemalloc.start()
     try:
-        result = asyncio.run(
-            run_fixtures(compiled.plan, compiled.manifests, {"a.json": fixture})
-        )
+        result = run_recipe('"q": str', refs, "x" * 1_000_000, {})
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
-    assert result[0]["workflowDiagnostics"] == [
+    assert result["workflowDiagnostics"] == [
         {"code": "PAYLOAD_LIMIT", "path": "/output"}
     ]
     assert peak < 50_000_000

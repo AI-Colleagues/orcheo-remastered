@@ -106,7 +106,7 @@ def check_user(report):
     return report.add("user", "pass", uid=os.geteuid())
 
 
-def check_platform(report, root):
+def check_platform(report, root, local=True):
     system = os.uname().sysname
     if system != "Linux":
         report.add(
@@ -141,7 +141,11 @@ def check_platform(report, root):
             "Boot with the unified cgroup v2 hierarchy, for example with "
             "systemd.unified_cgroup_hierarchy=1 on the kernel command line.",
         )
-    check_sandbox(report, root)
+    # The sandbox confines local servers only.
+    if local:
+        check_sandbox(report, root)
+    else:
+        report.skip("sandbox", "no local server profile")
     return True
 
 
@@ -593,18 +597,13 @@ def mismatch(report):
 
 
 def load_profiles(report, env):
+    """The server profiles by name. {} when no file is named, which only
+    matters to local connections, and None when the file can't be read."""
     from .cli import load_config
 
     path = env.get("ORCHEO_PROFILES")
-    if not path:
-        report.add(
-            "profiles",
-            "fail",
-            "SERVER_PROFILES_REQUIRED",
-            "Set ORCHEO_PROFILES to the reviewed server profile file. The worker "
-            "launches tools only from its profiles.",
-        )
-        return None
+    if path is None:
+        return {}
     try:
         profiles = load_config(path)["profiles"]
         if not isinstance(profiles, dict) or not all(
@@ -820,6 +819,8 @@ def check_connections(report, env, profiles, conn, workspace):
         (workspace,),
     ).fetchall()
     statuses = remote_statuses(conn, workspace)
+    unset = env.get("ORCHEO_PROFILES") is None
+    local = []
     for row in rows:
         record = row["record"]
         name = f"connection {row['alias'] or record.get('alias') or record['id']}"
@@ -839,6 +840,11 @@ def check_connections(report, env, profiles, conn, workspace):
                     "Connections page.",
                     remote=record["package"],
                 )
+            continue
+        if unset or profiles is None:
+            # Reported once, by the profiles check.
+            local.append(row["alias"] or record.get("alias") or record["id"])
+            report.skip(name, "no profile file" if unset else "profile file unreadable")
             continue
         profile = profiles.get(record.get("profile"))
         if profile is None:
@@ -892,6 +898,17 @@ def check_connections(report, env, profiles, conn, workspace):
             )
             continue
         report.add(name, "pass", build=installed)
+    if unset and local:
+        report.add(
+            "profiles",
+            "fail",
+            "SERVER_PROFILES_REQUIRED",
+            "Set ORCHEO_PROFILES to the reviewed server profile file. The worker "
+            "launches local tools only from its profiles.",
+            connections=local,
+        )
+    elif unset:
+        report.skip("profiles", "not set: no local connections")
 
 
 def check_recipes(report, service, conn):
@@ -979,12 +996,13 @@ def diagnose(env=None, *, root=Path("/")):
     env = os.environ if env is None else env
     report = Report()
     check_user(report)
-    linux = check_platform(report, root)
+    profiles = load_profiles(report, env)
+    # A profile file that can't be read may configure local servers.
+    linux = check_platform(report, root, local=profiles != {})
     configured = check_configuration(report, env)
     key_valid = configured and check_payload_key(report, env)
     check_public_access(report, env)
-    profiles = load_profiles(report, env)
-    if profiles is not None:
+    if profiles:
         check_profiles(report, env, profiles, linux)
     check_port(report, env)
     workspace = env.get("ORCHEO_WORKSPACE", "default")
@@ -1017,8 +1035,7 @@ def diagnose(env=None, *, root=Path("/")):
                     )
                     runtime = service.runtime
                     check_stored_payloads(report, service, conn)
-                if profiles is not None:
-                    check_connections(report, env, profiles, conn, workspace)
+                check_connections(report, env, profiles, conn, workspace)
                 check_credential_key(report, env, conn, workspace)
                 if service is not None and verified:
                     check_recipes(report, service, conn)
@@ -1030,6 +1047,10 @@ def diagnose(env=None, *, root=Path("/")):
                 conn.close()
     if key_valid and not any(item["check"] == "payload key" for item in report.checks):
         report.add("payload key", "pass", matched=[])
+    if env.get("ORCHEO_PROFILES") is None and not any(
+        item["check"] == "profiles" for item in report.checks
+    ):
+        report.skip("profiles", "not set: connections unavailable")
     counts, diagnostics = report.result()
     data = {
         "orcheo": __version__,

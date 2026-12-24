@@ -493,3 +493,71 @@ def test_public_access_reports_the_address_and_limits_in_force():
     assert invalid["detail"] == {"invalid": ["ORCHEO_MAX_STREAMS"]}
     assert local["status"] == "pass"
     assert local["detail"]["publicUrl"] == "http://localhost:8745"
+
+
+@database
+def test_doctor_needs_no_sandbox_or_profiles_for_remote_servers_only(
+    tmp_path, monkeypatch
+):
+    from remote_server import RemoteServer
+    from test_remote import TOKEN, workspace
+
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+        service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+    env = {
+        "ORCHEO_DSN": os.environ["ORCHEO_TEST_DSN"],
+        "ORCHEO_WORKSPACE": service.workspace,
+        "ORCHEO_STATE_DIR": str(service.storage.directory),
+        "ORCHEO_PAYLOAD_KEY": Fernet.generate_key().decode(),
+    }
+    # A Linux host, whichever this is, where a sandbox trial would be seen.
+    uname = os.uname()
+    monkeypatch.setattr(
+        doctor.os,
+        "uname",
+        lambda: os.uname_result(("Linux", "host", "6.8.0", "#1", uname.machine)),
+    )
+    trials = []
+    monkeypatch.setattr(
+        doctor, "check_sandbox", lambda report, root: trials.append(root)
+    )
+
+    def diagnose(**changes):
+        return by_name(doctor.diagnose({**env, **changes})[0]["checks"])
+
+    checks = diagnose()
+    assert checks["sandbox"]["status"] == checks["profiles"]["status"] == "skip"
+    assert not trials
+    # A remote connection's sign-in is still checked.
+    assert checks["connection tracker"]["status"] == "pass"
+    empty = tmp_path / "empty.json"
+    empty.write_text(json.dumps({"profiles": {}}))
+    checks = diagnose(ORCHEO_PROFILES=str(empty))
+    assert checks["profiles"]["status"] == "pass" and not trials
+    # A named file that can't be read fails, as it would fail the services.
+    for path in ("", str(tmp_path / "missing.toml")):
+        checks = diagnose(ORCHEO_PROFILES=path)
+        assert checks["profiles"]["code"] == "INVALID_CONFIG"
+        assert checks["connection tracker"]["status"] == "pass"
+    assert len(trials) == 2
+
+
+@database
+def test_doctor_requires_profiles_for_a_local_connection(tmp_path):
+    from test_service import environment
+
+    service, _, _ = environment(tmp_path)
+    env = {
+        "ORCHEO_DSN": os.environ["ORCHEO_TEST_DSN"],
+        "ORCHEO_WORKSPACE": service.workspace,
+        "ORCHEO_STATE_DIR": str(service.storage.directory),
+        "ORCHEO_PAYLOAD_KEY": Fernet.generate_key().decode(),
+    }
+    checks = by_name(doctor.diagnose(env)[0]["checks"])
+    assert checks["profiles"]["code"] == "SERVER_PROFILES_REQUIRED"
+    assert checks["profiles"]["detail"] == {"connections": ["docs", "source"]}
+    assert checks["connection source"]["status"] == "skip"
+    # Without a database, whether any connection is local isn't known.
+    checks = by_name(doctor.diagnose({})[0]["checks"])
+    assert checks["profiles"]["status"] == "skip"

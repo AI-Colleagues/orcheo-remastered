@@ -54,6 +54,11 @@ CHECK_SECONDS = 5
 CHECK_BYTES = 512 * 1024 * 1024
 
 
+def schema_validator(schema):
+    """The validator for the dialect `schema` declares."""
+    return validator_for(schema, default=Draft202012Validator)
+
+
 def first_error(value, schema, validator=Draft202012Validator):
     """The path to the first way `value` breaks `schema`, or None when it
     fits. A reference that can't be resolved here makes nothing fit."""

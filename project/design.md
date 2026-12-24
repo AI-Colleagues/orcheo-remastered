@@ -1108,7 +1108,8 @@ The console shows both on its Workspace page.
 Run on the service host as the service account with the workspace's
 environment file loaded, it checks what the API and worker need before they
 start: Linux with systemd and cgroup v2, a bubblewrap sandbox that this user
-can create when any local server profile is configured, the configuration,
+can create when any local server profile is configured, the profile file when
+one is named or a local connection is enabled, the configuration,
 that the credential key decrypts every stored sign-in, the production
 server's settings, PostgreSQL 17 or later with UTF8 encoding,
 fsync and full page writes, the schema version, the workspace and its
@@ -1241,8 +1242,14 @@ than a surprise after one.
    only while the result stays within 2 MiB, counting every key and value
    once for each copy, so what many `$ref`s share can't be copied for free.
    Past that, the package keeps only the argument names, and the live schema
-   still checks each call. A listing whose tools, or whose generated package,
-   exceed 8 MiB is refused with `MCP_TOOL_LIST_LIMIT`.
+   still checks each call. A tool's arguments are those its input schema
+   declares or requires: among its own keywords, beside a `$ref`, or in the
+   schemas that `allOf`, `anyOf`, `oneOf`, `if`, `then`, `else` or
+   `dependentSchemas` compose. A name declared only for some values, or
+   differently in two places, is checked by the whole schema, not on its own.
+   A listing whose tools, or whose generated package, exceed 8 MiB is refused
+   with `MCP_TOOL_LIST_LIMIT`. Values are checked in the dialect the schema
+   declares in `$schema`, 2020-12 by default.
 2. **Classify.** A tool whose `readOnlyHint` is `true` is a read. Every
    other tool is a write, which matches the protocol's default of `false`
    for an absent hint. No reply from a remote write is known to guarantee

@@ -40,7 +40,10 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
 7. **Place the profile template.** Copy
    [profiles.example.toml](profiles.example.toml) to the path in
    `ORCHEO_PROFILES`. Its reviewed values are completed during
-   [server curation](#curate-server-builds).
+   [server curation](#curate-server-builds). A host that uses only
+   [remote servers](#remote-servers) needs no profile file: remove the
+   `ORCHEO_PROFILES` line from its environment file, and `orcheo doctor`
+   skips the sandbox and profile checks.
 8. **Initialize the workspace,** once:
 
    ```sh
@@ -62,14 +65,15 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
 11. **Curate server builds** as the [next section](#curate-server-builds)
     describes. It ends by checking the host again and starting the worker.
 
-`orcheo doctor` checks the platform, systemd, cgroup v2 and a trial bubblewrap
-sandbox as the service account, the configuration, PostgreSQL's version,
-encoding and durability settings, the schema and workspace, history against
-the state volume and that volume's independence, whether the payload key
-matches stored data, the server profiles and connections, the API port and
-which recipe heads can run. It changes nothing, so it is safe beside running
-services. A failed check names its diagnostic code with a hint, and any
-failure exits with code `1`. Run it again after every upgrade or restore.
+`orcheo doctor` checks the platform, systemd, cgroup v2, a trial bubblewrap
+sandbox as the service account when a local server profile is configured, the
+configuration, PostgreSQL's version, encoding and durability settings, the
+schema and workspace, history against the state volume and that volume's
+independence, whether the payload key matches stored data, the server profiles
+and connections, the API port and which recipe heads can run. It changes
+nothing, so it is safe beside running services. A failed check names its
+diagnostic code with a hint, and any failure exits with code `1`. Run it again
+after every upgrade or restore.
 
 The API listens on the loopback port in `ORCHEO_PORT`, 8745 by default. To
 serve several workspaces from one host, give each workspace's environment

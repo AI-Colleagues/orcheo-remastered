@@ -33,7 +33,7 @@ from orcheo.remote import (
     inline_refs,
     manifest,
 )
-from orcheo.runtime import check_arguments, check_result
+from orcheo.runtime import check_arguments, check_result, resolve_value
 from orcheo.schemas import bounded_error, first_error
 from orcheo.service import MCPToken, Service, token_hash
 from orcheo.storage import Storage
@@ -347,6 +347,115 @@ workflow = graph.compile(name="search", output={{"found": state.one}})
         compile_source(source, catalog=Catalog([package]))
     assert refused.value.data["code"] == "SCHEMA_CHECK_LIMIT"
     assert refused.value.data["step"] == "one"
+
+
+DRAFT4 = "http://json-schema.org/draft-04/schema#"
+DRAFT7 = "http://json-schema.org/draft-07/schema#"
+TEXT = {"type": "string"}
+
+
+def call_with(schema, value):
+    """Compile a step passing `v=value` to a tool with this input schema, then
+    check the call's arguments as the runtime would."""
+    listed = {"name": "f", "inputSchema": {"type": "object", **schema}}
+    package = manifest("t", "t", {"f": check_tool(listed)})
+    source = f"""from orcheo import END, START, StateGraph, state, tool
+f = tool("t.f")
+graph = StateGraph(inputs={{"q": str}})
+graph.add_node("one", f(v={value}))
+graph.add_edge(START, "one")
+graph.add_edge("one", END)
+workflow = graph.compile(name="r", output={{"o": state.one}})
+"""
+    plan = compile_source(source, catalog=Catalog([package])).plan
+    args = plan["steps"]["one"]["args"]
+    bound = {
+        key: resolve_value(expr, {"q": "from state"}, "one", "/")
+        for key, expr in args.items()
+    }
+    check_arguments(package["tools"]["f"], bound, "one")
+
+
+@pytest.mark.parametrize(
+    "schema, value",
+    [
+        ({"properties": {"v": True}}, '"x"'),
+        ({"properties": {"v": True}}, "[state.q]"),
+        ({"$schema": DRAFT7, "properties": {"v": {"type": "array", "items": [TEXT, TEXT]}}}, '["a", "b"]'),
+        ({"$schema": DRAFT7, "properties": {"v": {"type": "array", "items": [TEXT]}}}, "[state.q, 1]"),
+        ({"properties": {"v": {"type": "array", "prefixItems": [TEXT], "items": {"type": "integer"}}}}, "[state.q, 1]"),
+        ({"$schema": DRAFT4, "properties": {"v": {"type": "integer", "minimum": 0, "exclusiveMinimum": True}}}, "1"),
+        ({"$defs": {"b": {"properties": {"v": TEXT}, "required": ["v"]}}, "$ref": "#/$defs/b", "properties": {"w": TEXT}}, '"x"'),
+        ({"allOf": [{"properties": {"v": TEXT}, "required": ["v"]}]}, '"x"'),
+        ({"$defs": {"b": {"properties": {"v": TEXT}}}, "allOf": [{"$ref": "#/$defs/b"}]}, "state.q"),
+        ({"anyOf": [{"properties": {"v": TEXT}}, {"properties": {"w": TEXT}}]}, '"x"'),
+        ({"if": {"properties": {"w": TEXT}}, "then": {"properties": {"v": TEXT}}}, '"x"'),
+        ({"required": ["v"]}, '"x"'),
+        (
+            {
+                "$defs": {"b": {"properties": {"a": TEXT}, "additionalProperties": False}},
+                "properties": {"v": {"$ref": "#/$defs/b", "type": "object", "properties": {"c": TEXT}}},
+            },
+            '{"a": state.q}',
+        ),
+    ],
+    ids=[
+        "boolean", "boolean-dynamic", "draft-07-tuple", "draft-07-tuple-dynamic",
+        "prefix-items", "draft-04-bound", "ref-beside-properties", "allOf",
+        "ref-in-allOf", "anyOf", "then", "required-only", "nested-ref",
+    ],
+)
+def test_a_valid_schema_shape_compiles_and_can_be_called(schema, value):
+    call_with(schema, value)
+
+
+@pytest.mark.parametrize(
+    "schema, value, code",
+    [
+        ({"properties": {"v": False}}, '"x"', "INVALID_ARGUMENT_VALUE"),
+        ({"$schema": DRAFT7, "properties": {"v": {"type": "array", "items": [TEXT]}}}, "[1]", "INVALID_ARGUMENT_VALUE"),
+        ({"$schema": DRAFT7, "properties": {"v": {"type": "array", "items": [TEXT]}}}, "[state.q, 1.5]", None),
+        ({"$schema": DRAFT7, "properties": {"v": {"type": "array", "items": [TEXT], "additionalItems": {"type": "integer"}}}}, "[state.q, state.q]", "INVALID_ARGUMENT_TYPE"),
+        ({"allOf": [{"properties": {"v": TEXT}}]}, "1", "INVALID_ARGUMENT_TYPE"),
+        ({"allOf": [{"properties": {"v": TEXT, "w": TEXT}, "required": ["w"]}]}, '"x"', "MISSING_ARGUMENT"),
+        # A name declared only for some values is checked by the whole schema.
+        ({"anyOf": [{"properties": {"v": TEXT}}]}, "1", "INVALID_ARGUMENT_VALUE"),
+    ],
+    ids=[
+        "false", "tuple-literal", "tuple-rest", "tuple-additional", "allOf-type",
+        "allOf-required", "anyOf-whole",
+    ],
+)
+def test_a_schema_shape_still_refuses_what_it_refuses(schema, value, code):
+    if code is None:
+        return call_with(schema, value)
+    with pytest.raises(Diagnostic) as refused:
+        call_with(schema, value)
+    assert refused.value.data["code"] == code
+
+
+def test_only_a_composed_schema_changes_the_generated_arguments():
+    schema = {
+        "type": "object",
+        "$defs": {"key": {"type": "string"}},
+        "properties": {"key": {"$ref": "#/$defs/key", "description": "The key."}},
+        "required": ["key"],
+        "anyOf": [{"required": ["key"]}],
+    }
+    generated = manifest("t", "t", {"f": {"name": "f", "inputSchema": schema}})
+    assert generated["tools"]["f"]["arguments"] == inline_refs(schema)
+    # Too large to inline: the names still come from the whole schema.
+    large = {
+        "type": "object",
+        "$defs": {"big": {"type": "string", "description": "x" * 3_000_000}},
+        "allOf": [{"$ref": "#/$defs/big"}, {"properties": {"v": TEXT}, "required": ["v"]}],
+        "properties": {"w": {"$ref": "#/$defs/big"}},
+    }
+    assert inline_refs(large) is None
+    generated = manifest("t", "t", {"f": {"name": "f", "inputSchema": large}})
+    arguments = generated["tools"]["f"]["arguments"]
+    assert arguments["properties"] == {"w": {}, "v": {}}
+    assert arguments["required"] == ["v"]
 
 
 def test_offline_validation_works_from_a_snapshot_with_the_network_disabled(monkeypatch):
@@ -2068,3 +2177,23 @@ def test_the_live_schema_check_fails_a_step_before_its_send(
         assert steps(result)["fetch"]["diagnostic"]["code"] == code
         assert steps(result)["fetch"]["sent"] is False
         assert server.calls == []
+
+
+@needs_database
+def test_composed_arguments_reach_the_server(tmp_path):
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+        live = server.tools["get_issue"]["inputSchema"]
+        live["$schema"] = DRAFT7
+        live["allOf"] = [
+            {"properties": live.pop("properties"), "required": live.pop("required")}
+        ]
+        del live["additionalProperties"]
+        service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        published, _ = publish(service)
+        run = submit(service, published)
+        work(service)
+        result = service.get_run(TOKEN, run["id"])
+        assert result["state"] == "succeeded", result
+        sent = [call["arguments"] for call in calls(server, "get_issue")]
+        assert sent == [{"key": "ENG-7"}]

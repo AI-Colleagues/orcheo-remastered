@@ -9,7 +9,7 @@ from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 
 from .catalog import Catalog
-from .compiler import children, reference, validate_value
+from .compiler import children, reference, server_validator, validate_value
 from .core import Diagnostic, IR_VERSION, MAX_BYTES, canonical, pointer
 
 
@@ -44,9 +44,9 @@ def check_arguments(contract, args, step):
     if len(canonical(args)) > MAX_BYTES:
         raise Diagnostic("PAYLOAD_LIMIT", step=step, path=f"/steps/{step}/args")
     path = f"/steps/{step}/args"
-    remote = contract.get("decoder") == "remote"
+    server = server_validator(contract)
     validate_value(
-        args, contract["arguments"], "INVALID_ARGUMENT_VALUE", path, step, remote
+        args, contract["arguments"], "INVALID_ARGUMENT_VALUE", path, step, server
     )
     for key, value in args.items():
         validate_value(
@@ -55,7 +55,7 @@ def check_arguments(contract, args, step):
             "INVALID_ARGUMENT_VALUE",
             f"{path}/{pointer(key)}",
             step,
-            remote,
+            server,
         )
 
 
@@ -68,7 +68,7 @@ def check_result(contract, result, step):
         "INVALID_NODE_RESULT",
         f"/steps/{step}/result",
         step,
-        contract.get("decoder") == "remote",
+        server_validator(contract, "result"),
     )
 
 

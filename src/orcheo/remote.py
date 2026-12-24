@@ -25,9 +25,6 @@ import threading
 import time
 from urllib.parse import urlsplit, urlunsplit
 
-from jsonschema import Draft202012Validator
-from jsonschema.validators import validator_for
-
 from . import __version__
 from .core import MAX_BYTES, Diagnostic, canonical, digest, parse_json
 from .schemas import (
@@ -36,6 +33,7 @@ from .schemas import (
     NAME_MAPS,
     bounded_error,
     refers_outside,
+    schema_validator,
 )
 
 MODERN = "2026-07-28"
@@ -162,10 +160,6 @@ def fingerprint(tool):
     )
 
 
-def schema_validator(schema):
-    return validator_for(schema, default=Draft202012Validator)
-
-
 def check_tool(tool):
     """Check one listed tool's shape. Returns it, keeping only the fields a
     snapshot records."""
@@ -197,28 +191,47 @@ def check_tool(tool):
     return kept
 
 
+def resolve_ref(root, ref):
+    """What the reference `ref` names inside `root`, or `{}`."""
+    if ref == "#":
+        return root
+    if not ref.startswith("#/"):
+        return {}
+    node = root
+    for part in ref[2:].split("/"):
+        part = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(node, dict) and part in node:
+            node = node[part]
+        elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
+            node = node[int(part)]
+        else:
+            return {}
+    return node
+
+
+def beside(target, siblings):
+    """One schema for a `$ref`'s target and the keywords beside it. Both
+    apply, so neither may hide the arguments the other declares."""
+    merged = {**target, **siblings}
+    ours, theirs = siblings.get("properties"), target.get("properties")
+    if isinstance(ours, dict) and isinstance(theirs, dict):
+        merged["properties"] = {**theirs, **ours}
+    ours, theirs = siblings.get("allOf"), target.get("allOf")
+    if isinstance(ours, list) and isinstance(theirs, list):
+        merged["allOf"] = theirs + ours
+    ours, theirs = siblings.get("required"), target.get("required")
+    if isinstance(ours, list) and isinstance(theirs, list):
+        named = {name for name in theirs if isinstance(name, str)}
+        merged["required"] = theirs + [
+            name for name in ours if not (isinstance(name, str) and name in named)
+        ]
+    return merged
+
+
 def inline_refs(schema, limit=MAX_BYTES):
     """Return `schema` with its local `$ref`s inlined, so each property's
     schema can be checked on its own. A recursive reference becomes `{}`,
     which accepts anything; the live schema still checks every call."""
-    root = schema
-
-    def resolve(ref):
-        if ref == "#":
-            return root
-        if not ref.startswith("#/"):
-            return {}
-        node = root
-        for part in ref[2:].split("/"):
-            part = part.replace("~1", "/").replace("~0", "~")
-            if isinstance(node, dict) and part in node:
-                node = node[part]
-            elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
-                node = node[int(part)]
-            else:
-                return {}
-        return node
-
     budget = [limit]
     # The budget is spent on what the serialized result would hold: one for
     # each object or list, and the size of every key and value copied in, each
@@ -254,7 +267,7 @@ def inline_refs(schema, limit=MAX_BYTES):
         for key, value in node.items():
             if key == "$ref" and reference is not None:
                 continue
-            if node is root and key in ("$defs", "definitions"):
+            if node is schema and key in ("$defs", "definitions"):
                 continue
             charge(key)
             if names:
@@ -271,10 +284,10 @@ def inline_refs(schema, limit=MAX_BYTES):
         if reference in stack or len(stack) >= 32:
             inlined = {}
         else:
-            inlined = walk(resolve(reference), stack + (reference,))
+            inlined = walk(resolve_ref(schema, reference), stack + (reference,))
         if not isinstance(inlined, dict):
             inlined = {}
-        return {**inlined, **rest}
+        return beside(inlined, rest)
 
     try:
         result = walk(schema, ())
@@ -291,19 +304,67 @@ def summary(tool):
     return line[:200]
 
 
-def contract(tool, qualified, alias):
-    arguments = inline_refs(tool["inputSchema"])
+def declared(schema):
+    """The arguments an input schema declares, each with the declarations that
+    always apply to it, and the names it always requires. Besides its own
+    keywords, those of a `$ref` beside them and of the schemas composing it
+    count. A name declared only for some values, as under `anyOf`, has no
+    declaration that always applies."""
+    names, required = {}, {}
+    pending, seen = [(schema, True)], set()
+    # `pending` grows as it is walked, and keeps every node in it alive.
+    for node, always in pending:
+        if not isinstance(node, dict) or (id(node), always) in seen:
+            continue
+        seen.add((id(node), always))
+        if isinstance(node.get("properties"), dict):
+            for name, declaration in node["properties"].items():
+                declarations = names.setdefault(name, [])
+                if always:
+                    declarations.append(declaration)
+        if always and isinstance(node.get("required"), list):
+            required.update(
+                dict.fromkeys(n for n in node["required"] if isinstance(n, str))
+            )
+        if isinstance(node.get("$ref"), str):
+            pending.append((resolve_ref(schema, node["$ref"]), always))
+        for key in ("allOf", "anyOf", "oneOf"):
+            if isinstance(node.get(key), list):
+                every = always and key == "allOf"
+                pending.extend((part, every) for part in node[key])
+        pending.extend((node.get(key), False) for key in ("if", "then", "else"))
+        for key in ("dependentSchemas", "dependencies"):
+            if isinstance(node.get(key), dict):
+                pending.extend((part, False) for part in node[key].values())
+    for name in required:
+        names.setdefault(name, [])
+    return names, list(required)
+
+
+def argument_schema(source):
+    """The input schema a recipe is compiled against: the server's with its
+    references inlined, and at its top every argument it declares or requires
+    anywhere. The live schema still checks every call before it is sent."""
+    arguments = inline_refs(source)
     if arguments is None:
-        # Too large or deep to inline: keep the names only. The live schema
-        # still checks every call before it is sent.
-        source = tool["inputSchema"]
-        arguments = {
-            "type": "object",
-            "properties": {key: {} for key in source.get("properties", {})},
-            "required": list(source.get("required", [])),
-        }
+        # Too large or deep to inline: keep the names only.
+        names, required = declared(source)
+        properties = {name: {} for name in names}
+        return {"type": "object", "properties": properties, "required": required}
+    names, required = declared(arguments)
     if not isinstance(arguments.get("properties"), dict):
         arguments["properties"] = {}
+    for name, found in names.items():
+        # Checked on its own only where every declaration agrees.
+        agreed = found and all(item == found[0] for item in found)
+        arguments["properties"].setdefault(name, found[0] if agreed else {})
+    if required:
+        arguments["required"] = required
+    return arguments
+
+
+def contract(tool, qualified, alias):
+    arguments = argument_schema(tool["inputSchema"])
     result = {}
     if "outputSchema" in tool:
         result = inline_refs(tool["outputSchema"]) or {"type": "object"}

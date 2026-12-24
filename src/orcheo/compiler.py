@@ -24,7 +24,7 @@ from .core import (
     pointer,
     source_digest,
 )
-from .schemas import bounded_error, first_error
+from .schemas import bounded_error, first_error, schema_validator
 
 START = "__start__"
 END = "__end__"
@@ -97,11 +97,24 @@ HINTS = {
 PLANNED_IMPORTS = {"node": "custom_node", "each": "iteration", "item": "iteration"}
 
 
-def validation_error(value, schema, remote=False):
-    # A remote tool's schema is its server's, so checking against it has limits.
-    error = (bounded_error if remote else first_error)(value, schema)
+def server_validator(contract, side="arguments"):
+    """The validator for a remote tool's `side` schema, in the dialect it
+    declares; None for a local tool, whose schemas are Orcheo's own."""
+    if contract.get("decoder") != "remote":
+        return None
+    return schema_validator(contract[side])
+
+
+def validation_error(value, schema, server=None):
+    if server is None:
+        error = first_error(value, schema)
+    else:
+        # The schema is a server's, so checking against it has limits.
+        error = bounded_error(value, schema, server)
     if error is not None:
         return error
+    if not isinstance(schema, dict):
+        return None
     if schema.get("x-nonblank") and isinstance(value, str) and not value.strip():
         return []
     if schema.get("x-export-path") and isinstance(value, str):
@@ -115,10 +128,10 @@ def validation_error(value, schema, remote=False):
     return None
 
 
-def validate_value(value, schema, code, path, step=None, remote=False):
+def validate_value(value, schema, code, path, step=None, server=None):
     where = {} if step is None else {"step": step}
     try:
-        error = validation_error(value, schema, remote)
+        error = validation_error(value, schema, server)
     except Diagnostic as exc:
         raise Diagnostic(exc.data["code"], path=path, **where) from None
     if error is not None:
@@ -135,6 +148,28 @@ def schema_types(schema):
     if isinstance(kind, list) and kind and all(isinstance(k, str) for k in kind):
         return set(kind)
     return None
+
+
+def keywords_of(schema):
+    """The keywords of `schema` to reason from. A boolean schema has none."""
+    return schema if isinstance(schema, dict) else {}
+
+
+def required_names(schema):
+    # Before draft 4, `required` was a boolean on the property itself.
+    names = schema.get("required")
+    return names if isinstance(names, list) else []
+
+
+def item_schema(schema, index):
+    """The schema of an array's item at `index`. A tuple is `prefixItems`, or
+    before draft 2020-12 a list of `items`."""
+    prefix, rest = schema.get("prefixItems"), schema.get("items", {})
+    if isinstance(rest, list):
+        prefix, rest = rest, schema.get("additionalItems", {})
+    if isinstance(prefix, list) and 0 <= index < len(prefix):
+        return prefix[index]
+    return rest
 
 
 def reference(expr):
@@ -657,11 +692,11 @@ class Compiler:
                         self.fail("UNKNOWN_STATE_PATH", node, step=step, path=path)
                     # A nullable object may be null when the step runs.
                     uncertain |= len(kinds) > 1
-                    uncertain |= part not in schema.get("required", [])
-                    schema = properties.get(part, {})
+                    uncertain |= part not in required_names(schema)
+                    schema = keywords_of(properties.get(part, {}))
                 elif kinds and "array" in kinds and type(part) is int:
                     uncertain = True
-                    schema = schema.get("items", {})
+                    schema = keywords_of(item_schema(schema, part))
                 elif not kinds:
                     uncertain = True
                     schema = {}
@@ -712,10 +747,12 @@ class Compiler:
         if warning not in self.diagnostics:
             self.diagnostics.append(warning)
 
-    def check_expression(self, expr, inferred, expected, node, path, step, remote):
+    def check_expression(self, expr, inferred, expected, node, path, step, server):
+        # A server may write a schema as a boolean, which has no keywords.
+        shape = keywords_of(expected)
         # Either side may list several types, as a nullable value does.
         actual = schema_types(inferred)
-        accepted = schema_types(expected)
+        accepted = schema_types(shape)
         if actual and accepted:
             if "number" in accepted:
                 accepted = accepted | {"integer"}
@@ -725,29 +762,29 @@ class Compiler:
                     node,
                     step=step,
                     path=path,
-                    expected=expected["type"],
+                    expected=shape["type"],
                 )
             if actual - accepted:
                 # It may have another type when the step runs.
                 self.runtime_check(node, path, step)
-        if expected.get("x-literal") and is_dynamic(expr):
+        if shape.get("x-literal") and is_dynamic(expr):
             self.fail("LITERAL_ARGUMENT_REQUIRED", node, step=step, path=path)
         if not is_dynamic(expr):
             try:
-                error = validation_error(literal_value(expr), expected, remote)
+                error = validation_error(literal_value(expr), expected, server)
             except Diagnostic as exc:
                 self.fail(exc.data["code"], node, step=step, path=path)
             if error is not None:
                 self.fail("INVALID_ARGUMENT_VALUE", node, step=step, path=path)
         elif not reference(expr) and isinstance(expr, dict):
-            properties = expected.get("properties", {})
+            properties = shape.get("properties", {})
             keys = dict(children(expr))
-            if set(expected.get("required", [])) - keys.keys():
+            if set(required_names(shape)) - keys.keys():
                 self.fail("INVALID_ARGUMENT_VALUE", node, step=step, path=path)
             for key, value in keys.items():
                 if (
                     key not in properties
-                    and expected.get("additionalProperties") is False
+                    and shape.get("additionalProperties") is False
                 ):
                     self.fail(
                         "INVALID_ARGUMENT_VALUE",
@@ -762,18 +799,18 @@ class Compiler:
                     node,
                     f"{path}/{pointer(key)}",
                     step,
-                    remote,
+                    server,
                 )
         elif isinstance(expr, list):
             for index, value in enumerate(expr):
                 self.check_expression(
                     value,
                     inferred.get("prefixItems", [])[index],
-                    expected.get("items", {}),
+                    item_schema(shape, index),
                     node,
                     f"{path}/{index}",
                     step,
-                    remote,
+                    server,
                 )
 
     def compile(self):
@@ -838,7 +875,7 @@ class Compiler:
                             f"the reviewed arguments. Rename {key} to {rename}."
                         )
                     self.fail("UNKNOWN_ARGUMENT", argument_site(node, key), **details)
-            missing = set(contract["arguments"].get("required", [])) - args.keys()
+            missing = set(required_names(contract["arguments"])) - args.keys()
             if missing:
                 details = {"step": step, "expected": sorted(missing)}
                 odd = [name for name in sorted(missing) if not keyword_name(name)]
@@ -854,9 +891,9 @@ class Compiler:
                 path = f"/steps/{step}/args/{pointer(key)}"
                 expected = properties[key]
                 inferred = self.inferred_schema(expr, available, arg, path, step)
-                remote = contract.get("decoder") == "remote"
+                server = server_validator(contract)
                 self.check_expression(
-                    expr, inferred, expected, arg, path, step, remote
+                    expr, inferred, expected, arg, path, step, server
                 )
                 bound[key] = expr
             steps[step] = {

@@ -1270,6 +1270,9 @@ than a surprise after one.
    doesn't resolve within the schema accepts nothing. A schema is inlined
    only while the result stays within 2 MiB, counting every key and value
    once for each copy, so what many `$ref`s share can't be copied for free.
+   A copy that is dropped costs as much to make as one that is kept, so
+   beyond four times their own size the schemas of one listing also share
+   8 MiB between them.
    Past that, the package keeps only the argument names, and the live schema
    still checks each call. The inlined copy checks literals as a recipe
    compiles and results as they arrive, so a part it can't keep may make it

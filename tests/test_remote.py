@@ -212,6 +212,46 @@ def test_a_listing_is_refused_once_its_package_grows_too_large():
         manifest("tracker", "tracker", {**four, "e": tool("e")})
 
 
+def doubling():
+    """A schema of 2 kB whose inlined copy would be far over the limit."""
+    defs = {
+        f"d{i}": {
+            "type": "object",
+            "properties": {name: {"$ref": f"#/$defs/d{i + 1}"} for name in "ab"},
+        }
+        for i in range(18)
+    }
+    defs["d18"] = TEXT
+    return {"type": "object", "properties": {"v": {"$ref": "#/$defs/d0"}}, "$defs": defs}
+
+
+def test_copies_that_are_dropped_cost_a_listing_a_bounded_amount():
+    """Making a copy that turns out too large takes as long as keeping one, so
+    the schemas of a listing can't each have the whole limit to fail in."""
+    heavy = doubling()
+    tools = {
+        name: {"name": name, "inputSchema": heavy}
+        for name in (f"a{i:03}" for i in range(100))
+    }
+    # A copy a few times its schema's size is kept, however much came before.
+    shared = {"type": "string", "description": "x" * 1000}
+    plain = {
+        "type": "object",
+        "$defs": {"s": shared},
+        "properties": {name: {"$ref": "#/$defs/s"} for name in "pqr"},
+    }
+    tools["z"] = {"name": "z", "inputSchema": plain}
+    start = time.process_time()
+    built = manifest("tracker", "tracker", tools)["tools"]
+    assert time.process_time() - start < 3  # 10 s when each copy had 2 MiB
+    assert built["a000"]["arguments"] == {
+        "type": "object",
+        "properties": {"v": {}},
+        "required": [],
+    }
+    assert built["z"]["arguments"]["properties"]["p"] == shared
+
+
 def test_a_declared_output_schema_that_allows_anything_stays_so():
     listed = check_tool(
         {"name": "f", "inputSchema": {"type": "object"}, "outputSchema": {}}

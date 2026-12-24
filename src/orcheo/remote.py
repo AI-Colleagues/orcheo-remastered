@@ -56,6 +56,9 @@ PAGES = 100
 # The most one server's tools may take, and so may the package generated from
 # them, which inlining `$ref`s can make far larger than the listing.
 LISTING_BYTES = 4 * MAX_BYTES
+# What an inlined copy may grow to, in times its schema's size, however much
+# the rest of its listing has grown.
+GROWTH = 4
 REDIRECTS = 3
 # Server requests (sampling, elicitation, roots) refused during one reply.
 INTERACTIONS = 8
@@ -278,12 +281,19 @@ def relax(schema, weakened):
         schema.pop("unevaluatedItems", None)
 
 
-def inline_refs(schema, limit=MAX_BYTES):
+def inline_refs(schema, limit=MAX_BYTES, spare=None):
     """Return `schema` with its local `$ref`s inlined, so each property's
     schema can be checked on its own. A recursive or unresolved reference
     becomes `{}`, which accepts anything, and what would turn that against a
     value is relaxed, so a cut never makes the result refuse what `schema`
-    accepts. The live schema still checks every call."""
+    accepts. The live schema still checks every call.
+
+    Returns None for a copy over `limit`. A copy costs as much to drop as to
+    keep, so the schemas of one listing share `spare`, a one-item list, for
+    what they need beyond `GROWTH` times their own size."""
+    if spare is not None:
+        own = min(limit, GROWTH * len(canonical(schema)))
+        limit = min(limit, own + spare[0])
     budget = [limit]
     # How many references were replaced by something that accepts more.
     cuts = [0]
@@ -367,6 +377,9 @@ def inline_refs(schema, limit=MAX_BYTES):
         return result
     except (OverflowError, RecursionError):
         return None
+    finally:
+        if spare is not None:
+            spare[0] -= max(0, limit - max(budget[0], 0) - own)
 
 
 def summary(tool):
@@ -412,11 +425,11 @@ def declared(schema):
     return names, list(required)
 
 
-def argument_schema(source):
+def argument_schema(source, spare=None):
     """The input schema a recipe is compiled against: the server's with its
     references inlined, and at its top every argument it declares or requires
     anywhere. The live schema still checks every call before it is sent."""
-    arguments = inline_refs(source)
+    arguments = inline_refs(source, spare=spare)
     if arguments is None:
         # Too large or deep to inline: keep the names only.
         names, required = declared(source)
@@ -434,11 +447,11 @@ def argument_schema(source):
     return arguments
 
 
-def contract(tool, qualified, alias):
-    arguments = argument_schema(tool["inputSchema"])
+def contract(tool, qualified, alias, spare=None):
+    arguments = argument_schema(tool["inputSchema"], spare)
     result = {}
     if "outputSchema" in tool:
-        result = inline_refs(tool["outputSchema"])
+        result = inline_refs(tool["outputSchema"], spare=spare)
         if result is None:
             result = {"type": "object"}
     variable = re.sub(r"[^a-z0-9_]", "_", tool["name"].lower()) or "call"
@@ -464,8 +477,10 @@ def manifest(package, alias, tools):
     content, so each distinct listing is its own immutable package."""
     contracts = {}
     size = 0
+    # Enough for every copy a package that is small enough can hold.
+    spare = [LISTING_BYTES]
     for tool in sorted(tools.values(), key=lambda item: item["name"]):
-        entry = contract(tool, f"{package}.{tool['name']}", alias)
+        entry = contract(tool, f"{package}.{tool['name']}", alias, spare)
         # Checked tool by tool, so an oversized package is never built whole.
         size += len(canonical(entry))
         if size > LISTING_BYTES:

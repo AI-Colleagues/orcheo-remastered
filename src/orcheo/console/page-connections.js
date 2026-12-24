@@ -329,24 +329,26 @@ function adderCard(ctx, close, added) {
   const details = h("div", { hidden: true });
   const status = h("div", { "aria-live": "polite" });
   const check = button("Check server", { kind: "primary" });
-  let probed = null;
+  // Counts edits, so the reply for an address that has changed is never shown.
+  let edits = 0;
 
   url.addEventListener("input", () => {
-    probed = null;
+    edits += 1;
     details.hidden = true;
     replace(status);
   });
 
   check.addEventListener("click", async () => {
     replace(status, spinner("Contacting the server"));
+    const checked = edits;
     try {
-      probed = await api.probeRemote(url.value.trim(), { signal: ctx.signal });
-      if (!ctx.alive()) return;
+      const found = await api.probeRemote(url.value.trim(), { signal: ctx.signal });
+      if (!ctx.alive() || edits !== checked) return;
       replace(status);
-      replace(details, detailsForm(probed));
+      replace(details, detailsForm(found));
       details.hidden = false;
     } catch (error) {
-      if (ctx.alive()) replace(status, errorCallout(error));
+      if (ctx.alive() && edits === checked) replace(status, errorCallout(error));
     }
   });
 
@@ -383,6 +385,7 @@ function adderCard(ctx, close, added) {
             ? h("p", null, "This server needs an access token and offers no sign-in Orcheo can use. The token is encrypted and sent only to this server.")
             : h("p", null, `This server needs no sign-in. It lists ${found.tools} tools.`),
       ),
+      kv([["Server", h("code", null, found.url)]]),
       field("Package", pkg, "Recipes call its tools as package.tool. Lowercase letters, digits, - and _."),
       field("Alias", alias, "The connection name recipes select."),
       found.signIn === "token" ? field("Access token", token) : null,

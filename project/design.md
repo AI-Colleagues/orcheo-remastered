@@ -1093,7 +1093,7 @@ operation.
 | --- | --- | --- |
 | Change connections | `orcheo connections apply connections.toml --dry-run` | Create connections, change secret handles, retarget aliases, enable or disable connections and issue policy versions from a reviewed file that holds no secrets. The dry run lists each change and the recipe heads and revisions it would block, with an impact digest. Applying a change that blocks anything requires `--accept-impact` with that digest, and the service rejects it if the impact has changed since. |
 | Manage remote connections | Console Connections page | Add a remote connection, sign in or sign in again, replace its access token, refresh its tool list, disable tools, rename its alias, or disable or disconnect it, as [signing in to remote servers](#signing-in-to-remote-servers) describes. Each change that issues a policy version or blocks revisions shows the same impact list and requires confirming it, as the dry run does. Refreshing the tool list changes no pin. `connections apply` can also declare remote connections without credentials, which then need a sign-in in the console. |
-| Approve a server build | `orcheo servers approve <profile> --build <digest>` | Requires passing package contract tests with the active runtime against the candidate build and, for a profile that verifies once per process, a recorded fixed-list finding for that build. Rerun affected revisions' stored fixtures and report any that would be blocked before activation. |
+| Approve a server build | `orcheo servers approve <profile> --build <digest>` | The digest must be the one the profiles the API read when it started produce, or the approval is refused with `SERVER_BUILD_MISMATCH`, or with `SERVER_PROFILE_MISSING` for a profile it lacks. Requires passing package contract tests with the active runtime against the candidate build and, for a profile that verifies once per process, a recorded fixed-list finding for that build. Rerun affected revisions' stored fixtures and report any that would be blocked before activation. |
 | Check a runtime | `orcheo runtime check` | Run from a candidate installation. Reruns stored fixtures and package contract tests with its runtime and the selected server builds, records passing evidence for that combination and lists the revisions that would be blocked. |
 | Pause or resume execution | `orcheo workspace pause`, `orcheo workspace resume` | Pause closes dispatch under the send lock and remains set across restarts. The worker keeps running while paused, without claiming runs or recovering interrupted ones, and resumes claiming when execution resumes, so neither operation needs a restart. Unverified history still stops the worker. Resuming requires the database's history head to match the external state exactly, with no pending transaction. |
 | Acknowledge a loss | `orcheo workspace acknowledge-loss --reason <text>` | Allowed only while paused with incomplete history, as [backup and restore](#backup-and-restore) describes. Pauses every trigger, because a sender may redeliver a webhook whose run the restore lost, and the new epoch would give it a new request key. |
@@ -2108,7 +2108,7 @@ that introduces it.
 | `INVALID_SANDBOX_MOUNT` | A profile asks to mount a path the sandbox doesn't allow. |
 | `BUILD_ARTIFACTS_REQUIRED` | A profile lists no server files. |
 | `BUILD_ARTIFACT_UNAVAILABLE` | A listed server file isn't installed at an absolute path. |
-| `SERVER_BUILD_MISMATCH` | The installed server files differ from the approved build. |
+| `SERVER_BUILD_MISMATCH` | The installed server files differ from the approved build, or from the build being approved. |
 | `CREDENTIAL_UNAVAILABLE` | The environment lacks a credential that a profile refers to. |
 | `EXPORT_VOLUME_REQUIRED` | The filesystem server's export directory is missing or unusable. |
 | `DISPOSABLE_VOLUME_REQUIRED` | The test export directory overlaps the live one. |
@@ -2296,7 +2296,7 @@ that introduces it.
 | `SCHEMA_NEWER_THAN_BUILD` | A newer build migrated the database. |
 | `SCHEMA_MIGRATION_REQUIRED` | The database needs `orcheo migrate`. |
 | `SERVER_PROFILES_REQUIRED` | Local connections exist but no profile file is set. |
-| `SERVER_PROFILE_MISSING` | A connection names a profile that the file lacks. |
+| `SERVER_PROFILE_MISSING` | A connection or an approval names a profile that the file lacks. |
 | `SYNTHETIC_PROFILE` | A profile is marked synthetic, for tests only. |
 | `SERVER_COMMAND_UNAVAILABLE` | A profile's command isn't executable. |
 | `SANDBOX_MOUNT_UNAVAILABLE` | A path the profile mounts doesn't exist. |

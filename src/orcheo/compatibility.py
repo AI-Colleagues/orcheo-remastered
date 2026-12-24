@@ -5,9 +5,27 @@ from __future__ import annotations
 import asyncio
 
 from .core import Diagnostic, canonical, conflict, digest
-from .mcp import StdioSession, launch
+from .mcp import StdioSession, build_digest, launch
 from .runtime import check_arguments, check_result, test_fixtures
 from .worker import execution_slot
+
+
+def check_candidate(service, profile_name, candidate_build):
+    """Refuse a build that this process's profiles don't make. They are the
+    ones it read when it started, so every contract test would fail."""
+    profile = service.profiles.get(profile_name)
+    if not profile:
+        code = "SERVER_PROFILE_MISSING"
+    elif build_digest(profile) != candidate_build:
+        code = "SERVER_BUILD_MISMATCH"
+    else:
+        return
+    raise conflict(
+        code,
+        profile=profile_name,
+        hint="The API reads the profile file when it starts. Restart it after "
+        "changing the file, and take the digest from orcheo build-digest.",
+    )
 
 
 def check_contract(service, binding, step, contract, *, synthetic=False):
@@ -92,6 +110,8 @@ def runtime_check(
     # callers without administer access.
     with storage.transaction(snapshot=True) as (conn, _, _):
         service.authorize(conn, token, "administer")
+    if candidate_build is not None:
+        check_candidate(service, profile_name, candidate_build)
     with execution_slot(storage, synthetic=synthetic):
         with storage.transaction() as (conn, state, _):
             actor = service.authorize(conn, token, "administer")

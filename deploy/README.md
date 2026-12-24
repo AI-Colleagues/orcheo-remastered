@@ -311,6 +311,14 @@ includes an `upstreamFingerprint` for each tool. The first published use of
 the bundled version freezes its reviewed upstream fingerprint in the catalog.
 Connection IDs remain stable across credential rotation and build patches.
 
+The API reads the profile file only when it starts. Restart it once the file
+is filled in, and again after any later change to it, before the commands
+below.
+
+```sh
+systemctl restart orcheo-api@default
+```
+
 Use `orcheo connections new-id` separately for each new connection. Fill
 [connections.example.toml](connections.example.toml) with those IDs, the
 independently reviewed fingerprints, artifact digests and restrictions. Keep
@@ -715,11 +723,13 @@ Run local `orcheo` commands as in [Installation](#installation).
 3. **Install the candidate.** For a new Orcheo build, update `/opt/orcheo` and
    run `uv sync --locked --no-dev`. For a patched server build, install its
    reviewed artifacts and profile.
-4. **Migrate and restart the API** after a new Orcheo build. Execution stays
-   paused. Skip this step for a server build alone.
+4. **Restart the API** after a new Orcheo build, migrating first, and after
+   any change to the profile file, which it reads only when it starts.
+   Execution stays paused. Skip this step only for a server build that leaves
+   the profile file as it was.
 
    ```sh
-   orcheo migrate --json
+   orcheo migrate --json    # after a new Orcheo build
    systemctl restart orcheo-api@default
    ```
 
@@ -732,6 +742,10 @@ Run local `orcheo` commands as in [Installation](#installation).
    orcheo build-digest <profile> --json
    orcheo servers approve <profile> --build <digest> --json
    ```
+
+   An approval that the running API's profiles can't produce is refused with
+   `SERVER_BUILD_MISMATCH` or `SERVER_PROFILE_MISSING`: restart the API as in
+   step 4.
 
 6. **Check the host** with `orcheo doctor --json`. No check should fail, and
    `recipes` should list no blocked head that you mean to run.

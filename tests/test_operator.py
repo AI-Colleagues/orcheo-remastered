@@ -4,6 +4,7 @@ and the commands that administer a workspace."""
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -16,12 +17,18 @@ import pytest
 
 from orcheo import cli, mcp_server
 from orcheo.catalog import Catalog
+from orcheo.compatibility import runtime_check
 from orcheo.core import Diagnostic
+from orcheo.mcp import build_digest
 from orcheo.remote import manifest
 from remote_server import DEFAULT_TOOLS
+from test_service import TOKEN, environment
 
 ROOT = Path(__file__).resolve().parents[1]
 ENVIRONMENT = ROOT / "deploy/workspace.env.example"
+needs_database = pytest.mark.skipif(
+    not os.environ.get("ORCHEO_TEST_DSN"), reason="requires disposable PostgreSQL"
+)
 
 
 def test_the_environment_example_loads_in_a_shell():
@@ -169,3 +176,40 @@ def test_nodes_work_offline_without_a_token_or_a_server(client, tmp_path):
     client.delenv("ORCHEO_CATALOG")
     assert "github.get_latest_release" in found("release")
     assert nodes("show", "filesystem.write_file")[0]["effect"] == "write"
+
+
+def head(service):
+    with service.storage.transaction(snapshot=True) as (_, state, _):
+        return state["committed"]
+
+
+@needs_database
+def test_approval_says_when_the_api_cannot_make_the_build(tmp_path):
+    service, connections, _ = environment(tmp_path)
+    service.storage.pause(
+        lambda conn: service.authorize(conn, TOKEN, "administer"), True
+    )
+
+    def approve(profile, build):
+        return runtime_check(
+            service, TOKEN, synthetic=True, profile_name=profile, candidate_build=build
+        )
+
+    approved = build_digest(service.profiles["filesystem"])
+    assert approve("filesystem", approved)["approved"]
+    # The API still holds the profiles it started with, so a build that only
+    # the edited profile file makes is refused by name, and nothing changes.
+    artifact = tmp_path / "patched-server"
+    artifact.write_text("patched")
+    edited = {**service.profiles["filesystem"], "artifacts": [str(artifact)]}
+    before = head(service)
+    with pytest.raises(Diagnostic, match="SERVER_BUILD_MISMATCH") as refused:
+        approve("filesystem", build_digest(edited))
+    assert refused.value.data["profile"] == "filesystem"
+    assert "Restart" in refused.value.data["hint"]
+    with pytest.raises(Diagnostic, match="SERVER_PROFILE_MISSING"):
+        approve("added-since-the-api-started", approved)
+    assert head(service) == before
+    # Once the API has the edited profile, the same approval goes through.
+    service.profiles["filesystem"] = edited
+    assert approve("filesystem", build_digest(edited))["approved"]

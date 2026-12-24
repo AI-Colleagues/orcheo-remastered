@@ -572,9 +572,9 @@ refreshing that step's pin, and publish. A change to a tool the run doesn't
 use doesn't stop it. **List again** on the connection shows which published
 steps a change affects.
 
-A tool whose schema takes more than five seconds, or more than 256 MiB, to
-check a value against fails with `SCHEMA_CHECK_LIMIT`. Before a call, nothing
-is sent. On a reply, the step stays succeeded and the run fails.
+A tool whose schema takes more than five seconds, or more than 224 MiB of
+address space, to check a value against fails with `SCHEMA_CHECK_LIMIT`. Before
+a call, nothing is sent. On a reply, the step stays succeeded and the run fails.
 
 Orcheo refreshes access tokens before they expire and once after a refused
 request. If the provider refuses the refresh, runs that use the connection

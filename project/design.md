@@ -1886,7 +1886,10 @@ killed after five seconds and may use 256 MiB where the host can enforce it,
 as Linux can. That covers a schema with a reference, a `pattern`,
 `patternProperties`, `uniqueItems` or an `unevaluated` keyword, or one whose
 size in bytes times the value's is over 10^8. A check that doesn't finish
-fails with `SCHEMA_CHECK_LIMIT`.
+fails with `SCHEMA_CHECK_LIMIT`. So does one whose process came within 32 MiB
+of the memory limit, whatever it answered: a failed allocation doesn't always
+surface as an error, and a check that ran out of memory could otherwise pass a
+value that doesn't fit.
 
 - A process runs at most two checks at once. Checks of values that a caller is
   only trying out (`validate_recipe`, `preview_recipe`, `test_recipe`, a

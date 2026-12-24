@@ -59,6 +59,9 @@ INLINE_PRODUCT = 10**8
 # What a check in a child process may take.
 CHECK_SECONDS = 5
 CHECK_BYTES = 256 * 1024 * 1024
+# A check whose address space came this close to its limit may have lost a
+# failed allocation, so its verdict isn't used.
+CHECK_MARGIN = CHECK_BYTES // 8
 # How many such processes run at once. Two fit in the API unit's memory limit.
 SLOTS = threading.BoundedSemaphore(2)
 # Checks of a recipe or values that a caller is only trying out hold at most one
@@ -222,6 +225,23 @@ def refers_outside(schema):
     )
 
 
+def ran_short():
+    """Whether this process's address space came near its limit. A failed
+    allocation doesn't always surface as an error: a check that ran out of
+    memory has answered that a value fits when it doesn't."""
+    if sys.platform != "linux":
+        return False  # Only Linux enforces the limit.
+    import resource
+
+    limit = resource.getrlimit(resource.RLIMIT_AS)[0]
+    if limit == resource.RLIM_INFINITY:
+        return False
+    # Anything that goes wrong here raises, which also refuses the verdict.
+    with open("/proc/self/status", "rb") as status:
+        fields = dict(line.split(b":", 1) for line in status)
+    return int(fields[b"VmPeak"].split()[0]) * 1024 > limit - CHECK_MARGIN
+
+
 def check_in_child(seconds):
     """Run the check `bounded_error` wrote to stdin, within its limits."""
     # Ends this process if its parent can't: left at its default, SIGALRM
@@ -238,6 +258,8 @@ def check_in_child(seconds):
         {"$schema": request["dialect"]}, default=Draft202012Validator
     )
     error = first_error(request["value"], request["schema"], validator)
+    if ran_short():
+        sys.exit("The check ran short of memory")
     sys.stdout.write(json.dumps({"path": error}))
 
 

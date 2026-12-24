@@ -312,6 +312,30 @@ def test_a_check_in_a_child_process_is_held_to_its_memory_limit():
         timeout=30,
     )
     assert done.returncode != 0
+    assert done.stdout == b""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux limits address space")
+def test_a_verdict_reached_near_the_memory_limit_is_not_used():
+    # Raises the process's peak address space, then gives the memory back, so
+    # that the check itself runs normally.
+    program = (
+        "import mmap\n"
+        "from orcheo import schemas\n"
+        "mmap.mmap(-1, schemas.CHECK_BYTES - schemas.CHECK_MARGIN).close()\n"
+        "schemas.check_in_child(30)\n"
+    )
+    request = {"value": 1, "schema": {"type": "string"}, "dialect": DIALECT}
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", program],
+        input=json.dumps(request).encode(),
+        capture_output=True,
+        env={},
+        timeout=30,
+    )
+    assert done.returncode != 0
+    assert done.stdout == b""
+    assert b"ran short of memory" in done.stderr
 
 
 def test_a_servers_pattern_cannot_stall_a_contract_check(monkeypatch):

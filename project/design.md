@@ -1333,6 +1333,12 @@ than a surprise after one.
    never advertise those capabilities. A lost reply, a timeout or an error
    after a write is sent leaves its outcome `unknown`.
 
+   A `307` or `308` within the server's origin is followed for the handshake
+   and the tool listing, and a `308` moves the session's later ones. A call
+   is never sent twice, so it goes where the last of those requests was
+   answered, as do the subscription and the session's end, and a redirect in
+   answer to the call fails the step with `MCP_REDIRECT_REFUSED`.
+
    Every 2026-07-28 request repeats in headers its revision and method and,
    for a call, the tool's name. A call also mirrors into an `Mcp-Param-`
    header each argument that the tool's input schema annotates with

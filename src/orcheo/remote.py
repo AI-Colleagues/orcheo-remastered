@@ -812,6 +812,10 @@ class HTTPSession:
         self.url = url
         self.origin = origin(url)
         self.path = target(self.parts)
+        # Where the last handshake or listing request was answered, which after
+        # a temporary redirect is not `path`. What can't follow a redirect,
+        # such as a call, is sent here.
+        self.answered = self.path
         self.auth = auth
         self.timeout = min(max(float(timeout), 1), 120)
         self.deadline = time.monotonic() + min(max(lifetime, 1), 3600)
@@ -897,7 +901,7 @@ class HTTPSession:
             raise Diagnostic("PAYLOAD_LIMIT")
         try:
             headers = self.headers(authorization, message)
-            conn.request(method, path or self.path, body, headers)
+            conn.request(method, path or self.answered, body, headers)
         except (socket.timeout, TimeoutError):
             raise Diagnostic("MCP_SEND_TIMEOUT") from None
         except (OSError, http.client.HTTPException):
@@ -952,6 +956,7 @@ class HTTPSession:
                 if exchange.response.status == 308:
                     self.path = path
                 continue
+            self.answered = path
             return exchange
         raise Diagnostic("MCP_REDIRECT_REFUSED")
 

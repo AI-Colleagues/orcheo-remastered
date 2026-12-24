@@ -1188,6 +1188,53 @@ def test_tokens_go_only_to_the_servers_origin_and_redirects_are_refused():
         HTTPSession("http://tracker.example/mcp")
 
 
+@pytest.mark.parametrize("mode", ["legacy", "modern"])
+def test_a_call_goes_where_a_temporary_redirect_had_the_listing_answered(mode):
+    """A call can't follow a redirect, so it must not need one."""
+    args = {"team": "ENG", "title": "Fix it"}
+    with RemoteServer(mode=mode) as server:
+        server.redirect = "/mcp?moved=1"
+        server.elicit = True
+        session = HTTPSession(server.url)
+        try:
+            tools = session.list_tools()
+            session.prepare(
+                {"tracker.create_issue": fingerprint(tools["create_issue"])},
+                {"tracker.create_issue": args},
+            )
+            session.validate_call("tracker.create_issue", args)
+            handle = session.send_call("tracker.create_issue", args)
+            assert session.call_result(handle, "tracker.create_issue")["id"] == "ENG-1"
+            # The subscription and the refused elicitation arrived too.
+            assert (session.listener is not None) == (mode == "modern")
+        finally:
+            session.close()
+        assert server.calls == [{"name": "create_issue", "arguments": args}]
+        assert [r["path"] for r in server.mcp_requests("tools/call")] == ["/mcp?moved=1"]
+        refusals = [
+            r["path"]
+            for r in server.mcp_requests()
+            if (r.get("body") or {}).get("id") == "elicit-1"
+        ]
+        assert refusals == ["/mcp?moved=1"]
+
+
+def test_a_redirect_in_answer_to_a_call_is_not_followed():
+    with RemoteServer() as server:
+        session = HTTPSession(server.url)
+        try:
+            tools = session.list_tools()
+            session.prepare({"tracker.get_issue": fingerprint(tools["get_issue"])})
+            server.redirect = "/mcp?moved=1"
+            handle = session.send_call("tracker.get_issue", {"key": "A"})
+            with pytest.raises(Diagnostic, match="MCP_REDIRECT_REFUSED"):
+                session.call_result(handle, "tracker.get_issue")
+        finally:
+            session.close()
+        assert [r["path"] for r in server.mcp_requests("tools/call")] == ["/mcp"]
+        assert server.calls == []
+
+
 @pytest.mark.parametrize(
     "url",
     [

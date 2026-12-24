@@ -21,7 +21,14 @@ from psycopg.types.json import Jsonb
 
 from .compiler import approval as approval_for
 from .compiler import validate_value, write_set
-from .core import Diagnostic, canonical, conflict, new_id, parse_json
+from .core import (
+    Diagnostic,
+    PermissionDenied,
+    canonical,
+    conflict,
+    new_id,
+    parse_json,
+)
 from .events import record_event, run_finished, trigger_paused
 
 SCHEMA = """
@@ -492,7 +499,7 @@ class Triggers:
     def readable(self, conn, token, verified):
         grant = self.service.caller(conn, token)
         if "read" not in grant["permissions"]:
-            raise conflict("ACCESS_DENIED")
+            raise PermissionDenied
         if not verified and "administer" not in grant["permissions"]:
             raise conflict("HISTORY_UNVERIFIED")
         return grant

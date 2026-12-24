@@ -1128,6 +1128,111 @@ def test_an_early_refresh_waits_out_an_outage_while_the_token_works(tmp_path):
 
 
 @needs_database
+def test_a_token_with_no_refresh_token_is_used_until_it_runs_out(tmp_path):
+    service = workspace(tmp_path)
+    with RemoteServer(auth="oauth") as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        sign_in(service, added["id"])
+        published, _ = publish(service)
+
+        def expire_in(seconds):
+            value = service.remotes.load_credentials(added["id"])
+            value.pop("refresh", None)
+            value["expiresAt"] = time.time() + seconds
+            service.remotes.store_credentials(added["id"], value)
+
+        def outcome():
+            run = submit(service, published)
+            work(service)
+            return service.get_run(TOKEN, run["id"])
+
+        # Due for an early refresh that can't happen, with time left.
+        expire_in(45)
+        assert outcome()["state"] == "succeeded"
+        assert service.connections(TOKEN)[0]["signIn"] == "active"
+
+        # Too close to expiry to send with: now it needs a sign-in.
+        calls = len(server.calls)
+        expire_in(5)
+        result = outcome()
+        assert steps(result)["fetch"]["diagnostic"]["code"] == "SIGN_IN_REQUIRED"
+        assert steps(result)["fetch"]["sent"] is False
+        assert len(server.calls) == calls
+        assert service.connections(TOKEN)[0]["signIn"] == "required"
+        assert server.refresh_counter == 0
+
+
+@needs_database
+def test_a_put_off_refresh_is_forgotten_with_its_token(tmp_path):
+    from orcheo.remotes import Credentials
+
+    service = workspace(tmp_path)
+    with RemoteServer(auth="oauth") as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        sign_in(service, added["id"])
+
+        def expiring_soon(value):
+            value["expiresAt"] = time.time() + 45
+            return value
+
+        stored = service.remotes.load_credentials(added["id"])
+        service.remotes.store_credentials(added["id"], expiring_soon(stored))
+        session = Credentials(service.remotes, added["id"])
+        server.refresh_outage = 503
+        first = session.header()
+
+        # The provider is back when the server refuses that token.
+        server.refresh_outage = None
+        assert session.refresh()
+        second = session.header()
+        assert second != first
+
+        # The new token gets an early refresh of its own.
+        expiring_soon(session.value)
+        asked = server.refresh_counter
+        assert session.header() != second
+        assert server.refresh_counter == asked + 1
+
+
+@needs_database
+def test_a_missing_permission_is_not_counted_as_a_failed_token(tmp_path):
+    from orcheo.api import create_server
+
+    service = workspace(tmp_path)
+    runner = "runner-token-for-remote-tests"
+    service.change_grant(TOKEN, "runner", ["execute"], credential=runner)
+    server_api = create_server(service, port=0, synthetic=True)
+    server_api.api.auth.DENIALS = (2, 300)
+    thread = threading.Thread(target=server_api.serve_forever, daemon=True)
+    thread.start()
+    try:
+
+        def attempt(token, path, method="GET", body=None):
+            status, _, reply = call(
+                server_api.server_port, method, path, body, token=token
+            )
+            code = reply["diagnostics"][0]["code"] if status != 200 else None
+            return status, code
+
+        denied = (409, "ACCESS_DENIED")
+        for _ in range(3):
+            assert attempt(READER, "/workspace/pause", "POST", {}) == denied
+            assert attempt(runner, "/events") == denied
+            assert attempt(runner, "/events/stream") == denied
+            assert attempt(runner, "/triggers") == denied
+        assert attempt(READER, "/workspace") == (200, None)
+
+        # A token that isn't recognized still counts.
+        assert attempt("wrong-token", "/workspace") == denied
+        assert attempt("wrong-token", "/events/stream") == denied
+        assert attempt(READER, "/workspace") == (429, "RATE_LIMITED")
+    finally:
+        server_api.shutdown()
+        server_api.server_close()
+        thread.join(timeout=10)
+
+
+@needs_database
 @pytest.mark.parametrize("status", [429, 503])
 def test_a_provider_outage_keeps_the_sign_in(tmp_path, status):
     service = workspace(tmp_path)

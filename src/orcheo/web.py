@@ -40,7 +40,14 @@ from .api import (
     sign_in,
 )
 from .auth import MCP_PATH, Auth, OAuthError, form_fields
-from .core import MAX_BYTES, Diagnostic, canonical, envelope, parse_json
+from .core import (
+    MAX_BYTES,
+    Diagnostic,
+    PermissionDenied,
+    canonical,
+    envelope,
+    parse_json,
+)
 from .events import Notifier, Waits
 from .mcp_http import Subscription
 from .mcp_server import CONCURRENCY
@@ -433,7 +440,8 @@ class API:
 
     def ip(self, request):
         return self.auth.client_ip(
-            request.client.host if request.client else "", request.headers
+            request.client.host if request.client else "",
+            request.headers.getlist("X-Forwarded-For"),
         )
 
     async def body(self, request, cap):
@@ -596,6 +604,12 @@ class API:
         except Exception:
             return json_reply(500, {"error": "server_error"})
 
+    def count_refused_token(self, ip, exc):
+        """Count a refused token against its address. A recognized token that
+        only lacks a permission isn't one."""
+        if exc.data["code"] == "ACCESS_DENIED" and not isinstance(exc, PermissionDenied):
+            self.auth.note_denial(ip)
+
     def operation(self, method, target_text, path, request, body):
         headers = []
         ip = self.ip(request)
@@ -623,8 +637,7 @@ class API:
                 "exitCode": exc.exit_code,
             }
             status = 409 if exc.exit_code == 3 else 400 if exc.exit_code == 2 else 500
-            if exc.data["code"] == "ACCESS_DENIED":
-                self.auth.note_denial(ip)
+            self.count_refused_token(ip, exc)
             if exc.data["code"] == "RATE_LIMITED":
                 status = 429
                 headers.append(("Retry-After", str(exc.data["retryAfter"])))
@@ -777,8 +790,7 @@ class API:
                 self.service.list_events, token, after, recipe, 200, 0
             )
         except Diagnostic as exc:
-            if exc.data["code"] == "ACCESS_DENIED":
-                self.auth.note_denial(ip)
+            self.count_refused_token(ip, exc)
             status = 429 if exc.data["code"] == "RATE_LIMITED" else (
                 409 if exc.exit_code == 3 else 400
             )

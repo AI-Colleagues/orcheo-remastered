@@ -224,12 +224,43 @@ def test_connections_beyond_the_limit_get_503(limited):
 
 def test_forwarded_addresses_count_only_from_loopback():
     auth = Auth(StubService(), "http://127.0.0.1", trust_forwarded=True)
-    headers = {"X-Forwarded-For": "203.0.113.9, 198.51.100.4"}
-    assert auth.client_ip("127.0.0.1", headers) == "198.51.100.4"
-    assert auth.client_ip("::1", headers) == "198.51.100.4"
-    assert auth.client_ip("192.0.2.7", headers) == "192.0.2.7"
+    lines = ["203.0.113.9, 198.51.100.4"]
+    assert auth.client_ip("127.0.0.1", lines) == "198.51.100.4"
+    assert auth.client_ip("::1", lines) == "198.51.100.4"
+    assert auth.client_ip("127.0.0.1", []) == "127.0.0.1"
+    assert auth.client_ip("192.0.2.7", lines) == "192.0.2.7"
     untrusted = Auth(StubService(), "http://127.0.0.1")
-    assert untrusted.client_ip("127.0.0.1", headers) == "127.0.0.1"
+    assert untrusted.client_ip("127.0.0.1", lines) == "127.0.0.1"
+
+
+def test_the_last_forwarded_address_counts_across_header_lines():
+    auth = Auth(StubService(), "http://127.0.0.1", trust_forwarded=True)
+    auth.DENIALS = (1, 300)
+    instance, thread = start(StubService(), Limits(), auth)
+    try:
+
+        def get(*forwarded):
+            connection = http.client.HTTPConnection(
+                "127.0.0.1", instance.server_port, timeout=5
+            )
+            connection.putrequest("GET", "/workspace")
+            connection.putheader("Authorization", "Bearer wrong")
+            for value in forwarded:
+                connection.putheader("X-Forwarded-For", value)
+            connection.endheaders()
+            response = connection.getresponse()
+            response.read()
+            connection.close()
+            return response.status
+
+        # The client sent the first line, and the proxy added the second.
+        assert get("203.0.113.9", "198.51.100.4") == 409
+        assert get("198.51.100.4") == 429
+        assert get("203.0.113.9") == 409
+    finally:
+        instance.shutdown()
+        instance.server_close()
+        thread.join(timeout=5)
 
 
 def test_unsupported_methods_are_refused(limited):

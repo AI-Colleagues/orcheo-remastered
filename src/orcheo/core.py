@@ -24,6 +24,14 @@ def conflict(code: str, **details: Any) -> Diagnostic:
     return Diagnostic(code, exit_code=3, **details)
 
 
+class PermissionDenied(Diagnostic):
+    """`ACCESS_DENIED` for a caller whose token is recognized but whose grant
+    lacks the permission. It doesn't count as a failed token check."""
+
+    def __init__(self) -> None:
+        super().__init__("ACCESS_DENIED", exit_code=3)
+
+
 def canonical(value: Any) -> bytes:
     return json.dumps(
         value,

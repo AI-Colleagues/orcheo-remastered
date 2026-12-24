@@ -187,7 +187,8 @@ get `429` with `STREAM_LIMIT`.
 
 Failed token checks and webhook deliveries that fail verification are
 limited to 60 per client address in five minutes, after which the API
-answers `429`. Run one API process per workspace: rate limits and event
+answers `429`. A request that a recognized token isn't permitted to make
+doesn't count. Run one API process per workspace: rate limits and event
 fan-out are kept in its memory.
 
 ### Remote access and grants
@@ -557,7 +558,9 @@ fail with `SIGN_IN_REQUIRED` before sending; sign in again, and the same
 revisions run. If the provider is down or rate-limits the refresh, the
 sign-in is kept and runs go on using the current token while it has at least
 ten seconds left. After that they fail with `PROVIDER_UNAVAILABLE` before
-sending, and the next run works once the provider recovers. A write that was
+sending, and the next run works once the provider recovers. If the provider
+issued no refresh token, runs use the access token while it has at least ten
+seconds left, and then fail with `SIGN_IN_REQUIRED`. A write that was
 sent and whose reply was lost, timed out, failed or was refused ends with an
 unknown outcome and is never sent again; a trigger that started it pauses.
 Check the provider before resuming.

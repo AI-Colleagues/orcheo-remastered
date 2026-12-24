@@ -26,7 +26,15 @@ from .compiler import (
     validate_value,
     write_set,
 )
-from .core import Diagnostic, canonical, conflict, digest, new_id, source_digest
+from .core import (
+    Diagnostic,
+    PermissionDenied,
+    canonical,
+    conflict,
+    digest,
+    new_id,
+    source_digest,
+)
 from .events import (
     FINAL_STATES,
     Poller,
@@ -187,7 +195,7 @@ class Service:
     def authorize(self, conn, token, permission):
         row = self.caller(conn, token)
         if permission not in row["permissions"]:
-            raise conflict("ACCESS_DENIED")
+            raise PermissionDenied
         return row["actor"]
 
     def grant_valid(self, conn, actor):
@@ -1023,7 +1031,7 @@ class Service:
             with self.storage.transaction(snapshot=True) as (conn, _, verified):
                 grant = self.caller(conn, token)
                 if "read" not in grant["permissions"]:
-                    raise conflict("ACCESS_DENIED")
+                    raise PermissionDenied
                 if not verified and "administer" not in grant["permissions"]:
                     raise conflict("HISTORY_UNVERIFIED")
                 epoch = self.storage.db_head(conn)["epoch"]

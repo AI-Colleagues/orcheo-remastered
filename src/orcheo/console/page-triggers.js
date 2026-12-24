@@ -292,11 +292,15 @@ function creatorCard(ctx, close, created) {
   api.recipes({ signal: ctx.signal }).then((list) => {
     for (const item of list) recipe.append(h("option", { value: item.recipe }, item.recipe));
   });
+  // Counts choices, so only the latest recipe's revisions are listed.
+  let chosen = 0;
   recipe.addEventListener("change", async () => {
+    const choice = ++chosen;
     replace(revision);
     revision.disabled = true;
     if (!recipe.value) return;
     const history = await api.history(recipe.value, { signal: ctx.signal });
+    if (choice !== chosen) return;
     for (const [index, item] of history.entries()) revision.append(h("option", { value: item.revision }, `${item.revision}${index === 0 ? " (latest)" : ""}`));
     revision.disabled = false;
   });

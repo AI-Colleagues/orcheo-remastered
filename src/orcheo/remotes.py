@@ -148,27 +148,35 @@ class Credentials:
 
     The access token is refreshed when it expires within a minute and once
     after a refused request. Refreshes are serialized for each connection
-    across processes, because refresh tokens may rotate. While the provider
-    is unavailable, a token with time left stays in use.
+    across processes, because refresh tokens may rotate. A token with time
+    left stays in use when it has no refresh token, or while the provider is
+    unavailable.
     """
 
     def __init__(self, remotes, connection_id):
         self.remotes = remotes
         self.id = connection_id
         self.value = None
-        # An early refresh failed: don't ask again while the token is usable.
-        self.put_off = False
+        # The token whose early refresh failed: don't ask again for it while
+        # it is usable.
+        self.put_off = None
         self.lock = threading.Lock()
 
     def header(self):
         with self.lock:
             if self.value is None:
                 self.value = self.remotes.load_credentials(self.id)
-            if self.remotes.expiring(self.value) and not (
-                self.put_off and self.remotes.usable(self.value)
-            ):
+            if self.remotes.expiring(self.value) and not self.keep():
                 self.refresh_early()
             return "Bearer " + self.value["access"]
+
+    def keep(self):
+        """Whether to go on using an expiring token without asking for
+        another: it has time left, and none can be had or asking just
+        failed."""
+        return self.remotes.usable(self.value) and (
+            not self.value.get("refresh") or self.put_off == self.value["access"]
+        )
 
     def refresh_early(self):
         try:
@@ -179,7 +187,7 @@ class Credentials:
                 self.value
             ):
                 raise
-            self.put_off = True
+            self.put_off = self.value["access"]
             return
         if value is None:
             raise Diagnostic("SIGN_IN_REQUIRED")

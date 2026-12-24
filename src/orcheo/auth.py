@@ -26,7 +26,7 @@ import smtplib
 import sys
 import threading
 import time
-from collections import defaultdict, deque
+from collections import deque
 from contextlib import contextmanager
 from email.message import EmailMessage
 from urllib.parse import parse_qs, unquote_plus, urlencode, urlsplit, urlunsplit
@@ -108,44 +108,59 @@ class RateLimited(Exception):
 class RateLimiter:
     """Sliding-window limits kept in this process's memory."""
 
+    # How often keys that have fallen idle are dropped.
+    SWEEP_SECONDS = 60
+
     def __init__(self):
-        self.events = defaultdict(deque)
+        # key: (its window in seconds, the times of its events)
+        self.events = {}
+        self.swept = time.monotonic()
         self.guard = threading.Lock()
 
+    def recent(self, key, window, now):
+        """The times of key's events that are still inside its window."""
+        if now - self.swept >= self.SWEEP_SECONDS:
+            self.forget_idle(now)
+        times = self.events.setdefault(key, (window, deque()))[1]
+        while times and times[0] <= now - window:
+            times.popleft()
+        return times
+
     def check(self, key, limit, window):
-        now = time.monotonic()
         with self.guard:
-            events = self.events[key]
-            while events and events[0] <= now - window:
-                events.popleft()
-            if len(events) >= limit:
-                raise RateLimited(events[0] + window - now)
-            events.append(now)
-            self.forget_idle()
+            now = time.monotonic()
+            times = self.recent(key, window, now)
+            if len(times) >= limit:
+                raise RateLimited(times[0] + window - now)
+            times.append(now)
 
     def blocked(self, key, limit, window):
         """Seconds until key may act again, without counting an attempt."""
-        now = time.monotonic()
         with self.guard:
-            events = self.events.get(key)
-            if not events:
+            if key not in self.events:
                 return None
-            while events and events[0] <= now - window:
-                events.popleft()
-            if len(events) >= limit:
-                return events[0] + window - now
+            now = time.monotonic()
+            times = self.recent(key, window, now)
+            if len(times) >= limit:
+                return times[0] + window - now
             return None
 
-    def record(self, key):
+    def record(self, key, window):
         with self.guard:
-            self.events[key].append(time.monotonic())
-            self.forget_idle()
+            now = time.monotonic()
+            self.recent(key, window, now).append(now)
 
-    def forget_idle(self):
-        if len(self.events) > 50_000:
-            # Forget idle keys so the table stays bounded.
-            for stale in [k for k, v in self.events.items() if not v]:
-                del self.events[stale]
+    def forget_idle(self, now):
+        """Drop keys with no event left in their window, so that the table
+        holds only those seen lately."""
+        self.swept = now
+        idle = [
+            key
+            for key, (window, times) in self.events.items()
+            if not times or times[-1] <= now - window
+        ]
+        for key in idle:
+            del self.events[key]
 
 
 class SmtpMailer:
@@ -325,13 +340,16 @@ class Auth:
             raise conflict("WORKSPACE_NOT_INITIALIZED")
         return row["epoch"]
 
-    def client_ip(self, address, headers):
+    def client_ip(self, address, forwarded_for):
+        """The address to count a request against, given the peer's address
+        and the values of its X-Forwarded-For header lines, in order."""
         # Only a proxy on this host may name the client; a forwarded address
         # from anywhere else is ignored.
         if self.trust_forwarded and is_loopback(address):
             forwarded = [
                 part.strip()
-                for part in headers.get("X-Forwarded-For", "").split(",")
+                for line in forwarded_for
+                for part in line.split(",")
                 if part.strip()
             ]
             if forwarded:
@@ -350,7 +368,7 @@ class Auth:
             )
 
     def note_denial(self, ip):
-        self.limits.record(("denied-ip", ip))
+        self.limits.record(("denied-ip", ip), self.DENIALS[1])
 
     def limit(self, key, limit, window):
         try:

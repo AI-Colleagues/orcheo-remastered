@@ -1025,7 +1025,9 @@ browser.
   of its lifetime when that is shorter, so short-lived tokens aren't
   refreshed before every request. Refresh once when the tool listing that
   precedes a call is refused with `401`. Serialize
-  refreshes for each connection, because refresh tokens may rotate.
+  refreshes for each connection, because refresh tokens may rotate. A token
+  that came without a refresh token stays in use while it has at least ten
+  seconds left, and then the connection needs sign-in.
 - **Fail.** When the provider refuses a refresh with an OAuth error answer
   (`400` or `401`), or the listing is still refused, mark the connection as
   needing sign-in and fail the step before sending its call with
@@ -1850,9 +1852,10 @@ requires a token and checks its permissions. Requests for codes, code
 checks, client registrations, token exchanges, failed bearer-token
 checks and webhook deliveries that fail verification are limited per
 client address; denied tokens and failed verifications together allow 60
-per address in five minutes, after which the API answers `429`. Anyone can register an OAuth client,
-so the consent page shows the client's redirect host and warns that a
-client chooses its own name.
+per address in five minutes, after which the API answers `429`. A request
+refused only because the grant lacks a permission doesn't count. Anyone can
+register an OAuth client, so the consent page shows the client's redirect
+host and warns that a client chooses its own name.
 
 The [operator guide](../deploy/README.md) gains a proxy configuration that
 meets these rules, and the release acceptance checks them against the

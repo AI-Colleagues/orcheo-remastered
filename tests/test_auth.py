@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import threading
+from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -112,6 +113,22 @@ def test_pkce_scopes_forms_and_limits():
     with pytest.raises(RateLimited) as caught:
         limiter.check("k", 2, 60)
     assert 1 <= caught.value.retry_after <= 60
+
+
+def test_the_rate_limit_table_forgets_keys_that_fall_idle(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr("orcheo.auth.time", SimpleNamespace(monotonic=lambda: now[0]))
+    limiter = RateLimiter()
+    limiter.check("long", 2, 3600)
+    for number in range(100):
+        limiter.check(("address", number), 2, 60)
+    now[0] += 600
+    limiter.check("new", 2, 60)
+    assert set(limiter.events) == {"long", "new"}
+    # What was kept still counts.
+    limiter.check("long", 2, 3600)
+    with pytest.raises(RateLimited):
+        limiter.check("long", 2, 3600)
 
 
 def test_remote_instructions_describe_oauth_callers():

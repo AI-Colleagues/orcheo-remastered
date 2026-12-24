@@ -7,6 +7,7 @@ service, and API routes are exercised against a small stand-in service.
 import http.client
 import json
 import re
+from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
 from threading import Thread
@@ -234,3 +235,17 @@ def test_run_listing_query_parameters(server):
         assert status == 400, query
         assert json.loads(body)["diagnostics"] == [{"code": "INVALID_REQUEST"}]
     assert len(service.calls) == 2
+
+
+def test_each_diagnostic_has_one_console_message():
+    text = (CONSOLE / "messages.js").read_text()
+    codes = re.findall(r"^  ([A-Z][A-Z0-9_]+):", text, re.M)
+    # A second entry would silently replace the first.
+    assert [code for code, count in Counter(codes).items() if count > 1] == []
+    assert {
+        "AUTHORIZATION_SERVER_UNAVAILABLE",
+        "CLIENT_REGISTRATION_FAILED",
+        "CLIENT_REGISTRATION_UNSUPPORTED",
+        "PUBLIC_URL_REQUIRED",
+        "SERVICE_BUSY",
+    } <= set(codes)

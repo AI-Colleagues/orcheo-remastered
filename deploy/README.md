@@ -475,7 +475,9 @@ with the CLI.
 ## Sign-in by email
 
 People can sign in to the console, and approve agents, with a one-time code
-sent to the email address on their grant. Add an address to a grant, with or
+sent to the email address on their grant. To limit this to your organization's
+addresses, set `ORCHEO_EMAIL_DOMAINS`, a comma-separated list such as
+`example.com`; subdomains must be listed themselves. Add an address to a grant, with or
 without a token:
 
 ```sh
@@ -483,8 +485,10 @@ orcheo grants apply ada --permission read --permission execute --email ada@examp
 ```
 
 Set the `ORCHEO_SMTP_*` variables and `ORCHEO_PUBLIC_URL` in the workspace's
-environment file (see `workspace.env.example`) and restart the API. Without
-`ORCHEO_SMTP_HOST`, the console offers only token sign-in. For local
+environment file (see `workspace.env.example`) and restart the API. With
+`ORCHEO_SMTP_HOST` set, the console offers only email sign-in, so give each
+person's grant an address first. Grant tokens still work for the CLI,
+`orcheo mcp` and the API. Without it, the console offers only token sign-in. For local
 development only, `ORCHEO_AUTH_LOG_CODES=1` writes codes to the API's
 standard error instead of sending them.
 

@@ -10,7 +10,6 @@ export function mount(root, ctx) {
   const consent = (ctx.query.get("next") || "").startsWith("/oauth/consent");
   const slot = h("div");
   const footer = h("p", { class: "signin-footer muted" });
-  let emailEnabled = false;
 
   function busy(submit, label) {
     submit.disabled = true;
@@ -57,7 +56,6 @@ export function mount(root, ctx) {
       h("p", { id: "email-help", class: "hint" }, "Use the address your operator added to your grant. We'll email you a 6-digit code."),
       feedback,
       submit,
-      switchLink("Use an API token instead", () => tokenStep()),
     );
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -78,7 +76,7 @@ export function mount(root, ctx) {
       }
     });
     replace(slot, form);
-    replace(footer, "Ask your operator to add your email address to your grant, or for a token.");
+    replace(footer, "Ask your operator to add your email address to your grant.");
     input.focus();
   }
 
@@ -179,7 +177,6 @@ export function mount(root, ctx) {
       ),
       feedback,
       submit,
-      emailEnabled ? switchLink("Email me a code instead", () => emailStep()) : null,
     );
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -236,15 +233,12 @@ export function mount(root, ctx) {
   );
 
   replace(slot, h("div", { class: "signin-form" }, spinner("Loading")));
+  // Where people can sign in by email, the console takes no tokens.
   api
     .authOptions({ signal: ctx.signal })
-    .then((options) => {
-      emailEnabled = Boolean(options.email);
-    })
-    .catch(() => {
-      emailEnabled = false;
-    })
-    .finally(() => {
+    .then((options) => Boolean(options.email))
+    .catch(() => false)
+    .then((emailEnabled) => {
       if (!ctx.alive()) return;
       if (emailEnabled) emailStep();
       else tokenStep();

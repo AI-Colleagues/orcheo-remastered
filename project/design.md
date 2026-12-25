@@ -941,8 +941,8 @@ loopback port in `ORCHEO_PORT`, 8745 by default, which `orcheo serve` binds.
 
 The API also serves a web console at `/ui/` for operators. It is a set of
 static JavaScript modules with no build step or third-party code, served with
-a restrictive content security policy. People sign in with an emailed code or
-a grant token. It calls the operations above with that token or the session's
+a restrictive content security policy. People sign in with an emailed code,
+or with a grant token where email sign-in is off. It calls the operations above with that token or the session's
 access token, which it keeps in the browser tab's session storage and renews
 before it expires, and shows only the controls the grant allows. A tab holds a
 browser lock for its session, so a duplicate of it, which copies the single-use
@@ -972,6 +972,13 @@ and agents can be authorized with OAuth 2.1 to use the MCP endpoint as a
 person. Both are implemented in the API with the standard library and the
 existing database, and follow the same rules.
 
+- Where email sign-in is on, the console offers only that. The API still
+  accepts grant tokens, which the CLI, `orcheo mcp` and scripts use.
+- `ORCHEO_EMAIL_DOMAINS` lists the domains whose addresses may sign in by
+  email; unset, any address on a grant may. A domain matches exactly, without
+  its subdomains. Another address gets the same answers as one without a
+  grant, and no code. A session that began by email, including an agent's,
+  is no longer renewed once its domain is withdrawn.
 - Codes and tokens are random, and the database keeps only their digests. A
   code has six digits, expires after 15 minutes, works once and allows five
   tries. Requests for codes are limited per address and per client address,

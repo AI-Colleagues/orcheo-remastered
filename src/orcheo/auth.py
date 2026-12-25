@@ -68,6 +68,20 @@ def normalize_email(value):
     return email
 
 
+def email_domains(value):
+    """The domains whose addresses may sign in by email, from a comma-separated
+    list. Empty allows every address on a grant."""
+    domains = set()
+    for item in (value or "").split(","):
+        domain = item.strip().lower().removeprefix("@")
+        if not domain:
+            continue
+        if not EMAIL.fullmatch("a@" + domain):
+            raise ValueError("ORCHEO_EMAIL_DOMAINS must list domain names")
+        domains.add(domain)
+    return frozenset(domains)
+
+
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
@@ -321,8 +335,11 @@ def pkce_matches(challenge, verifier):
 
 
 class Auth:
-    def __init__(self, service, origin, mailer=None, *, trust_forwarded=False):
+    def __init__(
+        self, service, origin, mailer=None, *, trust_forwarded=False, domains=()
+    ):
         self.service = service
+        self.domains = frozenset(domains)
         self.workspace = service.workspace
         self.origin = public_origin(origin)
         self.resource = self.origin + MCP_PATH
@@ -340,7 +357,11 @@ class Auth:
             environ.get("ORCHEO_PUBLIC_URL", default),
             mailer_from_env(environ),
             trust_forwarded=environ.get("ORCHEO_TRUST_PROXY") == "1",
+            domains=email_domains(environ.get("ORCHEO_EMAIL_DOMAINS")),
         )
+
+    def domain_allowed(self, email):
+        return not self.domains or email.rpartition("@")[2] in self.domains
 
     # Database
 
@@ -456,6 +477,7 @@ class Auth:
         access = secrets.token_urlsafe(32)
         new_refresh = secrets.token_urlsafe(32)
         narrowed = None if scopes is None else Jsonb(scopes)
+        domains = sorted(self.domains) or None
         row = conn.execute(
             """
             UPDATE auth_sessions SET access_hash=%s, refresh_hash=%s,
@@ -465,6 +487,8 @@ class Auth:
               AND expires > clock_timestamp()
               AND client_id IS NOT DISTINCT FROM %s
               AND (%s::jsonb IS NULL OR scopes @> %s::jsonb)
+              AND (email IS NULL OR %s::text[] IS NULL
+                OR split_part(email, '@', 2) = ANY(%s::text[]))
               AND epoch=(SELECT head->>'epoch' FROM workspaces WHERE workspace_id=%s)
             RETURNING id, COALESCE(access_scopes, scopes) AS scopes
             """,
@@ -478,6 +502,8 @@ class Auth:
                 client_id,
                 narrowed,
                 narrowed,
+                domains,
+                domains,
                 self.workspace,
             ),
         ).fetchone()
@@ -542,7 +568,7 @@ class Auth:
         code = f"{secrets.randbelow(1_000_000):06d}"
         with self.db() as conn:
             self.prune(conn)
-            grant = conn.execute(
+            grant = self.domain_allowed(email) and conn.execute(
                 "SELECT actor FROM grants WHERE workspace_id=%s AND email=%s",
                 (self.workspace, email),
             ).fetchone()
@@ -633,7 +659,7 @@ class Auth:
                 "SELECT actor FROM grants WHERE workspace_id=%s AND email=%s",
                 (self.workspace, row["email"]),
             ).fetchone()
-            if not grant:
+            if not grant or not self.domain_allowed(row["email"]):
                 raise conflict("INVALID_CODE")
             _, access, refresh = self.start_session(
                 conn, grant["actor"], email=row["email"]

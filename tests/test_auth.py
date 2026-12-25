@@ -34,6 +34,7 @@ from orcheo.auth import (
     RateLimiter,
     RateLimited,
     SmtpMailer,
+    email_domains,
     form_fields,
     normalize_email,
     pkce_matches,
@@ -422,6 +423,48 @@ def sign_in(client, mailbox, email, count):
     return client.call(
         "POST", "/auth/email/verify", {"challenge": started["challenge"], "code": code}
     )
+
+
+def test_email_domain_list():
+    assert email_domains(None) == frozenset()
+    assert email_domains(" Example.ORG, @example.com ,") == {"example.org", "example.com"}
+    with pytest.raises(ValueError, match="ORCHEO_EMAIL_DOMAINS"):
+        email_domains("example org")
+
+
+@needs_db
+def test_email_sign_in_is_limited_to_the_allowed_domains(api):
+    service, client, mailbox, token, auth = api
+    service.change_grant(token, "ada", ["read"], email="ada@example.com")
+    service.change_grant(token, "bob", ["read"], email="bob@sub.example.com")
+    service.change_grant(token, "cy", ["read"], email="cy@other.org")
+    auth.domains = frozenset({"example.com"})
+
+    # Another domain, or a subdomain, gets the same answer and no email.
+    for address in ("cy@other.org", "bob@sub.example.com"):
+        started = client.call("POST", "/auth/email/start", {"email": address})
+        assert set(started) == {"challenge", "expiresIn"}
+    session = sign_in(client, mailbox, "ada@example.com", 1)
+    assert len(mailbox.messages) == 1
+    session = client.call(
+        "POST", "/auth/refresh", {"refreshToken": session["refreshToken"]}
+    )
+
+    # A code requested before the domain was withdrawn no longer works, and
+    # neither does a session.
+    started = client.call("POST", "/auth/email/start", {"email": "ada@example.com"})
+    code = mailbox.code("ada@example.com", 2)
+    auth.domains = frozenset({"other.org"})
+    status, envelope, _ = client.raw(
+        "POST",
+        "/auth/email/verify",
+        {"challenge": started["challenge"], "code": code},
+    )
+    assert envelope["diagnostics"][0]["code"] == "INVALID_CODE"
+    status, envelope, _ = client.raw(
+        "POST", "/auth/refresh", {"refreshToken": session["refreshToken"]}
+    )
+    assert envelope["diagnostics"][0]["code"] == "ACCESS_DENIED"
 
 
 @needs_db

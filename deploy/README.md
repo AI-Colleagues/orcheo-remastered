@@ -600,11 +600,32 @@ To add a server, choose **Add remote server**, enter its URL and choose
   console tab that started the sign-in finishes it. Orcheo identifies itself
   with the client metadata document it serves at
   `https://orcheo.example.com/oauth/client-metadata.json`, or registers
-  dynamically when the provider doesn't accept metadata documents. A
-  provider that accepts only clients registered by hand isn't supported yet.
+  dynamically when the provider doesn't accept metadata documents. Of the
+  providers that accept only clients registered by hand, GitHub is
+  supported, as below.
 - **Access token.** A server that requires authorization but publishes no
   OAuth metadata takes a token, which is encrypted and sent only to it.
 - **None.** The server is listed at once.
+
+GitHub's server, `https://api.githubcopilot.com`, needs a GitHub App that you
+register. Without one, its sign-in fails with
+`CLIENT_REGISTRATION_UNSUPPORTED`.
+
+1. In your account's or organization's developer settings, create a GitHub
+   App. Set its callback URL to
+   `https://orcheo.example.com/connections/oauth/callback`, turn the webhook
+   off, and give it only the repository permissions your recipes need:
+   read-only **Contents** is enough to read releases. Keep user tokens
+   expiring, which is the default.
+2. Install the app on the repositories Orcheo may reach.
+3. Generate a client secret, set `ORCHEO_GITHUB_CLIENT_ID` and
+   `ORCHEO_GITHUB_CLIENT_SECRET` in the environment file, and restart the API
+   and worker.
+
+Then add the server, or sign in to a connection declared with
+`auth = "oauth"`. A connection keeps the way it signs in: one declared with
+`auth = "token"` stays so, and switching means adding another under a new
+package name.
 
 Name the server's package, which recipes call as `package.tool`, and its
 alias. Every tool the server lists is available; uncheck any you don't want

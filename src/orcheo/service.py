@@ -129,6 +129,7 @@ class Service:
         run_timeout=600,
         credential_key=None,
         public_url=None,
+        oauth_clients=(),
     ):
         self.storage = storage
         self.workspace = storage.workspace
@@ -148,7 +149,9 @@ class Service:
         # And this with its limit on requests that wait.
         self.waits = Waits()
         self.triggers = Triggers(self)
-        self.remotes = Remotes(self, credential_key, public_url)
+        self.remotes = Remotes(
+            self, credential_key, public_url, clients=oauth_clients
+        )
         self.run_timeout = run_timeout
         if retention_seconds < 0 or not 1 <= run_timeout <= 3600:
             raise ValueError("Invalid retention period or run deadline")

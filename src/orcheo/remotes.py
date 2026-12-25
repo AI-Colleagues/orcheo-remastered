@@ -70,6 +70,31 @@ USABLE_SECONDS = 10
 ALIAS = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 CALLBACK_PATH = "/connections/oauth/callback"
 METADATA_PATH = "/oauth/client-metadata.json"
+# GitHub offers no way for a client to register itself, so an operator
+# registers a GitHub App and sets its client in the environment.
+GITHUB_SERVER = "https://api.githubcopilot.com"
+GITHUB_ISSUER = "https://github.com/login/oauth"
+
+
+def configured_clients(environ):
+    """The OAuth clients an operator registered by hand. Each is used only for
+    the server and the authorization server it names."""
+    client_id = environ.get("ORCHEO_GITHUB_CLIENT_ID")
+    secret = environ.get("ORCHEO_GITHUB_CLIENT_SECRET")
+    if not client_id and not secret:
+        return ()
+    if not (client_id and secret):
+        raise ValueError(
+            "Set both ORCHEO_GITHUB_CLIENT_ID and ORCHEO_GITHUB_CLIENT_SECRET"
+        )
+    return (
+        {
+            "server": GITHUB_SERVER,
+            "issuer": GITHUB_ISSUER,
+            "id": client_id,
+            "secret": secret,
+        },
+    )
 SAFE_ERROR = re.compile(r"[a-z_]{1,40}")
 # What a `connections apply` entry for a remote connection holds, besides an
 # optional disabledTools. It never holds a credential.
@@ -210,7 +235,8 @@ class Credentials:
 
 
 class Remotes:
-    def __init__(self, service, key=None, public_url=None, clock=time.time):
+    def __init__(self, service, key=None, public_url=None, clock=time.time, clients=()):
+        self.clients = tuple(clients)
         self.service = service
         self.storage = service.storage
         self.workspace = service.workspace
@@ -309,12 +335,32 @@ class Remotes:
             and expires - self.clock() >= USABLE_SECONDS
         )
 
-    @staticmethod
-    def client_auth(client, form):
+    def configured_client(self, url, issuer):
+        """The client registered by hand for this server, if any. Both have to
+        match, so that no other server can borrow it."""
+        parts = urlsplit(url)
+        origin = f"{parts.scheme}://{parts.netloc}".lower()
+        for client in self.clients:
+            if (client["server"], client["issuer"]) == (origin, issuer):
+                return client
+        return None
+
+    def client_auth(self, client, form):
         """Add the client's authentication to a token request."""
         headers = {}
         form["client_id"] = client["id"]
         secret = client.get("secret")
+        if client.get("kind") == "configured":
+            # Its secret is never stored: read it from the settings.
+            secret = next(
+                (c["secret"] for c in self.clients if c["id"] == client["id"]), None
+            )
+            if secret is None:
+                raise Diagnostic(
+                    "SERVICE_CONFIGURATION_REQUIRED",
+                    exit_code=1,
+                    setting="ORCHEO_GITHUB_CLIENT_ID",
+                )
         if secret and client.get("auth") == "client_secret_basic":
             pair = f"{client['id']}:{secret}".encode()
             headers["Authorization"] = "Basic " + base64.b64encode(pair).decode()
@@ -950,8 +996,18 @@ class Remotes:
         metadata = self.authorization_server(issuer, record["url"])
         if "S256" not in (metadata.get("code_challenge_methods_supported") or []):
             raise Diagnostic("PKCE_UNSUPPORTED")
-        previous = self.existing(connection_id)
-        client = self.register(metadata, previous and previous.get("client"), record["url"])
+        configured = self.configured_client(record["url"], issuer)
+        if configured:
+            client = {
+                "id": configured["id"],
+                "auth": "client_secret_post",
+                "kind": "configured",
+            }
+        else:
+            previous = self.existing(connection_id)
+            client = self.register(
+                metadata, previous and previous.get("client"), record["url"]
+            )
         verifier = secrets.token_urlsafe(48)
         state = secrets.token_urlsafe(32)
         scopes = challenge.get("scope") or " ".join(
@@ -966,6 +1022,9 @@ class Remotes:
             "state": state,
             "resource": record["url"],
         }
+        if configured:
+            # A GitHub App's permissions are set on the app, not by scopes.
+            scopes = ""
         if scopes:
             params["scope"] = scopes
         pending = {
@@ -1133,8 +1192,8 @@ class Remotes:
             if not value.get(kind):
                 continue
             form = {"token": value[kind], "token_type_hint": f"{kind}_token"}
-            headers = self.client_auth(value["client"], form)
             try:
+                headers = self.client_auth(value["client"], form)
                 status, _ = fetch(
                     "POST",
                     endpoint,

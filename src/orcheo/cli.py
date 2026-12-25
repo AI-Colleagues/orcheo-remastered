@@ -653,6 +653,7 @@ def load_config(path):
 
 
 def local_service():
+    from .remotes import configured_clients
     from .service import Service
     from .storage import Storage
 
@@ -677,6 +678,7 @@ def local_service():
             run_timeout=int(os.environ.get("ORCHEO_RUN_TIMEOUT_SECONDS", "600")),
             credential_key=os.environ.get("ORCHEO_CREDENTIAL_KEY") or None,
             public_url=os.environ.get("ORCHEO_PUBLIC_URL") or None,
+            oauth_clients=configured_clients(os.environ),
         )
     except (KeyError, ValueError):
         raise Diagnostic("SERVICE_CONFIGURATION_REQUIRED", exit_code=1) from None

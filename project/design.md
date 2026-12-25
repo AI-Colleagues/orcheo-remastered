@@ -1049,7 +1049,12 @@ credential, as [administration](#administration) describes.
 - **OAuth.** Discover the authorization server's metadata and register in
   the way it supports: with a client ID metadata document served at
   `ORCHEO_PUBLIC_URL/oauth/client-metadata.json`, or by dynamic
-  registration. Send the administrator's browser to the authorization
+  registration. GitHub supports neither, so an operator registers a GitHub
+  App and sets `ORCHEO_GITHUB_CLIENT_ID` and `ORCHEO_GITHUB_CLIENT_SECRET`.
+  That client is used only for a server at `https://api.githubcopilot.com`
+  whose authorization server is `https://github.com/login/oauth`, and no
+  scopes are sent, since the app's permissions apply. The secret is read
+  from the environment when needed and never stored. Send the administrator's browser to the authorization
   endpoint with PKCE S256, a random `state` bound to their console session,
   the scopes the server's challenge or metadata names, and the
   [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707) `resource` parameter

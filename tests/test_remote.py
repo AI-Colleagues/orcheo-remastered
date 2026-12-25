@@ -43,6 +43,7 @@ from orcheo.remote import (
     inline_refs,
     manifest,
 )
+from orcheo.remotes import GITHUB_ISSUER, GITHUB_SERVER, configured_clients
 from orcheo.runtime import check_arguments, check_result, resolve_value
 from orcheo.schemas import bounded_error, first_error, schema_validator
 from orcheo.service import MCPToken, Service, token_hash
@@ -2160,6 +2161,56 @@ def test_oauth_sign_in_binds_state_to_the_session_and_runs(tmp_path, document, c
             ]
         assert actions.count("remote-sign-in") == 2
         assert "remote-connection-add" in actions
+
+
+def test_the_github_client_needs_both_settings():
+    assert configured_clients({}) == ()
+    (client,) = configured_clients(
+        {"ORCHEO_GITHUB_CLIENT_ID": "app", "ORCHEO_GITHUB_CLIENT_SECRET": "word"}
+    )
+    assert (client["server"], client["issuer"]) == (GITHUB_SERVER, GITHUB_ISSUER)
+    for name in ("ORCHEO_GITHUB_CLIENT_ID", "ORCHEO_GITHUB_CLIENT_SECRET"):
+        with pytest.raises(ValueError, match="Set both"):
+            configured_clients({name: "alone"})
+
+
+@needs_database
+def test_a_hand_registered_client_signs_in_where_nothing_can_register(
+    tmp_path, caplog, capfd
+):
+    service = workspace(tmp_path)
+    with RemoteServer(auth="oauth") as server:
+        server.hand_registered = ("app-id", "app-secret-b81f0c")
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        client = {
+            "server": server.base,
+            "issuer": server.base + "/as",
+            "id": "app-id",
+            "secret": "app-secret-b81f0c",
+        }
+        # Without it, or with one registered for another server, there is no
+        # client to use.
+        for clients in ((), ({**client, "server": GITHUB_SERVER},)):
+            service.remotes.clients = clients
+            with pytest.raises(Diagnostic, match="CLIENT_REGISTRATION_UNSUPPORTED"):
+                service.remotes.begin_sign_in(TOKEN, added["id"])
+        service.remotes.clients = (client,)
+        started, _, finished = sign_in(service, added["id"])
+        query = parse_qs(urlsplit(started["authorizationUrl"]).query)
+        assert query["client_id"] == ["app-id"] and "scope" not in query
+        assert finished["connection"]["signIn"] == "active"
+        stored = service.remotes.load_credentials(added["id"])
+        assert "secret" not in stored["client"]
+
+        renewed = service.remotes.renew(added["id"], stored["access"])
+        assert renewed["access"] != stored["access"] and server.refresh_counter == 1
+        # A process started without the settings keeps the sign-in.
+        service.remotes.clients = ()
+        with pytest.raises(Diagnostic, match="SERVICE_CONFIGURATION_REQUIRED"):
+            service.remotes.renew(added["id"], renewed["access"])
+        assert service.remotes.load_credentials(added["id"]) == renewed
+        output = capfd.readouterr()
+        scan(service, server, started, finished, caplog.text, output.out, output.err)
 
 
 @needs_database

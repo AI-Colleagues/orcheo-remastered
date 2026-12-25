@@ -1493,7 +1493,7 @@ def test_a_removed_local_connection_stays_out_of_checks_and_the_file(tmp_path):
     preview = service.remotes.remove(TOKEN, source["id"], dry_run=True)
     assert [item["revision"] for item in preview["blocked"]] == [published["revision"]]
     service.remotes.remove(TOKEN, source["id"], accept=preview["impactDigest"])
-    assert [item["alias"] for item in service.connections(TOKEN)] == ["docs"]
+    assert [item["alias"] for item in service.connections(TOKEN)] == ["browser", "docs"]
 
     # A file that still lists it can't bring it back; one without it applies.
     with pytest.raises(Diagnostic, match="CONNECTION_REMOVED"):

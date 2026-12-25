@@ -10,6 +10,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import bundled
 from .core import Diagnostic, conflict
 from .mcp import StdioSession, launch
 from .runtime import Executor, check_result, execute
@@ -148,14 +149,19 @@ class LiveExecutor(Executor):
         }
         session = self.sessions.get(connection_id)
         if session is None:
-            profile = self.service.profiles.get(binding["profile"])
-            if not profile:
-                raise conflict("SERVER_PROFILE_UNAVAILABLE")
-            command, env = launch(profile, binding, synthetic=self.worker.synthetic)
+            if bundled.is_builtin(binding):
+                command, env = bundled.launch(synthetic=self.worker.synthetic)
+                timeout = bundled.TIMEOUT
+            else:
+                profile = self.service.profiles.get(binding["profile"])
+                if not profile:
+                    raise conflict("SERVER_PROFILE_UNAVAILABLE")
+                command, env = launch(profile, binding, synthetic=self.worker.synthetic)
+                timeout = profile.get("timeout", 30)
             session = StdioSession(
                 command,
                 env,
-                profile.get("timeout", 30),
+                timeout,
                 lifetime=max(1, self.deadline - time.monotonic()),
             )
             self.sessions[connection_id] = session

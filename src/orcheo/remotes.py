@@ -28,6 +28,7 @@ import psycopg
 from cryptography.fernet import Fernet, InvalidToken
 from psycopg.types.json import Jsonb
 
+from . import bundled
 from .core import Diagnostic, canonical, conflict, digest, new_id, parse_json
 from .remote import (
     DEFAULT_TIMEOUT,
@@ -1440,6 +1441,8 @@ class Remotes:
         with self.storage.transaction(write=not dry_run) as (conn, _, _):
             actor = self.service.authorize(conn, token, "administer")
             record = self.service.connection(conn, connection_id)
+            if bundled.is_builtin(record):
+                raise conflict("BUILTIN_CONNECTION", connection=connection_id)
             if record.get("removed"):
                 raise conflict("CONNECTION_REMOVED", connection=connection_id)
             alias = self.alias(conn, connection_id)

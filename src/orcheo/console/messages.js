@@ -10,6 +10,8 @@ const MESSAGES = {
   AGENT_NOT_FOUND: ["Agent not found", "It was already disconnected, or it isn't yours to disconnect."],
   AUDIT_EVENT_NOT_FOUND: ["Audit event not found", "The page anchor no longer exists. Reload the audit log."],
   COMPATIBILITY_CONTEXT_CHANGED: ["The workspace changed during the check", "Execution resumed, or a revision or connection changed, while the check ran. Run the check again."],
+  BROWSER_NOT_INSTALLED: ["The browser isn't installed", "An operator runs orcheo browser install on the host."],
+  BUILTIN_CONNECTION: ["This connection is built in", "It ships with Orcheo and can't be removed."],
   CONNECTION_REMOVED: ["The connection was removed", "Removal is for good. Publish a new revision against a current connection."],
   CONNECTION_UNAVAILABLE: ["A pinned connection is unavailable", "The connection this revision is bound to no longer exists in the workspace."],
   CONTRACT_EVIDENCE_REQUIRED: ["Contract evidence is missing", `No passing contract test is recorded for the active runtime and server build. ${RUNTIME_CHECK}`],

@@ -9,6 +9,7 @@ import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from threading import Thread
 
 import pytest
@@ -495,6 +496,36 @@ def test_public_access_reports_the_address_and_limits_in_force():
     assert local["detail"]["publicUrl"] == "http://localhost:8745"
 
 
+def test_the_bundled_browser_is_started_in_its_sandbox(monkeypatch):
+    def check(status, *, installed=True, system="Linux", sandbox="pass"):
+        monkeypatch.setattr(doctor.bundled, "installed", lambda env=None: installed)
+        monkeypatch.setattr(doctor.os, "uname", lambda: SimpleNamespace(sysname=system))
+        report = doctor.Report()
+        report.add("sandbox", sandbox, "BUBBLEWRAP_REQUIRED" if sandbox == "fail" else None)
+        started = []
+
+        def run(command, **options):
+            started.append(command)
+            if status is None:
+                raise subprocess.TimeoutExpired(command, 60)
+            return SimpleNamespace(returncode=status)
+
+        doctor.check_browser(report, {}, run)
+        item = by_name(report.checks)["browser"]
+        return item["status"], item.get("code"), started
+
+    state, code, [command] = check(0)
+    assert (state, code) == ("pass", None)
+    assert command[0] == "/usr/bin/bwrap" and command[-1] == "--probe"
+    assert check(3)[:2] == ("warn", "BROWSER_SANDBOX_UNAVAILABLE")
+    assert check(1)[:2] == ("warn", "BROWSER_START_FAILED")
+    assert check(None)[:2] == ("warn", "BROWSER_START_FAILED")
+    assert check(0, installed=False) == ("warn", "BROWSER_NOT_INSTALLED", [])
+    # Nothing is started where the sandbox can't be.
+    assert check(0, sandbox="fail") == ("skip", None, [])
+    assert check(0, system="Darwin") == ("skip", None, [])
+
+
 @database
 def test_doctor_needs_no_sandbox_or_profiles_for_remote_servers_only(
     tmp_path, monkeypatch
@@ -510,6 +541,8 @@ def test_doctor_needs_no_sandbox_or_profiles_for_remote_servers_only(
         "ORCHEO_WORKSPACE": service.workspace,
         "ORCHEO_STATE_DIR": str(service.storage.directory),
         "ORCHEO_PAYLOAD_KEY": Fernet.generate_key().decode(),
+        # A host where the bundled browser isn't installed.
+        "PLAYWRIGHT_BROWSERS_PATH": str(tmp_path / "no-browser"),
     }
     # A Linux host, whichever this is, where a sandbox trial would be seen.
     uname = os.uname()
@@ -522,12 +555,22 @@ def test_doctor_needs_no_sandbox_or_profiles_for_remote_servers_only(
     monkeypatch.setattr(
         doctor, "check_sandbox", lambda report, root: trials.append(root)
     )
+    check_browser = doctor.check_browser
+    monkeypatch.setattr(
+        doctor,
+        "check_browser",
+        lambda report, env: check_browser(
+            report, env, lambda command, **_: SimpleNamespace(returncode=0)
+        ),
+    )
 
     def diagnose(**changes):
         return by_name(doctor.diagnose({**env, **changes})[0]["checks"])
 
     checks = diagnose()
     assert checks["sandbox"]["status"] == checks["profiles"]["status"] == "skip"
+    assert checks["browser"]["code"] == "BROWSER_NOT_INSTALLED"
+    assert checks["browser"]["status"] == "warn"
     assert not trials
     # A remote connection's sign-in is still checked.
     assert checks["connection tracker"]["status"] == "pass"
@@ -541,6 +584,10 @@ def test_doctor_needs_no_sandbox_or_profiles_for_remote_servers_only(
         assert checks["profiles"]["code"] == "INVALID_CONFIG"
         assert checks["connection tracker"]["status"] == "pass"
     assert len(trials) == 2
+    # With the browser installed, this host does need the sandbox.
+    monkeypatch.setattr(doctor.bundled, "installed", lambda env=None: True)
+    assert diagnose()["browser"]["status"] == "pass"
+    assert len(trials) == 3
 
 
 @database

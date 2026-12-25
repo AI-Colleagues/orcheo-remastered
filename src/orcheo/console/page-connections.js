@@ -48,7 +48,7 @@ export function mount(root, ctx) {
     callout(
       "info",
       null,
-      h("p", null, "Remote servers are added and signed in to here; a tool is a write unless the server marks it read-only. Local servers are set up only from a reviewed file with ", h("code", null, "orcheo connections apply"), ". Either kind can be removed here. A change that blocks published revisions needs its impact accepted."),
+      h("p", null, "Remote servers are added and signed in to here; a tool is a write unless the server marks it read-only. Local servers are set up only from a reviewed file with ", h("code", null, "orcheo connections apply"), ". The browser server is built in. The others can be removed here. A change that blocks published revisions needs its impact accepted."),
     ),
     adder,
     body,
@@ -59,11 +59,14 @@ export function mount(root, ctx) {
       const connections = await api.connections({ signal: ctx.signal });
       if (!ctx.alive()) return;
       const remote = connections.filter((c) => c.kind === "remote");
-      const local = connections.filter((c) => c.kind !== "remote");
+      const builtin = connections.filter((c) => c.kind === "builtin");
+      const local = connections.filter((c) => c.kind !== "remote" && c.kind !== "builtin");
       replace(
         body,
         connections.length
           ? [
+              builtin.length ? h("h2", { class: "section-title" }, "Built into Orcheo") : null,
+              builtin.length ? h("div", { class: "connection-grid" }, builtin.map((c) => connectionCard(c, null))) : null,
               remote.length ? h("h2", { class: "section-title" }, "Remote servers") : null,
               remote.length ? h("div", { class: "connection-grid" }, remote.map((c) => remoteCard(c))) : null,
               local.length ? h("h2", { class: "section-title" }, "Local servers") : null,

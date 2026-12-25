@@ -81,7 +81,7 @@ on the host.
 | Capability | MVP | Later |
 | --- | --- | --- |
 | Authoring | Single-file Python dialect of the LangGraph Graph API, AST compiler, CLI, MCP server and offline tests | Editor integrations |
-| Integrations | Curated GitHub and Filesystem packages run on the host, and any remote MCP server reached over HTTPS with OAuth or a token, using the tools and read-only hints that server publishes | Reviewed restrictions for popular remote servers, moving a remote connection or its alias to another server, and local servers added without curation |
+| Integrations | Curated GitHub and Filesystem packages and the bundled browser server, which reads public web pages, run on the host, and any remote MCP server reached over HTTPS with OAuth or a token, using the tools and read-only hints that server publishes | Reviewed restrictions for popular remote servers, moving a remote connection or its alias to another server, and local servers added without curation |
 | Execution | Manual, scheduled and webhook-triggered runs of sequential graphs of MCP calls | Branches, parallel joins, bounded iteration, custom nodes in `micropython-wasm`, and other trigger sources |
 | Operations | Revision history, run inspection and cancellation through the CLI, web console and MCP server, and notifications of run outcomes to agents | Notifications to people by email or chat, and richer recovery tools |
 | Hosting | One private workspace on a Linux host, served over public HTTPS behind a TLS reverse proxy with Orcheo's own sign-in | Shared SaaS with identity, tenant isolation and quotas |

@@ -248,11 +248,11 @@ def test_connections_apply_declares_a_remote_connection_to_sign_in_to(tmp_path):
                 "enabled": True,
             }
         ]
-        assert preview["blocked"] == [] and service.connections(token) == []
+        assert preview["blocked"] == [] and remote_tests.own_connections(service, token) == []
         service.connections_apply(token, [entry], False)
         # Declared without a credential or a word to the server.
         assert server.requests == []
-        [connection] = service.connections(token)
+        [connection] = remote_tests.own_connections(service, token)
         assert connection["id"] == entry["id"] and connection["kind"] == "remote"
         assert (connection["signIn"], connection["snapshot"]) == ("required", None)
         added = service.list_audit(token, "remote-connection-add")["events"]
@@ -268,11 +268,11 @@ def test_connections_apply_declares_a_remote_connection_to_sign_in_to(tmp_path):
 
         # Applying the same file again changes nothing, and any other entry
         # for the connection is refused.
-        [before] = service.connections(token)
+        [before] = remote_tests.own_connections(service, token)
         preview = service.connections_apply(token, [entry], True)
         assert preview["changes"][0]["policyChanged"] is False
         service.connections_apply(token, [entry], False)
-        assert service.connections(token) == [before]
+        assert remote_tests.own_connections(service, token) == [before]
         assert before["signIn"] == "active"
         for change in (
             {"enabled": False},
@@ -285,7 +285,7 @@ def test_connections_apply_declares_a_remote_connection_to_sign_in_to(tmp_path):
             for dry_run in (True, False):
                 with pytest.raises(Diagnostic, match="REMOTE_CONNECTION_IN_CONSOLE"):
                     service.connections_apply(token, [{**entry, **change}], dry_run)
-        assert service.connections(token) == [before]
+        assert remote_tests.own_connections(service, token) == [before]
         assert len(service.list_audit(token, "remote-connection-add")["events"]) == 1
 
 
@@ -300,7 +300,7 @@ def test_a_declared_token_connection_takes_its_token_in_the_console(tmp_path):
         service.connections_apply(token, [entry], False)
         assert server.requests == []
         service.remotes.replace_token(token, entry["id"], server.static_token)
-        [connection] = service.connections(token)
+        [connection] = remote_tests.own_connections(service, token)
         assert connection["signIn"] == "active" and connection["snapshot"]["tools"]
         assert connection["disabledTools"] == ["tracker.notes"]
 
@@ -352,7 +352,7 @@ def test_connections_apply_refuses_remote_entries_it_could_not_keep(tmp_path):
         service.connections_apply(
             MCPToken(token), [declaration(service, url)], False
         )
-    assert service.connections(token) == []
+    assert remote_tests.own_connections(service, token) == []
     # A declared alias is the connection's own.
     service.connections_apply(token, [declaration(service, url)], False)
     with pytest.raises(Diagnostic, match="ALIAS_IN_USE"):

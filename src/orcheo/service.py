@@ -17,6 +17,7 @@ from cryptography.fernet import Fernet
 import psycopg
 from psycopg.types.json import Jsonb
 
+from . import bundled
 from .catalog import Catalog
 from .compiler import (
     Compiler,
@@ -104,7 +105,7 @@ def runtime_id():
 def safe_connection(record):
     if is_remote(record):
         return safe_remote(record)
-    return {
+    return ({"kind": "builtin"} if bundled.is_builtin(record) else {}) | {
         key: record[key]
         for key in (
             "id",
@@ -318,6 +319,8 @@ class Service:
                     raise ValueError
         except Exception:
             raise Diagnostic("INVALID_PACKAGE_MANIFEST") from None
+        if package == bundled.NAME:
+            raise conflict("PACKAGE_NAME_IN_USE", package=package)
         with self.storage.transaction(write=True) as (conn, _, _):
             actor = self.authorize(conn, token, "administer")
             if any(
@@ -357,6 +360,8 @@ class Service:
             }
 
     def connection(self, conn, connection_id):
+        if connection_id == bundled.CONNECTION_ID:
+            return bundled.connection()
         row = conn.execute(
             "SELECT record FROM connections WHERE workspace_id=%s AND id=%s",
             (self.workspace, connection_id),
@@ -366,13 +371,16 @@ class Service:
         return row["record"]
 
     def aliases(self, conn):
-        return {
+        aliases = {
             row["alias"]: row["connection_id"]
             for row in conn.execute(
                 "SELECT alias,connection_id FROM aliases WHERE workspace_id=%s",
                 (self.workspace,),
             )
         }
+        # The bundled browser server, unless a connection already had its name.
+        aliases.setdefault(bundled.NAME, bundled.CONNECTION_ID)
+        return aliases
 
     def connections(self, token):
         with self.storage.transaction() as (conn, _, _):
@@ -849,6 +857,9 @@ class Service:
         if is_remote(binding):
             # A provider runs a remote server: there is no build to pin.
             return {"remote": binding["id"]}
+        if bundled.is_builtin(binding):
+            # The runtime identifier covers its code and dependencies.
+            return {"builtin": binding["package"]}
         profile = self.profiles.get(binding["profile"])
         return {
             "build": binding["build"],
@@ -903,8 +914,9 @@ class Service:
             raise conflict("FIXTURE_EVIDENCE_REQUIRED")
         for step in record["lock"]["plan"]["steps"].values():
             binding = self.check_pin(conn, step)
-            if is_remote(binding):
-                # Checked live before every call instead.
+            if is_remote(binding) or bundled.is_builtin(binding):
+                # A remote tool is checked live before every call. The bundled
+                # server is part of the runtime.
                 continue
             if not self.evidence(conn, "contract", self.contract_key(binding, step)):
                 raise conflict("CONTRACT_EVIDENCE_REQUIRED")
@@ -1572,6 +1584,11 @@ class Service:
                 )
                 if old and is_remote(old):
                     raise conflict("REMOTE_CONNECTION_IN_CONSOLE", connection=id)
+                # A new connection can't take the bundled server's names.
+                if old is None and alias == bundled.NAME:
+                    raise conflict("ALIAS_IN_USE", alias=alias)
+                if old is None and item["package"] == bundled.NAME:
+                    raise conflict("PACKAGE_NAME_IN_USE", package=item["package"])
                 # A remote connection's alias and package belong to it alone,
                 # so a local connection can take neither.
                 holder = current.get(aliases.get(alias))

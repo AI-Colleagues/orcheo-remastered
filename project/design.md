@@ -902,6 +902,7 @@ flowchart LR
     N --> O[micropython-wasm]
     H --> I[MCP client]
     I -->|Sandboxed stdio| J[GitHub server]
+    I -->|Sandboxed stdio| Y[Bundled browser server]
     I -->|Sandboxed stdio| K[Filesystem server]
     I -->|Streamable HTTP over HTTPS| S[Remote servers such as Linear]
 ```
@@ -1178,7 +1179,8 @@ The console shows both on its Workspace page.
 Run on the service host as the service account with the workspace's
 environment file loaded, it checks what the API and worker need before they
 start: Linux with systemd and cgroup v2, a bubblewrap sandbox that this user
-can create when any local server profile is configured, the profile file when
+can create when any local server profile is configured or the bundled browser
+is installed, that the browser starts in it, the profile file when
 one is named or a local connection is enabled, the configuration,
 that the credential key decrypts every stored sign-in, the production
 server's settings, PostgreSQL 17 or later with UTF8 encoding,
@@ -1421,6 +1423,61 @@ applies to it. The worker needs outbound HTTPS to the servers it calls, and
 the API needs it to list tools and to sign in. Tool results can hold
 private data, such as email bodies, and are stored and expired like any
 other run payload.
+
+### The bundled browser server
+
+Reading web pages is common enough that Orcheo ships the server for it. Every
+workspace has a `browser` connection, with the ID `builtin_browser`, that needs
+no profile, connections file, curation or build approval: the server and its
+dependencies are part of the installation, so the runtime identifier covers
+them and `orcheo runtime check` verifies them with everything else. The worker
+starts it as a stdio server for a run that calls it, and it starts Chromium on
+the first call. Its connection can't be removed, renamed or disabled. A
+connection that already had the name `browser` keeps it, and no new connection
+or package can take it.
+
+| Node | Arguments | Result for each page |
+| --- | --- | --- |
+| `read_pages` | `urls`, 1 to 20; optional `wait_for` selector | `title`, visible `text`, `links`, `meta`, `jsonld` and `truncated` |
+| `run_script` | `urls`; a literal `script`, a function run in each page; optional `arg` and `wait_for` | `value`, what the script returned |
+
+The tools are general on purpose: what a site needs is in the recipe, as the
+script, not in the server. Both are reads. Each result also carries `url`,
+`ok`, `error`, `detail`, `status` and `final_url`. A page that fails is data,
+not a failed call, so one bad address doesn't end a run: `error` is
+`invalid_url`, `blocked_address`, `navigation_failed`, `http_<status>`,
+`timeout`, `selector_not_found`, `script_failed`, `result_too_large` or
+`deadline`. A call loads three pages at once, gives each 60 seconds and
+returns what it has after 100. A page's result is capped at 500 kB and a
+call's at 1.5 MB, so long pages can't all come back from one call.
+
+Pages are untrusted, and so are the addresses a recipe passes in.
+
+- Each page gets a fresh anonymous context: no cookies, cache or sign-in
+  carries between pages or runs.
+- Only `GET`, `HEAD` and `OPTIONS` requests leave the browser. WebSockets,
+  downloads, service workers, shared workers and deferred fetches are off,
+  and images, media and fonts aren't loaded. A site that loads its content
+  with `POST` shows only what it renders without one.
+- All traffic goes through a proxy inside the server. It resolves each name
+  itself, connects only to a public address on port 80 or 443, and so also
+  holds redirects and a page's own requests to those addresses.
+- A script runs in the page's own JavaScript world, where the page can see
+  `arg` and can forge what the script reads. Treat both tools' results as
+  untrusted data.
+
+A read can still carry data out: a recipe can put an earlier step's result
+into an address, which the site receives, without any write approval. Review
+where a recipe's addresses come from as you would a tool that sends.
+
+Chromium is the headless build that the installed Playwright version drives,
+downloaded by `orcheo browser install` into the application's environment.
+Unlike other local servers, this one shares the host's network, so a page that
+exploits the browser can reach the host's loopback services. Chromium's own
+sandbox is on where the host lets it make user namespaces inside bubblewrap's,
+and off where it doesn't, as Ubuntu's AppArmor rules can forbid; there
+bubblewrap alone confines the server. `orcheo doctor` starts Chromium in the
+sandbox and reports which.
 
 ### First package contracts
 
@@ -2229,12 +2286,17 @@ that introduces it.
 | `DESTINATION_DENIED` | The connection's policy doesn't allow the file type. |
 | `REMOTE_CONNECTION_IN_CONSOLE` | `connections apply` can't change a remote connection. |
 | `REMOTE_CONNECTION_REQUIRED` | The operation applies only to a remote connection. |
+| `BUILTIN_CONNECTION` | The bundled browser connection can't be removed. |
 
 ### Local servers
 
 | Code | Meaning |
 | --- | --- |
 | `SERVER_PROFILE_UNAVAILABLE` | The worker has no profile for the connection's server. |
+| `BROWSER_NOT_INSTALLED` | The bundled browser server has no Chromium to drive. |
+| `BROWSER_INSTALL_FAILED` | `orcheo browser install` couldn't download Chromium. |
+| `BROWSER_START_FAILED` | Chromium is installed but doesn't start in the sandbox. |
+| `BROWSER_SANDBOX_UNAVAILABLE` | Chromium starts only without its own sandbox. |
 | `INVALID_SERVER_PROFILE` | A server profile's command isn't valid. |
 | `INVALID_SANDBOX_MOUNT` | A profile asks to mount a path the sandbox doesn't allow. |
 | `BUILD_ARTIFACTS_REQUIRED` | A profile lists no server files. |

@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, build_opener
 
-from . import __version__
+from . import __version__, bundled
 from .core import Diagnostic, parse_json
 
 BWRAP = "/usr/bin/bwrap"
@@ -70,6 +70,11 @@ class Report:
     def skip(self, check, reason):
         return self.add(check, "skip", reason=reason)
 
+    def failed(self, check):
+        return any(
+            item["check"] == check and item["status"] == "fail" for item in self.checks
+        )
+
     def result(self):
         counts = {status: 0 for status in ("pass", "warn", "fail", "skip")}
         diagnostics = []
@@ -104,6 +109,46 @@ def check_user(report):
             uid=0,
         )
     return report.add("user", "pass", uid=os.geteuid())
+
+
+def check_browser(report, env, run=subprocess.run):
+    """Start the bundled browser server's Chromium in its sandbox. Every result
+    is at most a warning: a workspace may call only other servers."""
+    if not bundled.installed(env):
+        return report.add(
+            "browser",
+            "warn",
+            "BROWSER_NOT_INSTALLED",
+            "Run orcheo browser install as the user who installed Orcheo. The "
+            "browser tools fail until then.",
+        )
+    if os.uname().sysname != "Linux" or report.failed("sandbox"):
+        return report.skip("browser", "needs the sandbox")
+    command, variables = bundled.launch(environment=env)
+    try:
+        status = run(
+            command + ["--probe"], env=variables, capture_output=True, timeout=60
+        ).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        status = 1
+    if status == 0:
+        return report.add("browser", "pass")
+    if status == bundled.UNSANDBOXED:
+        return report.add(
+            "browser",
+            "warn",
+            "BROWSER_SANDBOX_UNAVAILABLE",
+            "Chromium runs without its own sandbox, confined by bubblewrap "
+            "alone. Its own needs user namespaces inside bubblewrap's, which "
+            "Ubuntu's AppArmor rules can forbid.",
+        )
+    return report.add(
+        "browser",
+        "warn",
+        "BROWSER_START_FAILED",
+        "Chromium doesn't start in the sandbox. Install its system libraries "
+        "as the operator guide describes.",
+    )
 
 
 def check_platform(report, root, local=True):
@@ -145,7 +190,7 @@ def check_platform(report, root, local=True):
     if local:
         check_sandbox(report, root)
     else:
-        report.skip("sandbox", "no local server profile")
+        report.skip("sandbox", "no local server to run")
     return True
 
 
@@ -1000,8 +1045,12 @@ def diagnose(env=None, *, root=Path("/")):
     report = Report()
     check_user(report)
     profiles = load_profiles(report, env)
-    # A profile file that can't be read may configure local servers.
-    linux = check_platform(report, root, local=profiles != {})
+    # A profile file that can't be read may configure local servers, and the
+    # bundled browser needs the sandbox too.
+    linux = check_platform(
+        report, root, local=profiles != {} or bundled.installed(env)
+    )
+    check_browser(report, env)
     configured = check_configuration(report, env)
     key_valid = configured and check_payload_key(report, env)
     check_public_access(report, env)

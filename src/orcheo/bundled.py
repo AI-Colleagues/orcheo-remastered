@@ -1,0 +1,128 @@
+"""The server that ships with Orcheo.
+
+Every workspace has it, with no profile, connections file or build approval:
+its code and dependencies are part of the runtime that `orcheo runtime check`
+verifies. The worker starts it only for a run that calls it.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from importlib.resources import files
+from pathlib import Path
+
+from .core import Diagnostic
+from .mcp import sandbox
+
+# The package, the connection alias and the reserved name are one word.
+NAME = "browser"
+CONNECTION_ID = "builtin_browser"
+# The longest reply wait a stdio session allows.
+TIMEOUT = 120
+# The server's `--probe` exit status for Chromium without its own sandbox.
+UNSANDBOXED = 3
+
+
+def is_builtin(record):
+    return record.get("kind") == "builtin"
+
+
+def connection():
+    """The built-in connection's record, shaped like a local connection's."""
+    manifest = json.loads(
+        files("orcheo").joinpath("manifests/browser.json").read_bytes()
+    )
+    contracts = {
+        f"{NAME}.{tool}": contract["upstreamFingerprint"]
+        for tool, contract in manifest["tools"].items()
+    }
+    return {
+        "id": CONNECTION_ID,
+        "kind": "builtin",
+        "package": NAME,
+        "enabled": True,
+        "policyVersion": "1",
+        "policy": {},
+        "allowedTools": list(contracts),
+        "contracts": contracts,
+    }
+
+
+def locations(env):
+    """PLAYWRIGHT_BROWSERS_PATH and the directory this Playwright's headless
+    Chromium belongs in. By default it is inside the application's own
+    environment, which Playwright writes as "0"."""
+    package = Path(importlib.util.find_spec("playwright").origin).parent
+    package = package / "driver" / "package"
+    configured = env.get("PLAYWRIGHT_BROWSERS_PATH") or "0"
+    root = package / ".local-browsers" if configured == "0" else Path(configured)
+    revision = next(
+        browser["revision"]
+        for browser in json.loads((package / "browsers.json").read_text())["browsers"]
+        if browser["name"] == "chromium-headless-shell"
+    )
+    return configured, root / f"chromium_headless_shell-{revision}"
+
+
+def installed(env=None):
+    _, directory = locations(os.environ if env is None else env)
+    return (directory / "INSTALLATION_COMPLETE").is_file()
+
+
+def install():
+    """Download the Chromium build this Playwright version drives."""
+    configured, directory = locations(os.environ)
+    # Its progress goes to stderr: stdout carries the command's JSON reply.
+    result = subprocess.run(
+        [sys.executable, "-m", "playwright", "install", "--only-shell", "chromium"],
+        env={**os.environ, "PLAYWRIGHT_BROWSERS_PATH": configured},
+        stdout=sys.stderr,
+    )
+    if result.returncode or not (directory / "INSTALLATION_COMPLETE").is_file():
+        raise Diagnostic("BROWSER_INSTALL_FAILED", exit_code=1)
+    return {"browser": str(directory)}
+
+
+def mounts(configured):
+    """What the sandbox shows the server, all read only: system libraries,
+    name resolution, fonts, Python, the application and Chromium."""
+    paths = [
+        "/usr",
+        "/lib",
+        "/lib64",
+        "/etc/ssl/certs",
+        "/etc/resolv.conf",
+        "/etc/hosts",
+        "/etc/nsswitch.conf",
+        "/etc/fonts",
+        sys.prefix,
+        sys.base_prefix,
+        str(Path(sys.executable).resolve().parents[1]),
+        str(Path(__file__).parent),
+        *([] if configured == "0" else [configured]),
+    ]
+    return [path for path in dict.fromkeys(paths) if Path(path).exists()]
+
+
+def launch(*, synthetic=False, environment=None):
+    environment = os.environ if environment is None else environment
+    configured, _ = locations(environment)
+    if not installed(environment):
+        raise Diagnostic("BROWSER_NOT_INSTALLED", exit_code=3)
+    command = [sys.executable, "-I", "-m", "orcheo.browser"]
+    env = {
+        "LANG": "C.UTF-8",
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/tmp",
+        "PLAYWRIGHT_BROWSERS_PATH": configured,
+    }
+    if synthetic:
+        return command, env
+    if os.uname().sysname != "Linux":
+        raise Diagnostic("LINUX_SANDBOX_REQUIRED", exit_code=3)
+    # It needs the network. Its own proxy keeps it to public addresses.
+    return sandbox(mounts(configured), network=True) + ["--"] + command, env

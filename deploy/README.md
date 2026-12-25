@@ -15,6 +15,15 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
 2. **Install Orcheo.** Place a clean copy of this project in `/opt/orcheo`,
    install the pinned dependencies with `uv sync --locked --no-dev` and give
    the service account read access to the installation and MCP artifacts.
+   Then fetch the [browser server](#the-browser-server)'s Chromium, as the
+   user that ran `uv sync`, after its system libraries (Ubuntu or Debian).
+   The first library is needed to run Playwright itself:
+
+   ```sh
+   sudo apt-get install -y libatomic1
+   sudo /opt/orcheo/.venv/bin/python -m playwright install-deps chromium
+   /opt/orcheo/.venv/bin/orcheo browser install
+   ```
 3. **Create the database.** Create a standalone database and login for
    Orcheo with UTF8 encoding, for example
    `createdb -E UTF8 -T template0 -O orcheo orcheo`. Orcheo refuses any other
@@ -54,7 +63,8 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
    [server curation](#curate-server-builds). A host that uses only
    [remote servers](#remote-mcp-servers) needs no profile file: remove the
    `ORCHEO_PROFILES` line from its environment file, and `orcheo doctor`
-   skips the sandbox and profile checks.
+   skips the profile checks, and the sandbox check too unless the browser is
+   installed.
 8. **Initialize the workspace,** once:
 
    ```sh
@@ -84,7 +94,8 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
     ```
 
 `orcheo doctor` checks the platform, systemd, cgroup v2, a trial bubblewrap
-sandbox as the service account when a local server profile is configured, the
+sandbox as the service account when a local server profile is configured or
+the browser is installed, whether the browser starts in that sandbox, the
 configuration, PostgreSQL's version, encoding and durability settings, the
 schema and workspace, history against the state volume and that volume's
 independence, whether the payload key matches stored data, the server profiles
@@ -577,6 +588,32 @@ follow `GET /events/stream`, a server-sent event stream that resumes from
 `EVENT_CURSOR_STALE` and the first cursor of the new history, so a client
 rereads instead of skipping events.
 
+## The browser server
+
+Every workspace has a `browser` connection that reads public web pages. It
+ships with Orcheo, so it has no profile, connections file or approval: the
+worker starts it for a run that calls it, and `orcheo runtime check` covers it.
+Run `orcheo browser install` once, and again after an upgrade that changes the
+Playwright version. Until then its tools fail with `BROWSER_NOT_INSTALLED` and
+`orcheo doctor` warns. To keep Chromium somewhere else, set
+`PLAYWRIGHT_BROWSERS_PATH` both for that command and in the workspace's
+environment file.
+
+Recipes call `browser.read_pages` for a page's title, text, links, meta tags
+and JSON-LD, and `browser.run_script` to run a literal script in each page and
+return what it returns. `orcheo nodes show browser.run_script --json` gives the
+arguments. The [design](../project/design.md#the-bundled-browser-server) lists
+what the browser refuses: anything but `GET`, `HEAD` and `OPTIONS`, private
+addresses, ports other than 80 and 443, WebSockets and downloads.
+
+It opens pages nobody has reviewed. The server is confined by bubblewrap with
+read-only system, Python and application files, but shares the host's network,
+so keep a password on PostgreSQL over TCP and on anything else that listens on
+loopback. Chromium adds its own sandbox around each page where the host allows
+it; `orcheo doctor` reports `BROWSER_SANDBOX_UNAVAILABLE` where it doesn't, as
+on an Ubuntu host whose AppArmor rules restrict user namespaces. The worker
+unit allows 2 GB and 512 tasks for the browser.
+
 ## Remote MCP servers
 
 Recipes can call the tools of remote MCP servers, such as Linear, Gmail or
@@ -807,7 +844,8 @@ Run local `orcheo` commands as in [Installation](#installation).
    ```
 
 3. **Install the candidate.** For a new Orcheo build, update `/opt/orcheo` and
-   run `uv sync --locked --no-dev`. For a patched server build, install its
+   run `uv sync --locked --no-dev` and `orcheo browser install`. For a patched
+   server build, install its
    reviewed artifacts and profile.
 4. **Restart the API** after a new Orcheo build, migrating first, and after
    any change to the profile file, which it reads only when it starts.

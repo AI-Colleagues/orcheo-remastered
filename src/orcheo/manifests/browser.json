@@ -1,0 +1,241 @@
+{
+  "package": "browser",
+  "version": "1.0.0",
+  "tools": {
+    "read_pages": {
+      "summary": "Open up to 20 public web pages in a headless browser and return each one's text, links, metadata and JSON-LD. A page that fails has ok false and an error.",
+      "effect": "read",
+      "arguments": {
+        "type": "object",
+        "properties": {
+          "urls": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000
+            },
+            "minItems": 1,
+            "maxItems": 20
+          },
+          "wait_for": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          }
+        },
+        "required": [
+          "urls"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "pages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "url": {
+                  "type": "string"
+                },
+                "ok": {
+                  "type": "boolean"
+                },
+                "error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "detail": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "status": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "final_url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "title": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "text": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "links": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "url": {
+                        "type": "string"
+                      },
+                      "text": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "url",
+                      "text"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "meta": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                },
+                "jsonld": {
+                  "type": "array"
+                },
+                "truncated": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "url",
+                "ok",
+                "error",
+                "detail",
+                "status",
+                "final_url",
+                "title",
+                "text",
+                "links",
+                "meta",
+                "jsonld",
+                "truncated"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "pages"
+        ],
+        "additionalProperties": false
+      },
+      "example": "read_pages = tool(\"browser.read_pages\")\ngraph.add_node(\"read\", read_pages(urls=[state.url]))",
+      "decoder": "json",
+      "policy": "public_web",
+      "upstreamFingerprint": "7987cfc3ab6ca3003742aea33ba86df45ea62e16b7574b55a4876cf3bb9cee7b"
+    },
+    "run_script": {
+      "summary": "Open up to 20 public web pages in a headless browser, run a JavaScript function on each and return its JSON value. The script is a literal in the recipe; arg can come from state.",
+      "effect": "read",
+      "arguments": {
+        "type": "object",
+        "properties": {
+          "urls": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000
+            },
+            "minItems": 1,
+            "maxItems": 20
+          },
+          "script": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20000,
+            "x-literal": true
+          },
+          "arg": {},
+          "wait_for": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          }
+        },
+        "required": [
+          "urls",
+          "script"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "pages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "url": {
+                  "type": "string"
+                },
+                "ok": {
+                  "type": "boolean"
+                },
+                "error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "detail": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "status": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "final_url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "value": {}
+              },
+              "required": [
+                "url",
+                "ok",
+                "error",
+                "detail",
+                "status",
+                "final_url",
+                "value"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "pages"
+        ],
+        "additionalProperties": false
+      },
+      "example": "run_script = tool(\"browser.run_script\")\ngraph.add_node(\"headings\", run_script(urls=[state.url], script=\"(level) => [...document.querySelectorAll(level)].map((e) => e.innerText)\", arg=\"h2\"))",
+      "decoder": "json",
+      "policy": "public_web",
+      "upstreamFingerprint": "a42f1ad1439d1fac77065b2a04872393e8287199b7a896f0a4a43b8e64c01828"
+    }
+  }
+}

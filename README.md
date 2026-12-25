@@ -45,6 +45,9 @@ checks the prerequisites before starting or after upgrading the services,
 and `orcheo recipes preview name@revision --approval-out approval.json`
 prepares a reviewed revision's run without a local copy.
 
+Every workspace includes a `browser` server for reading public web pages. Run
+`uv run orcheo browser install` once to download the Chromium it drives.
+
 ## Web console
 
 The API serves an operations console at <http://127.0.0.1:8745/ui/>. Sign in

@@ -19,8 +19,8 @@ TimeoutStopSec=15
 SendSIGKILL=yes
 UMask=0077
 NoNewPrivileges=yes
-MemoryMax=768M
-TasksMax=128
+MemoryMax=2G
+TasksMax=512
 CPUQuota=200%
 
 [Install]

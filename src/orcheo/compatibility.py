@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
+from . import bundled
 from .core import Diagnostic, canonical, conflict, digest
 from .mcp import StdioSession, build_digest, launch
 from .runtime import check_arguments, check_result, test_fixtures
@@ -127,13 +128,15 @@ def runtime_check(
             else binding
             for id, binding in bindings.items()
         }
+        selected[bundled.CONNECTION_ID] = bundled.connection()
         contract_results = {}
         fixture_results = {}
         blocked = []
         affected = set()
         for id, binding in selected.items():
-            if binding.get("kind") == "remote" or binding.get("removed"):
-                # A provider runs it, or nothing does: no build to test.
+            if binding.get("kind") in ("remote", "builtin") or binding.get("removed"):
+                # A provider runs it, the runtime holds it, or nothing runs
+                # it: no build to test.
                 continue
             if profile_name and binding["profile"] != profile_name:
                 continue
@@ -189,6 +192,8 @@ def runtime_check(
                     valid = False
                     break
                 builds[binding["id"]] = service.build_identity(binding)
+                if bundled.is_builtin(binding):
+                    continue
                 key = service.contract_key(binding, step)
                 keys.append(key)
                 if key not in contract_results:

@@ -747,6 +747,31 @@ classified as a write without its approval, a trigger that fires after it
 should have paused, or any route outside the public list that answers without
 a token.
 
+## Bundled browser server
+
+Added on 2026-12-25 for self-hosted crawling, outside the M6 gate.
+
+- [x] Ship a `browser` server with `read_pages` and `run_script`, built into
+      every workspace and started when a run calls it. Its tests and the suite
+      pass on macOS with `--synthetic`, and both tools read live event sites.
+- [x] Verify it on Linux under bubblewrap, in the worker's cgroup: Chromium
+      starts, the worker unit's memory and task limits hold, and a run cleans
+      up. Turn on Chromium's own sandbox where the host allows it.
+
+2026-12-25, on an Ubuntu 24.04 arm64 OrbStack machine installed by the
+operator guide: the browser tests pass through bubblewrap, a published recipe
+read 23 live pages in the systemd worker, peaking at 1,060 MB and 147 tasks,
+and nothing but the worker was left after that run or after a cancelled one.
+Chromium's own sandbox was on. That kernel has no AppArmor, so a host whose
+rules forbid nested user namespaces was only simulated, with bubblewrap's
+`--disable-userns`: there Chromium falls back to running without it.
+
+- [ ] On the production host, run `orcheo doctor` and see whether it reports
+      `BROWSER_SANDBOX_UNAVAILABLE`.
+
+Deferred by the owner on 2026-12-25: whatever else the crawler workflows need
+is settled when they migrate.
+
 ## M7 · Extend the graph language
 
 Use the [PR triage recipe](examples/pr_triage.py) as a second acceptance

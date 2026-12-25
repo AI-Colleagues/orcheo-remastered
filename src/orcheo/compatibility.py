@@ -268,11 +268,14 @@ def runtime_check(
                 service.set_evidence(conn, "contract", key, passed)
             for key, passed in fixture_results.items():
                 service.set_evidence(conn, "fixture", key, passed)
-            approved = (
-                candidate_build is not None
-                and bool(contract_results)
-                and all(contract_results.values())
-            )
+            # A build is approved on its own tests, whether or not the bundled
+            # server's browser starts.
+            tested = [
+                passed
+                for key, passed in contract_results.items()
+                if key != service.browser_key()
+            ]
+            approved = candidate_build is not None and bool(tested) and all(tested)
             if approved:
                 from psycopg.types.json import Jsonb
 

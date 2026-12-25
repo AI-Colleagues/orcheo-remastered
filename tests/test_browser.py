@@ -1780,6 +1780,67 @@ def test_a_package_that_had_the_name_is_ignored(tmp_path):
 
 
 @database
+def test_approving_a_server_build_does_not_wait_for_the_browser(
+    tmp_path, monkeypatch
+):
+    """A revision that uses both is blocked without a browser, but the build
+    being approved passed its own tests."""
+    source = """
+from orcheo import END, START, Input, StateGraph, state, tool
+
+read = tool("browser.read_pages")
+save = tool("filesystem.write_file", connection="docs")
+
+graph = StateGraph(inputs={"site": Input(str, min_length=1)})
+graph.add_node("read", read(urls=[state.site]))
+graph.add_node("save", save(path="/exports/a.md", content=state.site))
+graph.add_edge(START, "read")
+graph.add_edge("read", "save")
+graph.add_edge("save", END)
+
+workflow = graph.compile(name="release-notes", output={"saved": state.save})
+"""
+    service, connections, _ = environment(tmp_path)
+    site = "http://10.0.0.1/"
+    lock = service.resolve(TOKEN, "release-notes", source, "new")["lock"]
+
+    def step(name, args, returns):
+        pin = lock["plan"]["steps"][name]["pin"]
+        tool = {"read": "browser.read_pages", "save": "filesystem.write_file"}[name]
+        keys = ("version", "connection", "connectionId")
+        target = {"tool": tool, **{key: pin[key] for key in keys}}
+        return {"expectTarget": target, "expectArgs": args, "returns": returns}
+
+    pages = {"pages": [browser.empty_page("read_pages", site, "blocked_address")]}
+    fixture = {
+        "inputs": {"site": site},
+        "steps": {
+            "read": step("read", {"urls": [site]}, pages),
+            "save": step(
+                "save", {"path": "/exports/a.md", "content": site}, "File written"
+            ),
+        },
+        "expectCalls": ["read", "save"],
+        "expectOutputs": {"saved": "File written"},
+    }
+    published = publish(service, source, lock=lock, data={"ok.json": fixture})
+    service.storage.pause(
+        lambda conn: service.authorize(conn, TOKEN, "administer"), True
+    )
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "no-chromium"))
+    result = runtime_check(
+        service,
+        TOKEN,
+        synthetic=True,
+        profile_name="filesystem",
+        candidate_build=connections[1]["build"],
+    )
+    assert result["approved"], result
+    assert result["blocked"] == [published["revision"]]
+    assert result["browser"] == "BROWSER_NOT_INSTALLED"
+
+
+@database
 @pytest.mark.parametrize(
     "version,name",
     # The last has the name of a bundled tool, too.

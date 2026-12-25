@@ -1447,9 +1447,9 @@ Chromium and its system libraries are installed apart from the runtime, so
 connection, as `orcheo doctor` does but without loading a page. If Chromium
 doesn't start, the check blocks those revisions, sets `browser` in its reply
 to the diagnostic code and records the failure, and their runs are refused
-with `CONTRACT_EVIDENCE_REQUIRED` until a check passes. A revision that no
-check has covered runs without one, and fails with `BROWSER_NOT_INSTALLED` if
-there is no Chromium. The check runs in the API's process, so the API's unit
+with `CONTRACT_EVIDENCE_REQUIRED` until a check passes. Approving a server
+build doesn't depend on it. A revision that no check has covered runs without
+one, and fails with `BROWSER_NOT_INSTALLED` if there is no Chromium. The check runs in the API's process, so the API's unit
 allows for a browser.
 
 The name `browser` is reserved: no new connection or package can take it, and

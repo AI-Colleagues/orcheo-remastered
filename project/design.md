@@ -952,6 +952,9 @@ existing database, and follow the same rules.
   its subdomains. Another address gets the same answers as one without a
   grant, and no code. A session that began by email, including an agent's,
   is no longer renewed once its domain is withdrawn.
+- A sign-in setting the API can't read, such as a domain list not separated by
+  commas, stops `orcheo serve` with `SERVICE_CONFIGURATION_REQUIRED`, naming
+  the setting; `orcheo doctor` reports the same before a start.
 - Codes and tokens are random, and the database keeps only their digests. A
   code has six digits, expires after 15 minutes, works once and allows five
   tries. Requests for codes are limited per address and per client address,

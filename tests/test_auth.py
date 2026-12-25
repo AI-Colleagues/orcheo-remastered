@@ -12,6 +12,7 @@ import re
 import secrets
 import socketserver
 import ssl
+import sys
 import threading
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -428,8 +429,40 @@ def sign_in(client, mailbox, email, count):
 def test_email_domain_list():
     assert email_domains(None) == frozenset()
     assert email_domains(" Example.ORG, @example.com ,") == {"example.org", "example.com"}
-    with pytest.raises(ValueError, match="ORCHEO_EMAIL_DOMAINS"):
-        email_domains("example org")
+    # A separator other than a comma would otherwise admit neither domain.
+    for wrong in ("example org", "example.com; example.org"):
+        with pytest.raises(Diagnostic, match="SERVICE_CONFIGURATION_REQUIRED") as refused:
+            email_domains(wrong)
+        assert refused.value.data["setting"] == "ORCHEO_EMAIL_DOMAINS"
+
+
+@pytest.mark.parametrize(
+    "settings,named",
+    [
+        ({"ORCHEO_EMAIL_DOMAINS": "example.com; example.org"}, "ORCHEO_EMAIL_DOMAINS"),
+        ({"ORCHEO_PUBLIC_URL": "http://orcheo.example.com"}, "ORCHEO_PUBLIC_URL"),
+        ({"ORCHEO_SMTP_HOST": "mail"}, "ORCHEO_SMTP_FROM"),
+        (
+            {"ORCHEO_SMTP_HOST": "mail", "ORCHEO_SMTP_FROM": "o@example.com", "ORCHEO_SMTP_PORT": "smtp"},
+            "ORCHEO_SMTP_PORT",
+        ),
+        (
+            {"ORCHEO_SMTP_HOST": "mail", "ORCHEO_SMTP_FROM": "o@example.com", "ORCHEO_SMTP_TLS": "tls"},
+            "ORCHEO_SMTP_TLS",
+        ),
+    ],
+)
+def test_serve_names_the_setting_it_cannot_use(monkeypatch, capsys, settings, named):
+    from orcheo import cli
+
+    monkeypatch.setattr(cli, "local_service", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["orcheo", "serve"])
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    assert cli.main() == 1
+    [diagnostic] = json.loads(capsys.readouterr().out)["diagnostics"]
+    assert diagnostic["code"] == "SERVICE_CONFIGURATION_REQUIRED"
+    assert diagnostic["setting"] == named and diagnostic["hint"]
 
 
 @needs_db

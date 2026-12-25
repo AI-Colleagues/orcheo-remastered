@@ -453,7 +453,10 @@ API can send such inputs.
 People can sign in to the console, and approve agents, with a one-time code
 sent to the email address on their grant. To limit this to your organization's
 addresses, set `ORCHEO_EMAIL_DOMAINS`, a comma-separated list such as
-`example.com`; subdomains must be listed themselves. Add an address to a grant, with or
+`example.com`; subdomains must be listed themselves. If this list, a
+`ORCHEO_SMTP_*` setting or `ORCHEO_PUBLIC_URL` can't be read, `orcheo serve`
+stops with `SERVICE_CONFIGURATION_REQUIRED` naming the setting, and
+`orcheo doctor` reports it. Add an address to a grant, with or
 without a token:
 
 ```sh

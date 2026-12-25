@@ -402,7 +402,10 @@ def test_public_access_reports_the_address_and_limits_in_force():
     check_public_access(report, {"ORCHEO_PUBLIC_URL": "http://orcheo.example.com"})
     check_public_access(report, {"ORCHEO_MAX_STREAMS": "0"})
     check_public_access(report, {})
-    proxied, trusted, plain, invalid, local = report.checks
+    check_public_access(report, {"ORCHEO_EMAIL_DOMAINS": "example.com; example.org"})
+    proxied, trusted, plain, invalid, local, email = report.checks
+    assert (email["status"], email["code"]) == ("fail", "SERVICE_CONFIGURATION_REQUIRED")
+    assert email["detail"] == {"invalid": ["ORCHEO_EMAIL_DOMAINS"]}
     assert (proxied["status"], proxied["code"]) == ("warn", "PROXY_NOT_TRUSTED")
     assert proxied["detail"]["publicUrl"] == "https://orcheo.example.com"
     assert proxied["detail"]["limits"]["ORCHEO_MAX_BODY_BYTES"] == 1048576

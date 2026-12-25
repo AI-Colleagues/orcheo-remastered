@@ -57,6 +57,14 @@ CONSENT_PATH = "/ui/#/oauth/consent"
 EMAIL = re.compile(r"[^@\s]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 FORBIDDEN_SCHEMES = {"javascript", "data", "file", "vbscript", "about", "blob"}
 AUTH_METHODS = ("none", "client_secret_post", "client_secret_basic")
+TLS_MODES = ("starttls", "ssl", "none")
+
+
+def invalid_setting(name, hint):
+    """Stops the server naming the environment setting it can't use."""
+    return Diagnostic(
+        "SERVICE_CONFIGURATION_REQUIRED", exit_code=1, setting=name, hint=hint
+    )
 
 
 def normalize_email(value):
@@ -77,7 +85,11 @@ def email_domains(value):
         if not domain:
             continue
         if not EMAIL.fullmatch("a@" + domain):
-            raise ValueError("ORCHEO_EMAIL_DOMAINS must list domain names")
+            raise invalid_setting(
+                "ORCHEO_EMAIL_DOMAINS",
+                "List domain names separated by commas, such as "
+                "example.com,example.org.",
+            )
         domains.add(domain)
     return frozenset(domains)
 
@@ -187,7 +199,7 @@ class SmtpMailer:
     def __init__(
         self, host, port, sender, username=None, password=None, tls="starttls"
     ):
-        if tls not in ("starttls", "ssl", "none"):
+        if tls not in TLS_MODES:
             raise ValueError("ORCHEO_SMTP_TLS must be starttls, ssl or none")
         self.host, self.port, self.sender = host, port, sender
         self.username, self.password, self.tls = username, password, tls
@@ -229,12 +241,18 @@ def mailer_from_env(environ=os.environ):
     if host:
         sender = environ.get("ORCHEO_SMTP_FROM")
         if not sender:
-            raise ValueError("ORCHEO_SMTP_FROM is required with ORCHEO_SMTP_HOST")
+            raise invalid_setting(
+                "ORCHEO_SMTP_FROM", "Set the sender's address, or unset ORCHEO_SMTP_HOST."
+            )
         tls = environ.get("ORCHEO_SMTP_TLS", "starttls")
-        port = int(environ.get("ORCHEO_SMTP_PORT", "465" if tls == "ssl" else "587"))
+        if tls not in TLS_MODES:
+            raise invalid_setting("ORCHEO_SMTP_TLS", "Set it to starttls, ssl or none.")
+        port = environ.get("ORCHEO_SMTP_PORT", "465" if tls == "ssl" else "587")
+        if not re.fullmatch(r"[0-9]{1,5}", port) or not 0 < int(port) < 65536:
+            raise invalid_setting("ORCHEO_SMTP_PORT", "Set it to a port from 1 to 65535.")
         return SmtpMailer(
             host,
-            port,
+            int(port),
             sender,
             environ.get("ORCHEO_SMTP_USERNAME"),
             environ.get("ORCHEO_SMTP_PASSWORD"),
@@ -352,9 +370,14 @@ class Auth:
         default = (
             f"http://{'localhost' if host in ('127.0.0.1', '::1') else host}:{port}"
         )
+        url = environ.get("ORCHEO_PUBLIC_URL", default)
+        try:
+            public_origin(url)
+        except ValueError as exc:
+            raise invalid_setting("ORCHEO_PUBLIC_URL", str(exc)) from None
         return cls(
             service,
-            environ.get("ORCHEO_PUBLIC_URL", default),
+            url,
             mailer_from_env(environ),
             trust_forwarded=environ.get("ORCHEO_TRUST_PROXY") == "1",
             domains=email_domains(environ.get("ORCHEO_EMAIL_DOMAINS")),

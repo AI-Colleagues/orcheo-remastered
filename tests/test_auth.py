@@ -1213,3 +1213,90 @@ def test_a_presented_redirect_uri_must_pass_the_same_checks(api):
         ),
     )
     assert status == 400 and body["error"] == "invalid_request"
+
+
+@needs_db
+def test_publishing_with_the_lock_and_fixtures_as_text_keeps_their_numbers(api):
+    from test_service import RECIPE, SOURCE, fixtures
+
+    _, client, _, token, _ = api
+    source = SOURCE.replace(
+        '"repo": Input(str, min_length=1),',
+        '"repo": Input(str, min_length=1),\n    "weight": Input(float, minimum=1.0),',
+    )
+    assert source != SOURCE
+    body = {"source": source, "base": "new", "lockText": True}
+    # A caller that hasn't read the recipe's name leaves it to the server.
+    candidate = client.call("POST", "/recipes/resolve", body, token)
+    lock = candidate["lock"]
+    assert lock["recipe"] == RECIPE and json.loads(candidate["lockText"]) == lock
+    texts = {}
+    for name, fixture in fixtures(lock).items():
+        fixture["inputs"]["weight"] = 1.0
+        texts[name] = json.dumps(fixture, indent=2)
+    publication = {
+        "source": source,
+        "base": "new",
+        "lock": candidate["lockText"],
+        "accepted": candidate["planDigest"],
+        "fixtures": texts,
+        "planDigest": candidate["planDigest"],
+    }
+    path = f"/recipes/{RECIPE}/revisions"
+    # What a browser would send back after reading the lock: 1.0 becomes 1,
+    # which is not the lock the service signed.
+    browser = candidate["lockText"].replace('"minimum":1.0', '"minimum":1')
+    assert browser != candidate["lockText"]
+    with pytest.raises(Diagnostic, match="INVALID_LOCK"):
+        client.call("POST", path, {**publication, "lock": browser}, token)
+    broken = {**texts, "success.json": "{not json"}
+    with pytest.raises(Diagnostic, match="INVALID_FIXTURE"):
+        client.call("POST", path, {**publication, "fixtures": broken}, token)
+
+    published = client.call("POST", path, publication, token)
+    record = client.call(
+        "GET", f"{path}/{published['revision']}?text=1", token=token
+    )
+    assert record["fixtures"]["success.json"]["inputs"]["weight"] == 1.0
+    assert '"weight": 1.0' in record["fixtureTexts"]["success.json"]
+    plain = client.call("GET", f"{path}/{published['revision']}", token=token)
+    assert "fixtureTexts" not in plain
+
+
+@needs_db
+def test_resolving_without_a_name_refuses_a_caller_before_reading_the_source(api):
+    service, client, _, token, _ = api
+    viewer = "viewer-token-for-console-tests"
+    service.change_grant(token, "viewer", ["read"], viewer)
+    body = {"source": "not python (", "base": "new"}
+    for caller in (viewer, "unknown-token"):
+        with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+            client.call("POST", "/recipes/resolve", body, caller)
+    with pytest.raises(Diagnostic, match="SYNTAX_ERROR"):
+        client.call("POST", "/recipes/resolve", body, token)
+    with pytest.raises(Diagnostic, match="INVALID_REQUEST"):
+        client.call("POST", "/recipes/resolve", {"source": 7, "base": "new"}, token)
+
+
+@needs_db
+def test_an_administrator_signed_in_by_email_adds_a_user_who_can_sign_in(api):
+    service, client, mailbox, token, auth = api
+    service.change_grant(
+        token, "ada", ["read", "administer"], email="ada@example.com"
+    )
+    auth.domains = frozenset({"example.com"})
+    session = sign_in(client, mailbox, "ada@example.com", 1)["accessToken"]
+
+    listed = client.call("GET", "/grants", token=session)
+    assert listed["signIn"] == {"email": True, "domains": ["example.com"]}
+    added = client.call(
+        "POST",
+        "/grants",
+        {"actor": "bob", "permissions": ["read"], "email": "Bob@Example.com"},
+        session,
+    )
+    assert added["email"] == "bob@example.com"
+    bob = sign_in(client, mailbox, "bob@example.com", 2)["accessToken"]
+    assert client.call("GET", "/workspace", token=bob)["permissions"] == ["read"]
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        client.call("GET", "/grants", token=bob)

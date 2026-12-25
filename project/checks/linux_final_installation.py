@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import orcheo
+from service_calls import new_key, submit
 
 
 def main():
@@ -47,21 +48,12 @@ def main():
     records = []
     try:
         for index, filename in enumerate(("latest.md", "release.md")):
-            key = cli("runs", "new-key")["key"]
-            result = cli(
-                "run",
+            result = submit(
                 f"release-notes@{state['revisions'][index]}",
-                "--input",
                 state["inputs"],
-                "--key",
-                key,
-                "--allow-write",
-                "save",
-                "--approval",
-                json.dumps(state["approvals"][index]),
-                "--wait",
-                "--timeout",
-                "60",
+                new_key(),
+                approval=state["approvals"][index],
+                wait=60,
             )
             assert result["state"] == "succeeded" and result["outputs"] == {
                 "tag": release["tag_name"]

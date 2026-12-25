@@ -843,82 +843,58 @@ def test_agents_manage_schedules_but_never_see_secrets(hooks):
 
 
 @needs_database
-def test_the_cli_manages_triggers(hooks, tmp_path):
-    import subprocess
-    import sys
+def test_triggers_are_managed_over_http(hooks, monkeypatch):
+    from orcheo.cli import api
 
     service, published, reviewed, server = hooks
-    env = {
-        **os.environ,
-        "ORCHEO_URL": f"http://127.0.0.1:{server.server_port}",
-        "ORCHEO_TOKEN": TOKEN,
-        "HOOK_SECRET": "a-secret-from-the-environment",
+    monkeypatch.setenv("ORCHEO_URL", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setenv("ORCHEO_TOKEN", TOKEN)
+    secret = "a-secret-the-caller-chose"
+    target = {
+        "recipe": RECIPE,
+        "revision": published["revision"],
+        "approval": reviewed,
     }
-
-    def cli(*args):
-        process = subprocess.run(
-            [sys.executable, "-m", "orcheo.cli", "triggers", *map(str, args), "--json"],
-            env=env,
-            capture_output=True,
-        )
-        return process.returncode, json.loads(process.stdout)
-
-    reviewed_file = tmp_path / "approval.json"
-    reviewed_file.write_text(json.dumps(reviewed))
-    inputs = tmp_path / "inputs.json"
-    inputs.write_text(json.dumps({"owner": "acme"}))
-    settings = tmp_path / "webhook.json"
-    settings.write_text(json.dumps(GITHUB))
-    target = f"{RECIPE}@{published['revision']}"
-    code, result = cli(
-        "create", target, "--input", inputs, "--approval-file", reviewed_file,
-        "--webhook", settings,
+    created = api(
+        "POST",
+        "/triggers",
+        {**target, "inputs": {"owner": "acme"}, "webhook": GITHUB, "secret": secret},
     )
-    assert code == 2 and result["diagnostics"][0]["code"] == "CREDENTIAL_REQUIRED"
-    code, result = cli(
-        "create", target, "--input", inputs, "--approval-file", reviewed_file,
-        "--webhook", settings, "--secret-env", "HOOK_SECRET",
-    )
-    assert code == 0 and "secret" not in result["data"]
-    hook = result["data"]["id"]
-    status, data = deliver(
-        server, hook, RELEASE, "a-secret-from-the-environment", "cli-1"
-    )
+    assert "secret" not in created
+    hook = created["id"]
+    status, data = deliver(server, hook, RELEASE, secret, "http-1")
     assert (status, data["outcome"]) == (202, "started")
 
-    sample = tmp_path / "delivery.json"
-    sample.write_text(json.dumps(RELEASE))
-    code, result = cli("map", hook, "--delivery", sample, "--header", "X-GitHub-Delivery: x")
-    assert code == 0 and result["data"]["outcome"] == "started"
-    assert result["data"]["deliveryId"] == "x"
-    code, result = cli("firings", hook)
-    assert [item["run"] for item in result["data"]["firings"]] == [data["run"]]
+    sample = {"delivery": RELEASE, "headers": {"X-GitHub-Delivery": "x"}}
+    mapped = api("POST", f"/triggers/{hook}/map", sample)
+    assert (mapped["outcome"], mapped["deliveryId"]) == ("started", "x")
+    firings = api("GET", f"/triggers/{hook}/firings")["firings"]
+    assert [item["run"] for item in firings] == [data["run"]]
 
-    full = tmp_path / "full.json"
-    full.write_text(json.dumps(INPUTS))
-    code, result = cli(
-        "create", target, "--input", full, "--approval-file", reviewed_file,
-        "--schedule", "0 6 * * *", "--timezone", "Europe/Amsterdam",
-    )
-    assert code == 0
-    schedule_id = result["data"]["id"]
-    code, result = cli("update", schedule_id, "--pause", "--schedule", "30 6 * * *")
-    assert code == 0 and result["data"]["state"] == "paused"
-    assert result["data"]["schedule"] == {
-        **result["data"]["schedule"],
-        "cron": "30 6 * * *",
-        "timezone": "Europe/Amsterdam",
-    }
-    code, result = cli("update", schedule_id, "--resume")
-    assert result["data"]["state"] == "active"
-    code, result = cli("list")
-    assert [item["id"] for item in result["data"]["triggers"]] == [hook, schedule_id]
-    assert cli("rotate-secret", hook, "--secret-env", "HOOK_SECRET")[1]["data"] == {
+    schedule_id = api(
+        "POST",
+        "/triggers",
+        {
+            **target,
+            "inputs": INPUTS,
+            "schedule": {"cron": "0 6 * * *", "timezone": "Europe/Amsterdam"},
+        },
+    )["id"]
+    path = f"/triggers/{schedule_id}"
+    later = {"cron": "30 6 * * *", "timezone": "Europe/Amsterdam"}
+    changed = api("PATCH", path, {"paused": True, "schedule": later})
+    assert changed["state"] == "paused"
+    assert {key: changed["schedule"][key] for key in later} == later
+    assert api("PATCH", path, {"paused": False})["state"] == "active"
+    listed = api("GET", "/triggers")["triggers"]
+    assert [item["id"] for item in listed] == [hook, schedule_id]
+    assert api("POST", f"/triggers/{hook}/secret", {"secret": secret}) == {
         "trigger": hook
     }
-    assert cli("delete", schedule_id)[0] == 0
-    code, result = cli("get", schedule_id)
-    assert code == 3 and result["diagnostics"][0]["code"] == "TRIGGER_NOT_FOUND"
+    api("DELETE", path)
+    with pytest.raises(Diagnostic) as missing:
+        api("GET", path)
+    assert missing.value.data["code"] == "TRIGGER_NOT_FOUND"
 
 
 @needs_database

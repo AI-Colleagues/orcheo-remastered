@@ -307,6 +307,16 @@ export const api = {
     request("GET", `/recipes/${segment(recipe)}/revisions`, options),
   revision: (recipe, revision, options) =>
     request("GET", `/recipes/${segment(recipe)}/revisions/${segment(revision)}`, options),
+  // A revision with its lock and fixtures as text too, for editing and saving:
+  // this page's own JSON would write 1.0 back as 1.
+  revisionText: (recipe, revision, options) =>
+    request("GET", `/recipes/${segment(recipe)}/revisions/${segment(revision)}?text=1`, options),
+  // Without a recipe name, the server reads it from the source. The lock
+  // comes back as text too, to publish exactly what was signed.
+  resolve: (body, { recipe, ...options } = {}) =>
+    request("POST", recipe ? `/recipes/${segment(recipe)}/resolve` : "/recipes/resolve", { timeout: 2 * 60_000, ...options, body: { ...body, lockText: true } }),
+  publish: (recipe, body, options) =>
+    request("POST", `/recipes/${segment(recipe)}/revisions`, { timeout: 2 * 60_000, ...options, body }),
   preview: (recipe, revision, inputs, options) =>
     request("POST", `/recipes/${segment(recipe)}/revisions/${segment(revision)}/preview`, {
       ...options,
@@ -324,6 +334,7 @@ export const api = {
   mapDelivery: (id, delivery, options) => request("POST", `/triggers/${segment(id)}/map`, { ...options, body: { delivery } }),
   firings: (id, params, options) => request("GET", `/triggers/${segment(id)}/firings${query(params)}`, options),
   grants: (options) => request("GET", "/grants", options),
+  changeGrant: (body, options) => request("POST", "/grants", { ...options, body }),
   audit: (params, options) => request("GET", `/audit${query(params)}`, options),
 };
 

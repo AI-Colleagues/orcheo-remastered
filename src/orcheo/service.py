@@ -1381,7 +1381,8 @@ class Service:
             if permissions is None:
                 permissions = current
             if "administer" in current and "administer" not in permissions:
-                # Grants are changed from the CLI, which signs in with a token.
+                # Keep a token able to administer, so the host CLI can still change
+                # grants if email sign-in stops working.
                 if not conn.execute(
                     "SELECT 1 FROM grants WHERE workspace_id=%s AND actor<>%s AND token_hash IS NOT NULL AND permissions @> %s",
                     (self.workspace, actor, Jsonb(["administer"])),

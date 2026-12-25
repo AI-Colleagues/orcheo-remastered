@@ -558,6 +558,11 @@ class Auth:
     def options(self):
         return {"email": self.mailer is not None}
 
+    def email_sign_in(self):
+        """Whether codes can be emailed, and to which domains; all when none
+        is listed."""
+        return {**self.options(), "domains": sorted(self.domains)}
+
     def start_email(self, body, ip):
         if self.mailer is None:
             raise conflict("EMAIL_SIGN_IN_DISABLED")

@@ -7,6 +7,7 @@ import * as connections from "./page-connections.js";
 import * as consent from "./page-consent.js";
 import * as launch from "./page-launch.js";
 import * as overview from "./page-overview.js";
+import * as publish from "./page-publish.js";
 import * as recipe from "./page-recipe.js";
 import * as recipes from "./page-recipes.js";
 import * as run from "./page-run.js";
@@ -30,6 +31,8 @@ const ROUTES = [
   ["/oauth/consent", consent, null, false, true],
   ["/", overview, "overview"],
   ["/recipes", recipes, "recipes"],
+  ["/publish", publish, "recipes"],
+  ["/recipes/:recipe/publish", publish, "recipes"],
   ["/recipes/:recipe", recipe, "recipes"],
   ["/recipes/:recipe/revisions/:revision", recipe, "recipes"],
   ["/recipes/:recipe/revisions/:revision/run", launch, "recipes"],

@@ -670,11 +670,17 @@ def test_cancel_waits_for_dispatch_send_boundary(tmp_path, monkeypatch):
     assert (exports / "attempts").read_text().splitlines() == ["write"]
 
 
-def test_http_cli_end_to_end(tmp_path):
+def test_http_end_to_end(tmp_path, monkeypatch):
+    """Publish and run over HTTP, as the Linux checks do; review offline and
+    administer with the CLI."""
     import json
     import subprocess
     from threading import Thread
     from orcheo.api import create_server
+    from orcheo.cli import api
+
+    monkeypatch.syspath_prepend(ROOT / "project/checks")
+    import service_calls
 
     service, _, exports = environment(tmp_path)
     compatibility(service)
@@ -682,15 +688,16 @@ def test_http_cli_end_to_end(tmp_path):
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     env = {
-        **os.environ,
         "ORCHEO_URL": f"http://127.0.0.1:{server.server_port}",
         "ORCHEO_TOKEN": TOKEN,
     }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
 
     def cli(*args):
         process = subprocess.run(
             [sys.executable, "-m", "orcheo.cli", *map(str, args), "--json"],
-            env=env,
+            env={**os.environ, **env},
             capture_output=True,
         )
         response = json.loads(process.stdout)
@@ -701,83 +708,60 @@ def test_http_cli_end_to_end(tmp_path):
         recipe = tmp_path / "recipe.py"
         recipe.write_text(SOURCE)
         candidate = tmp_path / "candidate.lock.json"
-        resolved = cli(
-            "recipes", "resolve", recipe, "--base", "new", "--lock-out", candidate
-        )
+        resolved = service_calls.resolve(RECIPE, recipe, "new", candidate)
         expected = fixtures(read_json(candidate))
         fixture_dir = tmp_path / "fixtures"
         fixture_dir.mkdir()
         for filename, fixture in expected.items():
             (fixture_dir / filename).write_text(json.dumps(fixture))
-        published = cli(
-            "publish",
+        published = service_calls.publish(
             recipe,
-            "--base",
             "new",
-            "--lock",
-            candidate,
-            "--accept-pin-changes",
-            resolved["planDigest"],
-            "--fixture",
             fixture_dir,
+            lock_file=candidate,
+            accepted=resolved["planDigest"],
         )
+        reference = f"release-notes@{published['revision']}"
+        stored = api("GET", f"/recipes/{RECIPE}/revisions/{published['revision']}")
         review = tmp_path / "review.py"
-        cli("recipes", "get", f"release-notes@{published['revision']}", "--out", review)
+        review.write_text(stored["source"])
+        (tmp_path / "review.lock.json").write_text(json.dumps(stored["lock"]))
         inputs = tmp_path / "inputs.json"
         inputs.write_text(json.dumps(INPUTS))
         plan = cli("preview", review, "--input", inputs)
         # The server previews the stored revision and hands back the same
-        # approval as an offline review of its exported copy.
-        approval_file = tmp_path / "approval.json"
-        served = cli(
-            "recipes",
-            "preview",
-            f"release-notes@{published['revision']}",
-            "--input",
-            inputs,
-            "--approval-out",
-            approval_file,
+        # approval as an offline review of its source and lock.
+        served = api(
+            "POST",
+            f"/recipes/{RECIPE}/revisions/{published['revision']}/preview",
+            {"inputs": INPUTS},
         )
-        assert served["approval"] == plan["approval"] == read_json(approval_file)
+        assert served["approval"] == plan["approval"]
         assert served["writeSet"] == ["save"] and served["readiness"] == {
             "executable": True
         }
         assert [call["args"] for call in served["calls"]] == [
             call["args"] for call in plan["calls"]
         ]
-        key = cli("runs", "new-key")["key"]
-        args = [
-            "run",
-            f"release-notes@{published['revision']}",
-            "--input",
-            inputs,
-            "--allow-write",
-            "save",
-            "--approval-file",
-            approval_file,
-            "--key",
-            key,
-        ]
-        queued = cli(*args)
-        # The same approval as JSON text is the same request.
-        inline = [
-            *args[: args.index("--approval-file")],
-            "--approval",
-            json.dumps(plan["approval"]),
-            *args[args.index("--key") :],
-        ]
-        assert cli(*inline)["id"] == queued["id"]
+        key = service_calls.new_key()
+        queued = service_calls.submit(
+            reference, inputs, key, approval=served["approval"]
+        )
+        # The approval from the offline review is the same request.
+        inline = service_calls.submit(reference, inputs, key, approval=plan["approval"])
+        assert inline["id"] == queued["id"]
         work(service)
-        result = cli(*args, "--wait")
+        result = service_calls.submit(
+            reference, inputs, key, approval=served["approval"], wait=10
+        )
         assert result["id"] == queued["id"] and result["state"] == "succeeded"
-        fetched = cli("runs", "get", result["id"])
+        fetched = service_calls.get_run(result["id"])
         assert fetched["outputs"] == {"tag": "v2.1.0"}
         assert [step["sent"] for step in fetched["steps"]] == [True, True]
-        listed = cli("runs", "list", "--recipe", RECIPE, "--state", "succeeded")
+        listed = api("GET", f"/runs?recipe={RECIPE}&state=succeeded")
         assert [item["id"] for item in listed["runs"]] == [result["id"]]
-        assert cli("runs", "list", "--state", "failed")["runs"] == []
-        recipes = cli("recipes", "list")
-        assert [(item["recipe"], item["head"]) for item in recipes] == [
+        assert api("GET", "/runs?state=failed")["runs"] == []
+        assert [(item["recipe"], item["head"]) for item in api("GET", "/recipes")] == [
             (RECIPE, published["revision"])
         ]
         grants = cli("grants", "list")["grants"]

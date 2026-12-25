@@ -7,6 +7,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from service_calls import get_run, new_key, submit
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -32,20 +34,14 @@ def main():
         assert process.returncode == 0, response
         return response["data"]
 
-    key = cli("runs", "new-key")["key"]
-    submission = [
-        "run",
-        f"release-notes@{revision}",
-        "--input",
-        state["inputs"],
-        "--key",
-        key,
-        "--allow-write",
-        "save",
-        "--approval",
-        json.dumps(approval),
-    ]
-    run = cli(*submission)
+    key = new_key()
+
+    def submission():
+        return submit(
+            f"release-notes@{revision}", state["inputs"], key, approval=approval
+        )
+
+    run = submission()
     assert run["state"] == "queued"
     export = args.exports / "latest.md"
     initial_mtime = export.stat().st_mtime_ns
@@ -98,8 +94,8 @@ def main():
         capture_output=True,
         timeout=30,
     )
-    recovered = cli("runs", "get", run["id"])
-    retry = cli(*submission)
+    recovered = get_run(run["id"])
+    retry = submission()
     assert recovered["state"] == "unknown" and retry["id"] == run["id"]
     assert export.stat().st_mtime_ns == written
     print(

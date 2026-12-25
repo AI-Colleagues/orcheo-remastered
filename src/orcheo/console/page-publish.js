@@ -1,0 +1,489 @@
+// Write or paste a recipe, check the plan it compiles to, and publish it with
+// its fixtures: a new recipe, or a new revision of one.
+
+import { api } from "./api.js";
+import { fixtureSkeleton, plannedArgs, plannedOutputs, targetFor } from "./fixtures.js";
+import { describe } from "./messages.js";
+import {
+  badge,
+  button,
+  callout,
+  card,
+  chip,
+  diagnosticLine,
+  errorCallout,
+  h,
+  idValue,
+  jsonView,
+  kv,
+  loading,
+  pageHeader,
+  replace,
+  schemaTable,
+  shortId,
+  spinner,
+  table,
+  toast,
+  uid,
+} from "./ui.js";
+import { href, routeFlow, writeSetChips } from "./views.js";
+
+// Unpublished work, so that looking something up in the catalog doesn't lose
+// it. Held in this page's memory only, for the actor who wrote it.
+const drafts = new Map();
+
+const EXAMPLE = `from orcheo import END, START, Input, StateGraph, state, tool
+
+read = tool("package.tool_name", version="1.0.0", connection="alias")
+
+graph = StateGraph(inputs={"value": Input(str, min_length=1)})
+graph.add_node("read", read(value=state.value))
+graph.add_edge(START, "read")
+graph.add_edge("read", END)
+
+workflow = graph.compile(name="my-recipe", output={"result": state.read})
+`;
+
+const PIN_MODES = [
+  ["keep", "Keep this revision's pins"],
+  ["policies", "Take each connection's current policy"],
+  ["all", "Take current tool versions and policies"],
+];
+
+const writeSet = (plan) => plan.route.filter((name) => plan.steps[name].effect === "write");
+
+export function mount(root, ctx) {
+  const recipe = ctx.params.recipe ?? null;
+  const from = ctx.query.get("from");
+  ctx.setTitle(recipe ? `New revision of ${recipe}` : "New recipe");
+  const header = pageHeader({
+    eyebrow: recipe ? "Recipe" : null,
+    title: recipe ? `New revision of ${recipe}` : "New recipe",
+    back: recipe ? { href: href.recipe(recipe), label: recipe } : { href: "#/recipes", label: "Recipes" },
+    subtitle: "Check the plan the recipe compiles to, then publish it with fixtures that show what it does. Neither step calls a tool.",
+  });
+  if (!ctx.can("publish")) {
+    root.append(header, callout("warning", "Publishing needs the publish permission", h("p", null, "Ask an administrator of this workspace.")));
+    return;
+  }
+
+  const keyFor = (name) => [ctx.status.workspace, ctx.status.actor, name ?? "", name === recipe ? (from ?? "") : ""].join("\n");
+  const key = keyFor(recipe);
+
+  async function load() {
+    replace(root, header, loading());
+    try {
+      // A new revision always builds on the head, whichever one it copies.
+      const history = recipe ? await api.history(recipe, { signal: ctx.signal }) : [];
+      const head = history[0]?.revision ?? null;
+      let draft = drafts.get(key);
+      if (!draft) {
+        draft = { source: "", fixtures: [], pins: "keep" };
+        if (head) {
+          const record = await api.revisionText(recipe, from ?? head, { signal: ctx.signal });
+          draft.source = record.source;
+          draft.fixtures = Object.entries(record.fixtureTexts ?? {}).map(([name, text]) => ({ name, text }));
+        }
+      }
+      if (!ctx.alive()) return;
+      drafts.set(key, draft);
+      editor(draft, head ?? "new");
+    } catch (error) {
+      if (ctx.alive()) replace(root, header, errorCallout(error, { retry: load }));
+    }
+  }
+
+  function editor(draft, head) {
+    let base = head;
+    let checked = null;
+    let accepted = false;
+    // Counts edits, so a reply for text that has since changed is never shown.
+    let edits = 0;
+
+    const source = h("textarea", { class: "input mono code-editor", rows: 22, spellcheck: "false", placeholder: EXAMPLE, "aria-label": "Recipe source" });
+    source.value = draft.source;
+    const pins = h("select", { class: "select" }, PIN_MODES.map(([value, label]) => h("option", { value }, label)));
+    pins.value = draft.pins;
+    const review = h("div", { "aria-live": "polite" });
+    const fixtureList = h("div", { class: "fixture-editors" });
+    const fixtureNote = h("div", { "aria-live": "polite" });
+    const outcome = h("div", { "aria-live": "polite" });
+    const check = button("Check recipe", { kind: "primary", onClick: runCheck });
+    const publishButton = button("Publish revision", { kind: "primary", iconName: "commit", onClick: publish, disabled: true });
+    const addStarting = button("Add a starting fixture", { onClick: addFixture, disabled: true });
+
+    function ready() {
+      publishButton.disabled = !checked || (checked.pinChanges.length > 0 && !accepted);
+      addStarting.disabled = !checked;
+    }
+
+    function changed() {
+      edits += 1;
+      draft.source = source.value;
+      draft.pins = pins.value;
+      if (checked) replace(review, callout("info", "The recipe changed", h("p", null, "Check it again before publishing.")));
+      checked = null;
+      accepted = false;
+      replace(outcome);
+      ready();
+    }
+    source.addEventListener("input", changed);
+    pins.addEventListener("change", changed);
+
+    async function runCheck() {
+      if (!source.value.trim()) {
+        replace(review, callout("danger", "Write or paste a recipe first"));
+        return;
+      }
+      changed();
+      const call = edits;
+      check.disabled = true;
+      replace(review, spinner("Checking"));
+      const body = { source: source.value, base };
+      if (base !== "new" && pins.value === "policies") body.refreshPolicies = true;
+      if (base !== "new" && pins.value === "all") body.refresh = ["*"];
+      try {
+        const result = await api.resolve(body, { recipe, signal: ctx.signal });
+        if (!ctx.alive() || call !== edits) return;
+        checked = result;
+        replace(review, planCards(result));
+      } catch (error) {
+        if (ctx.alive() && call === edits) replace(review, problem(error));
+      } finally {
+        check.disabled = false;
+        ready();
+      }
+    }
+
+    // Why the server refused the recipe, with where in the source when it says.
+    function problem(error) {
+      if (error.code === "STALE_BASE") return staleBase(error.details?.currentRevision);
+      const { title, hint } = describe(error.code);
+      const details = error.details ?? {};
+      const shown = details.hint ?? hint;
+      const line = details.source?.line;
+      const rest = Object.entries(details).filter(([name, value]) => !["hint", "severity"].includes(name) && value !== null && typeof value !== "object");
+      return callout(
+        "danger",
+        title,
+        line ? h("p", null, `Line ${line}: `, h("code", null, source.value.split("\n")[line - 1]?.trim() ?? "")) : null,
+        shown ? h("p", null, shown) : null,
+        h("p", { class: "callout-meta" }, h("code", null, error.code), rest.map(([name, value]) => h("span", { class: "callout-detail" }, `${name}: `, h("code", null, String(value))))),
+      );
+    }
+
+    function staleBase(current) {
+      if (recipe) {
+        return callout(
+          "warning",
+          "Someone published a newer revision",
+          h("p", null, "Your text is unchanged. Compare it with ", current ? h("a", { href: href.revision(recipe, current) }, "the new head") : "the new head", ", then check again to build on it."),
+          button("Build on the new head", {
+            size: "sm",
+            onClick: () => {
+              base = current;
+              runCheck();
+            },
+          }),
+        );
+      }
+      const name = /\bname\s*=\s*["']([a-z0-9][a-z0-9-]*)["']/.exec(source.value)?.[1];
+      return callout(
+        "warning",
+        "A recipe with this name already exists",
+        h("p", null, "Change the name in compile(...), or publish this as a new revision of it."),
+        name
+          ? button(`Continue as a revision of ${name}`, {
+              size: "sm",
+              onClick: () => {
+                drafts.set(keyFor(name), { ...draft });
+                drafts.delete(key);
+                location.hash = href.publish(name);
+              },
+            })
+          : null,
+      );
+    }
+
+    function planCards(result) {
+      const { lock, pinChanges } = result;
+      const plan = lock.plan;
+      const notes = lock.diagnostics ?? [];
+      const accept = h("input", { type: "checkbox", id: uid("accept"), class: "checkbox" });
+      accept.addEventListener("change", () => {
+        accepted = accept.checked;
+        ready();
+      });
+      return [
+        card({
+          title: "Plan",
+          subtitle: "What this recipe compiles to against the workspace's connections and tools.",
+          body: [
+            kv([
+              ["Recipe", h("code", null, lock.recipe)],
+              ["Builds on", base === "new" ? h("span", { class: "muted" }, "Nothing, this creates the recipe") : idValue(base, { href: href.revision(lock.recipe, base) })],
+              ["Plan digest", idValue(result.planDigest, { length: 16 })],
+              ["Write steps", writeSetChips(writeSet(plan))],
+            ]),
+            notes.length ? callout("info", "Compiler notes", h("ul", { class: "plain-list" }, notes.map((note) => h("li", null, diagnosticLine(note), describe(note.code).hint ? h("p", { class: "hint" }, describe(note.code).hint) : null)))) : null,
+            h("h3", { class: "section-title" }, "Inputs"),
+            schemaTable(plan.inputs, { empty: "This recipe takes no inputs." }),
+            h("h3", { class: "section-title" }, "Route"),
+            routeFlow(plan),
+          ],
+        }),
+        pinChanges.length
+          ? card({
+              title: base === "new" ? "Pins" : "Pins that change",
+              subtitle: "Every run of the revision calls exactly these connections, tool versions and policies.",
+              body: [
+                table({
+                  caption: "Pins",
+                  columns: [
+                    { label: "Step", render: (row) => h("code", null, row.step) },
+                    ...(base === "new" ? [] : [{ label: "Before", render: (row) => pinText(row.before, lock) }]),
+                    { label: base === "new" ? "Pin" : "After", render: (row) => pinText(row.after, lock) },
+                  ],
+                  rows: pinChanges,
+                }),
+                h("label", { class: "checkbox-line", for: accept.id }, accept, h("span", null, "I accept these pins")),
+              ],
+            })
+          : null,
+      ];
+    }
+
+    function pinText(pin, lock) {
+      if (!pin) return h("span", { class: "muted" }, "—");
+      const connection = lock.connections?.[pin.connectionId];
+      return h(
+        "span",
+        { class: "cell-stack" },
+        h("span", null, h("code", null, pin.connection), connection?.package ? [" · ", connection.package] : null, pin.version ? [" ", h("span", { class: "muted" }, `v${pin.version}`)] : null),
+        pin.connectionId ? h("span", { class: "muted mono", title: pin.connectionId }, shortId(pin.connectionId)) : null,
+        pin.policyVersion ? h("span", { class: "muted" }, "policy ", h("code", { title: pin.policyVersion }, shortId(pin.policyVersion))) : null,
+      );
+    }
+
+    function renderFixtures() {
+      replace(
+        fixtureList,
+        draft.fixtures.length
+          ? draft.fixtures.map(fixtureEditor)
+          : h("p", { class: "muted" }, "No fixtures yet. Check the recipe, then add a starting fixture and correct it."),
+      );
+    }
+
+    function fixtureEditor(fixture) {
+      const name = h("input", { class: "input mono", value: fixture.name, spellcheck: "false", "aria-label": "Fixture file name" });
+      const text = h("textarea", { class: "input mono code-editor", rows: 14, spellcheck: "false", "aria-label": `Fixture ${fixture.name}` });
+      text.value = fixture.text;
+      name.addEventListener("input", () => {
+        fixture.name = name.value;
+      });
+      text.addEventListener("input", () => {
+        fixture.text = text.value;
+      });
+      return h(
+        "div",
+        { class: "fixture-editor" },
+        h(
+          "div",
+          { class: "fixture-bar" },
+          name,
+          button("Remove", {
+            size: "sm",
+            onClick: () => {
+              draft.fixtures.splice(draft.fixtures.indexOf(fixture), 1);
+              renderFixtures();
+            },
+          }),
+        ),
+        text,
+      );
+    }
+
+    // Adds a fixture, replacing one of the same name.
+    function keep(name, text) {
+      const found = draft.fixtures.find((fixture) => fixture.name === name);
+      if (found) found.text = text;
+      else draft.fixtures.push({ name, text });
+    }
+
+    function addFixture() {
+      const taken = new Set(draft.fixtures.map((fixture) => fixture.name));
+      let name = "success.json";
+      for (let number = 2; taken.has(name); number += 1) name = `fixture-${number}.json`;
+      keep(name, JSON.stringify(fixtureSkeleton(checked.lock), null, 2));
+      renderFixtures();
+      // A starting fixture is read and written by this page, which drops a
+      // trailing .0 from a number.
+      replace(
+        fixtureNote,
+        /[:,[]-?\d+\.0[,}\]]/.test(checked.lockText)
+          ? callout("warning", "This recipe has a decimal such as 1.0", h("p", null, "A starting fixture writes it as 1, which doesn't match. Put the .0 back where a fixture asserts it."))
+          : callout("info", "Read every value before publishing", h("p", null, "The sample values are placeholders. Change them to what each call should really receive and return.")),
+      );
+    }
+
+    function fileButton(label, accept, multiple, take) {
+      const input = h("input", { type: "file", accept, multiple, hidden: true });
+      input.addEventListener("change", async () => {
+        const files = await Promise.all([...input.files].map(async (file) => ({ name: file.name, text: await file.text() })));
+        input.value = "";
+        if (ctx.alive() && files.length) take(files);
+      });
+      return [button(label, { onClick: () => input.click() }), input];
+    }
+
+    // What is wrong with the fixtures before they are sent, or null.
+    function fixtureProblem() {
+      if (!draft.fixtures.length) return "Publication needs at least one fixture that succeeds.";
+      const names = new Set();
+      for (const { name, text } of draft.fixtures) {
+        if (!/^[a-zA-Z0-9_.-]+\.json$/.test(name)) return `Name each fixture like success.json, not “${name}”.`;
+        if (names.has(name)) return `Two fixtures are named ${name}.`;
+        names.add(name);
+        try {
+          JSON.parse(text);
+        } catch (error) {
+          return `${name} isn't valid JSON: ${error.message}`;
+        }
+      }
+      return null;
+    }
+
+    async function publish() {
+      const wrong = fixtureProblem();
+      if (wrong) {
+        replace(outcome, callout("danger", wrong));
+        return;
+      }
+      const call = edits;
+      const result = checked;
+      publishButton.disabled = true;
+      replace(outcome, spinner("Publishing"));
+      try {
+        const published = await api.publish(
+          result.lock.recipe,
+          {
+            source: source.value,
+            base,
+            // Sent as the text the server signed, and as typed, so that no
+            // number changes on the way.
+            lock: result.lockText,
+            accepted: accepted ? result.planDigest : null,
+            fixtures: Object.fromEntries(draft.fixtures.map(({ name, text }) => [name, text])),
+            planDigest: result.planDigest,
+          },
+          { signal: ctx.signal },
+        );
+        drafts.delete(key);
+        if (!ctx.alive()) return;
+        toast(`Published ${shortId(published.revision)}`, "success");
+        location.hash = href.revision(published.recipe, published.revision);
+      } catch (error) {
+        if (!ctx.alive() || call !== edits) return;
+        ready();
+        if (error.code === "PUBLICATION_FIXTURES_FAILED") replace(outcome, fixtureResults(result.lock, error.details?.fixtures ?? []));
+        else replace(outcome, problem(error));
+      }
+    }
+
+    function fixtureResults(lock, results) {
+      const passing = results.filter((item) => item.ok && item.workflowOutcome === "succeeded");
+      const reached = new Set(passing.flatMap((item) => item.observedCalls));
+      const missed = writeSet(lock.plan).filter((step) => !reached.has(step));
+      return callout(
+        "danger",
+        "Nothing was published: the fixtures didn't pass",
+        !passing.length ? h("p", null, "At least one fixture must succeed.") : missed.length ? h("p", null, "No successful fixture reaches the write step ", missed.map((step) => chip(step)), ".") : null,
+        h(
+          "ul",
+          { class: "plain-list" },
+          results.map((item) =>
+            h(
+              "li",
+              null,
+              h("p", null, h("strong", { class: "mono" }, item.file), " ", badge(item.ok ? "passed" : "failed", item.ok ? "success" : "danger")),
+              item.ok ? null : fixtureFailure(lock, item),
+            ),
+          ),
+        ),
+      );
+    }
+
+    function fixtureFailure(lock, item) {
+      const fixture = JSON.parse(draft.fixtures.find(({ name }) => name === item.file)?.text ?? "null");
+      const shown = (title, value) => (value === undefined ? null : [h("p", { class: "hint" }, title), jsonView(value, { label: title })]);
+      // A failed assertion is both the workflow's failure and the fixture's.
+      const found = new Map([...item.workflowDiagnostics, ...item.diagnostics].map((each) => [JSON.stringify(each), each]));
+      return [...found.values()].map((problemFound) => {
+        const step = /^\/steps\/([^/]+)\//.exec(problemFound.path ?? "")?.[1];
+        const planned = step && lock.plan.steps[step];
+        return h(
+          "div",
+          null,
+          diagnosticLine(problemFound),
+          problemFound.code === "FIXTURE_ASSERTION" && planned
+            ? problemFound.path.endsWith("/expectTarget")
+              ? shown("This plan calls", targetFor(lock, step))
+              : problemFound.path.endsWith("/expectArgs")
+                ? shown("This plan would send", plannedArgs(lock, step, fixture))
+                : h("p", { class: "hint" }, "Each step needs expectTarget, expectArgs and returns.")
+            : null,
+          problemFound.code === "FIXTURE_OUTPUT_MISMATCH" ? shown("This plan would output", plannedOutputs(lock, fixture)) : null,
+        );
+      });
+    }
+
+    replace(
+      root,
+      header,
+      card({
+        title: "Recipe",
+        body: h(
+          "div",
+          { class: "input-form input-form-wide" },
+          source,
+          head === "new"
+            ? h("p", { class: "hint" }, "Look up tools and their arguments in the ", h("a", { href: "#/catalog" }, "catalog"), ". Each connection's name is its alias.")
+            : h("div", { class: "field" }, h("label", { class: "label", for: (pins.id = uid("pins")) }, "Tool versions and policies"), pins),
+          h(
+            "div",
+            { class: "form-actions" },
+            check,
+            fileButton("Open a file", ".py,text/x-python,text/plain", false, ([file]) => {
+              source.value = file.text;
+              changed();
+            }),
+          ),
+          review,
+        ),
+      }),
+      card({
+        title: "Fixtures",
+        subtitle: "Publication runs each against the plan without calling a server. A fixture asserts every call's target and arguments, supplies its result and states the output. Successful ones must reach every write step.",
+        body: h(
+          "div",
+          { class: "input-form input-form-wide" },
+          fixtureList,
+          fixtureNote,
+          h(
+            "div",
+            { class: "form-actions" },
+            addStarting,
+            fileButton("Open files", ".json,application/json", true, (files) => {
+              for (const file of files) keep(file.name, file.text);
+              renderFixtures();
+            }),
+          ),
+        ),
+      }),
+      card({ body: h("div", { class: "input-form input-form-wide" }, outcome, h("div", { class: "form-actions" }, publishButton)) }),
+    );
+    renderFixtures();
+  }
+
+  load();
+}

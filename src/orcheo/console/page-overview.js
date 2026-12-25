@@ -132,7 +132,7 @@ export function mount(root, ctx) {
           { label: "Updated", render: (item) => timeAgo(item.updated) },
         ],
         rows: recipeList.value.slice(0, 8),
-        empty: emptyState({ icon: "recipes", title: "No recipes yet", body: "Publish a reviewed recipe with orcheo publish." }),
+        empty: emptyState({ icon: "recipes", title: "No recipes yet", body: "Publish a reviewed recipe from the Recipes page." }),
       }),
     );
   }

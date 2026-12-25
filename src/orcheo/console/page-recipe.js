@@ -9,6 +9,7 @@ import {
   codeView,
   copyButton,
   diagnosticLine,
+  downloadButton,
   diffView,
   emptyState,
   errorCallout,
@@ -85,6 +86,9 @@ export function mount(root, ctx) {
     const isHead = record.revision === head;
     ctx.setTitle(`${recipe}@${shortId(record.revision)}`);
     const actions = [button("Runs", { iconName: "runs", href: href.runs({ recipe }) })];
+    if (ctx.can("publish")) {
+      actions.push(button(isHead ? "New revision" : "New revision from this one", { iconName: "commit", href: href.publish(recipe, isHead ? null : record.revision) }));
+    }
     if (ctx.can("execute")) {
       actions.push(button(isHead ? "Run head revision" : "Run this revision", { kind: "primary", iconName: "play", href: href.launch(recipe, record.revision) }));
     }
@@ -241,11 +245,18 @@ export function mount(root, ctx) {
     ];
   }
 
+  // The revision with its lock and fixtures as the server wrote them.
+  const asText = (record) => api.revisionText(recipe, record.revision, { signal: ctx.signal });
+
   function sourceTab(record) {
     return card({
       title: "recipe.py",
-      subtitle: "The exact source stored with this revision.",
-      actions: copyButton(record.source, "Copy source"),
+      subtitle: "The exact source stored with this revision. With its lock file beside it, orcheo validate, preview and test check it offline.",
+      actions: [
+        copyButton(record.source, "Copy source"),
+        downloadButton(`${recipe}.py`, async () => record.source, "Download source"),
+        downloadButton(`${recipe}.lock.json`, async () => (await asText(record)).lockText, "Download lock"),
+      ],
       body: codeView(record.source, { label: `Source of ${record.revision}` }),
     });
   }
@@ -260,7 +271,10 @@ export function mount(root, ctx) {
         return card({
           title: h("span", { class: "mono" }, name),
           headingLevel: 3,
-          actions: failure ? badge("expects failure", "warning") : badge("expects success", "success"),
+          actions: [
+            failure ? badge("expects failure", "warning") : badge("expects success", "success"),
+            downloadButton(name, async () => (await asText(record)).fixtureTexts[name]),
+          ],
           body: [
             kv([
               ["Inputs", expressionView(fixture.inputs)],

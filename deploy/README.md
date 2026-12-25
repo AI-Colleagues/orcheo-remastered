@@ -250,7 +250,10 @@ Revocation uses the same command with the permissions that remain, or
 `orcheo grants apply editor --token-env EDITOR_TOKEN` replaces only the token.
 A variable that is unset or empty is an error (`CREDENTIAL_REQUIRED`), and the
 last administrator with a token keeps `administer` (`LAST_ADMINISTRATOR`).
-Review who has access with `orcheo grants list --json`, which shows each
+Administrators also add and change users on the console's Workspace page, by
+email address; only the CLI sets tokens.
+
+Review who has access there or with `orcheo grants list --json`, which shows each
 actor's permissions, email address and whether it has a token, never the
 token itself. Administrative actions, including grant and connection
 changes, package registration, pauses, compatibility checks and loss
@@ -349,88 +352,54 @@ systemctl enable --now orcheo-worker@default
 
 Review any blocked revisions and provide `--accept-impact <impact-digest>`
 when an applied connection change blocks existing revisions. To change only
-policies in a recipe, resolve its candidate with `--refresh-policies`. An agent can export reviewed public package metadata
+policies in a recipe, choose **New revision** on its console page and take each
+connection's current policy. An agent can export reviewed public package metadata
 with `orcheo packages snapshot --out catalog.json` and set `ORCHEO_CATALOG`
 to that snapshot for local search and compilation.
 
 ## Review and publish the release recipe
 
-Copy the [example recipe](../project/examples/release.py) and its
-[fixtures](../project/examples/fixtures) into a working directory. Retain the
-example fixture inputs as synthetic data.
+People publish and run recipes in the [web console](#web-console), and agents
+with the [MCP tools](#ai-agents); the CLI only checks recipes offline. Copy the
+[example recipe](../project/examples/release.py) and its
+[fixtures](../project/examples/fixtures) to the computer you use the console
+from. Retain the example fixture inputs as synthetic data.
 
-```sh
-orcheo recipes resolve release.py --base new --lock-out release.candidate.lock.json --json
-orcheo preview release.py --lock release.candidate.lock.json --json
-```
+1. Signed in with publish access, open **Recipes** and choose **New recipe**.
+   Open `release.py`, choose **Check recipe**, review the plan and the pins it
+   resolved, and accept them.
+2. Copy the reviewed source and docs connection IDs from your connection review
+   into the corresponding `expectTarget.connectionId` fields of the fixtures.
+   Each fixture must reflect independently reviewed targets. Keep the four
+   missing/null/blank body fixtures to prove the write never starts in those
+   cases.
+3. Open the fixtures on the page and choose **Publish revision**. Publication
+   runs every fixture against the plan without calling a server, then stores
+   the source, lock, fixture contents and an immutable revision ID.
+4. Open the revision and choose to run it. Enter the approved owner and
+   repository, review each call's resolved arguments, authorize the write
+   steps and submit. The run page shows each step and the named outputs.
 
-Copy the reviewed source and docs connection IDs from your connection review
-into the corresponding `expectTarget.connectionId` fields of the fixtures.
-Each fixture must reflect independently reviewed targets. Keep the four
-missing/null/blank body fixtures to prove the write never starts in those cases.
-
-```sh
-orcheo test release.py --lock release.candidate.lock.json --fixture fixtures --json
-orcheo publish release.py --base new --lock release.candidate.lock.json \
-  --accept-pin-changes "$reviewed_plan_digest" --fixture fixtures --json
-```
-
-Set `reviewed_plan_digest` to the candidate digest after review. Publication
-stores the source, lock, passing fixture contents and immutable revision ID.
-Retrieve that exact revision and prepare an input JSON file containing the
-approved owner and repository.
-
-```sh
-orcheo recipes history release-notes --json
-orcheo recipes get "release-notes@$revision" --out review.py --json
-orcheo test review.py --fixture review.fixtures --json
-orcheo preview review.py --input input.json --json
-orcheo runs new-key --json
-orcheo run "release-notes@$revision" --input input.json --allow-write save \
-  --approval "$approval" --key "$request_key" --wait --json
-orcheo runs get "$run_id" --json
-```
-
-Use the published revision ID, serialized approval object from its exact
-preview, full request key and returned run ID. Save the original complete
-request key before sending a request. Retries reuse it with the original
-payload across clients. A deliberate new submission uses a newly generated
-key. The approved write set and revision-specific approval are checked in
-addition to the actor's access.
-
-Once a revision is reviewed, later runs, such as one step of a manual
-deployment, need no local copy. Preview the stored revision on the server,
-which also writes its approval, then submit with that file:
-
-```sh
-orcheo recipes preview "release-notes@$revision" --input input.json \
-  --approval-out approval.json --json
-orcheo runs new-key --json
-orcheo run "release-notes@$revision" --input input.json --allow-write save \
-  --approval-file approval.json --key "$request_key" --wait --json
-```
-
-The preview lists each call with its resolved arguments and the write set
-to pass to `--allow-write`. It exits with code `3` and the blocking
-diagnostic when the revision can't run now, for example before
-`orcheo runtime check` after an upgrade, so a deployment script stops before
-submitting. The approval names the revision, not its inputs, so keep
-`approval.json` with the deployment and reuse it for every run of that
-revision. Generate a new request key for each deliberate run. With `--wait`,
-`orcheo run` exits `0` when the run succeeded, `4` when it failed or was
-cancelled, `5` when its outcome is unknown and `6` when the wait timed out.
-A release without notes ends `failed` before the write is sent, so it
-changes nothing but still exits `4`.
+A release without notes ends `failed` before the write is sent, so it changes
+nothing. A revision that can't run now, for example before
+`orcheo runtime check` after an upgrade, is refused with the blocking
+diagnostic. For a deployment script that should start a run, create a
+[webhook](#schedules-and-webhooks) that verifies a bearer secret and have the
+script post to it.
 
 Compare the exported bytes and reported tag with the known release. Treat the
 export as untrusted Markdown. In particular, avoid running embedded script
 content in an MDX or other executable documentation build.
 
-To edit the destination, update only the `path` argument and the corresponding
-successful fixture expectation, rerun preview and fixtures, then publish
-with `--base "$revision" --lock review.lock.json`. Argument-only changes
-preserve the existing pins. Approve the new revision separately. Older
-revisions retain their original source, route, targets and destination.
+To edit the destination, choose **New revision from this one**, update only the
+`path` argument and the corresponding successful fixture expectation, check
+the recipe and publish. Argument-only changes preserve the existing pins.
+Approve the new revision separately. Older revisions retain their original
+source, route, targets and destination.
+
+To check a published revision offline, download its source, lock and fixtures
+from its console page, keep the lock beside the source, and run `orcheo
+validate`, `preview` or `test` on it.
 
 ## Web console
 
@@ -454,8 +423,8 @@ session storage until you sign out or close the tab, and sends it only to the
 API. A duplicate of a tab signed in by email asks you to sign in again, so
 that each tab has its own session. The console shows only the controls the
 token's permissions allow, and the API enforces the same permissions.
-Administrators also see every grant and the audit log on the Workspace page.
-Give people who only inspect recipes and runs a read-only grant.
+Administrators also add and change users and read the audit log on the
+Workspace page. Give people who only inspect recipes and runs a read-only grant.
 
 ```sh
 orcheo grants apply viewer --permission read --token-env VIEWER_TOKEN
@@ -467,10 +436,10 @@ resumes. The console's compatibility check is `orcheo runtime check` and has the
 same requirements: execution paused and the worker service stopped, because the
 check takes the host's execution slot. Stop it with
 `systemctl stop orcheo-worker@<workspace>` and start it again after resuming.
-Publishing, connection and grant changes, server approval and loss
-acknowledgment stay in the CLI. A browser can't hold whole numbers beyond
-±9007199254740991 exactly, so the console refuses them; pass such inputs
-with the CLI.
+Connections files, package registration, grant tokens, server approval and
+loss acknowledgment stay in the CLI. A browser can't hold whole numbers beyond
+±9007199254740991 exactly, so the console refuses them; an agent or the HTTP
+API can send such inputs.
 
 ## Sign-in by email
 
@@ -481,8 +450,11 @@ addresses, set `ORCHEO_EMAIL_DOMAINS`, a comma-separated list such as
 without a token:
 
 ```sh
-orcheo grants apply ada --permission read --permission execute --email ada@example.com
+orcheo grants apply ada --permission read --permission publish --permission execute --permission administer --email ada@example.com
 ```
+
+Once an administrator can sign in, they add everyone else on the Workspace
+page.
 
 Set the `ORCHEO_SMTP_*` variables and `ORCHEO_PUBLIC_URL` in the workspace's
 environment file (see `workspace.env.example`) and restart the API. With
@@ -729,43 +701,27 @@ every stored sign-in, without contacting the servers.
 
 A trigger runs one published revision on a cron schedule or on each verified
 webhook delivery, acting as the person who created it. It stores that
-revision's write approval, so creating one needs execute access and the
-approval from `orcheo recipes preview --approval-out`; publishing a new
-revision never moves it.
-
-```sh
-orcheo triggers create release-notes@<revision> --input inputs.json \
-  --approval-file approval.json --schedule "0 9 * * mon-fri" --timezone Europe/Amsterdam
-```
+revision's write approval, so creating one needs execute access; publishing a
+new revision never moves it. Create schedules and webhooks with **New
+trigger** on the console's Triggers page: choose the revision, its fixed
+inputs and the schedule or webhook settings, review the write steps and
+authorize them.
 
 When the day of month and day of week are both restricted, a schedule fires
 on either. A field that starts with `*`, such as `*/2`, isn't restricted, so
 `0 9 */2 * mon` fires only on Mondays with odd dates.
 
 A webhook verifies each delivery with an HMAC-SHA256 signature of the body,
-as GitHub sends, or with the secret as a bearer token. Create webhooks in
-the console's Triggers page, which generates the secret and shows it once
-with the payload URL, `https://orcheo.example.com/hooks/<trigger>`. The CLI
-reads a secret you generated from an environment variable instead:
+as GitHub sends, or with the secret as a bearer token. The console generates
+the secret and shows it once, with the payload URL
+`https://orcheo.example.com/hooks/<trigger>`.
 
-```sh
-cat > webhook.json <<'JSON'
-{"scheme": "hmac", "signatureHeader": "X-Hub-Signature-256",
- "signaturePrefix": "sha256=", "deliveryHeader": "X-GitHub-Delivery",
- "inputs": {"repo": "/repository/name"}, "conditions": {"/action": "published"}}
-JSON
-orcheo triggers create release-notes@<revision> --input owner.json \
-  --approval-file approval.json --webhook webhook.json --secret-env HOOK_SECRET
-orcheo triggers map <trigger> --delivery sample.json
-```
-
-`inputs` takes recipe inputs from JSON pointers into each delivery, merged
-with the fixed inputs; take destinations and other consequential values from
+A webhook takes recipe inputs from JSON pointers into each delivery, merged
+with its fixed inputs; take destinations and other consequential values from
 fixed inputs, since anyone who can make the sender emit a delivery chooses
-the mapped values. `conditions` select which deliveries run. `map`, or
-**Preview delivery** on the console's Triggers page, shows what a sample
-delivery would produce without starting a run. Each delivery ID starts at
-most one run, so a sender's retries are safe.
+the mapped values. Conditions select which deliveries run. **Preview
+delivery** shows what a sample delivery would produce without starting a run.
+Each delivery ID starts at most one run, so a sender's retries are safe.
 
 A trigger pauses itself, and records a `trigger.paused` event, when one of
 its runs fails or ends with an unknown outcome, when its revision can no
@@ -773,19 +729,17 @@ longer run, when its owner loses execute access and when a loss is
 acknowledged. A run queued under a former owner who has since lost execute
 access fails with `ACCESS_REVOKED` without pausing it. While a trigger is
 paused, the runs it has queued wait, and the worker goes on with other runs.
-Read the run that paused it before resuming with `orcheo triggers update <trigger> --resume`: a run with an unknown
+Read the run that paused it before choosing **Resume**: a run with an unknown
 outcome may have written, and the queued runs start once the trigger resumes,
-so first cancel with `orcheo runs cancel <run>` those that shouldn't.
-Deleting a trigger cancels its queued runs. Point a trigger at a fixed revision with
-`--revision <revision> --approval-file approval.json`, which also resumes
-it, or with **Re-point** in the console, which reviews that revision's write
-steps and keeps the trigger's fixed inputs and settings.
-`orcheo triggers firings <trigger>` lists what each firing did; firing
-records are kept for 30 days. Whoever creates a trigger, re-points it,
-changes its inputs, schedule or webhook mapping or rotates its secret
-becomes its owner, and its firings run as them. Agents can create schedules
-and pause, resume, re-point and delete any trigger, but never see a webhook
-secret.
+so first cancel, on their run pages, those that shouldn't. Deleting a trigger
+cancels its queued runs. **Edit** changes a trigger's fixed inputs, schedule
+or webhook mapping. **Re-point** moves it to another revision with that
+revision's write approval, can change those settings with it, and resumes it.
+**Firings** lists what each firing did; firing records are kept for 30 days.
+Whoever creates a trigger, re-points it, changes its inputs, schedule or
+webhook mapping or rotates its secret becomes its owner, and its firings run
+as them. Agents can create schedules and pause, resume, re-point and delete
+any trigger, but never see a webhook secret.
 
 ## Runtime and server updates
 
@@ -926,9 +880,9 @@ host snapshots. Keep the payload key's backup apart from both.
    ```
 
 8. **Reconcile.** Review current connection policies and access grants.
-   Inspect the destination of every run whose outcome is `unknown`, which
-   `orcheo runs list --state unknown --json` lists, and reconcile possible
-   external writes by hand.
+   Inspect the destination of every run whose outcome is `unknown`, which the
+   console's Runs page lists under that state, and reconcile possible external
+   writes by hand.
 9. **Resume and start the worker.**
 
    ```sh

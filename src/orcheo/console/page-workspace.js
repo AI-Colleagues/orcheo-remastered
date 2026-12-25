@@ -21,6 +21,7 @@ import {
   table,
   timeAgo,
   toast,
+  uid,
 } from "./ui.js";
 
 export function mount(root, ctx) {
@@ -70,37 +71,128 @@ export function mount(root, ctx) {
 
   async function loadGrants() {
     try {
-      const { grants } = await api.grants({ signal: ctx.signal });
-      if (ctx.alive()) replace(grantsSlot, grantsCard(grants));
+      const { grants, signIn } = await api.grants({ signal: ctx.signal });
+      if (ctx.alive()) replace(grantsSlot, grantsCard(grants, signIn));
     } catch (error) {
       if (ctx.alive()) replace(grantsSlot, card({ title: "Access", body: errorCallout(error, { retry: loadGrants }) }));
     }
   }
 
-  function grantsCard(grants) {
+  function grantsCard(grants, signIn) {
+    const form = h("div");
+    const open = (row) => {
+      replace(form, grantForm(row, grants, signIn, () => replace(form)));
+      form.scrollIntoView({ block: "nearest" });
+    };
     return card({
       title: "Access",
-      subtitle: "Every actor with a grant in this workspace. Change grants on the host with orcheo grants apply.",
-      body: table({
-        caption: "Grants",
-        empty: h("p", { class: "muted" }, "No grants."),
-        columns: [
-          { label: "Actor", render: (row) => h("code", null, row.actor) },
-          { label: "Permissions", render: (row) => (row.permissions.length ? row.permissions.map((name) => chip(name)) : h("span", { class: "muted" }, "None")) },
-          {
-            label: "Signs in with",
-            render: (row) =>
-              h(
-                "span",
-                { class: "cell-stack" },
-                row.email ? h("span", null, "Email ", h("code", null, row.email)) : null,
-                row.token ? h("span", null, "API token") : null,
-              ),
-          },
-        ],
-        rows: grants,
-      }),
+      subtitle: "Everyone with access to this workspace.",
+      actions: button("Add user", { size: "sm", onClick: () => open(null) }),
+      body: [
+        table({
+          caption: "Grants",
+          empty: h("p", { class: "muted" }, "No grants."),
+          columns: [
+            { label: "Actor", render: (row) => h("code", null, row.actor) },
+            { label: "Permissions", render: (row) => (row.permissions.length ? row.permissions.map((name) => chip(name)) : h("span", { class: "muted" }, "None")) },
+            {
+              label: "Signs in with",
+              render: (row) =>
+                h(
+                  "span",
+                  { class: "cell-stack" },
+                  row.email ? h("span", null, "Email ", h("code", null, row.email)) : null,
+                  row.token ? h("span", null, "API token") : null,
+                ),
+            },
+            { label: "Actions", render: (row) => button("Edit", { size: "sm", title: `Edit ${row.actor}`, onClick: () => open(row) }) },
+          ],
+          rows: grants,
+        }),
+        form,
+      ],
     });
+  }
+
+  // Adds a user who signs in by email, or changes an actor's permissions and
+  // address. Tokens are only ever set on the host.
+  function grantForm(row, grants, signIn, close) {
+    const actor = h("input", { class: "input mono", id: uid("actor"), value: row?.actor ?? "", readonly: Boolean(row), spellcheck: "false" });
+    const email = h("input", { class: "input", id: uid("email"), type: "email", value: row?.email ?? "", autocomplete: "off", spellcheck: "false" });
+    const boxes = Object.entries(PERMISSIONS).map(([name, description]) => {
+      const box = h("input", { type: "checkbox", id: uid(name), class: "checkbox", value: name, checked: row ? row.permissions.includes(name) : name === "read" });
+      return { name, box, element: h("label", { class: "checkbox-line", for: box.id }, box, h("span", null, h("code", null, name), " ", h("span", { class: "muted" }, description))) };
+    });
+    const outcome = h("div", { "aria-live": "polite" });
+    const save = button("Save", { kind: "primary", type: "submit" });
+    const domains = signIn?.domains ?? [];
+
+    async function submit(event) {
+      event.preventDefault();
+      const name = actor.value.trim();
+      const address = email.value.trim().toLowerCase();
+      const permissions = boxes.filter(({ box }) => box.checked).map((item) => item.name);
+      const moved = address !== (row?.email ?? "");
+      const self = name === ctx.status.actor;
+      let wrong = null;
+      if (!name) wrong = "Give the user a name. It appears on their runs and in the audit log.";
+      else if (!row && grants.some((grant) => grant.actor === name)) wrong = `${name} already has access. Choose Edit on that row instead.`;
+      else if (!row && !address) wrong = "Give the email address their sign-in codes go to.";
+      else if (row?.email && !address) wrong = "An address can't be removed, only changed. To end this person's access, clear every permission.";
+      else if (!row && !permissions.length) wrong = "Choose at least one permission.";
+      else if (address && moved && domains.length && !domains.includes(address.slice(address.lastIndexOf("@") + 1))) wrong = `Only addresses at ${domains.join(", ")} can sign in here.`;
+      if (wrong) {
+        replace(outcome, callout("danger", wrong));
+        return;
+      }
+      const warnings = [];
+      if (row && !permissions.length && row.permissions.length) warnings.push(`${name} will be able to do nothing in this workspace.`);
+      if (self && moved && row?.email) warnings.push("Changing your own address signs you out everywhere. Sign in again with the new one.");
+      if (self && row?.permissions.includes("administer") && !permissions.includes("administer")) warnings.push("You will no longer be able to manage users or connections.");
+      else if (!self && moved && row?.email) warnings.push(`${name} is signed out everywhere, and agents they connected are disconnected.`);
+      if (warnings.length) {
+        const confirmed = await confirmDialog({ title: `Change ${name}'s access?`, body: warnings.map((warning) => h("p", null, warning)), confirmLabel: "Change access", tone: "danger" });
+        if (!confirmed || !ctx.alive()) return;
+      }
+      save.disabled = true;
+      replace(outcome, spinner("Saving"));
+      try {
+        await api.changeGrant({ actor: name, permissions, email: address || null }, { signal: ctx.signal });
+        if (!ctx.alive()) return;
+        toast(row ? "Access changed" : "User added", "success");
+        if (self) {
+          await ctx.refreshStatus();
+          if (ctx.alive()) refresh();
+        } else {
+          loadGrants();
+          loadAudit();
+        }
+      } catch (error) {
+        if (!ctx.alive()) return;
+        save.disabled = false;
+        replace(outcome, errorCallout(error));
+      }
+    }
+
+    return h(
+      "form",
+      { class: "input-form grant-form", novalidate: true, on: { submit } },
+      h("h3", { class: "section-title" }, row ? `Edit ${row.actor}` : "Add user"),
+      signIn && !signIn.email
+        ? callout("warning", "Email sign-in isn't set up on this server", h("p", null, "Someone added here couldn't sign in. Give them a token on the host with ", h("code", null, "orcheo grants apply --token-env"), "."))
+        : null,
+      h("div", { class: "field" }, h("label", { class: "label", for: actor.id }, "Name"), actor),
+      h(
+        "div",
+        { class: "field" },
+        h("label", { class: "label", for: email.id }, "Email"),
+        email,
+        h("p", { class: "hint" }, "Sign-in codes are sent here.", domains.length ? ` Only addresses at ${domains.join(", ")} can sign in.` : ""),
+      ),
+      h("fieldset", { class: "permission-set" }, h("legend", { class: "label" }, "Permissions"), boxes.map((item) => item.element)),
+      outcome,
+      h("div", { class: "form-actions" }, save, button("Cancel", { onClick: close })),
+    );
   }
 
   async function loadAudit({ more = false } = {}) {

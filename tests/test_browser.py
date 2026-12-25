@@ -1220,6 +1220,30 @@ def test_documents_arrive_as_the_site_sent_them(call, sites):
 
 
 @chromium
+def test_statuses_chromium_has_no_phrase_for(call, sites):
+    """Chromium takes a response back from the filter only with a phrase."""
+    site = sites[0]
+    html = [("Content-Type", "text/html")]
+    site.pages["/unknown-error"] = (520, html, PAGE)
+    site.pages["/unknown-success"] = (
+        299,
+        html,
+        b"<title>before</title><script src='/odd.js'></script>",
+    )
+    site.pages["/odd.js"] = (
+        299,
+        [("Content-Type", "text/javascript")],
+        b"document.title = 'script ran'",
+    )
+    failed, read = call(
+        "read_pages",
+        urls=[site.url + "/unknown-error", site.url + "/unknown-success"],
+    )
+    assert (failed["error"], failed["status"]) == ("http_520", 520), failed
+    assert (read["status"], read["title"]) == (299, "script ran"), read
+
+
+@chromium
 def test_a_plain_address_that_does_not_answer(inside, sites):
     with socket.socket() as closed:
         closed.bind(("127.0.0.1", 0))

@@ -425,12 +425,18 @@ class Filter:
             await self.refuse(event)
             return
         policy = {"name": "Content-Security-Policy", "value": POLICY}
+        # Chromium takes a status back only with a phrase for it, and has none
+        # of its own for many codes. HTTP/2 sends none.
+        answer = {
+            "responseCode": status,
+            "responsePhrase": event.get("responseStatusText") or "Unknown",
+        }
         if event.get("resourceType") != "Document":
             # A worker takes its policy from its script's headers.
             await self.send(
                 "Fetch.continueResponse",
                 event,
-                responseCode=status,
+                **answer,
                 responseHeaders=[*headers, policy],
             )
             return
@@ -445,7 +451,7 @@ class Filter:
         await self.send(
             "Fetch.fulfillRequest",
             event,
-            responseCode=status,
+            **answer,
             responseHeaders=[
                 *(item for item in headers if item["name"].lower() not in stale),
                 policy,

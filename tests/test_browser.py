@@ -165,7 +165,8 @@ async (elsewhere) => {
 
 
 class Site:
-    """A local web server that records what reaches it."""
+    """A local web server that records what reaches it. It keeps each
+    connection open whatever the request asked, as a site may."""
 
     def __init__(self):
         self.requests = requests = []
@@ -173,10 +174,15 @@ class Site:
         self.pages = pages = {}
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, *args):
                 pass
 
             def respond(self):
+                self.close_connection = False
+                # Left unread, a body would be taken for the next request.
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 requests.append(
                     (self.command, self.path, self.headers.get("Upgrade"))
                 )
@@ -203,7 +209,8 @@ class Site:
                     self.send_header(name, value)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                if self.command != "HEAD":
+                    self.wfile.write(body)
 
             do_GET = do_HEAD = do_OPTIONS = respond
             do_POST = do_PUT = do_PATCH = do_DELETE = respond
@@ -486,6 +493,126 @@ def test_the_gate_relays_only_reads_and_http2_tls():
     asyncio.run(go())
 
 
+def through_the_gate(answer, exchange):
+    """Run `exchange(reader, writer, request, received)` against a proxy in
+    front of a site that keeps its connection open and answers every request
+    with `answer`. `received` is what reached the site."""
+
+    async def go():
+        received = []
+
+        async def serve(reader, writer):
+            while data := await reader.read(65536):
+                received.append(data)
+                writer.write(answer)
+            writer.close()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        address = f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        gate = browser.Gate([address])
+        await gate.start()
+        reader, writer = await asyncio.open_connection("127.0.0.1", gate.port)
+
+        def request(method, extra="", body=""):
+            head = f"{method} http://{address}/ HTTP/1.1\r\nHost: {address}\r\n"
+            return f"{head}{extra}\r\n{body}".encode()
+
+        try:
+            await asyncio.wait_for(exchange(reader, writer, request, received), 10)
+        finally:
+            writer.close()
+            gate.server.close()
+            server.close()
+
+    asyncio.run(go())
+
+
+OPEN = (
+    b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nKeep-Alive: timeout=60\r\n"
+    b"Proxy-Connection: keep-alive\r\nContent-Length: 2\r\n\r\nok"
+)
+
+
+def test_the_gate_passes_one_request_on_a_connection():
+    """A site may keep the connection open whatever it was asked. What the
+    browser sent on it next would reach the site unchecked."""
+
+    async def exchange(reader, writer, request, received):
+        writer.write(request("GET"))
+        head = await reader.readuntil(b"\r\n\r\n")
+        assert b"\r\nConnection: close\r\n" in head
+        assert b"keep-alive" not in head.lower()
+        assert await reader.readexactly(2) == b"ok"
+        writer.write(request("POST", "Content-Length: 4\r\n", "data"))
+        assert await reader.read() == b""
+        assert len(received) == 1 and received[0].startswith(b"GET ")
+
+    through_the_gate(OPEN, exchange)
+
+
+def test_the_gate_passes_nothing_sent_behind_a_request():
+    async def exchange(reader, writer, request, received):
+        writer.write(request("GET") + request("POST", "Content-Length: 4\r\n", "data"))
+        await reader.read()
+        await asyncio.sleep(0.1)
+        assert not any(b"POST" in data for data in received), received
+
+    through_the_gate(OPEN, exchange)
+
+
+@pytest.mark.parametrize(
+    "extra, body",
+    [
+        ("Content-Length: 4\r\n", "data"),
+        ("content-length : 4\r\n", "data"),
+        ("Transfer-Encoding: chunked\r\n", "4\r\ndata\r\n0\r\n\r\n"),
+    ],
+)
+def test_the_gate_refuses_a_request_with_a_body(extra, body):
+    """What a site does with a body is its own business: one that doesn't read
+    it takes it for another request."""
+
+    async def exchange(reader, writer, request, received):
+        writer.write(request("OPTIONS", extra, body))
+        assert (await reader.read()).startswith(b"HTTP/1.1 403")
+        assert received == []
+
+    through_the_gate(OPEN, exchange)
+
+
+def test_the_gate_takes_an_empty_body_for_none():
+    async def exchange(reader, writer, request, received):
+        writer.write(request("OPTIONS", "Content-Length: 0\r\n"))
+        assert (await reader.readuntil(b"ok")).startswith(b"HTTP/1.1 200")
+
+    through_the_gate(OPEN, exchange)
+
+
+@pytest.mark.parametrize(
+    "answer, relayed",
+    [
+        # An answer before the last one, lines that end without a carriage
+        # return, and a header that continues onto a second line.
+        (
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n"
+            b"HTTP/1.1 200 OK\nConnection: keep-alive,\n timeout\nA: 1\n 2\n"
+            b"Content-Length: 2\n\nok",
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n"
+            b"HTTP/1.1 200 OK\r\nA: 1\r\n 2\r\nContent-Length: 2\r\n"
+            b"Connection: close\r\n\r\nok",
+        ),
+        # An answer with no status line has no headers to rewrite.
+        (b"<p>old</p>\r\n\r\n<p>ok", b"<p>old</p>\r\n\r\n<p>ok"),
+    ],
+)
+def test_the_gate_keeps_an_answer_as_it_is_but_for_the_connection(answer, relayed):
+    async def exchange(reader, writer, request, received):
+        writer.write(request("GET"))
+        assert await reader.readexactly(len(relayed)) == relayed
+
+    through_the_gate(answer, exchange)
+
+
 def test_launch_needs_chromium(monkeypatch, tmp_path):
     monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path))
     assert not bundled.installed()
@@ -600,6 +727,8 @@ addEventListener('pagehide', () => {{
   fetch('{elsewhere.url}/read', {{mode: 'no-cors', keepalive: true}});
 }});
 addEventListener('load', () => setTimeout(() => location.href = '/left', 200));
+// And back to its own site, over the connection that brought the page.
+fetch('/sent', {{method: 'POST', body: 'data'}}).catch(() => {{}});
 </script>""".encode(),
     )
     wait = "() => new Promise((done) => setTimeout(done, 1500))"
@@ -615,7 +744,7 @@ addEventListener('load', () => setTimeout(() => location.href = '/left', 200));
             await asyncio.sleep(1)
             # A read sent the same way arrives, so the handler did run.
             assert ("GET", "/read", None) in elsewhere.requests
-            assert writes_and_sockets(elsewhere) == []
+            assert writes_and_sockets(site) == writes_and_sockets(elsewhere) == []
 
     inside([site.address, elsewhere.address], steps)
 

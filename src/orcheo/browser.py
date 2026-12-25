@@ -8,8 +8,9 @@ context. What a page may send is decided below its JavaScript:
   HEAD and OPTIONS through. It also gives each document and worker a policy
   that allows no WebSocket.
 - `Gate`, a proxy in this process, is the only way out. It refuses every
-  address that isn't public, a plain request other than those three, and a
-  tunnel that isn't TLS offering HTTP/2, which a WebSocket's never is.
+  address that isn't public, a plain request other than those three or one
+  with a body, and a tunnel that isn't TLS offering HTTP/2, which a
+  WebSocket's never is. It passes one plain request on each connection.
 
 Pages are untrusted: a page that fails is returned as data, so that one bad
 address doesn't fail a run.
@@ -22,6 +23,7 @@ import base64
 import ipaddress
 import json
 import os
+import re
 import secrets
 import socket
 import sys
@@ -45,6 +47,12 @@ RESULT_BYTES = 1_500_000
 DOCUMENT_BYTES = 10_000_000
 URL_CHARS = 8000
 METHODS = {"GET", "HEAD", "OPTIONS"}
+# The most of a site's answer that is held to rewrite its headers. Chromium
+# takes no longer ones.
+HEAD_BYTES = 256 * 1024
+# Where headers end, and the start of an answer that isn't the last one.
+HEAD_END = re.compile(rb"\r?\n\r?\n")
+INTERIM = re.compile(rb"HTTP/\d\.\d +1", re.IGNORECASE)
 PORTS = {80, 443}
 SKIPPED = {"Image", "Media", "Font"}
 NAT64 = ipaddress.ip_network("64:ff9b::/96")
@@ -184,6 +192,61 @@ async def pipe(source, sink):
         sink.close()
 
 
+def closing(head):
+    """An answer's headers, saying that the connection closes after it."""
+    kept, dropped = [], False
+    for line in head.rstrip(b"\r\n").split(b"\n"):
+        line = line.rstrip(b"\r")
+        # A line that starts with a space continues the header before it.
+        if not line.startswith((b" ", b"\t")):
+            name = line.partition(b":")[0].strip().lower()
+            dropped = name in (b"connection", b"keep-alive", b"proxy-connection")
+        if not dropped:
+            kept.append(line)
+    return b"\r\n".join([*kept, b"Connection: close", b"", b""])
+
+
+async def relay_answer(source, sink):
+    """Pass a site's answer back, telling the browser not to use the connection
+    again: a site may keep it open whatever the request asked."""
+    data = sent = b""
+    searched = 0
+    try:
+        while True:
+            if end := HEAD_END.search(data, searched):
+                head = data[: end.end()]
+                # Chromium reads an answer with no status line as all body.
+                if b"http" not in head[:8].lower():
+                    break
+                data, searched = data[end.end() :], 0
+                if INTERIM.match(head):
+                    sent += head
+                    continue
+                sent += closing(head)
+                break
+            # An end that is split between reads starts at most 3 bytes back.
+            searched = max(0, len(data) - 3)
+            if len(data) > HEAD_BYTES or not (block := await source.read(65536)):
+                break
+            data += block
+    except OSError:
+        pass
+    sink.write(sent + data)
+    await pipe(source, sink)
+
+
+async def hear_out(reader, upstream):
+    """Relay nothing more from the browser: a second request would reach the
+    site unchecked. Its end of the connection, or anything it sends, closes the
+    site's."""
+    try:
+        await reader.read(1)
+    except OSError:
+        pass
+    finally:
+        upstream.close()
+
+
 async def client_hello(reader):
     """Read a TLS ClientHello: its bytes and the protocols it offers (ALPN).
     Anything else raises ValueError."""
@@ -285,10 +348,15 @@ class Gate:
         return opening if b"h2" in protocols else None
 
     def permits(self, method, fields):
-        """Whether a request without TLS may be sent."""
-        return method in METHODS and not any(
-            field.lower().startswith(b"upgrade:") for field in fields
-        )
+        """Whether a request without TLS may be sent: a read, with no body."""
+        for field in fields:
+            name, _, value = field.lower().partition(b":")
+            name, value = name.strip(), value.strip()
+            if name in (b"upgrade", b"transfer-encoding"):
+                return False
+            if name == b"content-length" and value != b"0":
+                return False
+        return method in METHODS
 
     def answer(self, writer, status):
         writer.write(
@@ -325,6 +393,7 @@ class Gate:
                 if opening is None:
                     return
                 upstream.write(opening)
+                await asyncio.gather(pipe(reader, upstream), pipe(incoming, writer))
             else:
                 path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
                 kept = [
@@ -333,7 +402,8 @@ class Gate:
                     if field
                     and not field.lower().startswith((b"connection:", b"proxy-"))
                 ]
-                # One request per connection: the next may name another host.
+                # One request per connection: the next may name another host,
+                # or a method that isn't a read.
                 upstream.write(
                     b"\r\n".join(
                         [
@@ -345,7 +415,9 @@ class Gate:
                         ]
                     )
                 )
-            await asyncio.gather(pipe(reader, upstream), pipe(incoming, writer))
+                await asyncio.gather(
+                    hear_out(reader, upstream), relay_answer(incoming, writer)
+                )
         except Refused:
             self.answer(writer, "403 Forbidden")
         except (

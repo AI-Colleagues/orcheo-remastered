@@ -738,6 +738,30 @@ second disk for the execution state volume, which includes the restore checks.
 Until it is attached, `orcheo doctor` passes with
 `STATE_VOLUME_NOT_INDEPENDENT` and the gate cannot close.
 
+2026-12-25: the installation's other blockers and open questions, numbered as
+in the [operator findings](evidence/m6/operator-experience.md#findings), are
+still open. Until each is done the
+[operator guide](../deploy/README.md#installation) tells operators what to do
+by hand, and the owner decides whether the release gate can close without it.
+
+- [ ] 1: follow the guide's new hosted-database steps on a hosted database from
+      an empty one, to confirm that they suffice.
+- [ ] 9: keep Orcheo's tables out of reach of a hosted database's web API, by
+      creating them in a schema of Orcheo's own or revoking that API's grants
+      on `init` and `migrate`, and have `orcheo doctor` check.
+- [ ] 13: decide whether to refuse short tokens and let grants expire.
+- [ ] 14: decide whether to serve console files so that a CDN leaves them
+      alone. The guide says to bypass the CDN's cache for Orcheo.
+
+2026-12-25: the owner limited the CLI to host setup and administration, the
+MCP server and offline checks, so that people who never reach the host aren't
+limited. The `run`, `runs`, `triggers`, `publish` and `recipes` commands are
+removed. The console gained publishing, adding and changing users, editing
+triggers and downloading a revision's source, lock and fixtures. The Linux
+check scripts in `project/checks` now publish and run over the HTTP API. They
+haven't been run since that change, so the repeat of the M4 checks above is
+also their first run.
+
 **The MVP release gate closes** when the owner accepts that evidence. Only
 then is the production installation put to use. The code through M5 is already
 on `main`, merged on 2026-12-25 before this gate. The gate blocks on any

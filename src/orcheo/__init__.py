@@ -1,6 +1,6 @@
 """Names recognized by the static recipe compiler.
 
-Use the CLI to compile and run recipes. These declarations are importable for
+Check recipes with the CLI; publish and run them in the console or through an agent. These declarations are importable for
 editor tooling, and intentionally cannot build or execute a host Python graph.
 """
 

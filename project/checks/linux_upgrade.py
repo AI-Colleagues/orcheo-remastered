@@ -9,6 +9,9 @@ import subprocess
 import time
 from pathlib import Path
 
+from orcheo.core import Diagnostic
+from service_calls import get_run, new_key, submit
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -65,23 +68,22 @@ def main():
     def resume():
         cli("workspace", "resume")
 
-    def run(revision, approval, *, wait=True, code=0):
-        key = cli("runs", "new-key")["data"]["key"]
-        command = [
-            "run",
+    def run(revision, approval, *, wait=True):
+        return submit(
             f"release-notes@{revision}",
-            "--input",
             state["inputs"],
-            "--key",
-            key,
-            "--allow-write",
-            "save",
-            "--approval",
-            json.dumps(approval),
-        ]
-        if wait:
-            command += ["--wait", "--timeout", "45"]
-        return cli(*command, code=code)
+            new_key(),
+            approval=approval,
+            wait=45 if wait else None,
+        )
+
+    def refused(revision, approval):
+        try:
+            run(revision, approval)
+        except Diagnostic as exc:
+            assert exc.exit_code == 3, exc.data
+            return [exc.data]
+        raise AssertionError(f"Revision {revision} was not refused")
 
     def update_enabled(enabled):
         # The operator's reviewed configuration must include the same build
@@ -139,25 +141,25 @@ with service.storage.transaction(write=True) as (conn,state,verified):
     config_path.write_text(json.dumps(config))
     resume()
     sysctl("start", worker)
-    assert run(first, approval1)["data"]["state"] == "succeeded"
-    assert run(second, approval2)["data"]["state"] == "succeeded"
+    assert run(first, approval1)["state"] == "succeeded"
+    assert run(second, approval2)["state"] == "succeeded"
     sysctl("stop", worker)
     expire_evidence(second)
-    rejected = run(second, approval2, code=3)
-    assert rejected["diagnostics"][0]["code"] == "FIXTURE_EVIDENCE_REQUIRED"
-    report["missingPatchedBuildFixtureEvidence"] = rejected["diagnostics"]
+    rejected = refused(second, approval2)
+    assert rejected[0]["code"] == "FIXTURE_EVIDENCE_REQUIRED"
+    report["missingPatchedBuildFixtureEvidence"] = rejected
 
     pause()
     rechecked = cli("runtime", "check")["data"]
     assert rechecked["contractTestsPassed"]
     resume()
     sysctl("start", worker)
-    assert run(second, approval2)["data"]["state"] == "succeeded"
+    assert run(second, approval2)["state"] == "succeeded"
     sysctl("stop", worker)
 
     # Queue under the working runtime, then activate a candidate whose
     # normalized fixture path regresses for only the edited revision.
-    queued = run(second, approval2, wait=False)["data"]
+    queued = run(second, approval2, wait=False)
     pause()
     update_enabled(False)
     sysctl("stop", api)
@@ -184,16 +186,16 @@ with service.storage.transaction(write=True) as (conn,state,verified):
         resume()
         sysctl("start", worker)
         for _ in range(80):
-            failed = cli("runs", "get", queued["id"])["data"]
+            failed = get_run(queued["id"])
             if failed["state"] not in ("running", "queued"):
                 break
             time.sleep(0.1)
         assert failed["state"] == "failed"
         assert not any(step["state"] == "succeeded" for step in failed["steps"])
-        assert run(first, approval1)["data"]["state"] == "succeeded"
-        blocked = run(second, approval2, code=3)
+        assert run(first, approval1)["state"] == "succeeded"
+        blocked = refused(second, approval2)
         report["queuedBeforeUpgrade"] = failed
-        report["rejectedRegressedRevision"] = blocked["diagnostics"]
+        report["rejectedRegressedRevision"] = blocked
         pause()
         sysctl("stop", api)
     finally:
@@ -222,7 +224,7 @@ with service.storage.transaction(write=True) as (conn,state,verified):
     report["restoredRuntime"] = final
     resume()
     sysctl("start", worker)
-    report["successfulAfterRecovery"] = run(second, approval2)["data"]
+    report["successfulAfterRecovery"] = run(second, approval2)
     sysctl("stop", worker)
     print(json.dumps(report, indent=2))
 

@@ -19,14 +19,14 @@ session-settings fix.
 | Payload key, credential key, operator token and database password in the service journal | None found |
 | Upgrade by the guide's procedure | Completed; no published revision existed to check, so this is not the M4 upgrade check |
 | Session settings through the database pooler | 15 s statement and lock timeouts, synchronous commits on |
-| Privileges of Supabase's public API roles on Orcheo's tables | None |
+| Privileges of the hosted database's public API roles on Orcheo's tables | None |
 
-Through `https://app.orcheo.cloud`:
+Through the public address, written here as `https://app.example.com`:
 
 | Check | Result |
 | --- | --- |
 | All 56 API, sign-in, MCP, event and webhook routes without a token | Only `GET /auth/options` and the two email sign-in routes answer; `/mcp` challenges with its resource metadata; an unknown webhook is 404 |
-| OAuth metadata | Issuer and endpoints are on `https://app.orcheo.cloud` |
+| OAuth metadata | Issuer and endpoints are on `https://app.example.com` |
 | Lockout after wrong tokens | Applies to the sending address only, and a forged `X-Forwarded-For` does not escape it |
 
 Remote connections `tracker` (`linear`, OAuth) and `source` (`github_remote`,

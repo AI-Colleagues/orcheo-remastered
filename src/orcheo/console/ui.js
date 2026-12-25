@@ -4,6 +4,7 @@
 // The console never assigns HTML strings, and the page's content security
 // policy forbids inline scripts and styles.
 
+import { Exact } from "./api.js";
 import { describe } from "./messages.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -167,7 +168,7 @@ export function durationBetween(start, end) {
 
 // The service keeps whole numbers of any size; a browser rounds those beyond
 // ±2⁵³, so they're refused instead of being sent changed.
-export const roundedNumber = (text) => new Error(`The console would round ${text}. Use the CLI to send it exactly.`);
+export const roundedNumber = (text) => new Error(`The console would round ${text}. An agent or the API can send it exactly.`);
 
 // JSON.parse for what someone typed, refusing a whole number it would round.
 export function parseExact(text) {
@@ -280,6 +281,23 @@ export function copyButton(text, label = "Copy") {
     setTimeout(() => replace(button, icon("copy", { size: 14 })), 1500);
   });
   return button;
+}
+
+// A button that saves text as a file. `load` returns the text once clicked.
+export function downloadButton(name, load, label = "Download") {
+  const element = button(label, { size: "sm", title: `Download ${name}` });
+  element.addEventListener("click", async () => {
+    element.disabled = true;
+    try {
+      const url = URL.createObjectURL(new Blob([await load()], { type: "text/plain" }));
+      h("a", { href: url, download: name }).click();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    } catch (error) {
+      toast(`Couldn't download ${name}: ${error.message}`, "danger");
+    }
+    element.disabled = false;
+  });
+  return element;
 }
 
 // An identifier shown abbreviated, with its full value in a tooltip and a copy button.
@@ -576,6 +594,8 @@ export function jsonView(value, { label = "JSON value" } = {}) {
 
 function renderJson(parent, value, depth) {
   const indent = "  ".repeat(depth);
+  // Shown as it will be sent.
+  if (value instanceof Exact) return parent.append(h("span", { class: typeof value.toJSON() === "number" ? "j-num" : null }, value.text));
   if (Array.isArray(value)) {
     if (!value.length) return parent.append("[]");
     parent.append("[\n");

@@ -1417,6 +1417,13 @@ class Remotes:
             )
         return revoked
 
+    def holds_sign_in(self, conn, connection_id):
+        return conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM remote_credentials WHERE workspace_id=%(w)s AND connection_id=%(c)s) "
+            "OR EXISTS(SELECT 1 FROM remote_sign_ins WHERE workspace_id=%(w)s AND connection_id=%(c)s) AS held",
+            {"w": self.workspace, "c": connection_id},
+        ).fetchone()["held"]
+
     def triggers_on(self, conn, blocked):
         """The triggers that run one of these revisions."""
         revisions = {(item["recipe"], item["revision"]) for item in blocked}
@@ -1434,7 +1441,9 @@ class Remotes:
         """Take a connection, remote or local, out of the workspace for good:
         free its alias and package name and delete its sign-in. Its record
         stays, so revisions and runs that name it can still be read, but no
-        revision pinned to it runs again."""
+        revision pinned to it runs again. The record is changed first, so
+        removing again finishes a removal that stopped before the sign-in
+        was deleted."""
         self.person(token)
         if not isinstance(dry_run, bool):
             raise Diagnostic("INVALID_REQUEST")
@@ -1443,10 +1452,12 @@ class Remotes:
             record = self.service.connection(conn, connection_id)
             if bundled.is_builtin(record):
                 raise conflict("BUILTIN_CONNECTION", connection=connection_id)
-            if record.get("removed"):
+            removed = record.get("removed")
+            if removed and not self.holds_sign_in(conn, connection_id):
                 raise conflict("CONNECTION_REMOVED", connection=connection_id)
             alias = self.alias(conn, connection_id)
-            blocked = self.pinned(conn, connection_id)
+            # What a removal blocks was accepted when the record changed.
+            blocked = [] if removed else self.pinned(conn, connection_id)
             triggers = self.triggers_on(conn, blocked)
             impact = digest(
                 {
@@ -1461,6 +1472,7 @@ class Remotes:
                 return result
             if blocked and accept != impact:
                 raise conflict("IMPACT_ACCEPTANCE_REQUIRED", **result)
+            # Changes nothing but the audit log when the removal was stored.
             conn.execute(
                 "UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
                 (

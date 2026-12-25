@@ -11,12 +11,14 @@ the MCP server at /mcp and authorize with OAuth 2.1 (see auth.py).
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from importlib.resources import files
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .compatibility import runtime_check
-from .core import Diagnostic
+from .compiler import declared_name
+from .core import Diagnostic, canonical, parse_json
 from .worker import execution_slot
 
 CONSOLE_PATH = "/ui/"
@@ -61,6 +63,11 @@ def query_params(query, allowed):
     if set(values) - allowed or any(len(value) != 1 for value in values.values()):
         raise ValueError("Unsupported query parameter")
     return {key: value[0] for key, value in values.items()}
+
+
+def editable(value):
+    """A value as the JSON text that a person edits."""
+    return json.dumps(value, indent=2, ensure_ascii=False)
 
 
 def count(value, default):
@@ -126,9 +133,11 @@ API = Routes()
 
 class Call:
     """One API call: the service, the caller's token, the JSON body, the
-    path parameters and query string, and whether the worker is synthetic."""
+    path parameters and query string, whether the worker is synthetic, and the
+    server's sign-in settings when it has them."""
 
-    def __init__(self, service, token, body, params, query, synthetic):
+    def __init__(self, service, token, body, params, query, synthetic, auth=None):
+        self.auth = auth
         self.service = service
         self.token = token
         self.body = body
@@ -274,17 +283,51 @@ def _recipes(call):
     return call.service.recipes(call.token)
 
 
-@API("POST", "/recipes/{recipe}/resolve")
-def _resolve(call):
+def resolve_recipe(call, recipe):
     body = call.body
-    return call.service.resolve(
+    result = call.service.resolve(
         call.token,
-        call["recipe"],
+        recipe,
         body["source"],
         body["base"],
         body.get("refresh"),
         body.get("refreshPolicies", False),
     )
+    # A browser can't write every JSON number back as it read it, which would
+    # break the lock's signature, so it can take the lock as text instead.
+    if body.get("lockText"):
+        result["lockText"] = canonical(result["lock"]).decode()
+    return result
+
+
+@API("POST", "/recipes/resolve")
+def _resolve_named(call):
+    # For a caller that holds a recipe's source but hasn't read its name.
+    call.service.authorize_ahead(call.token, "publish")
+    source = call.body["source"]
+    if not isinstance(source, str):
+        raise ValueError("Expected the recipe source as text")
+    return resolve_recipe(call, declared_name(source))
+
+
+@API("POST", "/recipes/{recipe}/resolve")
+def _resolve(call):
+    return resolve_recipe(call, call["recipe"])
+
+
+def fixture_values(fixtures):
+    """A fixture sent as text is parsed here, keeping its numbers as written."""
+    if not isinstance(fixtures, dict):
+        return fixtures
+    values = {}
+    for name, value in fixtures.items():
+        if isinstance(value, str):
+            try:
+                value = parse_json(value)
+            except ValueError:
+                raise Diagnostic("INVALID_FIXTURE", fixture=name) from None
+        values[name] = value
+    return values
 
 
 @API("GET", "/recipes/{recipe}/revisions")
@@ -295,21 +338,32 @@ def _history(call):
 @API("POST", "/recipes/{recipe}/revisions")
 def _publish(call):
     body = call.body
+    lock = body["lock"]
     return call.service.publish(
         call.token,
         call["recipe"],
         body["source"],
         body["base"],
-        body["lock"],
+        parse_json(lock) if isinstance(lock, str) else lock,
         body.get("accepted"),
-        body["fixtures"],
+        fixture_values(body["fixtures"]),
         body["planDigest"],
     )
 
 
 @API("GET", "/recipes/{recipe}/revisions/{revision}")
 def _revision(call):
-    return call.service.get_revision(call.token, call["recipe"], call["revision"])
+    query = query_params(call.query, {"text"})
+    result = call.service.get_revision(call.token, call["recipe"], call["revision"])
+    if query.get("text"):
+        # For a browser that edits or saves the lock and fixtures: its own JSON
+        # would turn 1.0 into 1, which is a different argument.
+        result["lockText"] = canonical(result["lock"]).decode()
+        result["fixtureTexts"] = {
+            name: editable(value)
+            for name, value in result.get("fixtures", {}).items()
+        }
+    return result
 
 
 @API("POST", "/recipes/{recipe}/revisions/{revision}/preview")
@@ -375,7 +429,11 @@ def _approve_server(call):
 
 @API("GET", "/grants")
 def _grants(call):
-    return call.service.list_grants(call.token)
+    result = call.service.list_grants(call.token)
+    # Tells an administrator which addresses can sign in by email.
+    if call.auth is not None:
+        result["signIn"] = call.auth.email_sign_in()
+    return result
 
 
 @API("POST", "/grants")
@@ -387,6 +445,7 @@ def _change_grant(call):
         body.get("permissions"),
         body.get("credential"),
         body.get("email"),
+        body.get("tokenAction"),
     )
 
 
@@ -452,7 +511,15 @@ def _create_trigger(call):
 
 @API("GET", "/triggers/{trigger}")
 def _trigger(call):
-    return call.service.triggers.get(call.token, call["trigger"])
+    query = query_params(call.query, {"text"})
+    result = call.service.triggers.get(call.token, call["trigger"])
+    if query.get("text"):
+        # As for a revision: a form that sends these back must keep 1.0 as 1.0.
+        result["inputsText"] = editable(result["inputs"])
+        if "webhook" in result:
+            conditions = result["webhook"].get("conditions", {})
+            result["webhook"]["conditionsText"] = editable(conditions)
+    return result
 
 
 @API("PATCH", "/triggers/{trigger}")
@@ -501,10 +568,10 @@ def _cancel(call):
     return call.service.cancel(call.token, call["run"])
 
 
-def dispatch(service, method, path, body, token, synthetic=False):
+def dispatch(service, method, path, body, token, synthetic=False, auth=None):
     function, params, query = API.find(method, path)
     try:
-        return function(Call(service, token, body, params, query, synthetic))
+        return function(Call(service, token, body, params, query, synthetic, auth))
     except (KeyError, TypeError, ValueError):
         check_caller(service, token)
         raise

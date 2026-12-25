@@ -7,7 +7,6 @@ import asyncio
 import json
 import os
 import sys
-import time
 import tomllib
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -16,13 +15,12 @@ from urllib.request import Request, urlopen
 
 from . import __version__
 from .catalog import Catalog
-from .compiler import Compiler, compile_locked, compile_source, preview
+from .compiler import compile_locked, compile_source, preview
 from .core import (
     Diagnostic,
     MAX_BYTES,
     canonical,
     envelope,
-    new_id,
     parse_json,
     read_json,
     write_json,
@@ -103,7 +101,7 @@ def source_options(parser, *, fixtures=False, inputs=False):
 def parser():
     root = Parser(
         prog="orcheo",
-        description="Compile, review and execute MCP workflow recipes.",
+        description="Check MCP workflow recipes offline and administer an Orcheo service.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Offline authoring workflow:
   orcheo nodes search <keyword> --json          Discover candidate tools
@@ -116,11 +114,8 @@ These commands work with the bundled catalog in a clean directory, with no serve
 With ORCHEO_TOKEN and the API running, nodes also covers the workspace's remote
 tools.
 
-Running a published revision by hand:
-  orcheo recipes preview name@revision --input in.json --approval-out approval.json --json
-  orcheo runs new-key --json                    Save data.key before submitting
-  orcheo run name@revision --input in.json --allow-write <step> \\
-    --approval-file approval.json --key <key> --wait --json
+Publishing, running and triggers are in the web console and the MCP tools. This
+CLI checks recipes offline and administers a service.
 
 On a service host, orcheo doctor --json checks prerequisites before starting
 or after upgrading.
@@ -159,144 +154,6 @@ AI agents can use the same authoring and operating steps as MCP tools:
         offline.formatter_class = argparse.RawDescriptionHelpFormatter
         source_options(offline, fixtures=name == "test", inputs=name == "preview")
         offline.epilog = RECIPE_HELP if name != "test" else FIXTURE_HELP
-    recipes = sub(commands, "recipes", "Resolve and inspect revisions").add_subparsers(
-        dest="operation", required=True
-    )
-    sub(recipes, "list", "List recipes with their head revision and latest run")
-    resolve = sub(recipes, "resolve", "Resolve candidate pins")
-    resolve.add_argument("source")
-    resolve.add_argument("--base", required=True)
-    resolve.add_argument("--lock-out", required=True)
-    resolve.add_argument("--refresh-pins", nargs="*", default=None)
-    resolve.add_argument("--refresh-policies", action="store_true")
-    history = sub(recipes, "history", "List immutable revisions")
-    history.add_argument("recipe")
-    review = sub(
-        recipes,
-        "preview",
-        "Preview a published revision on the server, with its write approval",
-    )
-    review.add_argument("revision", help="recipe@revision")
-    review.add_argument(
-        "--input",
-        metavar="INPUT_JSON_FILE",
-        help="Path to a JSON file of input values; omit to preview symbolic arguments",
-    )
-    review.add_argument(
-        "--approval-out",
-        metavar="JSON_FILE",
-        help="Also write the revision's write approval here, for orcheo run "
-        "--approval-file",
-    )
-    get = sub(recipes, "get", "Fetch a revision and its lock and fixtures")
-    get.add_argument("revision")
-    get.add_argument("--out", required=True)
-    get.add_argument("--lock-out")
-    get.add_argument("--fixtures-out")
-    publish = sub(commands, "publish", "Publish a reviewed revision")
-    source_options(publish, fixtures=True)
-    publish.add_argument("--base", required=True)
-    publish.add_argument("--accept-pin-changes")
-    publish.add_argument("--lock-out")
-    run = sub(commands, "run", "Submit a manual run")
-    run.add_argument("revision")
-    run.add_argument("--input", required=True)
-    run.add_argument("--allow-write", action="append", default=[])
-    approval_source = run.add_mutually_exclusive_group()
-    approval_source.add_argument(
-        "--approval", help="The write approval as JSON text, from a preview"
-    )
-    approval_source.add_argument(
-        "--approval-file",
-        metavar="JSON_FILE",
-        help="The write approval from orcheo recipes preview --approval-out",
-    )
-    run.add_argument("--key", required=True)
-    run.add_argument("--wait", action="store_true")
-    run.add_argument("--timeout", type=float, default=600)
-    runs = sub(commands, "runs", "Inspect or cancel runs").add_subparsers(
-        dest="operation", required=True
-    )
-    sub(runs, "new-key", "Create a full epoch-bound request key")
-    listing = sub(runs, "list", "List run summaries, newest first")
-    listing.add_argument("--recipe", help="Only runs of this recipe")
-    listing.add_argument(
-        "--state",
-        choices=["queued", "running", "succeeded", "failed", "cancelled", "unknown"],
-    )
-    listing.add_argument("--limit", type=int, default=50, help="1 to 200 (default 50)")
-    listing.add_argument(
-        "--before", help="Continue after this run ID, the previous page's next"
-    )
-    for name in ("get", "cancel"):
-        sub(runs, name, "Run " + name).add_argument("id")
-    triggers = sub(
-        commands, "triggers", "Run revisions on schedules and webhooks"
-    ).add_subparsers(dest="operation", required=True)
-    sub(triggers, "list", "List schedules and webhooks, without secrets")
-    sub(triggers, "get", "Show one trigger").add_argument("id")
-    create = sub(
-        triggers,
-        "create",
-        "Run one revision on a cron schedule or on verified webhook deliveries",
-    )
-    create.add_argument("revision", help="recipe@revision")
-    create.add_argument("--input", help="JSON file of fixed inputs")
-    trigger_approval(create)
-    kind = create.add_mutually_exclusive_group(required=True)
-    kind.add_argument("--schedule", metavar="CRON", help="Five-field cron expression")
-    kind.add_argument(
-        "--webhook",
-        metavar="JSON_FILE",
-        help="Webhook settings: scheme, signatureHeader, signaturePrefix, "
-        "deliveryHeader, inputs, conditions and queueLimit",
-    )
-    create.add_argument("--timezone", default="UTC", help="IANA timezone (default UTC)")
-    create.add_argument(
-        "--secret-env",
-        metavar="VARIABLE",
-        help="Environment variable holding the webhook secret; required with --webhook",
-    )
-    update = sub(
-        triggers,
-        "update",
-        "Pause, resume, re-point or change a trigger's inputs or settings",
-    )
-    update.add_argument("id")
-    state = update.add_mutually_exclusive_group()
-    state.add_argument("--pause", action="store_true")
-    state.add_argument("--resume", action="store_true")
-    update.add_argument(
-        "--revision", help="Point the trigger at this revision of its recipe"
-    )
-    trigger_approval(update)
-    update.add_argument("--input", help="JSON file of fixed inputs")
-    update.add_argument("--schedule", metavar="CRON")
-    update.add_argument("--timezone")
-    update.add_argument("--webhook", metavar="JSON_FILE")
-    sub(triggers, "delete", "Delete a trigger and its firing records").add_argument(
-        "id"
-    )
-    rotate = sub(
-        triggers, "rotate-secret", "Replace a webhook's secret and become its owner"
-    )
-    rotate.add_argument("id")
-    rotate.add_argument("--secret-env", metavar="VARIABLE", required=True)
-    mapping = sub(
-        triggers,
-        "map",
-        "Show the inputs and condition results a sample delivery would "
-        "produce, without starting a run",
-    )
-    mapping.add_argument("id")
-    mapping.add_argument("--delivery", metavar="JSON_FILE", required=True)
-    mapping.add_argument(
-        "--header", action="append", default=[], metavar="NAME:VALUE"
-    )
-    firings = sub(triggers, "firings", "List a trigger's firings, newest first")
-    firings.add_argument("id")
-    firings.add_argument("--limit", type=int, default=50, help="1 to 200 (default 50)")
-    firings.add_argument("--before", help="Continue after this firing key")
     connections = sub(
         commands, "connections", "Review or configure connections"
     ).add_subparsers(dest="operation", required=True)
@@ -489,111 +346,11 @@ def fixture_files(paths):
     return result
 
 
-def trigger_approval(parser):
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--approval", help="The write approval as JSON text")
-    group.add_argument(
-        "--approval-file",
-        metavar="JSON_FILE",
-        help="The write approval from orcheo recipes preview --approval-out",
-    )
-
-
-def approval_argument(args):
-    if args.approval_file:
-        try:
-            return read_json(args.approval_file)
-        except Diagnostic:
-            raise Diagnostic("INVALID_WRITE_APPROVAL") from None
-    try:
-        return parse_json(args.approval) if args.approval else None
-    except ValueError:
-        raise Diagnostic("INVALID_WRITE_APPROVAL") from None
-
-
 def secret_from(variable):
     secret = os.environ.get(variable)
     if not secret:
         raise Diagnostic("CREDENTIAL_REQUIRED", variable=variable)
     return secret
-
-
-def triggers_command(args):
-    path = "/triggers"
-    if args.operation == "list":
-        return api("GET", path)
-    if args.operation == "create":
-        recipe, revision = revision_parts(args.revision)
-        body = {
-            "recipe": recipe,
-            "revision": revision,
-            "inputs": read_json(args.input) if args.input else {},
-        }
-        reviewed = approval_argument(args)
-        if reviewed is not None:
-            body["approval"] = reviewed
-        if args.schedule:
-            if args.secret_env:
-                raise Diagnostic("INVALID_TRIGGER")
-            body["schedule"] = {"cron": args.schedule, "timezone": args.timezone}
-        else:
-            if not args.secret_env:
-                raise Diagnostic("CREDENTIAL_REQUIRED", variable="--secret-env")
-            body["webhook"] = read_json(args.webhook)
-            body["secret"] = secret_from(args.secret_env)
-        return api("POST", path, body)
-    path += "/" + quote(args.id, safe="")
-    if args.operation == "get":
-        return api("GET", path)
-    if args.operation == "delete":
-        return api("DELETE", path)
-    if args.operation == "rotate-secret":
-        return api("POST", path + "/secret", {"secret": secret_from(args.secret_env)})
-    if args.operation == "firings":
-        query = {"limit": str(args.limit)}
-        if args.before:
-            query["before"] = args.before
-        return api("GET", path + "/firings?" + urlencode(query))
-    if args.operation == "map":
-        headers = {}
-        for item in args.header:
-            name, separator, value = item.partition(":")
-            if not separator or not name.strip():
-                raise Diagnostic("INVALID_HEADER", header=item)
-            headers[name.strip()] = value.strip()
-        return api(
-            "POST",
-            path + "/map",
-            {"delivery": read_json(args.delivery), "headers": headers},
-        )
-    body = {}
-    if args.pause or args.resume:
-        body["paused"] = bool(args.pause)
-    if args.revision:
-        body["revision"] = args.revision
-    reviewed = approval_argument(args)
-    if reviewed is not None:
-        body["approval"] = reviewed
-    if args.input:
-        body["inputs"] = read_json(args.input)
-    if args.webhook:
-        body["webhook"] = read_json(args.webhook)
-    if args.schedule or args.timezone:
-        current = api("GET", path).get("schedule")
-        if current is None:
-            raise Diagnostic("INVALID_TRIGGER")
-        body["schedule"] = {
-            "cron": args.schedule or current["cron"],
-            "timezone": args.timezone or current["timezone"],
-        }
-    return api("PATCH", path, body)
-
-
-def revision_parts(value):
-    recipe, separator, revision = value.partition("@")
-    if not separator or not recipe or not revision:
-        raise Diagnostic("EXACT_REVISION_REQUIRED")
-    return recipe, revision
 
 
 def api_port():
@@ -717,7 +474,7 @@ def command(args):
             else catalog.show(args.tool, args.version)
         )
         return data, [], 0
-    if name in ("schema", "validate", "preview", "test", "publish"):
+    if name in ("schema", "validate", "preview", "test"):
         compiled, lock = local_compile(args)
         if name == "schema":
             return compiled.plan["inputs"], compiled.diagnostics, 0
@@ -733,158 +490,11 @@ def command(args):
                 compiled.diagnostics,
                 0,
             )
-        if name == "test":
-            results = asyncio.run(
-                test_fixtures(
-                    compiled.plan, compiled.manifests, fixture_files(args.fixture)
-                )
-            )
-            data = results[0] if len(results) == 1 else {"fixtures": results}
-            return data, [], 0 if all(value["ok"] for value in results) else 2
-        if not lock:
-            raise Diagnostic("LOCK_REQUIRED")
-        result = api(
-            "POST",
-            f"/recipes/{quote(compiled.recipe)}/revisions",
-            {
-                "source": compiled.source,
-                "base": args.base,
-                "lock": lock,
-                "accepted": args.accept_pin_changes,
-                "fixtures": fixture_files(args.fixture),
-                "planDigest": compiled.digest,
-            },
+        results = asyncio.run(
+            test_fixtures(compiled.plan, compiled.manifests, fixture_files(args.fixture))
         )
-        lock_out = args.lock_out or companion(args.source)
-        write_json(lock_out, result.pop("lock"))
-        return {**result, "lockFile": str(lock_out)}, [], 0
-    if name == "recipes":
-        if args.operation == "resolve":
-            source = source_file(args.source)
-            compiler = Compiler(source, args.source)
-            compiler.parse()
-            recipe = compiler.root[0]
-            refresh = ["*"] if args.refresh_pins == [] else args.refresh_pins
-            result = api(
-                "POST",
-                f"/recipes/{quote(recipe)}/resolve",
-                {
-                    "source": source,
-                    "base": args.base,
-                    "refresh": refresh,
-                    "refreshPolicies": args.refresh_policies,
-                },
-            )
-            write_json(args.lock_out, result.pop("lock"))
-            return {**result, "lockFile": args.lock_out}, [], 0
-        if args.operation == "history":
-            return api("GET", f"/recipes/{quote(args.recipe)}/revisions"), [], 0
-        if args.operation == "list":
-            return api("GET", "/recipes"), [], 0
-        recipe, revision = revision_parts(args.revision)
-        if args.operation == "preview":
-            result = api(
-                "POST",
-                f"/recipes/{quote(recipe)}/revisions/{quote(revision)}/preview",
-                {"inputs": read_json(args.input)} if args.input else {},
-            )
-            if args.approval_out:
-                write_json(args.approval_out, result["approval"])
-                result["approvalFile"] = args.approval_out
-            # A revision that can't run now is reported like a blocked
-            # compatibility check, so a deployment script stops here.
-            if not result["readiness"]["executable"]:
-                return result, [result["readiness"]["blocked"]], 3
-            return result, [], 0
-        record = api("GET", f"/recipes/{quote(recipe)}/revisions/{quote(revision)}")
-        path = Path(args.out)
-        path.write_bytes(record["source"].encode())
-        lock_out = args.lock_out or companion(path)
-        write_json(lock_out, record["lock"])
-        fixtures_out = Path(args.fixtures_out or path.with_suffix(".fixtures"))
-        fixtures_out.mkdir(parents=True, exist_ok=True)
-        for file, value in record["fixtures"].items():
-            write_json(fixtures_out / file, value)
-        return (
-            {
-                "recipe": recipe,
-                "revision": revision,
-                "sourceFile": str(path),
-                "lockFile": str(lock_out),
-                "fixtures": [str(fixtures_out / file) for file in record["fixtures"]],
-            },
-            [],
-            0,
-        )
-    if name == "runs":
-        if args.operation == "new-key":
-            epoch = api("GET", "/workspace/epoch")["epoch"]
-            return {"key": f"{epoch}:{new_id()}"}, [], 0
-        if args.operation == "list":
-            query = {
-                key: value
-                for key, value in (
-                    ("recipe", args.recipe),
-                    ("state", args.state),
-                    ("limit", str(args.limit)),
-                    ("before", args.before),
-                )
-                if value is not None
-            }
-            return api("GET", "/runs?" + urlencode(query)), [], 0
-        path = f"/runs/{quote(args.id)}"
-        return (
-            api("GET", path)
-            if args.operation == "get"
-            else api("POST", path + "/cancel", {}),
-            [],
-            0,
-        )
-    if name == "run":
-        import math
-
-        if not math.isfinite(args.timeout) or args.timeout < 0:
-            raise Diagnostic("INVALID_WAIT_TIMEOUT")
-        recipe, revision = revision_parts(args.revision)
-        if args.approval_file:
-            try:
-                reviewed = read_json(args.approval_file)
-            except Diagnostic:
-                raise Diagnostic("INVALID_WRITE_APPROVAL") from None
-        else:
-            try:
-                reviewed = parse_json(args.approval) if args.approval else None
-            except ValueError:
-                raise Diagnostic("INVALID_WRITE_APPROVAL") from None
-        result = api(
-            "POST",
-            "/runs",
-            {
-                "recipe": recipe,
-                "revision": revision,
-                "inputs": read_json(args.input),
-                "writes": args.allow_write,
-                "approval": reviewed,
-                "key": args.key,
-            },
-        )
-        if not args.wait:
-            return result, [], 0
-        deadline = time.monotonic() + args.timeout
-        while result["state"] in ("queued", "running"):
-            if time.monotonic() >= deadline:
-                return result, [], 6
-            time.sleep(min(0.25, max(0, deadline - time.monotonic())))
-            result = api("GET", f"/runs/{quote(result['id'])}")
-        return (
-            result,
-            [],
-            {"succeeded": 0, "failed": 4, "cancelled": 4, "unknown": 5}[
-                result["state"]
-            ],
-        )
-    if name == "triggers":
-        return triggers_command(args), [], 0
+        data = results[0] if len(results) == 1 else {"fixtures": results}
+        return data, [], 0 if all(value["ok"] for value in results) else 2
     if name == "connections":
         if args.operation == "list":
             return api("GET", "/connections"), [], 0

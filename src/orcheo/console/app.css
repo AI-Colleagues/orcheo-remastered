@@ -1356,6 +1356,66 @@ textarea.input {
   max-width: 720px;
 }
 
+/* Recipe and fixture text needs the width. */
+.input-form-wide {
+  max-width: none;
+}
+
+textarea.input.code-editor {
+  white-space: pre;
+  overflow: auto;
+  tab-size: 4;
+}
+
+.input-form-wide > * + * {
+  margin-top: 14px;
+}
+
+.fixture-editor + .fixture-editor {
+  margin-top: 18px;
+}
+
+.fixture-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.fixture-bar .input {
+  max-width: 320px;
+}
+
+.card-body > .section-title {
+  margin: 20px 0 8px;
+}
+
+.grant-form {
+  margin-top: 18px;
+}
+
+.grant-form > * + * {
+  margin-top: 14px;
+}
+
+.permission-set {
+  margin: 14px 0 0;
+  padding: 0;
+  border: 0;
+}
+
+.permission-set .checkbox-line {
+  margin-top: 8px;
+}
+
+.checkbox-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+  cursor: pointer;
+}
+
 .field + .field {
   margin-top: 18px;
 }

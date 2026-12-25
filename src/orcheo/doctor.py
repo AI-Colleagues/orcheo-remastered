@@ -303,18 +303,21 @@ def check_configuration(report, env):
 
 def check_public_access(report, env):
     """Report the address agents and browsers use and the request limits in
-    force, as the API reads them from the environment."""
-    from .auth import public_origin
+    force, as the API reads them from the environment, and whether it can read
+    its email sign-in settings."""
+    from .auth import email_domains, mailer_from_env, public_origin
     from .web import Limits
 
     try:
         limits = Limits.from_env(env).report()
+        email_domains(env.get("ORCHEO_EMAIL_DOMAINS"))
+        mailer_from_env(env)
     except Diagnostic as exc:
         return report.add(
             "public access",
             "fail",
             "SERVICE_CONFIGURATION_REQUIRED",
-            f"{exc.data['setting']} must be a positive whole number.",
+            f"{exc.data['setting']}: {exc.data['hint']}",
             invalid=[exc.data["setting"]],
         )
     port = env.get("ORCHEO_PORT", "8745")
@@ -869,6 +872,15 @@ def check_connections(report, env, profiles, conn, workspace):
     for row in rows:
         record = row["record"]
         if record.get("removed"):
+            if record["id"] in statuses:
+                report.add(
+                    f"connection {record['id']}",
+                    "warn",
+                    "CONNECTION_REMOVED",
+                    "Its removal stopped before its sign-in was revoked and "
+                    "deleted. Finish it: POST /connections/<id>/remove with an "
+                    "administrator's token.",
+                )
             continue
         name = f"connection {row['alias'] or record.get('alias') or record['id']}"
         if not record.get("enabled"):

@@ -21,6 +21,7 @@ from orcheo.core import Diagnostic, new_id
 from orcheo.service import MCPToken
 from orcheo.worker import Worker
 from orcheo.triggers import Cron, evaluate, resolve_pointer
+from console_page import needs_node, run_page
 from test_service import (
     INPUTS,
     RECIPE,
@@ -843,82 +844,58 @@ def test_agents_manage_schedules_but_never_see_secrets(hooks):
 
 
 @needs_database
-def test_the_cli_manages_triggers(hooks, tmp_path):
-    import subprocess
-    import sys
+def test_triggers_are_managed_over_http(hooks, monkeypatch):
+    from orcheo.cli import api
 
     service, published, reviewed, server = hooks
-    env = {
-        **os.environ,
-        "ORCHEO_URL": f"http://127.0.0.1:{server.server_port}",
-        "ORCHEO_TOKEN": TOKEN,
-        "HOOK_SECRET": "a-secret-from-the-environment",
+    monkeypatch.setenv("ORCHEO_URL", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setenv("ORCHEO_TOKEN", TOKEN)
+    secret = "a-secret-the-caller-chose"
+    target = {
+        "recipe": RECIPE,
+        "revision": published["revision"],
+        "approval": reviewed,
     }
-
-    def cli(*args):
-        process = subprocess.run(
-            [sys.executable, "-m", "orcheo.cli", "triggers", *map(str, args), "--json"],
-            env=env,
-            capture_output=True,
-        )
-        return process.returncode, json.loads(process.stdout)
-
-    reviewed_file = tmp_path / "approval.json"
-    reviewed_file.write_text(json.dumps(reviewed))
-    inputs = tmp_path / "inputs.json"
-    inputs.write_text(json.dumps({"owner": "acme"}))
-    settings = tmp_path / "webhook.json"
-    settings.write_text(json.dumps(GITHUB))
-    target = f"{RECIPE}@{published['revision']}"
-    code, result = cli(
-        "create", target, "--input", inputs, "--approval-file", reviewed_file,
-        "--webhook", settings,
+    created = api(
+        "POST",
+        "/triggers",
+        {**target, "inputs": {"owner": "acme"}, "webhook": GITHUB, "secret": secret},
     )
-    assert code == 2 and result["diagnostics"][0]["code"] == "CREDENTIAL_REQUIRED"
-    code, result = cli(
-        "create", target, "--input", inputs, "--approval-file", reviewed_file,
-        "--webhook", settings, "--secret-env", "HOOK_SECRET",
-    )
-    assert code == 0 and "secret" not in result["data"]
-    hook = result["data"]["id"]
-    status, data = deliver(
-        server, hook, RELEASE, "a-secret-from-the-environment", "cli-1"
-    )
+    assert "secret" not in created
+    hook = created["id"]
+    status, data = deliver(server, hook, RELEASE, secret, "http-1")
     assert (status, data["outcome"]) == (202, "started")
 
-    sample = tmp_path / "delivery.json"
-    sample.write_text(json.dumps(RELEASE))
-    code, result = cli("map", hook, "--delivery", sample, "--header", "X-GitHub-Delivery: x")
-    assert code == 0 and result["data"]["outcome"] == "started"
-    assert result["data"]["deliveryId"] == "x"
-    code, result = cli("firings", hook)
-    assert [item["run"] for item in result["data"]["firings"]] == [data["run"]]
+    sample = {"delivery": RELEASE, "headers": {"X-GitHub-Delivery": "x"}}
+    mapped = api("POST", f"/triggers/{hook}/map", sample)
+    assert (mapped["outcome"], mapped["deliveryId"]) == ("started", "x")
+    firings = api("GET", f"/triggers/{hook}/firings")["firings"]
+    assert [item["run"] for item in firings] == [data["run"]]
 
-    full = tmp_path / "full.json"
-    full.write_text(json.dumps(INPUTS))
-    code, result = cli(
-        "create", target, "--input", full, "--approval-file", reviewed_file,
-        "--schedule", "0 6 * * *", "--timezone", "Europe/Amsterdam",
-    )
-    assert code == 0
-    schedule_id = result["data"]["id"]
-    code, result = cli("update", schedule_id, "--pause", "--schedule", "30 6 * * *")
-    assert code == 0 and result["data"]["state"] == "paused"
-    assert result["data"]["schedule"] == {
-        **result["data"]["schedule"],
-        "cron": "30 6 * * *",
-        "timezone": "Europe/Amsterdam",
-    }
-    code, result = cli("update", schedule_id, "--resume")
-    assert result["data"]["state"] == "active"
-    code, result = cli("list")
-    assert [item["id"] for item in result["data"]["triggers"]] == [hook, schedule_id]
-    assert cli("rotate-secret", hook, "--secret-env", "HOOK_SECRET")[1]["data"] == {
+    schedule_id = api(
+        "POST",
+        "/triggers",
+        {
+            **target,
+            "inputs": INPUTS,
+            "schedule": {"cron": "0 6 * * *", "timezone": "Europe/Amsterdam"},
+        },
+    )["id"]
+    path = f"/triggers/{schedule_id}"
+    later = {"cron": "30 6 * * *", "timezone": "Europe/Amsterdam"}
+    changed = api("PATCH", path, {"paused": True, "schedule": later})
+    assert changed["state"] == "paused"
+    assert {key: changed["schedule"][key] for key in later} == later
+    assert api("PATCH", path, {"paused": False})["state"] == "active"
+    listed = api("GET", "/triggers")["triggers"]
+    assert [item["id"] for item in listed] == [hook, schedule_id]
+    assert api("POST", f"/triggers/{hook}/secret", {"secret": secret}) == {
         "trigger": hook
     }
-    assert cli("delete", schedule_id)[0] == 0
-    code, result = cli("get", schedule_id)
-    assert code == 3 and result["diagnostics"][0]["code"] == "TRIGGER_NOT_FOUND"
+    api("DELETE", path)
+    with pytest.raises(Diagnostic) as missing:
+        api("GET", path)
+    assert missing.value.data["code"] == "TRIGGER_NOT_FOUND"
 
 
 @needs_database
@@ -1121,3 +1098,127 @@ def test_a_trigger_pauses_when_its_connection_is_removed(tmp_path):
     assert (firing["outcome"], firing["code"]) == ("refused", "CONNECTION_REMOVED")
     paused = service.triggers.get(TOKEN, trigger["id"])
     assert (paused["state"], paused["pausedReason"]) == ("paused", "CONNECTION_REMOVED")
+
+
+# The Triggers page, with its requests going to the server under test.
+TRIGGERS_PAGE = """
+const real = globalThis.fetch;
+const root = new URL("./", import.meta.url).pathname;
+globalThis.fetch = (url, init) => real(server + "/" + url.pathname.slice(root.length) + url.search, init);
+setToken(token);
+dom.mount(await import("./console/page-triggers.js"));
+const wait = () => dom.settle(500);
+const press = async (label) => {
+  await dom.press(label);
+  await wait();
+};
+const enter = (label, value) => dom.type(dom.labelled(label), value);
+const authorize = () => {
+  const box = dom.one((node) => node.type === "checkbox", "authorization");
+  box.checked = true;
+  box.dispatch("change");
+};
+await wait();
+"""
+
+
+def triggers_page(tmp_path, server, scenario, **values):
+    return run_page(
+        tmp_path,
+        TRIGGERS_PAGE + scenario,
+        server=f"http://127.0.0.1:{server.server_port}",
+        token=TOKEN,
+        **values,
+    )
+
+
+@needs_node
+@needs_database
+def test_the_console_keeps_the_numbers_of_a_webhook(hooks, tmp_path):
+    service, published, reviewed, server = hooks
+    conditions = {"/version": 1.0, "/draft": False}
+    trigger = webhook(
+        service, published, reviewed, {**GITHUB, "conditions": conditions}
+    )
+    delivery = {**RELEASE, "version": 1.0, "draft": False}
+    status, data = deliver(server, trigger["id"], delivery, trigger["secret"], "n-1")
+    assert (status, data["outcome"]) == (202, "started")
+
+    result = triggers_page(
+        tmp_path,
+        server,
+        """
+        await press("Edit");
+        const shown = dom.labelled("Conditions").value;
+        enter("Queue limit", "3");
+        await press("Save");
+
+        await press("Preview delivery");
+        enter("Sample delivery", sample);
+        await press("Preview");
+        const matches = dom.text().includes("This delivery would start a run");
+
+        await press("New trigger");
+        enter("Recipe", recipe);
+        await wait();
+        enter("Kind", "webhook");
+        enter("Fixed inputs", '{"owner": "acme"}');
+        enter("Conditions", '{"/version": 2.0}');
+        await press("Review approval");
+        authorize();
+        await press("Create webhook");
+        report({ shown, matches });
+        """,
+        sample=json.dumps(delivery),
+        recipe=RECIPE,
+    )
+    assert '"/version": 1.0' in result["shown"] and result["matches"]
+    changed = service.triggers.get(TOKEN, trigger["id"])["webhook"]
+    assert changed["queueLimit"] == 3
+    # 1.0 sent back as 1 would no longer match a delivery that carries 1.0.
+    assert type(changed["conditions"]["/version"]) is float
+    status, data = deliver(server, trigger["id"], delivery, trigger["secret"], "n-2")
+    assert (status, data["outcome"]) == (202, "started")
+    [created] = [
+        item for item in service.triggers.list(TOKEN)["triggers"]
+        if item["id"] != trigger["id"]
+    ]
+    assert type(created["webhook"]["conditions"]["/version"]) is float
+
+
+@needs_node
+@needs_database
+def test_the_console_does_not_save_over_a_newer_trigger_setting(hooks, tmp_path):
+    service, published, reviewed, server = hooks
+    trigger = webhook(service, published, reviewed)
+
+    result = triggers_page(
+        tmp_path,
+        server,
+        """
+        await press("Edit");
+        enter("Conditions", '{"/action": "edited"}');
+        // Someone else changes the mapping while the form is open.
+        await api.updateTrigger(id, { webhook: { ...config, queueLimit: 7 } });
+        await press("Save");
+        const refused = dom.text().includes("changed since you opened it");
+        await press("Load current settings");
+        const reloaded = dom.labelled("Queue limit").value;
+
+        await press("Re-point");
+        await press("Review approval");
+        authorize();
+        // A pause made meanwhile isn't undone either.
+        await api.updateTrigger(id, { paused: true });
+        await press("Re-point trigger");
+        const kept = dom.text().includes("changed since you opened it");
+        report({ refused, reloaded, kept });
+        """,
+        id=trigger["id"],
+        config=GITHUB,
+    )
+    assert result == {"refused": True, "reloaded": "7", "kept": True}
+    current = service.triggers.get(TOKEN, trigger["id"])
+    assert current["webhook"]["conditions"] == GITHUB["conditions"]
+    assert current["webhook"]["queueLimit"] == 7
+    assert current["state"] == "paused"

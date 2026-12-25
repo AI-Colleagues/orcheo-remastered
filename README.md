@@ -30,20 +30,24 @@ the exact expected tool targets and arguments. Fixture execution uses the same
 native LangGraph adapter as live execution.
 
 Use `orcheo <command> --help` for options. Exit codes are 0 for success, 1
-for an operational failure, 2 for invalid input or a failed fixture assertion,
-3 for an access or version conflict, 4 for a failed or cancelled waited run,
-5 for an unknown waited run outcome and 6 for a wait timeout.
+for an operational failure, 2 for invalid input or a failed fixture assertion
+and 3 for an access or version conflict.
+
+## Who uses what
+
+People publish recipes, run them and manage triggers and users in the web
+console; AI agents do their work through the MCP tools. The `orcheo` command
+sets up and administers a service, serves MCP over stdio, and checks recipes
+offline as above. It has no commands to publish, run or manage triggers.
 
 ## Private deployment
 
 See the [operator guide](deploy/README.md) for installing the API and worker
 on Linux, curating MCP server artifacts and connections, publishing a recipe,
 approving a write, and recovering interrupted execution. The API listens on
-loopback and accepts an operator-issued bearer token. Offline authoring needs
+loopback and accepts a bearer token tied to a grant. Offline authoring needs
 neither the API nor a database. On the service host, `orcheo doctor --json`
-checks the prerequisites before starting or after upgrading the services,
-and `orcheo recipes preview name@revision --approval-out approval.json`
-prepares a reviewed revision's run without a local copy.
+checks the prerequisites before starting or after upgrading the services.
 
 Every workspace includes a `browser` server for reading public web pages. Run
 `uv run orcheo browser install` once to download the Chromium it drives.
@@ -51,22 +55,23 @@ Every workspace includes a `browser` server for reading public web pages. Run
 ## Web console
 
 The API serves an operations console at <http://127.0.0.1:8745/ui/>. Sign in
-with a 6-digit code emailed to the address on your grant, or with an
-operator-issued token. An administrator adds the address:
+with a 6-digit code emailed to the address on your grant, or with an access
+token. An administrator adds people and creates tokens on the Workspace page.
+The first administrator's address is added on the host:
 
 ```sh
-uv run orcheo grants apply ada --permission read --permission execute --email ada@example.com
+uv run orcheo grants apply ada --permission read --permission publish --permission execute --permission administer --email ada@example.com
 ```
 
 Email sign-in needs a mail server (see the
 [operator guide](deploy/README.md#sign-in-by-email)). The console shows recipes and their revisions
 (plan, source, changes, fixtures and pins), runs and their step outcomes, the
-tool catalog, connections and workspace status. Depending on the token's grant
-it can also review and submit runs, authorize their write steps, cancel runs,
-pause and resume execution and run the compatibility check, and the Workspace
-page lists and disconnects agents connected with OAuth and shows
-administrators every grant and the audit log. Publishing and other
-administration stay in the CLI. The [operator guide](deploy/README.md#web-console)
+tool catalog, connections and workspace status. Depending on your grant it
+also publishes recipes, reviews and submits runs, authorizes their write
+steps, cancels runs, manages schedules and webhooks, pauses and resumes
+execution and runs the compatibility check. The Workspace page lists and
+disconnects agents connected with OAuth, and lets administrators add and
+change users and read the audit log. The [operator guide](deploy/README.md#web-console)
 covers remote access and token handling.
 
 ## MCP server
@@ -126,11 +131,11 @@ checks every call:
 Tools take recipe source and fixtures as arguments and never read or write
 files. A lock comes back as a handle such as `lock_3f2a9c0d1e4b5a67`, which
 later calls accept while the server keeps it in memory. Publishing new pins needs
-the reviewed plan digest, as `--accept-pin-changes` does. A run that writes
-needs its write steps and the approval from `preview_revision`, as
-`orcheo run` does. `submit_run` is annotated as destructive so that a client
-can confirm it with the user. Grants, connections, server approval, loss
-acknowledgment and installation stay in the CLI. The server implements MCP
+the reviewed plan digest. A run that writes needs its write steps and the
+approval from `preview_revision`. `submit_run` is annotated as destructive so
+that a client can confirm it with the user. Agents can't change grants or
+connections, approve server builds, acknowledge a loss or install the service.
+The server implements MCP
 2026-07-28 and accepts `initialize` from clients of earlier revisions back to
 2024-11-05.
 

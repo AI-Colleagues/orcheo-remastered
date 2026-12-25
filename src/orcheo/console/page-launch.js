@@ -1,4 +1,4 @@
-import { api, newRequestKey, recallInputs, rememberInputs } from "./api.js";
+import { api, encode, Exact, newRequestKey, recallInputs, rememberInputs } from "./api.js";
 import { describe } from "./messages.js";
 import {
   badge,
@@ -128,7 +128,7 @@ export function mount(root, ctx) {
       replace(reviewButton, spinner("Reviewing"), "Reviewing…");
       try {
         const preview = await api.preview(recipe, revision, inputs, { signal: ctx.signal });
-        let key = unsettled.get(JSON.stringify(inputs)) ?? null;
+        let key = unsettled.get(encode(inputs)) ?? null;
         const repeat = key !== null;
         let keyError = null;
         if (!repeat && ctx.can("execute")) {
@@ -245,9 +245,9 @@ export function mount(root, ctx) {
           if (!ctx.alive()) return;
           freeze(false);
           const uncertain = UNCERTAIN.has(error.code);
-          if (uncertain) unsettled.set(JSON.stringify(current.inputs), current.key);
+          if (uncertain) unsettled.set(encode(current.inputs), current.key);
           // A restore ended the key's epoch, so only a new key can be used.
-          if (error.code === "REQUEST_EPOCH_LOST") unsettled.delete(JSON.stringify(current.inputs));
+          if (error.code === "REQUEST_EPOCH_LOST") unsettled.delete(encode(current.inputs));
           replace(
             feedback,
             errorCallout(error),
@@ -352,7 +352,8 @@ function inputField(name, schema, required) {
       // A number input may hold a decimal that a float rounds, but no whole
       // number that would be.
       if (!Number.isSafeInteger(value) && (type === "integer" || /^-?\d+$/.test(raw))) throw roundedNumber(raw);
-      return value;
+      // A decimal such as 1.0 is sent as typed, where it is JSON.
+      return type === "number" && /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(raw) ? new Exact(raw) : value;
     };
   } else if (type === "string") {
     control = h("input", {
@@ -391,7 +392,8 @@ function inputField(name, schema, required) {
       const raw = control.value.trim();
       if (!raw) return MISSING;
       try {
-        return parseExact(raw);
+        parseExact(raw);
+        return new Exact(raw);
       } catch (error) {
         throw error instanceof SyntaxError ? new Error("Enter valid JSON.") : error;
       }
@@ -409,11 +411,13 @@ function inputField(name, schema, required) {
     control,
     element,
     read,
-    setValue(value) {
+    // Takes the JSON text an earlier run was given.
+    setValue(text) {
+      const value = JSON.parse(text);
       if (type === "boolean") control.checked = value === true;
       else if (type === "string") control.value = typeof value === "string" ? value : "";
-      else if (type === "integer" || type === "number") control.value = typeof value === "number" ? String(value) : "";
-      else control.value = JSON.stringify(value, null, 2);
+      else if (type === "integer" || type === "number") control.value = typeof value === "number" ? text : "";
+      else control.value = text;
     },
     setError(message) {
       error.hidden = !message;

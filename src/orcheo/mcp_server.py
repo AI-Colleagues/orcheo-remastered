@@ -166,7 +166,7 @@ HINTS = {
     "EVENT_CURSOR_STALE": "The workspace was restored since this cursor was issued. Call list_events with the cursor in this diagnostic, and reread any run you were following.",
     "INVALID_EVENT_CURSOR": "Pass a cursor exactly as list_events returned it, or omit it for the most recent events.",
     "TRIGGER_NOT_FOUND": "Call list_triggers for the workspace's trigger IDs.",
-    "WEBHOOK_REQUIRES_CONSOLE": "Webhooks and their secrets are managed in the console or with the CLI. Agents can create schedules and pause, resume, re-point or delete any trigger.",
+    "WEBHOOK_REQUIRES_CONSOLE": "Webhooks and their secrets are managed in the console. Agents can create schedules and pause, resume, re-point or delete any trigger.",
     "INVALID_SCHEDULE": "Use a five-field cron expression and an IANA timezone, as reason explains.",
     "TOOL_CONTRACT_CHANGED": "The remote server changed this tool's schema or read-only hint since the revision pinned it, so the step wasn't sent. Resolve with refresh_steps naming the step, update the recipe if its arguments changed, review the new plan and publish.",
     "SCHEMA_CHECK_LIMIT": "Checking a value didn't finish within its limits. For an input, simplify its pattern in the recipe. For an argument or a result, the schema is the remote server's: use another tool, or ask an administrator about the server.",
@@ -318,7 +318,7 @@ SOURCE = {
     "description": "The complete recipe file as Python source text. It is parsed, never executed.",
 }
 LOCK = {
-    "description": "A lock handle (lock_...) from resolve_recipe, get_revision or publish_recipe, or a complete lock object such as a .lock.json file written by the CLI.",
+    "description": "A lock handle (lock_...) from resolve_recipe, get_revision or publish_recipe, or a complete lock object such as a .lock.json file downloaded from the console.",
     "anyOf": [
         {"type": "string", "pattern": "^lock_[0-9a-f]{16}$"},
         {"type": "object"},

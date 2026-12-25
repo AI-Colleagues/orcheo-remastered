@@ -15,7 +15,7 @@ from threading import Thread
 import pytest
 from cryptography.fernet import Fernet
 
-from orcheo import cli, doctor
+from orcheo import doctor
 from orcheo.core import canonical
 from orcheo.mcp import build_digest
 
@@ -259,87 +259,6 @@ def test_state_volume_must_be_mounted_writable_and_independent(tmp_path):
         assert report.checks[0]["code"] == "STATE_VOLUME_NOT_WRITABLE"
 
 
-def test_recipes_preview_writes_the_approval_and_stops_when_blocked(
-    tmp_path, monkeypatch
-):
-    approval = {"workspace": "w", "recipe": "r", "revision": "r1", "planDigest": "d"}
-    calls = []
-
-    def api(method, path, body=None, **options):
-        calls.append((method, path, body))
-        return {
-            "approval": approval,
-            "writeSet": ["save"],
-            "readiness": readiness,
-        }
-
-    monkeypatch.setattr(cli, "api", api)
-    inputs = tmp_path / "inputs.json"
-    inputs.write_text(json.dumps({"owner": "acme"}))
-    out = tmp_path / "approval.json"
-    readiness = {"executable": True}
-    args = cli.parser().parse_args(
-        [
-            "recipes",
-            "preview",
-            "release-notes@r1",
-            "--input",
-            str(inputs),
-            "--approval-out",
-            str(out),
-        ]
-    )
-    data, diagnostics, code = cli.command(args)
-    assert code == 0 and diagnostics == [] and data["approvalFile"] == str(out)
-    assert json.loads(out.read_text()) == approval
-    assert calls == [
-        (
-            "POST",
-            "/recipes/release-notes/revisions/r1/preview",
-            {"inputs": {"owner": "acme"}},
-        )
-    ]
-    readiness = {"executable": False, "blocked": {"code": "FIXTURE_EVIDENCE_REQUIRED"}}
-    args = cli.parser().parse_args(["recipes", "preview", "release-notes@r1"])
-    data, diagnostics, code = cli.command(args)
-    assert code == 3 and diagnostics == [{"code": "FIXTURE_EVIDENCE_REQUIRED"}]
-    assert calls[-1][2] == {}
-
-
-def test_run_reads_the_approval_from_a_file(tmp_path, monkeypatch):
-    approval = {"workspace": "w", "recipe": "r", "revision": "r1", "planDigest": "d"}
-    sent = []
-    monkeypatch.setattr(
-        cli,
-        "api",
-        lambda method, path, body=None, **options: sent.append(body)
-        or {"id": "run_1", "state": "queued"},
-    )
-    inputs = tmp_path / "inputs.json"
-    inputs.write_text("{}")
-    file = tmp_path / "approval.json"
-    file.write_text(json.dumps(approval))
-    base = [
-        "run",
-        "r@r1",
-        "--input",
-        str(inputs),
-        "--key",
-        "k",
-        "--allow-write",
-        "save",
-    ]
-    cli.command(cli.parser().parse_args([*base, "--approval-file", str(file)]))
-    assert sent[-1]["approval"] == approval and sent[-1]["writes"] == ["save"]
-    file.write_text("{not json")
-    with pytest.raises(cli.Diagnostic, match="INVALID_WRITE_APPROVAL"):
-        cli.command(cli.parser().parse_args([*base, "--approval-file", str(file)]))
-    with pytest.raises(cli.Diagnostic, match="INVALID_COMMAND"):
-        cli.parser().parse_args(
-            [*base, "--approval-file", str(file), "--approval", "{}"]
-        )
-
-
 @database
 def test_doctor_reads_a_workspace_without_changing_it(tmp_path, monkeypatch):
     from orcheo.service import runtime_id
@@ -484,7 +403,10 @@ def test_public_access_reports_the_address_and_limits_in_force():
     check_public_access(report, {"ORCHEO_PUBLIC_URL": "http://orcheo.example.com"})
     check_public_access(report, {"ORCHEO_MAX_STREAMS": "0"})
     check_public_access(report, {})
-    proxied, trusted, plain, invalid, local = report.checks
+    check_public_access(report, {"ORCHEO_EMAIL_DOMAINS": "example.com; example.org"})
+    proxied, trusted, plain, invalid, local, email = report.checks
+    assert (email["status"], email["code"]) == ("fail", "SERVICE_CONFIGURATION_REQUIRED")
+    assert email["detail"] == {"invalid": ["ORCHEO_EMAIL_DOMAINS"]}
     assert (proxied["status"], proxied["code"]) == ("warn", "PROXY_NOT_TRUSTED")
     assert proxied["detail"]["publicUrl"] == "https://orcheo.example.com"
     assert proxied["detail"]["limits"]["ORCHEO_MAX_BODY_BYTES"] == 1048576

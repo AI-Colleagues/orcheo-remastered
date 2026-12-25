@@ -227,33 +227,6 @@ def test_scripted_authoring_exercise(tmp_path, attempt):
     assert outcomes["missing-body.json"]["observedCalls"] == ["fetch"]
 
 
-@pytest.mark.parametrize(
-    "state,expected",
-    [("succeeded", 0), ("failed", 4), ("cancelled", 4), ("unknown", 5), ("queued", 6)],
-)
-def test_wait_exit_codes(tmp_path, monkeypatch, state, expected):
-    from orcheo import cli as interface
-
-    inputs = tmp_path / "input.json"
-    inputs.write_text("{}")
-    monkeypatch.setattr(interface, "api", lambda *_: {"state": state, "id": "run_test"})
-    args = interface.parser().parse_args(
-        [
-            "run",
-            "recipe@revision",
-            "--input",
-            str(inputs),
-            "--key",
-            "test",
-            "--wait",
-            "--timeout",
-            "0",
-        ]
-    )
-    data, _, code = interface.command(args)
-    assert code == expected and data["state"] == state
-
-
 def test_adapter_generated_node_names_ignore_ir_channel_names():
     compiled = compile_source(SOURCE)
     plan = compiled.plan
@@ -353,13 +326,23 @@ def test_unsupported_syntax_explains_the_dialect(source, code, name, hint):
     assert data.get("name") == name
 
 
+def test_the_cli_has_no_publishing_running_or_trigger_commands():
+    for command in ("publish", "run", "runs", "recipes", "triggers"):
+        result = subprocess.run(
+            [sys.executable, "-m", "orcheo.cli", command, "--json"],
+            capture_output=True,
+            check=False,
+        )
+        response = json.loads(result.stdout)
+        assert result.returncode != 0, (command, response)
+        assert response["diagnostics"][0]["code"] == "INVALID_COMMAND"
+
+
 def test_list_commands_parse_and_require_a_token():
     env_free = {
         key: value for key, value in os.environ.items() if key != "ORCHEO_TOKEN"
     }
     for args in (
-        ["runs", "list", "--state", "failed", "--limit", "5"],
-        ["recipes", "list"],
         ["grants", "list"],
         ["audit", "list", "--action", "grant"],
     ):

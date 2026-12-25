@@ -31,6 +31,7 @@ from orcheo import remote, schemas
 from orcheo.catalog import Catalog
 from orcheo.compiler import approval, compile_locked, compile_source
 from orcheo.core import Diagnostic, new_id
+from orcheo.doctor import Report, check_connections
 from orcheo.mcp_server import HINTS
 from orcheo.remote import (
     HTTPSession,
@@ -3225,6 +3226,52 @@ def test_a_sign_in_finishing_after_removal_stores_nothing(tmp_path):
                     (service.workspace,),
                 ).fetchone()["n"] == 0
 
+
+@needs_database
+def test_removing_again_finishes_a_removal_that_stopped(tmp_path, monkeypatch):
+    service = workspace(tmp_path)
+    with RemoteServer(auth="oauth") as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        sign_in(service, added["id"])
+        tokens = set(server.access) | set(server.refresh)
+
+        class Stopped(Exception):
+            pass
+
+        def stop(connection_id):
+            raise Stopped
+
+        # The process ends once the removal is stored.
+        with monkeypatch.context() as patch:
+            patch.setattr(service.remotes, "forget_sign_in", stop)
+            with pytest.raises(Stopped):
+                service.remotes.remove(TOKEN, added["id"])
+        assert own_connections(service) == []
+        assert not server.revoked
+
+        def held():
+            with service.storage.connect() as conn:
+                return service.remotes.holds_sign_in(conn, added["id"])
+
+        def doctored():
+            report = Report()
+            with service.storage.connect() as conn:
+                check_connections(report, {}, None, conn, service.workspace)
+            return [
+                (item["status"], item["code"]) for item in report.checks if "code" in item
+            ]
+
+        assert held()
+        assert doctored() == [("warn", "CONNECTION_REMOVED")]
+        preview = service.remotes.remove(TOKEN, added["id"], dry_run=True)
+        assert preview["blocked"] == preview["triggers"] == []
+        assert held()
+        result = service.remotes.remove(TOKEN, added["id"])
+        assert result["removed"] is True and result["revoked"] is True
+        assert tokens <= set(server.revoked)
+        assert not held() and doctored() == []
+        with pytest.raises(Diagnostic, match="CONNECTION_REMOVED"):
+            service.remotes.remove(TOKEN, added["id"])
 
 @needs_database
 def test_a_removal_while_the_provider_answers_leaves_no_sign_in(tmp_path, monkeypatch):

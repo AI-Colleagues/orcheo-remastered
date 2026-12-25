@@ -744,7 +744,13 @@ class API:
                 raise Diagnostic("ACCESS_DENIED", exit_code=3)
             else:
                 data = dispatch(
-                    self.service, method, target_text, parsed, token, self.synthetic
+                    self.service,
+                    method,
+                    target_text,
+                    parsed,
+                    token,
+                    self.synthetic,
+                    self.auth,
                 )
             response = envelope(data)
             status = 200

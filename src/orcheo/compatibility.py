@@ -130,14 +130,27 @@ def runtime_check(
         }
         selected[bundled.CONNECTION_ID] = bundled.connection()
         # Connections to a package that an earlier release let take the
-        # bundled server's name. The catalog ignores the package, so they
-        # can't be checked, and the rest of the workspace still can.
+        # bundled server's name. Its tools resolve only by version, so each
+        # is tested for the revisions that pin it.
         hidden = {
             id
             for id, binding in bindings.items()
             if binding["package"] == bundled.NAME
             and binding.get("kind") not in ("remote", "builtin")
         }
+
+        def ignored(step):
+            """Whether a step pinned what the catalog now ignores: such a
+            package at the bundled server's version."""
+            pin = step["pin"]
+            if pin["connectionId"] not in hidden:
+                return False
+            try:
+                manifest, _ = catalog.resolve(step["tool"], pin["version"])
+            except Diagnostic:
+                return True
+            return digest(manifest) != pin["manifestDigest"]
+
         contract_results = {}
         fixture_results = {}
         blocked = []
@@ -181,7 +194,7 @@ def runtime_check(
             ):
                 continue
             affected.add(record["revision"])
-            if any(step["pin"]["connectionId"] in hidden for step in steps.values()):
+            if any(map(ignored, steps.values())):
                 blocked.append(record["revision"])
                 continue
             valid = True

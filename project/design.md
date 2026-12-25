@@ -1458,8 +1458,12 @@ the alias keeps it, and the built-in one has none until that connection is
 renamed, if it is remote, or removed. The built-in connection resolves against
 the bundled manifest. A package `browser` that an earlier release registered is
 never recommended, and one at the bundled server's version is ignored, which
-`orcheo doctor` reports with `PACKAGE_NAME_IN_USE`. `orcheo runtime check`
-blocks the revisions that use a connection to either.
+`orcheo doctor` reports with `PACKAGE_NAME_IN_USE`. Its other versions resolve
+when a recipe names one, so revisions that pinned them keep running after a
+passing `orcheo runtime check`, which blocks those that pinned the ignored one.
+Contracts are frozen for no package version of the built-in connection, so
+what an earlier release froze for such a package doesn't stop the bundled
+tools from being published.
 
 An earlier release also let a remote connection take the package `browser`.
 Its listing is recommended only while the connection has the alias too. Under

@@ -536,7 +536,13 @@ class Service:
             "SELECT fingerprint FROM package_contracts WHERE package=%s AND version=%s AND tool=%s",
             (package, manifest["version"], selector["tool"]),
         ).fetchone()
-        if frozen and frozen["fingerprint"] != fingerprint:
+        # What a release froze for a package of the bundled server's name says
+        # nothing about the server this one ships.
+        if (
+            frozen
+            and not bundled.is_builtin(binding)
+            and frozen["fingerprint"] != fingerprint
+        ):
             raise conflict("CONTRACT_PACKAGE_MISMATCH")
         return {
             "version": manifest["version"],
@@ -804,7 +810,9 @@ class Service:
                     "PIN_ACCEPTANCE_REQUIRED", planDigest=authoritative.digest
                 )
             for step in plan_steps.values():
-                self.check_pin(conn, step)
+                if bundled.is_builtin(self.check_pin(conn, step)):
+                    # The runtime ships its contract, so none is frozen.
+                    continue
                 pin = step["pin"]
                 package = step["tool"].partition(".")[0]
                 conn.execute(

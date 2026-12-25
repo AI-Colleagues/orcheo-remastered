@@ -26,11 +26,21 @@ from cryptography.x509.oid import NameOID
 from psycopg.types.json import Jsonb
 
 from orcheo import browser, bundled, doctor
+from orcheo import service as service_module
+from orcheo.catalog import Catalog
 from orcheo.compatibility import runtime_check
 from orcheo.compiler import compile_locked, compile_source
 from orcheo.core import Diagnostic, new_id
-from orcheo.mcp import StdioSession, fingerprint
-from test_service import TOKEN, compatibility, environment, publish, work
+from orcheo.mcp import StdioSession, build_digest, fingerprint
+from test_service import (
+    TOKEN,
+    compatibility,
+    environment,
+    publish,
+    submit,
+    tool_schema,
+    work,
+)
 
 chromium = pytest.mark.skipif(
     not bundled.installed(), reason="requires orcheo browser install"
@@ -1732,9 +1742,138 @@ def test_a_package_that_had_the_name_is_ignored(tmp_path):
             forget(conn)
 
 
+@database
+@pytest.mark.parametrize(
+    "version,name",
+    # The last has the name of a bundled tool, too.
+    [("2.0.0", "write_file"), ("1.0.0", "write_file"), ("1.0.0", "read_pages")],
+)
+def test_a_local_package_that_had_the_name_runs_what_it_pinned(
+    tmp_path, monkeypatch, version, name
+):
+    """Another version of an earlier release's package `browser` still resolves,
+    so its revisions run. The bundled server's version is taken."""
+    service, connections, _ = environment(tmp_path)
+    schema = tool_schema("filesystem")
+    tool, upstream = f"browser.{name}", fingerprint(schema)
+    profile = service.profiles["filesystem"]
+    profile = {
+        **profile,
+        "contractTests": {tool: profile["contractTests"]["filesystem.write_file"]},
+    }
+    service.profiles["mine"] = profile
+    connection = {
+        **connections[1],
+        "id": connections[1]["id"][:-32] + new_id(),
+        "alias": "mine",
+        "package": "browser",
+        "profile": "mine",
+        "build": build_digest(profile),
+        "allowedTools": [tool],
+        "contracts": {tool: upstream},
+        "policy": {},
+    }
+    manifest = {
+        "package": "browser",
+        "version": version,
+        "tools": {
+            name: {
+                "summary": "Write a file.",
+                "effect": "write",
+                "policy": "none",
+                "decoder": "text",
+                "example": "save(path=..., content=...)",
+                "upstreamFingerprint": upstream,
+                "arguments": schema["inputSchema"],
+                "result": {"type": "string"},
+            }
+        },
+    }
+    source = f"""
+from orcheo import END, START, Input, StateGraph, state, tool
+
+save = tool("{tool}", version="{version}", connection="mine")
+
+graph = StateGraph(inputs={{"text": Input(str, min_length=1)}})
+graph.add_node("save", save(path="/exports/a.md", content=state.text))
+graph.add_edge(START, "save")
+graph.add_edge("save", END)
+
+workflow = graph.compile(name="release-notes", output={{"saved": state.save}})
+"""
+    written = {"path": "/exports/a.md", "content": "notes"}
+
+    class Earlier(Catalog):
+        """The catalog of the release before, which shipped no browser."""
+
+        def __init__(self, manifests=None, recommended=None):
+            super().__init__(manifests, recommended)
+            if manifests is None:
+                shipped = browser.manifest()["version"]
+                del self.manifests[("browser", shipped)], self.recommended["browser"]
+
+    def forget():
+        # Both tables are shared by every workspace.
+        with service.storage.transaction(write=True) as (conn, _, _):
+            conn.execute("DELETE FROM packages WHERE package='browser'")
+            conn.execute("DELETE FROM package_contracts WHERE package='browser'")
+
+    forget()
+    try:
+        # As the earlier release, which had no such server or reserved name.
+        with monkeypatch.context() as earlier:
+            earlier.setattr(bundled, "NAME", "not-yet-reserved")
+            earlier.setattr(service_module, "Catalog", Earlier)
+            service.register_package(TOKEN, manifest, recommend=True)
+            service.connections_apply(TOKEN, [connection], False)
+            lock = service.resolve(TOKEN, "release-notes", source, "new")["lock"]
+            fixture = {
+                "inputs": {"text": "notes"},
+                "steps": {
+                    "save": {
+                        "expectTarget": {
+                            "tool": tool,
+                            "version": version,
+                            "connection": "mine",
+                            "connectionId": connection["id"],
+                        },
+                        "expectArgs": written,
+                        "returns": "File written",
+                    }
+                },
+                "expectCalls": ["save"],
+                "expectOutputs": {"saved": "File written"},
+            }
+            published = publish(
+                service, source, lock=lock, data={"saved.json": fixture}
+            )
+        # The upgrade. What that release froze about its package doesn't keep
+        # the bundled server's tools from being published.
+        service.runtime = "upgraded-runtime"
+        publish_reading(service, published["revision"])
+        result = check_runtime(service)
+        if version == browser.manifest()["version"]:
+            # Blocked without a server of the workspace's being tried.
+            assert result["blocked"] == [published["revision"]], result
+            assert result["contractTestsPassed"], result
+            return
+        assert result["blocked"] == [] and result["contractTestsPassed"], result
+        run, _, _ = submit(service, published, inputs={"text": "notes"})
+        work(service)
+        finished = service.get_run(TOKEN, run["id"])
+        assert finished["state"] == "succeeded", finished
+    finally:
+        forget()
+
+
 def published_reading(tmp_path):
-    """A published recipe that reads one address. The address is private, so
-    a run of it needs no network."""
+    service, _, _ = environment(tmp_path)
+    return service, *publish_reading(service)
+
+
+def publish_reading(service, base="new"):
+    """Publish a recipe that reads one address. The address is private, so a
+    run of it needs no network."""
     source = """
 from orcheo import END, START, Input, StateGraph, state, tool
 
@@ -1747,10 +1886,9 @@ graph.add_edge("read", END)
 
 workflow = graph.compile(name="release-notes", output={"pages": state.read.pages})
 """
-    service, _, _ = environment(tmp_path)
     address = "http://10.0.0.1/"
     page = browser.empty_page("read_pages", address, "blocked_address")
-    lock = service.resolve(TOKEN, "release-notes", source, "new")["lock"]
+    lock = service.resolve(TOKEN, "release-notes", source, base)["lock"]
     pin = lock["plan"]["steps"]["read"]["pin"]
     assert pin["connectionId"] == bundled.CONNECTION_ID
     fixture = {
@@ -1771,8 +1909,10 @@ workflow = graph.compile(name="release-notes", output={"pages": state.read.pages
         "expectOutputs": {"pages": [page]},
     }
     assert compile_locked(source, "recipe.py", lock)
-    published = publish(service, source, lock=lock, data={"blocked.json": fixture})
-    return service, published["revision"], address, page
+    published = publish(
+        service, source, base, lock=lock, data={"blocked.json": fixture}
+    )
+    return published["revision"], address, page
 
 
 def run_reading(service, revision, address):

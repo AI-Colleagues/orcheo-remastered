@@ -867,7 +867,8 @@ def check_connections(report, env, profiles, conn, workspace):
                 "warn",
                 "PACKAGE_NAME_IN_USE",
                 "This registered package is ignored: the bundled browser server "
-                "has its name and version. Register it under another name.",
+                "has its name and version. Register it under another name, add "
+                "a connection to it and publish its recipes again.",
             )
     rows = conn.execute(
         "SELECT a.alias, c.record FROM connections c LEFT JOIN aliases a "

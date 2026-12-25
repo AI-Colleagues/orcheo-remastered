@@ -651,9 +651,13 @@ one. Recipes then reach a renamed connection by naming its new alias with
 `connection=`. If its package is `browser` too, `orcheo nodes search` and
 offline validation list Orcheo's tools under that package and not the
 connection's own; remove it and add it again to give it another package name.
-Register a package `browser` of yours under another name: where its version is
-the bundled one's it is ignored, and `orcheo doctor` warns with
-`PACKAGE_NAME_IN_USE`.
+
+Recipes reach a package `browser` of yours only by naming its version, and
+revisions that pinned one keep running after `orcheo runtime check`. Where its
+version is the bundled one's, `1.0.0`, it is ignored: the check blocks the
+revisions that pinned it, and `orcheo doctor` warns with `PACKAGE_NAME_IN_USE`.
+Register it under another name, add a connection to it and publish those
+recipes again.
 
 Recipes call `browser.read_pages` for a page's title, text, links, meta tags
 and JSON-LD, and `browser.run_script` to run a literal script in each page and

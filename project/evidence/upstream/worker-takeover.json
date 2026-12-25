@@ -1,0 +1,96 @@
+{
+  "advisorySessionTerminated": true,
+  "actualToolSurvivedWorker": true,
+  "replacementWhileWorkerAlive": "WORKER_SLOT_HELD",
+  "replacementWhileToolAlive": "WORKER_CLEANUP_UNCONFIRMED",
+  "noWriteBeforeCleanup": true,
+  "interrupted": {
+    "builds": {
+      "conn_a14e60498c114fcdbf6b8e1f246dc036_4ca0b52db95b4a629f70b39c1ab6ff65": {
+        "build": "dc8a1897405108ca4675ea100db6ac5decd5cfb3b25a9b42a2bd3c5730f342a0",
+        "launchDigest": "82c671776e1cb3968328e4abdea290318f890d87d27eccd80f8e75c61cf893a7",
+        "profile": "filesystem"
+      },
+      "conn_a14e60498c114fcdbf6b8e1f246dc036_7814b407f7074635907d7f110460bd63": {
+        "build": "f43d7b22abe1bc857862653af391476d3cbcf8fe4d50370fbe256e594298c82c",
+        "launchDigest": "9fb05018ffede7cdbee9490924f729f1659c933e2fa8465b35c366ab5ab5b7b3",
+        "profile": "github"
+      }
+    },
+    "created": "2026-12-18T20:06:33.596650+00:00",
+    "diagnostics": [
+      {
+        "code": "WORKER_INTERRUPTED"
+      }
+    ],
+    "finished": "2026-12-18T20:06:37.097835+00:00",
+    "id": "run_770e9f17434143a5b7f5a50f532132da",
+    "recipe": "release-notes",
+    "revision": "r_74c3aa4297244836a8792cad98f11e81",
+    "runtime": "d684f826a8006d8084aacb1f6435144234163242908a511921dec00f6cc8e90a",
+    "started": "2026-12-18T20:06:34.736087+00:00",
+    "state": "unknown",
+    "steps": [
+      {
+        "effect": "write",
+        "finished": "2026-12-18T20:06:37.097826+00:00",
+        "started": "2026-12-18T20:06:35.337237+00:00",
+        "state": "unknown",
+        "step": "save",
+        "tool": "filesystem.write_file"
+      },
+      {
+        "effect": "read",
+        "finished": "2026-12-18T20:06:34.821667+00:00",
+        "started": "2026-12-18T20:06:34.810169+00:00",
+        "state": "succeeded",
+        "step": "fetch",
+        "tool": "github.get_latest_release"
+      }
+    ]
+  },
+  "successor": {
+    "builds": {
+      "conn_a14e60498c114fcdbf6b8e1f246dc036_4ca0b52db95b4a629f70b39c1ab6ff65": {
+        "build": "dc8a1897405108ca4675ea100db6ac5decd5cfb3b25a9b42a2bd3c5730f342a0",
+        "launchDigest": "82c671776e1cb3968328e4abdea290318f890d87d27eccd80f8e75c61cf893a7",
+        "profile": "filesystem"
+      },
+      "conn_a14e60498c114fcdbf6b8e1f246dc036_7814b407f7074635907d7f110460bd63": {
+        "build": "f43d7b22abe1bc857862653af391476d3cbcf8fe4d50370fbe256e594298c82c",
+        "launchDigest": "9fb05018ffede7cdbee9490924f729f1659c933e2fa8465b35c366ab5ab5b7b3",
+        "profile": "github"
+      }
+    },
+    "created": "2026-12-18T20:06:34.293712+00:00",
+    "diagnostics": [],
+    "finished": "2026-12-18T20:06:37.688415+00:00",
+    "id": "run_a58a9350379444da989de1e8a16fc985",
+    "outputs": {
+      "tag": "v2.4.1"
+    },
+    "recipe": "release-notes",
+    "revision": "r_74c3aa4297244836a8792cad98f11e81",
+    "runtime": "d684f826a8006d8084aacb1f6435144234163242908a511921dec00f6cc8e90a",
+    "started": "2026-12-18T20:06:37.106474+00:00",
+    "state": "succeeded",
+    "steps": [
+      {
+        "effect": "read",
+        "finished": "2026-12-18T20:06:37.194413+00:00",
+        "started": "2026-12-18T20:06:37.185923+00:00",
+        "state": "succeeded",
+        "step": "fetch",
+        "tool": "github.get_latest_release"
+      },
+      {
+        "effect": "write",
+        "finished": "2026-12-18T20:06:37.679774+00:00",
+        "started": "2026-12-18T20:06:37.670455+00:00",
+        "state": "succeeded",
+        "step": "save",
+        "tool": "filesystem.write_file"
+      }
+    ]
+  }
+}

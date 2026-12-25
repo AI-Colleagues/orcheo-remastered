@@ -1,0 +1,577 @@
+"""The HTTP API's operations, its browser console and its MCP endpoint.
+
+The server itself is in web.py. The client and service exchange versioned
+JSON. The console is a static,
+dependency-free page served from the installed package. It sends a bearer
+token with every API request: an operator-issued grant token, as the CLI
+does, or a session token from signing in with an emailed code. Agents reach
+the MCP server at /mcp and authorize with OAuth 2.1 (see auth.py).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from importlib.resources import files
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from .compatibility import runtime_check
+from .core import Diagnostic
+from .worker import execution_slot
+
+CONSOLE_PATH = "/ui/"
+CONSOLE_TYPES = {
+    "html": "text/html; charset=utf-8",
+    "js": "text/javascript; charset=utf-8",
+    "css": "text/css; charset=utf-8",
+    "svg": "image/svg+xml",
+}
+SECURITY_HEADERS = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+    ("X-Frame-Options", "DENY"),
+    ("Cross-Origin-Opener-Policy", "same-origin"),
+    ("Cross-Origin-Resource-Policy", "same-origin"),
+)
+CONSOLE_POLICY = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; "
+    "img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
+    "form-action 'none'; frame-ancestors 'none'"
+)
+API_POLICY = "default-src 'none'; frame-ancestors 'none'; sandbox"
+
+
+def console_assets():
+    """Load the allowlisted console files. Request paths never reach the disk.
+
+    Each asset maps to its bytes, content type and strong entity tag.
+    """
+    assets = {}
+    for entry in files("orcheo").joinpath("console").iterdir():
+        match = re.fullmatch(r"[a-z0-9][a-z0-9-]*\.(html|js|css|svg)", entry.name)
+        if match and entry.is_file():
+            data = entry.read_bytes()
+            tag = '"' + hashlib.sha256(data).hexdigest()[:32] + '"'
+            assets[entry.name] = (data, CONSOLE_TYPES[match[1]], tag)
+    return assets
+
+
+def query_params(query, allowed):
+    values = parse_qs(query, keep_blank_values=True)
+    if set(values) - allowed or any(len(value) != 1 for value in values.values()):
+        raise ValueError("Unsupported query parameter")
+    return {key: value[0] for key, value in values.items()}
+
+
+def count(value, default):
+    if value is None:
+        return default
+    if not re.fullmatch(r"[0-9]{1,4}", value):
+        raise ValueError("Invalid count")
+    return int(value)
+
+
+def fields(body):
+    if not isinstance(body, dict):
+        raise ValueError("Expected a JSON object")
+    return body
+
+
+def only(body, allowed):
+    body = fields(body)
+    if set(body) - allowed:
+        raise ValueError("Unexpected field")
+    return body
+
+
+class Routes:
+    """A table of operations by method and path template. A template part in
+    braces matches any one path segment and is passed by name."""
+
+    def __init__(self):
+        self.table = []
+
+    def __call__(self, method, template):
+        parts = tuple(part for part in template.split("/") if part)
+
+        def register(function):
+            self.table.append((method, template, parts, function))
+            return function
+
+        return register
+
+    def find(self, method, path):
+        url = urlsplit(path)
+        parts = [unquote(part) for part in url.path.split("/") if part]
+        for route_method, _, template, function in self.table:
+            if route_method != method or len(template) != len(parts):
+                continue
+            params = {}
+            for expected, actual in zip(template, parts):
+                if expected.startswith("{"):
+                    params[expected[1:-1]] = actual
+                elif expected != actual:
+                    break
+            else:
+                return function, params, url.query
+        raise Diagnostic("UNKNOWN_API_OPERATION")
+
+    def routes(self):
+        return [(method, template) for method, template, _, _ in self.table]
+
+
+# Every operation below requires a bearer token and checks its permissions.
+API = Routes()
+
+
+class Call:
+    """One API call: the service, the caller's token, the JSON body, the
+    path parameters and query string, and whether the worker is synthetic."""
+
+    def __init__(self, service, token, body, params, query, synthetic):
+        self.service = service
+        self.token = token
+        self.body = body
+        self.params = params
+        self.query = query
+        self.synthetic = synthetic
+
+    def __getitem__(self, name):
+        return self.params[name]
+
+
+@API("POST", "/packages")
+def _register_package(call):
+    return call.service.register_package(
+        call.token, call.body["manifest"], call.body.get("recommend", False)
+    )
+
+
+@API("GET", "/packages")
+def _packages(call):
+    service = call.service
+    with service.storage.transaction() as (conn, _, _):
+        service.authorize(conn, call.token, "read")
+        catalog = service.catalog(conn)
+        return {
+            # A remote package's earlier listings stay in the locks that
+            # pinned them; the catalog offers each connection's latest.
+            "manifests": [
+                manifest
+                for (package, version), manifest in catalog.manifests.items()
+                if manifest.get("kind") != "remote"
+                or catalog.recommended.get(package) == version
+            ],
+            "recommended": catalog.recommended,
+        }
+
+
+@API("GET", "/connections/new-id")
+def _new_connection_id(call):
+    from .core import new_id
+
+    service = call.service
+    with service.storage.transaction() as (conn, state, _):
+        service.authorize(conn, call.token, "administer")
+        return {"id": "conn_" + state["committed"]["epoch"] + "_" + new_id()}
+
+
+@API("GET", "/connections")
+def _connections(call):
+    return call.service.connections(call.token)
+
+
+@API("POST", "/connections/remote/probe")
+def _probe_remote(call):
+    body = only(call.body, {"url"})
+    return call.service.remotes.probe(call.token, body["url"])
+
+
+@API("POST", "/connections/remote")
+def _add_remote(call):
+    body = only(call.body, {"url", "package", "alias", "token"})
+    return call.service.remotes.add(
+        call.token, body["url"], body["package"], body["alias"], body.get("token")
+    )
+
+
+@API("GET", "/connections/{connection}/tools")
+def _remote_tools(call):
+    query_params(call.query, set())
+    return call.service.remotes.tools(call.token, call["connection"])
+
+
+@API("POST", "/connections/{connection}/sign-in")
+def _begin_sign_in(call):
+    only(call.body, set())
+    return call.service.remotes.begin_sign_in(call.token, call["connection"])
+
+
+@API("POST", "/connections/oauth/callback")
+def _finish_sign_in(call):
+    body = only(call.body, {"state", "code", "error", "iss"})
+    return call.service.remotes.finish_sign_in(
+        call.token, body["state"], body.get("code"), body.get("error"), body.get("iss")
+    )
+
+
+@API("POST", "/connections/{connection}/token")
+def _replace_token(call):
+    body = only(call.body, {"token"})
+    return call.service.remotes.replace_token(
+        call.token, call["connection"], body["token"]
+    )
+
+
+@API("POST", "/connections/{connection}/refresh")
+def _refresh_remote(call):
+    only(call.body, set())
+    return call.service.remotes.refresh(call.token, call["connection"])
+
+
+@API("PATCH", "/connections/{connection}")
+def _update_remote(call):
+    return call.service.remotes.update(
+        call.token, call["connection"], fields(call.body)
+    )
+
+
+@API("POST", "/connections/{connection}/disconnect")
+def _disconnect_remote(call):
+    body = only(call.body, {"dryRun", "acceptImpact"})
+    return call.service.remotes.disconnect(
+        call.token,
+        call["connection"],
+        body.get("dryRun", False),
+        body.get("acceptImpact"),
+    )
+
+
+@API("POST", "/connections")
+def _apply_connections(call):
+    body = call.body
+    return call.service.connections_apply(
+        call.token,
+        body["connections"],
+        body.get("dryRun", False),
+        body.get("acceptImpact"),
+    )
+
+
+@API("GET", "/recipes")
+def _recipes(call):
+    return call.service.recipes(call.token)
+
+
+@API("POST", "/recipes/{recipe}/resolve")
+def _resolve(call):
+    body = call.body
+    return call.service.resolve(
+        call.token,
+        call["recipe"],
+        body["source"],
+        body["base"],
+        body.get("refresh"),
+        body.get("refreshPolicies", False),
+    )
+
+
+@API("GET", "/recipes/{recipe}/revisions")
+def _history(call):
+    return call.service.history(call.token, call["recipe"])
+
+
+@API("POST", "/recipes/{recipe}/revisions")
+def _publish(call):
+    body = call.body
+    return call.service.publish(
+        call.token,
+        call["recipe"],
+        body["source"],
+        body["base"],
+        body["lock"],
+        body.get("accepted"),
+        body["fixtures"],
+        body["planDigest"],
+    )
+
+
+@API("GET", "/recipes/{recipe}/revisions/{revision}")
+def _revision(call):
+    return call.service.get_revision(call.token, call["recipe"], call["revision"])
+
+
+@API("POST", "/recipes/{recipe}/revisions/{revision}/preview")
+def _preview_revision(call):
+    return call.service.preview_revision(
+        call.token, call["recipe"], call["revision"], fields(call.body).get("inputs")
+    )
+
+
+@API("GET", "/workspace")
+def _workspace(call):
+    return call.service.workspace_status(call.token)
+
+
+@API("GET", "/workspace/epoch")
+def _epoch(call):
+    return call.service.epoch(call.token)
+
+
+def _pause(paused):
+    def operation(call):
+        service = call.service
+        return service.storage.pause(
+            lambda conn: service.authorize(conn, call.token, "administer"), paused
+        )
+
+    return operation
+
+
+API("POST", "/workspace/pause")(_pause(True))
+API("POST", "/workspace/resume")(_pause(False))
+
+
+@API("POST", "/workspace/acknowledge-loss")
+def _acknowledge_loss(call):
+    service = call.service
+    # Authorize before taking the execution slot, whose state is not for
+    # callers without administer access.
+    with service.storage.transaction(snapshot=True) as (conn, _, _):
+        service.authorize(conn, call.token, "administer")
+    with execution_slot(service.storage, synthetic=call.synthetic):
+        return service.storage.acknowledge_loss(
+            lambda conn: service.authorize(conn, call.token, "administer"),
+            call.body["reason"],
+        )
+
+
+@API("POST", "/runtime/check")
+def _runtime_check(call):
+    return runtime_check(call.service, call.token, synthetic=call.synthetic)
+
+
+@API("POST", "/servers/{profile}/approve")
+def _approve_server(call):
+    return runtime_check(
+        call.service,
+        call.token,
+        synthetic=call.synthetic,
+        profile_name=call["profile"],
+        candidate_build=call.body["build"],
+    )
+
+
+@API("GET", "/grants")
+def _grants(call):
+    return call.service.list_grants(call.token)
+
+
+@API("POST", "/grants")
+def _change_grant(call):
+    body = call.body
+    return call.service.change_grant(
+        call.token,
+        body["actor"],
+        body.get("permissions"),
+        body.get("credential"),
+        body.get("email"),
+    )
+
+
+@API("GET", "/audit")
+def _audit(call):
+    query = query_params(call.query, {"action", "limit", "before"})
+    return call.service.list_audit(
+        call.token,
+        action=query.get("action"),
+        limit=count(query.get("limit"), 50),
+        before=query.get("before"),
+    )
+
+
+@API("GET", "/runs")
+def _runs(call):
+    query = query_params(call.query, {"recipe", "state", "limit", "before"})
+    return call.service.list_runs(
+        call.token,
+        recipe=query.get("recipe"),
+        state=query.get("state"),
+        limit=count(query.get("limit"), 50),
+        before=query.get("before"),
+    )
+
+
+@API("POST", "/runs")
+def _submit(call):
+    body = call.body
+    return call.service.submit(
+        call.token,
+        body["recipe"],
+        body["revision"],
+        body["inputs"],
+        body["writes"],
+        body.get("approval"),
+        body["key"],
+    )
+
+
+@API("GET", "/events")
+def _events(call):
+    query = query_params(call.query, {"after", "recipe", "limit", "wait"})
+    return call.service.list_events(
+        call.token,
+        after=query.get("after"),
+        recipe=query.get("recipe"),
+        limit=count(query.get("limit"), 50),
+        wait=count(query.get("wait"), 0),
+    )
+
+
+@API("GET", "/triggers")
+def _triggers(call):
+    query_params(call.query, set())
+    return call.service.triggers.list(call.token)
+
+
+@API("POST", "/triggers")
+def _create_trigger(call):
+    return call.service.triggers.create(call.token, fields(call.body))
+
+
+@API("GET", "/triggers/{trigger}")
+def _trigger(call):
+    return call.service.triggers.get(call.token, call["trigger"])
+
+
+@API("PATCH", "/triggers/{trigger}")
+def _update_trigger(call):
+    return call.service.triggers.update(call.token, call["trigger"], fields(call.body))
+
+
+@API("DELETE", "/triggers/{trigger}")
+def _delete_trigger(call):
+    return call.service.triggers.delete(call.token, call["trigger"])
+
+
+@API("POST", "/triggers/{trigger}/secret")
+def _rotate_secret(call):
+    body = fields(call.body)
+    if set(body) - {"secret"}:
+        raise ValueError("Unsupported field")
+    return call.service.triggers.rotate_secret(
+        call.token, call["trigger"], body.get("secret")
+    )
+
+
+@API("POST", "/triggers/{trigger}/map")
+def _map_delivery(call):
+    return call.service.triggers.map(call.token, call["trigger"], fields(call.body))
+
+
+@API("GET", "/triggers/{trigger}/firings")
+def _firings(call):
+    query = query_params(call.query, {"limit", "before"})
+    return call.service.triggers.firings(
+        call.token,
+        call["trigger"],
+        limit=count(query.get("limit"), 50),
+        before=query.get("before"),
+    )
+
+
+@API("GET", "/runs/{run}")
+def _run(call):
+    return call.service.get_run(call.token, call["run"])
+
+
+@API("POST", "/runs/{run}/cancel")
+def _cancel(call):
+    return call.service.cancel(call.token, call["run"])
+
+
+def dispatch(service, method, path, body, token, synthetic=False):
+    function, params, query = API.find(method, path)
+    try:
+        return function(Call(service, token, body, params, query, synthetic))
+    except (KeyError, TypeError, ValueError):
+        check_caller(service, token)
+        raise
+    except Diagnostic as exc:
+        if exc.exit_code == 2:
+            check_caller(service, token)
+        raise
+
+
+def check_caller(service, token):
+    """Operations read their arguments before they authorize, so a
+    malformed request is checked for a valid caller before it is reported
+    as malformed."""
+    if not token:
+        raise Diagnostic("ACCESS_DENIED", exit_code=3) from None
+    identify = getattr(service, "identify", None)
+    if identify is not None:
+        identify(token)
+
+
+# Console sign-in and OAuth consent. These routes authenticate themselves:
+# the public ones need no token, and the others check a session token.
+SIGN_IN = Routes()
+PUBLIC_SIGN_IN = {
+    ("GET", "/auth/options"),
+    ("POST", "/auth/email/start"),
+    ("POST", "/auth/email/verify"),
+    ("POST", "/auth/refresh"),
+}
+
+
+class SignInCall:
+    def __init__(self, auth, token, body, params, ip):
+        self.auth = auth
+        self.token = token
+        self.body = body
+        self.params = params
+        self.ip = ip
+
+    def __getitem__(self, name):
+        return self.params[name]
+
+
+SIGN_IN("GET", "/auth/options")(lambda call: call.auth.options())
+SIGN_IN("POST", "/auth/email/start")(
+    lambda call: call.auth.start_email(fields(call.body), call.ip)
+)
+SIGN_IN("POST", "/auth/email/verify")(
+    lambda call: call.auth.verify_email(fields(call.body), call.ip)
+)
+SIGN_IN("POST", "/auth/refresh")(
+    lambda call: call.auth.refresh(fields(call.body), call.ip)
+)
+SIGN_IN("POST", "/auth/logout")(lambda call: call.auth.logout(call.token))
+SIGN_IN("GET", "/auth/agents")(lambda call: call.auth.agents(call.token))
+SIGN_IN("POST", "/auth/agents/{session}/disconnect")(
+    lambda call: call.auth.disconnect(call.token, call["session"])
+)
+SIGN_IN("GET", "/oauth/requests/{request}")(
+    lambda call: call.auth.describe_request(call.token, call["request"])
+)
+SIGN_IN("POST", "/oauth/requests/{request}/decision")(
+    lambda call: call.auth.decide(call.token, call["request"], fields(call.body))
+)
+
+
+def sign_in(auth, method, path, body, token, ip):
+    function, params, _ = SIGN_IN.find(method, path)
+    return function(SignInCall(auth, token, body, params, ip))
+
+
+def create_server(service, host="127.0.0.1", port=8745, synthetic=False, auth=None):
+    from .web import create_server
+
+    return create_server(service, host, port, synthetic, auth)
+
+
+def serve(service, host="127.0.0.1", port=8745, synthetic=False):
+    from .web import serve
+
+    serve(service, host, port, synthetic)

@@ -1,0 +1,138 @@
+{
+  "compatibleBuild": {
+    "approved": true,
+    "blocked": [],
+    "checkedRevisions": [
+      "r_74c3aa4297244836a8792cad98f11e81",
+      "r_934a149334cc4dbb853f8b33eca00764"
+    ],
+    "contractTestsPassed": true,
+    "runtime": "d684f826a8006d8084aacb1f6435144234163242908a511921dec00f6cc8e90a"
+  },
+  "patchedBuild": "fe8dacf76ad7ef4c87bdb22c261944090c5da2692aa25b523f42b0822c3b8888",
+  "missingPatchedBuildFixtureEvidence": [
+    {
+      "code": "FIXTURE_EVIDENCE_REQUIRED"
+    }
+  ],
+  "fixtureRegressionCandidate": {
+    "approved": null,
+    "blocked": [
+      "r_74c3aa4297244836a8792cad98f11e81"
+    ],
+    "checkedRevisions": [
+      "r_74c3aa4297244836a8792cad98f11e81",
+      "r_934a149334cc4dbb853f8b33eca00764"
+    ],
+    "contractTestsPassed": true,
+    "runtime": "941e36e05824072f1420f2e244b7f7be60d24d736323822f99815970d2243727"
+  },
+  "queuedBeforeUpgrade": {
+    "builds": {
+      "conn_a14e60498c114fcdbf6b8e1f246dc036_4ca0b52db95b4a629f70b39c1ab6ff65": {
+        "build": "fe8dacf76ad7ef4c87bdb22c261944090c5da2692aa25b523f42b0822c3b8888",
+        "launchDigest": "30a527dcaa0fd87e6dd81b18a8c306bcb76b06865e0c91e38a0d6ba3e0409009",
+        "profile": "filesystem"
+      },
+      "conn_a14e60498c114fcdbf6b8e1f246dc036_7814b407f7074635907d7f110460bd63": {
+        "build": "f43d7b22abe1bc857862653af391476d3cbcf8fe4d50370fbe256e594298c82c",
+        "launchDigest": "9fb05018ffede7cdbee9490924f729f1659c933e2fa8465b35c366ab5ab5b7b3",
+        "profile": "github"
+      }
+    },
+    "created": "2026-12-18T20:08:49.092423+00:00",
+    "diagnostics": [
+      {
+        "code": "FIXTURE_EVIDENCE_REQUIRED"
+      }
+    ],
+    "finished": "2026-12-18T20:08:52.939705+00:00",
+    "id": "run_9e136b7bfc4b4d1ca0f1b84e91e3e911",
+    "recipe": "release-notes",
+    "revision": "r_74c3aa4297244836a8792cad98f11e81",
+    "runtime": "d684f826a8006d8084aacb1f6435144234163242908a511921dec00f6cc8e90a",
+    "state": "failed",
+    "steps": [
+      {
+        "state": "skipped",
+        "step": "fetch"
+      },
+      {
+        "state": "skipped",
+        "step": "save"
+      }
+    ]
+  },
+  "rejectedRegressedRevision": [
+    {
+      "code": "FIXTURE_EVIDENCE_REQUIRED"
+    }
+  ],
+  "rawDecoderRegression": {
+    "approved": null,
+    "blocked": [
+      "r_934a149334cc4dbb853f8b33eca00764",
+      "r_74c3aa4297244836a8792cad98f11e81"
+    ],
+    "checkedRevisions": [
+      "r_74c3aa4297244836a8792cad98f11e81",
+      "r_934a149334cc4dbb853f8b33eca00764"
+    ],
+    "contractTestsPassed": false,
+    "runtime": "5f5dbab232c6f579f4bc7e540bb01071b49e894931c59f09ee21de4bf9a207fa"
+  },
+  "restoredRuntime": {
+    "approved": null,
+    "blocked": [],
+    "checkedRevisions": [
+      "r_74c3aa4297244836a8792cad98f11e81",
+      "r_934a149334cc4dbb853f8b33eca00764"
+    ],
+    "contractTestsPassed": true,
+    "runtime": "d684f826a8006d8084aacb1f6435144234163242908a511921dec00f6cc8e90a"
+  },
+  "successfulAfterRecovery": {
+    "builds": {
+      "conn_a14e60498c114fcdbf6b8e1f246dc036_4ca0b52db95b4a629f70b39c1ab6ff65": {
+        "build": "fe8dacf76ad7ef4c87bdb22c261944090c5da2692aa25b523f42b0822c3b8888",
+        "launchDigest": "30a527dcaa0fd87e6dd81b18a8c306bcb76b06865e0c91e38a0d6ba3e0409009",
+        "profile": "filesystem"
+      },
+      "conn_a14e60498c114fcdbf6b8e1f246dc036_7814b407f7074635907d7f110460bd63": {
+        "build": "f43d7b22abe1bc857862653af391476d3cbcf8fe4d50370fbe256e594298c82c",
+        "launchDigest": "9fb05018ffede7cdbee9490924f729f1659c933e2fa8465b35c366ab5ab5b7b3",
+        "profile": "github"
+      }
+    },
+    "created": "2026-12-18T20:09:00.008617+00:00",
+    "diagnostics": [],
+    "finished": "2026-12-18T20:09:00.846961+00:00",
+    "id": "run_760e43cd87de4f9cae54e759f08c4e10",
+    "outputs": {
+      "tag": "v2.4.1"
+    },
+    "recipe": "release-notes",
+    "revision": "r_74c3aa4297244836a8792cad98f11e81",
+    "runtime": "d684f826a8006d8084aacb1f6435144234163242908a511921dec00f6cc8e90a",
+    "started": "2026-12-18T20:09:00.278325+00:00",
+    "state": "succeeded",
+    "steps": [
+      {
+        "effect": "read",
+        "finished": "2026-12-18T20:09:00.431495+00:00",
+        "started": "2026-12-18T20:09:00.423233+00:00",
+        "state": "succeeded",
+        "step": "fetch",
+        "tool": "github.get_latest_release"
+      },
+      {
+        "effect": "write",
+        "finished": "2026-12-18T20:09:00.840503+00:00",
+        "started": "2026-12-18T20:09:00.829067+00:00",
+        "state": "succeeded",
+        "step": "save",
+        "tool": "filesystem.write_file"
+      }
+    ]
+  }
+}

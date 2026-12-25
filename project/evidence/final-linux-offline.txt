@@ -1,0 +1,7 @@
+/opt/orcheo/.venv/lib/python3.12/site-packages/orcheo/__init__.py
+.......
+----------------------------------------------------------------------
+Ran 7 tests in 1.351s
+
+OK
+{"version": 1, "ok": true, "data": {"fixtures": [{"file": "empty-body.json", "ok": true, "observedCalls": ["fetch"], "workflowOutcome": "failed", "workflowDiagnostics": [{"code": "INVALID_ARGUMENT_VALUE", "path": "/steps/save/args/content", "step": "save"}], "diagnostics": []}, {"file": "missing-body.json", "ok": true, "observedCalls": ["fetch"], "workflowOutcome": "failed", "workflowDiagnostics": [{"code": "MISSING_STATE_VALUE", "step": "save", "path": "/steps/save/args/content"}], "diagnostics": []}, {"file": "null-body.json", "ok": true, "observedCalls": ["fetch"], "workflowOutcome": "failed", "workflowDiagnostics": [{"code": "INVALID_NODE_RESULT", "path": "/steps/fetch/result/body", "step": "fetch"}], "diagnostics": []}, {"file": "success.json", "ok": true, "observedCalls": ["fetch", "save"], "workflowOutcome": "succeeded", "workflowDiagnostics": [], "diagnostics": []}, {"file": "whitespace-body.json", "ok": true, "observedCalls": ["fetch"], "workflowOutcome": "failed", "workflowDiagnostics": [{"code": "INVALID_ARGUMENT_VALUE", "path": "/steps/save/args/content", "step": "save"}], "diagnostics": []}]}, "diagnostics": []}

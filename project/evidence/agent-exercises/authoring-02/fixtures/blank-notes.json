@@ -1,0 +1,31 @@
+{
+  "inputs": {
+    "owner": "example",
+    "repo": "project"
+  },
+  "steps": {
+    "fetch": {
+      "expectTarget": {
+        "tool": "github.get_latest_release",
+        "version": "1.0.0",
+        "connection": "source"
+      },
+      "expectArgs": {
+        "owner": "example",
+        "repo": "project"
+      },
+      "returns": {
+        "tag_name": "v1.2.3",
+        "body": " \n\t"
+      }
+    }
+  },
+  "expectCalls": [
+    "fetch"
+  ],
+  "expectFailure": {
+    "code": "INVALID_ARGUMENT_VALUE",
+    "step": "save",
+    "path": "/steps/save/args/content"
+  }
+}

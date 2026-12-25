@@ -1,0 +1,100 @@
+{
+  "model": "gpt-6.1-sol",
+  "effort": "medium",
+  "harness": "codex-cli 0.159.3",
+  "usageLimitBlocked": false,
+  "budget": 40,
+  "attempts": 10,
+  "exercise": "editing",
+  "passes": {
+    "editing": 2
+  },
+  "results": [
+    {
+      "attempt": "editing-01",
+      "pass": false,
+      "infrastructureInterrupted": false,
+      "toolCalls": 5,
+      "diagnostics": [
+        "Missing ordered search and inspection for filesystem.write_file"
+      ]
+    },
+    {
+      "attempt": "editing-02",
+      "pass": false,
+      "infrastructureInterrupted": false,
+      "toolCalls": 13,
+      "diagnostics": [
+        "Missing ordered search and inspection for filesystem.write_file"
+      ]
+    },
+    {
+      "attempt": "editing-03",
+      "pass": true,
+      "infrastructureInterrupted": false,
+      "toolCalls": 5,
+      "diagnostics": []
+    },
+    {
+      "attempt": "editing-04",
+      "pass": false,
+      "infrastructureInterrupted": false,
+      "toolCalls": 7,
+      "diagnostics": [
+        "Missing ordered search and inspection for filesystem.write_file"
+      ]
+    },
+    {
+      "attempt": "editing-05",
+      "pass": false,
+      "infrastructureInterrupted": false,
+      "toolCalls": 8,
+      "diagnostics": [
+        "Missing ordered search and inspection for filesystem.write_file"
+      ]
+    },
+    {
+      "attempt": "editing-06",
+      "pass": false,
+      "infrastructureInterrupted": false,
+      "toolCalls": 10,
+      "diagnostics": [
+        "Missing ordered search and inspection for filesystem.write_file"
+      ]
+    },
+    {
+      "attempt": "editing-07",
+      "pass": false,
+      "infrastructureInterrupted": false,
+      "toolCalls": 15,
+      "diagnostics": [
+        "Missing ordered search and inspection for filesystem.write_file"
+      ]
+    },
+    {
+      "attempt": "editing-08",
+      "pass": false,
+      "infrastructureInterrupted": false,
+      "toolCalls": 8,
+      "diagnostics": [
+        "Missing ordered search and inspection for filesystem.write_file"
+      ]
+    },
+    {
+      "attempt": "editing-09",
+      "pass": true,
+      "infrastructureInterrupted": false,
+      "toolCalls": 5,
+      "diagnostics": []
+    },
+    {
+      "attempt": "editing-10",
+      "pass": false,
+      "infrastructureInterrupted": false,
+      "toolCalls": 8,
+      "diagnostics": [
+        "Missing ordered search and inspection for filesystem.write_file"
+      ]
+    }
+  ]
+}

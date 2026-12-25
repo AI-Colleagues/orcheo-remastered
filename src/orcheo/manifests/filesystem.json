@@ -1,0 +1,23 @@
+{
+  "package": "filesystem",
+  "version": "1.0.0",
+  "tools": {
+    "write_file": {
+      "summary": "Create or overwrite a text file directly inside /exports.",
+      "effect": "write",
+      "arguments": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "pattern": "^/exports/[^/\\\\]+$", "x-export-path": true, "x-literal": true},
+          "content": {"type": "string", "minLength": 1, "x-nonblank": true}
+        },
+        "required": ["path", "content"],
+        "additionalProperties": false
+      },
+      "result": {"type": "string"},
+      "decoder": "text",
+      "policy": "approved_extensions",
+      "example": "write_file = tool(\"filesystem.write_file\", version=\"1.0.0\", connection=\"docs\")\ngraph.add_node(\"save\", write_file(path=\"/exports/latest.md\", content=state.fetch.body))"
+    }
+  }
+}

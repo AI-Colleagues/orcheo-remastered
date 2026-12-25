@@ -1,0 +1,423 @@
+import { api } from "./api.js";
+import { describe } from "./messages.js";
+import {
+  badge,
+  button,
+  callout,
+  card,
+  chip,
+  codeView,
+  copyButton,
+  diagnosticLine,
+  diffView,
+  emptyState,
+  errorCallout,
+  expressionView,
+  formatDateTime,
+  h,
+  idValue,
+  jsonView,
+  kv,
+  loading,
+  pageHeader,
+  plural,
+  replace,
+  schemaTable,
+  shortId,
+  table,
+  tabs,
+  timeAgo,
+} from "./ui.js";
+import { href, policySummary, routeFlow, signInKind, writeSetChips } from "./views.js";
+
+const TABS = ["plan", "source", "changes", "fixtures", "pins"];
+const PIN_FIELDS = [
+  ["version", "Package version"],
+  ["connection", "Connection alias"],
+  ["connectionId", "Connection ID"],
+  ["policyVersion", "Policy version"],
+  ["contractFingerprint", "Contract fingerprint"],
+  ["manifestDigest", "Manifest digest"],
+];
+
+function writeSet(plan) {
+  return plan.route.filter((step) => plan.steps[step].effect === "write");
+}
+
+export function mount(root, ctx) {
+  const recipe = ctx.params.recipe;
+  ctx.setTitle(recipe);
+  const records = new Map();
+
+  function revision(id) {
+    if (!records.has(id)) {
+      const pending = api.revision(recipe, id, { signal: ctx.signal });
+      records.set(id, pending);
+      pending.catch(() => records.delete(id));
+    }
+    return records.get(id);
+  }
+
+  async function load() {
+    replace(root, loading());
+    try {
+      const history = await api.history(recipe, { signal: ctx.signal });
+      if (!ctx.alive()) return;
+      if (!history.length) {
+        replace(
+          root,
+          pageHeader({ title: recipe, back: { href: "#/recipes", label: "Recipes" } }),
+          card({ body: emptyState({ icon: "recipes", title: "Recipe not found", body: "No revision of this recipe has been published in this workspace." }) }),
+        );
+        return;
+      }
+      const head = history[0].revision;
+      const record = await revision(ctx.params.revision ?? head);
+      if (!ctx.alive()) return;
+      render(history, head, record);
+    } catch (error) {
+      if (!ctx.alive()) return;
+      replace(root, pageHeader({ title: recipe, back: { href: "#/recipes", label: "Recipes" } }), errorCallout(error, { retry: load }));
+    }
+  }
+
+  function render(history, head, record) {
+    const isHead = record.revision === head;
+    ctx.setTitle(`${recipe}@${shortId(record.revision)}`);
+    const actions = [button("Runs", { iconName: "runs", href: href.runs({ recipe }) })];
+    if (ctx.can("execute")) {
+      actions.push(button(isHead ? "Run head revision" : "Run this revision", { kind: "primary", iconName: "play", href: href.launch(recipe, record.revision) }));
+    }
+    let active = TABS.includes(ctx.query.get("tab")) ? ctx.query.get("tab") : "plan";
+    const panel = h("div", { class: "tab-panel", role: "tabpanel", tabindex: "0" });
+    const select = (id) => {
+      active = id;
+      ctx.setQuery({ tab: id === "plan" ? null : id });
+      renderTab();
+    };
+    const tabList = tabs(
+      [
+        { id: "plan", label: "Plan" },
+        { id: "source", label: "Source" },
+        { id: "changes", label: "Changes" },
+        { id: "fixtures", label: "Fixtures", count: Object.keys(record.fixtures ?? {}).length },
+        { id: "pins", label: "Pins" },
+      ],
+      active,
+      select,
+      { label: "Revision details" },
+    );
+
+    function renderTab() {
+      panel.setAttribute("aria-labelledby", `tab-${active}`);
+      if (active === "plan") replace(panel, planTab(record));
+      else if (active === "source") replace(panel, sourceTab(record));
+      else if (active === "changes") changesTab(record);
+      else if (active === "fixtures") replace(panel, fixturesTab(record));
+      else replace(panel, pinsTab(record));
+    }
+
+    async function changesTab(current) {
+      if (current.parent === "new") {
+        replace(panel, card({ body: emptyState({ icon: "commit", title: "First revision", body: "This revision created the recipe, so there is no parent to compare with." }) }));
+        return;
+      }
+      replace(panel, card({ body: loading("Loading the parent revision…") }));
+      try {
+        const parent = await revision(current.parent);
+        if (!ctx.alive() || active !== "changes") return;
+        const compared = h("span", null, "Compared with parent ", h("a", { class: "mono", href: href.revision(recipe, parent.revision, "changes"), title: parent.revision }, shortId(parent.revision)));
+        replace(
+          panel,
+          card({ title: "Plan and pins", subtitle: compared, body: planChanges(parent, current) }),
+          card({ title: "Fixtures", body: fixtureChanges(parent.fixtures ?? {}, current.fixtures ?? {}) }),
+          card({ title: "Source", body: diffView(parent.source, current.source) }),
+        );
+      } catch (error) {
+        if (ctx.alive() && active === "changes") replace(panel, errorCallout(error, { retry: () => changesTab(current) }));
+      }
+    }
+
+    replace(
+      root,
+      pageHeader({
+        eyebrow: "Recipe",
+        title: recipe,
+        back: { href: "#/recipes", label: "Recipes" },
+        subtitle: [
+          "Head ",
+          h("a", { class: "mono", href: href.revision(recipe, head), title: head }, shortId(head)),
+          ` · ${plural(history.length, "revision")}`,
+        ],
+        actions,
+      }),
+      h(
+        "div",
+        { class: "split" },
+        historyPanel(history, head, record.revision),
+        h(
+          "div",
+          { class: "split-main" },
+          h(
+            "div",
+            { class: "revision-heading" },
+            h("h2", { class: "section-title" }, "Revision ", h("span", { class: "mono" }, shortId(record.revision, 12))),
+            isHead ? badge("head", "accent", "The recipe's current revision") : badge("earlier revision", "neutral", "Still runnable while its pins remain valid"),
+            h("span", { class: "muted" }, "published ", timeAgo(record.created), record.author ? ` by ${record.author}` : ""),
+          ),
+          tabList,
+          panel,
+        ),
+      ),
+    );
+    renderTab();
+  }
+
+  function historyPanel(history, head, selected) {
+    return card({
+      title: "History",
+      className: "history-card",
+      body: h(
+        "ol",
+        { class: "history" },
+        history.map((item) =>
+          h(
+            "li",
+            null,
+            h(
+              "a",
+              {
+                href: href.revision(recipe, item.revision, ctx.query.get("tab")),
+                class: ["history-item", item.revision === selected && "active"],
+                "aria-current": item.revision === selected ? "page" : null,
+              },
+              h("span", { class: "history-dot", "aria-hidden": "true" }),
+              h("span", { class: "history-main" }, h("span", { class: "mono strong", title: item.revision }, shortId(item.revision)), item.revision === head ? badge("head", "accent") : null),
+              h("span", { class: "history-meta" }, timeAgo(item.created), item.author ? ` · ${item.author}` : ""),
+            ),
+          ),
+        ),
+      ),
+    });
+  }
+
+  function planTab(record) {
+    const lock = record.lock;
+    const plan = lock.plan;
+    return [
+      card({
+        title: "Summary",
+        body: kv([
+          ["Revision", idValue(record.revision, { full: true })],
+          ["Parent", record.parent === "new" ? h("span", { class: "muted" }, "None, this revision created the recipe") : idValue(record.parent, { href: href.revision(recipe, record.parent) })],
+          ["Published", [formatDateTime(record.created), record.author ? h("span", { class: "muted" }, ` by ${record.author}`) : null]],
+          ["Plan digest", idValue(lock.planDigest, { length: 16 })],
+          ["Source digest", idValue(lock.sourceDigest, { length: 16 })],
+          ["Write steps", writeSetChips(writeSet(plan))],
+          ["Toolchain", h("span", { class: "muted" }, `compiler ${lock.compilerVersion} · LangGraph ${lock.backendVersion}`)],
+        ]),
+      }),
+      lock.diagnostics?.length
+        ? callout(
+            "info",
+            "Compiler notes",
+            h(
+              "ul",
+              { class: "plain-list" },
+              lock.diagnostics.map((diagnostic) =>
+                h(
+                  "li",
+                  null,
+                  diagnosticLine(diagnostic),
+                  describe(diagnostic.code).hint ? h("p", { class: "hint" }, describe(diagnostic.code).hint) : null,
+                  diagnostic.source ? h("p", { class: "hint" }, `Source line ${diagnostic.source.line}, column ${diagnostic.source.column}`) : null,
+                ),
+              ),
+            ),
+          )
+        : null,
+      card({ title: "Inputs", body: schemaTable(plan.inputs, { empty: "This recipe takes no inputs." }) }),
+      card({ title: "Route", subtitle: "Steps run in this order. Write steps change external state and need explicit authorization for every run.", body: routeFlow(plan) }),
+    ];
+  }
+
+  function sourceTab(record) {
+    return card({
+      title: "recipe.py",
+      subtitle: "The exact source stored with this revision.",
+      actions: copyButton(record.source, "Copy source"),
+      body: codeView(record.source, { label: `Source of ${record.revision}` }),
+    });
+  }
+
+  function fixturesTab(record) {
+    const entries = Object.entries(record.fixtures ?? {}).sort(([a], [b]) => a.localeCompare(b));
+    if (!entries.length) return card({ body: emptyState({ title: "No fixtures stored" }) });
+    return [
+      h("p", { class: "muted section-intro" }, "Publication ran every fixture against this exact plan and stored it with its inputs. Successful fixtures together reach every write step."),
+      ...entries.map(([name, fixture]) => {
+        const failure = fixture.expectFailure;
+        return card({
+          title: h("span", { class: "mono" }, name),
+          headingLevel: 3,
+          actions: failure ? badge("expects failure", "warning") : badge("expects success", "success"),
+          body: [
+            kv([
+              ["Inputs", expressionView(fixture.inputs)],
+              ["Calls", fixture.expectCalls?.length ? h("span", { class: "call-chain" }, fixture.expectCalls.map((step, index) => [index ? " → " : "", chip(step)])) : h("span", { class: "muted" }, "No calls")],
+              failure ? ["Expected failure", diagnosticLine(failure)] : ["Expected outputs", jsonView(fixture.expectOutputs, { label: "Expected outputs" })],
+            ]),
+            h("details", { class: "details" }, h("summary", null, "Fixture JSON"), jsonView(fixture, { label: `Fixture ${name}` })),
+          ],
+        });
+      }),
+    ];
+  }
+
+  function pinsTab(record) {
+    const lock = record.lock;
+    const steps = lock.plan.route.map((name) => ({ name, ...lock.plan.steps[name] }));
+    return [
+      card({
+        title: "Step pins",
+        subtitle: "Facts the source doesn't determine. Changing any pin requires accepting a new plan digest.",
+        body: table({
+          caption: "Step pins",
+          columns: [
+            { label: "Step", render: (step) => h("code", null, step.name) },
+            { label: "Tool", render: (step) => [h("a", { class: "mono", href: href.tool(step.tool, step.pin.version) }, step.tool), h("span", { class: "muted" }, ` v${step.pin.version}`)] },
+            { label: "Connection", render: (step) => h("span", { class: "cell-stack" }, h("code", null, step.pin.connection), idValue(step.pin.connectionId)) },
+            { label: "Policy version", render: (step) => idValue(step.pin.policyVersion) },
+            { label: "Contract", render: (step) => idValue(step.pin.contractFingerprint, { length: 12 }) },
+            { label: "Manifest", render: (step) => idValue(step.pin.manifestDigest, { length: 12 }) },
+          ],
+          rows: steps,
+        }),
+      }),
+      card({
+        title: "Connections at publication",
+        subtitle: "Safe summaries captured in the revision lock. Current settings are on the Connections page.",
+        body: table({
+          caption: "Connections at publication",
+          columns: [
+            { label: "Connection", render: (item) => idValue(item.id) },
+            { label: "Package", render: (item) => h("code", null, item.package) },
+            { label: "Enabled", render: (item) => (item.enabled ? badge("enabled", "success") : badge("disabled", "danger")) },
+            { label: "Policy", render: (item) => (item.kind === "remote" ? remoteServer(item) : policySummary(item.policy)) },
+            { label: "Allowed tools", render: (item) => (item.kind === "remote" ? remoteTools(item) : item.allowedTools.map((tool) => chip(tool))) },
+          ],
+          rows: Object.values(lock.connections ?? {}),
+        }),
+      }),
+      card({
+        title: "Lock",
+        body: kv([
+          ["Kind", lock.kind],
+          ["Packages", (lock.manifests ?? []).map((manifest) => chip(`${manifest.package}@${manifest.version}`))],
+          ["Service signature", idValue(lock.serviceSignature, { length: 16 })],
+        ]),
+      }),
+    ];
+  }
+
+  load();
+}
+
+// A remote connection has a server and disabled tools where a local one has a
+// policy and allowed tools.
+function remoteServer(item) {
+  return h(
+    "span",
+    { class: "cell-stack" },
+    h("span", null, h("span", { class: "muted" }, "server: "), h("code", null, item.url)),
+    h("span", null, h("span", { class: "muted" }, "sign-in: "), signInKind(item.auth)),
+  );
+}
+
+function remoteTools(item) {
+  if (!item.disabledTools.length) return "Every listed tool";
+  return h("span", { class: "cell-stack" }, h("span", null, "Every listed tool except"), h("span", null, item.disabledTools.map((tool) => chip(tool))));
+}
+
+function planChanges(before, after) {
+  const a = before.lock.plan;
+  const b = after.lock.plan;
+  const names = [...new Set([...Object.keys(a.steps), ...Object.keys(b.steps)])].sort();
+  const rows = [];
+  for (const name of names) {
+    const old = a.steps[name];
+    const next = b.steps[name];
+    if (!old) {
+      rows.push({ step: name, change: "Step added", after: h("code", null, next.tool) });
+      continue;
+    }
+    if (!next) {
+      rows.push({ step: name, change: "Step removed", before: h("code", null, old.tool) });
+      continue;
+    }
+    if (old.tool !== next.tool) rows.push({ step: name, change: "Tool", before: h("code", null, old.tool), after: h("code", null, next.tool) });
+    for (const [field, label] of PIN_FIELDS) {
+      if (old.pin?.[field] !== next.pin?.[field]) {
+        rows.push({ step: name, change: label, before: pinValue(old.pin?.[field]), after: pinValue(next.pin?.[field]) });
+      }
+    }
+    for (const key of [...new Set([...Object.keys(old.args), ...Object.keys(next.args)])].sort()) {
+      if (JSON.stringify(old.args[key]) !== JSON.stringify(next.args[key])) {
+        rows.push({
+          step: name,
+          change: h("span", null, "Argument ", h("code", null, key)),
+          before: key in old.args ? expressionView(old.args[key]) : null,
+          after: key in next.args ? expressionView(next.args[key]) : null,
+        });
+      }
+    }
+  }
+  const routeChanged = JSON.stringify(a.route) !== JSON.stringify(b.route);
+  const inputsChanged = JSON.stringify(a.inputs) !== JSON.stringify(b.inputs);
+  const outputChanged = JSON.stringify(a.output) !== JSON.stringify(b.output);
+  return [
+    kv([
+      ["Plan digest", before.lock.planDigest === after.lock.planDigest ? "Unchanged" : h("span", null, h("code", null, shortId(before.lock.planDigest, 12)), " → ", h("code", null, shortId(after.lock.planDigest, 12)))],
+      ["Route", routeChanged ? h("span", null, h("code", null, a.route.join(" → ")), " became ", h("code", null, b.route.join(" → "))) : "Unchanged"],
+      ["Inputs", inputsChanged ? "Changed, see the source diff" : "Unchanged"],
+      ["Output", outputChanged ? h("span", null, expressionView(a.output), " became ", expressionView(b.output)) : "Unchanged"],
+    ]),
+    rows.length
+      ? table({
+          caption: "Step changes",
+          columns: [
+            { label: "Step", render: (row) => h("code", null, row.step) },
+            { label: "Change", render: (row) => row.change },
+            { label: "Before", render: (row) => row.before ?? h("span", { class: "muted" }, "—") },
+            { label: "After", render: (row) => row.after ?? h("span", { class: "muted" }, "—") },
+          ],
+          rows,
+        })
+      : h("p", { class: "muted" }, "No step, argument or pin changed."),
+  ];
+}
+
+function pinValue(value) {
+  if (value === undefined || value === null) return null;
+  return h("code", { title: String(value) }, String(value).length > 20 ? shortId(String(value), 12) : String(value));
+}
+
+function fixtureChanges(before, after) {
+  const names = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
+  if (!names.length) return h("p", { class: "muted" }, "No fixtures.");
+  return h(
+    "ul",
+    { class: "fixture-changes" },
+    names.map((name) => {
+      const status = !(name in before)
+        ? badge("added", "success")
+        : !(name in after)
+          ? badge("removed", "danger")
+          : JSON.stringify(before[name]) === JSON.stringify(after[name])
+            ? badge("unchanged", "neutral")
+            : badge("changed", "warning");
+      return h("li", null, h("code", null, name), " ", status);
+    }),
+  );
+}
+

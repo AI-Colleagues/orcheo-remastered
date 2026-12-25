@@ -1,0 +1,44 @@
+{
+  "platform": "Ubuntu 24.04, Linux arm64, systemd cgroup v2, bubblewrap 0.9.0, PostgreSQL 17.12",
+  "github": {
+    "version": "2.4.1",
+    "commit": "f93e28a5369e3519df8a5edbad0cb7e1df10a76b",
+    "artifact": "github-mcp-server_Linux_arm64.tar.gz",
+    "artifactSha256": "dda9898e823dacf2da849406ca33387cf60636a2d93cff1dd85514620daa88dd",
+    "buildDigest": "f43d7b22abe1bc857862653af391476d3cbcf8fe4d50370fbe256e594298c82c",
+    "contractFingerprint": "b68e75cc8ec9ab1ddb3878fc67fb9e6e6aed11050861d6e2c20673e9764447cd",
+    "protocol": "2025-11-25",
+    "toolListNotifications": false,
+    "settings": [
+      "stdio",
+      "--read-only",
+      "--tools",
+      "get_latest_release"
+    ],
+    "listVerification": "re-list before every dispatch; no fixed-list assumption",
+    "testCredential": "synthetic restricted loopback gateway for public release data"
+  },
+  "filesystem": {
+    "version": "2.5.0",
+    "nodeVersion": "24.12.0",
+    "nodeArchiveSha256": "a06d42807fb500f7459e5f3fa6cb431447352826ee6f07e14adfeec58a1b3210",
+    "npmLockSha256": "0b57337157f3d31748f1e377b10f43cd39aaaf729dea18ec254c8957f72599c5",
+    "buildDigest": "dc8a1897405108ca4675ea100db6ac5decd5cfb3b25a9b42a2bd3c5730f342a0",
+    "contractFingerprint": "77f3f31bffac75418b8642b245c14d7a9f16341d920622e8a4c41f2c2c6fdf3f",
+    "protocol": "2025-11-25",
+    "toolListNotifications": true,
+    "settings": [
+      "--confine-roots",
+      "/exports"
+    ],
+    "network": "loopback only in sandbox",
+    "noEffectErrors": [],
+    "overwrite": "Existing file identity is preserved; overwrite is not crash-atomic. Interrupted writes remain unknown and require reconciliation.",
+    "patch": {
+      "nodeVersion": "24.13.0",
+      "nodeArchiveSha256": "aa881151bd0f9f154a0424dd60a72e9ce10672619121658c278a24327ef46831",
+      "buildDigest": "fe8dacf76ad7ef4c87bdb22c261944090c5da2692aa25b523f42b0822c3b8888",
+      "contractFingerprint": "77f3f31bffac75418b8642b245c14d7a9f16341d920622e8a4c41f2c2c6fdf3f"
+    }
+  }
+}

@@ -1,0 +1,98 @@
+{
+  "build": "fe8dacf76ad7ef4c87bdb22c261944090c5da2692aa25b523f42b0822c3b8888",
+  "protocol": "2025-11-25",
+  "toolListNotifications": true,
+  "toolCount": 18,
+  "selectedTools": [
+    "filesystem.write_file"
+  ],
+  "tool": {
+    "name": "write_file",
+    "inputSchema": {
+      "type": "object",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "The file to create, or to overwrite if it exists; its parent directory must exist. Absolute, or relative to an allowed directory; it must resolve inside the allowed directories."
+        },
+        "content": {
+          "type": "string",
+          "description": "The complete text the file will contain, replacing any it had"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ]
+    },
+    "outputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "content"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "fingerprint": "77f3f31bffac75418b8642b245c14d7a9f16341d920622e8a4c41f2c2c6fdf3f",
+  "sameExecutionGroup": true,
+  "rawReplies": {
+    "success": {
+      "content": [
+        {
+          "type": "text",
+          "text": "Successfully wrote to /exports/m0-curation.md"
+        }
+      ],
+      "structuredContent": {
+        "content": "Successfully wrote to /exports/m0-curation.md"
+      }
+    },
+    "directoryDenied": {
+      "content": [
+        {
+          "type": "text",
+          "text": "Refusing to write: not a regular file: /exports/deny.md"
+        }
+      ],
+      "isError": true
+    },
+    "outsideDenied": {
+      "content": [
+        {
+          "type": "text",
+          "text": "Access denied - path outside allowed directories: /etc/hosts not in /exports"
+        }
+      ],
+      "isError": true
+    }
+  },
+  "writtenBytes": "437572617465642072656c65617365206e6f7465732e0a",
+  "overwriteRetainsInode": true,
+  "rootsProbe": {
+    "requestedClientRoots": true,
+    "outsideRootWriteDenied": true,
+    "reply": {
+      "content": [
+        {
+          "type": "text",
+          "text": "Access denied - path outside allowed directories: /tmp/escape.md not in /exports"
+        }
+      ],
+      "isError": true
+    }
+  },
+  "sandboxProbe": {
+    "networkInterfaces": [
+      "lo"
+    ],
+    "outsidePathsAbsent": true,
+    "readOnlyMountsProtected": true
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "build": "f43d7b22abe1bc857862653af391476d3cbcf8fe4d50370fbe256e594298c82c",
+  "protocol": "2025-11-25",
+  "toolListNotifications": false,
+  "toolCount": 1,
+  "selectedTools": [
+    "github.get_latest_release"
+  ],
+  "tool": {
+    "name": "get_latest_release",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "Repository owner",
+          "x-mcp-header": "owner"
+        },
+        "repo": {
+          "type": "string",
+          "description": "Repository name",
+          "x-mcp-header": "repo"
+        }
+      },
+      "required": [
+        "owner",
+        "repo"
+      ]
+    },
+    "outputSchema": null
+  },
+  "fingerprint": "b68e75cc8ec9ab1ddb3878fc67fb9e6e6aed11050861d6e2c20673e9764447cd",
+  "sameExecutionGroup": true
+}

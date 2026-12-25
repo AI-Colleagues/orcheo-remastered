@@ -1,0 +1,86 @@
+{
+  "model": "gpt-6.1-sol",
+  "effort": "medium",
+  "harness": "codex-cli 0.159.3",
+  "graderSha256": "b683f5e369184730f9d59c960af50b400efc3b8837410b69ec8bb238447b1366",
+  "workflowGuidance": "Validate existing recipes, search then inspect affected tools, preview and test changes.",
+  "usageLimitBlocked": false,
+  "budget": 40,
+  "attempts": 10,
+  "exercise": "editing",
+  "passes": {
+    "editing": 10
+  },
+  "results": [
+    {
+      "attempt": "editing-01",
+      "pass": true,
+      "infrastructureInterrupted": false,
+      "toolCalls": 6,
+      "diagnostics": []
+    },
+    {
+      "attempt": "editing-02",
+      "pass": true,
+      "infrastructureInterrupted": false,
+      "toolCalls": 7,
+      "diagnostics": []
+    },
+    {
+      "attempt": "editing-03",
+      "pass": true,
+      "infrastructureInterrupted": false,
+      "toolCalls": 6,
+      "diagnostics": []
+    },
+    {
+      "attempt": "editing-04",
+      "pass": true,
+      "infrastructureInterrupted": false,
+      "toolCalls": 6,
+      "diagnostics": []
+    },
+    {
+      "attempt": "editing-05",
+      "pass": true,
+      "infrastructureInterrupted": false,
+      "toolCalls": 6,
+      "diagnostics": []
+    },
+    {
+      "attempt": "editing-06",
+      "pass": true,
+      "infrastructureInterrupted": false,
+      "toolCalls": 6,
+      "diagnostics": []
+    },
+    {
+      "attempt": "editing-07",
+      "pass": true,
+      "infrastructureInterrupted": false,
+      "toolCalls": 12,
+      "diagnostics": []
+    },
+    {
+      "attempt": "editing-08",
+      "pass": true,
+      "infrastructureInterrupted": false,
+      "toolCalls": 14,
+      "diagnostics": []
+    },
+    {
+      "attempt": "editing-09",
+      "pass": true,
+      "infrastructureInterrupted": false,
+      "toolCalls": 8,
+      "diagnostics": []
+    },
+    {
+      "attempt": "editing-10",
+      "pass": true,
+      "infrastructureInterrupted": false,
+      "toolCalls": 4,
+      "diagnostics": []
+    }
+  ]
+}

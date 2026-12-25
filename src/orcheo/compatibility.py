@@ -1,0 +1,251 @@
+"""Rerun raw MCP contract tests and stored normalized fixtures."""
+
+from __future__ import annotations
+
+import asyncio
+
+from .core import Diagnostic, canonical, conflict, digest
+from .mcp import StdioSession, build_digest, launch
+from .runtime import check_arguments, check_result, test_fixtures
+from .worker import execution_slot
+
+
+def check_candidate(service, profile_name, candidate_build):
+    """Refuse a build that this process's profiles don't make. They are the
+    ones it read when it started, so every contract test would fail."""
+    profile = service.profiles.get(profile_name)
+    if not profile:
+        code = "SERVER_PROFILE_MISSING"
+    elif build_digest(profile) != candidate_build:
+        code = "SERVER_BUILD_MISMATCH"
+    else:
+        return
+    raise conflict(
+        code,
+        profile=profile_name,
+        hint="The API reads the profile file when it starts. Restart it after "
+        "changing the file, and take the digest from orcheo build-digest.",
+    )
+
+
+def check_contract(service, binding, step, contract, *, synthetic=False):
+    profile = service.profiles.get(binding["profile"])
+    if not profile:
+        return False
+    cases = profile.get("contractTests", {}).get(step["tool"], [])
+    if (
+        not cases
+        or not any("expect" in case for case in cases)
+        or not any("expectError" in case for case in cases)
+    ):
+        return False
+    session = None
+    try:
+        command, env = launch(profile, binding, testing=True, synthetic=synthetic)
+        session = StdioSession(command, env, profile.get("timeout", 30))
+        expected = {step["tool"]: step["pin"]["contractFingerprint"]}
+        for case in cases:
+            args = case["args"]
+            check_arguments(contract, args, "contract")
+            if ("expect" in case) == ("expectError" in case):
+                return False
+            session.prepare(expected)
+            try:
+                request = session.begin_call(step["tool"], args)
+                value = session.call_result(request, step["tool"], contract)
+                check_result(contract, value, "contract")
+            except Diagnostic as exc:
+                if case.get("expectError") != exc.data["code"]:
+                    return False
+            else:
+                if "expect" not in case or canonical(value) != canonical(
+                    case["expect"]
+                ):
+                    return False
+        return True
+    except (Diagnostic, OSError, KeyError, TypeError, ValueError):
+        return False
+    finally:
+        if session:
+            session.close()
+
+
+def check_context(service, conn, state):
+    """What a check's verdict rests on. The rest of the history, such as the
+    firings and deliveries refused while execution is paused, may change while
+    the check runs."""
+
+    def rows(query):
+        return conn.execute(query, (service.workspace,)).fetchall()
+
+    [resumed] = rows(
+        "SELECT count(*) AS n FROM audit WHERE workspace_id=%s AND record->>'action'='resume'"
+    )
+    return {
+        # A loss acknowledged, or execution resumed, even if paused again.
+        "epoch": state["committed"]["epoch"],
+        "resumes": resumed["n"],
+        "connections": {
+            row["id"]: row["record"]
+            for row in rows("SELECT id,record FROM connections WHERE workspace_id=%s")
+        },
+        "revisions": {
+            (row["recipe"], row["id"])
+            for row in rows("SELECT recipe,id FROM revisions WHERE workspace_id=%s")
+        },
+        "recommended": {
+            row["package"]: row["version"]
+            for row in rows(
+                "SELECT package,version FROM recommendations WHERE workspace_id=%s"
+            )
+        },
+    }
+
+
+def runtime_check(
+    service, token, *, synthetic=False, profile_name=None, candidate_build=None
+):
+    storage = service.storage
+    # Authorize before taking the execution slot, whose state is not for
+    # callers without administer access.
+    with storage.transaction(snapshot=True) as (conn, _, _):
+        service.authorize(conn, token, "administer")
+    if candidate_build is not None:
+        check_candidate(service, profile_name, candidate_build)
+    with execution_slot(storage, synthetic=synthetic):
+        with storage.transaction() as (conn, state, _):
+            actor = service.authorize(conn, token, "administer")
+            if not state["paused"]:
+                raise conflict("WORKSPACE_PAUSE_REQUIRED")
+            catalog = service.catalog(conn)
+            records = service.revisions(conn)
+            baseline = check_context(service, conn, state)
+            bindings = baseline["connections"]
+        selected = {
+            id: {**binding, "build": candidate_build}
+            if candidate_build and binding.get("profile") == profile_name
+            else binding
+            for id, binding in bindings.items()
+        }
+        contract_results = {}
+        fixture_results = {}
+        blocked = []
+        affected = set()
+        for id, binding in selected.items():
+            if binding.get("kind") == "remote":
+                # A provider runs it: no build to contract-test.
+                continue
+            if profile_name and binding["profile"] != profile_name:
+                continue
+            for tool in binding["allowedTools"]:
+                manifest, contract = catalog.resolve(tool)
+                step = {
+                    "tool": tool,
+                    "pin": {
+                        "manifestDigest": digest(manifest),
+                        "contractFingerprint": binding["contracts"][tool],
+                    },
+                }
+                key = service.contract_key(binding, step)
+                contract_results[key] = check_contract(
+                    service, binding, step, contract, synthetic=synthetic
+                )
+        for record in records:
+            steps = record["lock"]["plan"]["steps"]
+            if profile_name and not any(
+                selected.get(step["pin"]["connectionId"], {}).get("profile")
+                == profile_name
+                for step in steps.values()
+            ):
+                continue
+            affected.add(record["revision"])
+            valid = True
+            keys = []
+            builds = {}
+            for step in steps.values():
+                pin = step["pin"]
+                binding = selected.get(pin["connectionId"])
+                if binding and binding.get("kind") == "remote":
+                    if (
+                        pin["policyVersion"] != binding["policyVersion"]
+                        or step["tool"] in binding["disabledTools"]
+                    ):
+                        valid = False
+                        break
+                    builds[binding["id"]] = service.build_identity(binding)
+                    continue
+                if (
+                    not binding
+                    or pin["policyVersion"] != binding["policyVersion"]
+                    or binding["contracts"].get(step["tool"])
+                    != pin["contractFingerprint"]
+                ):
+                    valid = False
+                    break
+                builds[binding["id"]] = service.build_identity(binding)
+                key = service.contract_key(binding, step)
+                keys.append(key)
+                if key not in contract_results:
+                    _, contract = catalog.resolve(step["tool"], pin["version"])
+                    contract_results[key] = check_contract(
+                        service, binding, step, contract, synthetic=synthetic
+                    )
+            if not valid:
+                blocked.append(record["revision"])
+                continue
+            try:
+                results = asyncio.run(
+                    test_fixtures(
+                        record["lock"]["plan"],
+                        record["lock"]["manifests"],
+                        record["fixtures"],
+                    )
+                )
+                passed = bool(results) and all(item["ok"] for item in results)
+            except Diagnostic as exc:
+                # A busy host says nothing about the fixtures, so the check
+                # fails and the evidence already recorded stands.
+                if exc.data["code"] == "SERVICE_BUSY":
+                    raise
+                passed = False
+            fixture_results[service.evidence_key(record, builds)] = passed
+            if not passed or not all(contract_results[key] for key in keys):
+                blocked.append(record["revision"])
+        with storage.transaction(write=True) as (conn, state, _):
+            service.authorize(conn, token, "administer")
+            if not state["paused"] or check_context(service, conn, state) != baseline:
+                raise conflict("COMPATIBILITY_CONTEXT_CHANGED")
+            for key, passed in contract_results.items():
+                service.set_evidence(conn, "contract", key, passed)
+            for key, passed in fixture_results.items():
+                service.set_evidence(conn, "fixture", key, passed)
+            approved = (
+                candidate_build is not None
+                and bool(contract_results)
+                and all(contract_results.values())
+            )
+            if approved:
+                from psycopg.types.json import Jsonb
+
+                for id, binding in selected.items():
+                    if binding.get("profile") == profile_name:
+                        conn.execute(
+                            "UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
+                            (Jsonb(binding), service.workspace, id),
+                        )
+            storage.audit(
+                conn,
+                actor,
+                "server-approve" if candidate_build else "runtime-check",
+                runtime=service.runtime,
+                blocked=blocked,
+                approved=approved,
+            )
+        return {
+            "runtime": service.runtime,
+            "blocked": blocked,
+            "checkedRevisions": sorted(affected),
+            # With only remote connections there is nothing to test.
+            "contractTestsPassed": all(contract_results.values()),
+            "approved": approved if candidate_build else None,
+        }

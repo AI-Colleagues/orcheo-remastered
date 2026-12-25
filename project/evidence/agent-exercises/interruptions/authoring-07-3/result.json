@@ -1,0 +1,8 @@
+{
+  "attempt": "authoring-07",
+  "pass": false,
+  "toolCalls": 12,
+  "diagnostics": [
+    "Agent exit=1, tool calls=12"
+  ]
+}

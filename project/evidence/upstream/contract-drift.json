@@ -1,0 +1,32 @@
+{
+  "candidateFingerprint": "a8062ba2a3291369058d122f9eacd446bd1101755e9d32d0a271691f7ccb22ac",
+  "candidateBuild": "1290ac500294447f5a3a41ad7cefffa0ebcbfb8824ca2a3b3387b0cdb3c8fedf",
+  "approvalRejected": {
+    "approved": false,
+    "blocked": [
+      "r_934a149334cc4dbb853f8b33eca00764",
+      "r_74c3aa4297244836a8792cad98f11e81"
+    ],
+    "checkedRevisions": [
+      "r_74c3aa4297244836a8792cad98f11e81",
+      "r_934a149334cc4dbb853f8b33eca00764"
+    ],
+    "contractTestsPassed": false,
+    "runtime": "d684f826a8006d8084aacb1f6435144234163242908a511921dec00f6cc8e90a"
+  },
+  "submissionRejected": [
+    {
+      "code": "FIXTURE_EVIDENCE_REQUIRED"
+    }
+  ],
+  "restoredApprovedBuild": {
+    "approved": null,
+    "blocked": [],
+    "checkedRevisions": [
+      "r_74c3aa4297244836a8792cad98f11e81",
+      "r_934a149334cc4dbb853f8b33eca00764"
+    ],
+    "contractTestsPassed": true,
+    "runtime": "d684f826a8006d8084aacb1f6435144234163242908a511921dec00f6cc8e90a"
+  }
+}

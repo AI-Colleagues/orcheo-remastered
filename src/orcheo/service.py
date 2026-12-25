@@ -1,0 +1,1652 @@
+"""Workspace-scoped private service operations."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import importlib.metadata
+import platform
+import re
+import time
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+
+from cryptography.fernet import Fernet
+import psycopg
+from psycopg.types.json import Jsonb
+
+from .catalog import Catalog
+from .compiler import (
+    Compiler,
+    approval,
+    check_lock,
+    compile_locked,
+    compile_source,
+    preview,
+    validate_inputs,
+    write_set,
+)
+from .core import (
+    Diagnostic,
+    PermissionDenied,
+    canonical,
+    conflict,
+    digest,
+    new_id,
+    source_digest,
+)
+from .events import (
+    FINAL_STATES,
+    Poller,
+    Waits,
+    check_query,
+    expired as events_expired,
+    prune as prune_events,
+    read_events,
+    record_event,
+    run_finished,
+)
+from .remotes import Remotes, is_remote, safe_remote
+from .runtime import test_fixtures
+from .schemas import caller_checks
+from .storage import Storage
+from .triggers import Triggers, pause_for_run
+from .triggers import expired as firings_expired
+from .triggers import prune as prune_firings
+
+
+RUN_STATES = ("queued", "running", "succeeded", "failed", "cancelled", "unknown")
+PERMISSIONS = ("read", "publish", "execute", "administer")
+# How many expired runs one hold of the workspace lock strips, and how long the
+# lock is then left free, so that whoever waits for it gets it.
+EXPIRY_BATCH = 50
+EXPIRY_PAUSE = 0.05
+
+
+class MCPToken(str):
+    """A bearer token presented at the MCP endpoint.
+
+    Tokens issued to OAuth clients are accepted only there, so the MCP
+    endpoint marks the tokens it forwards to service operations.
+    """
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def token_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def runtime_id():
+    root = Path(__file__).parent
+    dependencies = sorted(
+        (item.metadata["Name"], item.version)
+        for item in importlib.metadata.distributions()
+    )
+    files = [
+        (str(path.relative_to(root)), hashlib.sha256(path.read_bytes()).hexdigest())
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and path.suffix in (".py", ".json")
+    ]
+    return digest(
+        {
+            "python": platform.python_version(),
+            "dependencies": dependencies,
+            "files": files,
+        }
+    )
+
+
+def safe_connection(record):
+    if is_remote(record):
+        return safe_remote(record)
+    return {
+        key: record[key]
+        for key in (
+            "id",
+            "package",
+            "policyVersion",
+            "enabled",
+            "allowedTools",
+            "policy",
+        )
+    }
+
+
+class Service:
+    def __init__(
+        self,
+        storage: Storage,
+        encryption_key,
+        profiles=None,
+        *,
+        runtime=None,
+        retention_seconds=604800,
+        run_timeout=600,
+        credential_key=None,
+        public_url=None,
+    ):
+        self.storage = storage
+        self.workspace = storage.workspace
+        self.cipher = Fernet(encryption_key)
+        key = (
+            encryption_key.encode()
+            if isinstance(encryption_key, str)
+            else encryption_key
+        )
+        self.lock_key = hashlib.sha256(b"orcheo-lock-v1:" + key).digest()
+        self.profiles = profiles or {}
+        self.runtime = runtime or runtime_id()
+        self.retention_seconds = retention_seconds
+        # The API replaces this with its notifier, which wakes waiters as
+        # soon as an event commits.
+        self.events_waiter = Poller()
+        # And this with its limit on requests that wait.
+        self.waits = Waits()
+        self.triggers = Triggers(self)
+        self.remotes = Remotes(self, credential_key, public_url)
+        self.run_timeout = run_timeout
+        if retention_seconds < 0 or not 1 <= run_timeout <= 3600:
+            raise ValueError("Invalid retention period or run deadline")
+
+    def caller(self, conn, token):
+        """Return the actor and permissions behind a grant or session token.
+
+        A session acts with its grant's current permissions, narrowed to the
+        scopes an OAuth client was granted. It ends when the grant's email
+        or token changes, when the restore epoch changes, or when it expires
+        or is revoked.
+        """
+        hashed = token_hash(token)
+        row = conn.execute(
+            "SELECT actor,permissions FROM grants WHERE workspace_id=%s AND token_hash=%s",
+            (self.workspace, hashed),
+        ).fetchone()
+        if row:
+            return row
+        session = conn.execute(
+            """
+            SELECT g.actor, g.permissions, s.client_id,
+                COALESCE(s.access_scopes, s.scopes) AS scopes
+            FROM auth_sessions s
+            JOIN grants g ON g.workspace_id=s.workspace_id AND g.actor=s.actor
+            JOIN workspaces w ON w.workspace_id=s.workspace_id
+            WHERE s.workspace_id=%s AND s.access_hash=%s AND s.revoked IS NULL
+              AND s.access_expires > clock_timestamp()
+              AND s.expires > clock_timestamp()
+              AND s.epoch = w.head->>'epoch'
+              AND (g.email = s.email OR g.token_hash = s.token_hash)
+            """,
+            (self.workspace, hashed),
+        ).fetchone()
+        if not session or (session["client_id"] and not isinstance(token, MCPToken)):
+            raise conflict("ACCESS_DENIED")
+        permissions = session["permissions"]
+        if session["scopes"] is not None:
+            permissions = [p for p in permissions if p in session["scopes"]]
+        return {"actor": session["actor"], "permissions": permissions}
+
+    def identify(self, token):
+        """Return the caller's actor and permissions, even while history is
+        unverified, so that a client can learn what it may do."""
+        with self.storage.transaction(snapshot=True) as (conn, _, _):
+            grant = self.caller(conn, token)
+            return {
+                "actor": grant["actor"],
+                "permissions": sorted(grant["permissions"]),
+            }
+
+    def authorize(self, conn, token, permission):
+        row = self.caller(conn, token)
+        if permission not in row["permissions"]:
+            raise PermissionDenied
+        return row["actor"]
+
+    def authorize_ahead(self, token, permission):
+        """Refuse a caller before doing the work their request asks for.
+
+        This takes no workspace lock, so that the work isn't done under it and
+        refused callers don't queue for it. The operation authorizes again
+        under the lock.
+        """
+        with self.storage.connect() as conn:
+            self.authorize(conn, token, permission)
+
+    def grant_valid(self, conn, actor):
+        row = conn.execute(
+            "SELECT permissions FROM grants WHERE workspace_id=%s AND actor=%s",
+            (self.workspace, actor),
+        ).fetchone()
+        return row and "execute" in row["permissions"]
+
+    def encrypt(self, value):
+        return self.cipher.encrypt(canonical(value)).decode()
+
+    def decrypt(self, value):
+        from .core import parse_json
+
+        return parse_json(self.cipher.decrypt(value.encode()))
+
+    def catalog(self, conn, remote=True):
+        """The workspace catalog: bundled and registered packages, and with
+        `remote`, every remote snapshot, recommending each connection's
+        latest listing."""
+        # Every workspace shares `packages`, so it holds only public
+        # manifests. A remote package's listings are private to its
+        # workspace and come from its own snapshots; any remote row an
+        # earlier version stored here is ignored.
+        stored = conn.execute(
+            "SELECT manifest FROM packages WHERE manifest->>'kind' IS DISTINCT FROM 'remote'"
+        ).fetchall()
+        catalog = Catalog()
+        for row in stored:
+            manifest = row["manifest"]
+            catalog.register(manifest)
+            catalog.recommended.setdefault(manifest["package"], manifest["version"])
+        for row in conn.execute(
+            "SELECT package,version FROM recommendations WHERE workspace_id=%s",
+            (self.workspace,),
+        ):
+            catalog.recommended[row["package"]] = row["version"]
+        if remote:
+            self.remotes.catalog(conn, catalog)
+        return catalog
+
+    def sign_lock(self, lock):
+        unsigned = {
+            key: value for key, value in lock.items() if key != "serviceSignature"
+        }
+        return hmac.new(self.lock_key, canonical(unsigned), hashlib.sha256).hexdigest()
+
+    def issued(self, lock):
+        """Whether this service signed `lock`, so that its manifests and plan
+        are ones the workspace made."""
+        signature = lock.get("serviceSignature")
+        return isinstance(signature, str) and hmac.compare_digest(
+            signature.encode(), self.sign_lock(lock).encode()
+        )
+
+    def register_package(self, token, manifest, recommend=False):
+        from jsonschema import Draft202012Validator
+
+        self.authorize_ahead(token, "administer")
+        try:
+            package, version, tools = (
+                manifest["package"],
+                manifest["version"],
+                manifest["tools"],
+            )
+            if (
+                # Remote manifests come only from a connection's own listing.
+                manifest.get("kind") == "remote"
+                or not isinstance(package, str)
+                or not re.fullmatch(r"[a-z][a-z0-9_-]*", package)
+                or not isinstance(version, str)
+                or not tools
+            ):
+                raise ValueError
+            for name, contract in tools.items():
+                if (
+                    not isinstance(name, str)
+                    or not name
+                    or contract["effect"] not in ("read", "write")
+                ):
+                    raise ValueError
+                if not all(
+                    isinstance(contract.get(key), str) and contract[key]
+                    for key in ("summary", "example", "policy")
+                ):
+                    raise ValueError
+                if contract["decoder"] not in (
+                    "release",
+                    "text",
+                    "json",
+                ) or not re.fullmatch(r"[0-9a-f]{64}", contract["upstreamFingerprint"]):
+                    raise ValueError
+                Draft202012Validator.check_schema(contract["arguments"])
+                Draft202012Validator.check_schema(contract["result"])
+                if contract["arguments"].get("type") != "object" or not isinstance(
+                    contract["arguments"].get("properties"), dict
+                ):
+                    raise ValueError
+        except Exception:
+            raise Diagnostic("INVALID_PACKAGE_MANIFEST") from None
+        with self.storage.transaction(write=True) as (conn, _, _):
+            actor = self.authorize(conn, token, "administer")
+            if any(
+                is_remote(row["record"]) and row["record"]["package"] == package
+                for row in conn.execute(
+                    "SELECT record FROM connections WHERE workspace_id=%s",
+                    (self.workspace,),
+                )
+            ):
+                raise conflict("PACKAGE_NAME_IN_USE", package=package)
+            catalog = self.catalog(conn)
+            catalog.register(manifest)
+            conn.execute(
+                "INSERT INTO packages VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
+                (package, version, Jsonb(manifest)),
+            )
+            stored = conn.execute(
+                "SELECT manifest FROM packages WHERE package=%s AND version=%s",
+                (package, version),
+            ).fetchone()
+            if stored["manifest"] != manifest:
+                raise conflict("IMMUTABLE_PACKAGE")
+            if recommend:
+                conn.execute(
+                    "INSERT INTO recommendations VALUES (%s,%s,%s) ON CONFLICT(workspace_id,package) DO UPDATE SET version=excluded.version",
+                    (self.workspace, package, version),
+                )
+            self.storage.audit(
+                conn, actor, "package-register", package=package, version=version
+            )
+            return {
+                "package": package,
+                "version": version,
+                "manifestDigest": digest(manifest),
+            }
+
+    def connection(self, conn, connection_id):
+        row = conn.execute(
+            "SELECT record FROM connections WHERE workspace_id=%s AND id=%s",
+            (self.workspace, connection_id),
+        ).fetchone()
+        if not row:
+            raise conflict("CONNECTION_UNAVAILABLE")
+        return row["record"]
+
+    def aliases(self, conn):
+        return {
+            row["alias"]: row["connection_id"]
+            for row in conn.execute(
+                "SELECT alias,connection_id FROM aliases WHERE workspace_id=%s",
+                (self.workspace,),
+            )
+        }
+
+    def connections(self, token):
+        with self.storage.transaction() as (conn, _, _):
+            self.authorize(conn, token, "read")
+            statuses = self.remotes.statuses(conn)
+            result = []
+            for alias, id in sorted(self.aliases(conn).items()):
+                record = self.connection(conn, id)
+                if is_remote(record):
+                    result.append({**self.remotes.view(conn, record, statuses), "alias": alias})
+                else:
+                    result.append({"alias": alias, **safe_connection(record)})
+            return result
+
+    def head(self, conn, recipe):
+        row = conn.execute(
+            "SELECT head FROM recipes WHERE workspace_id=%s AND id=%s",
+            (self.workspace, recipe),
+        ).fetchone()
+        return row["head"] if row else "new"
+
+    def revision(self, conn, recipe, revision):
+        row = conn.execute(
+            "SELECT record FROM revisions WHERE workspace_id=%s AND recipe=%s AND id=%s",
+            (self.workspace, recipe, revision),
+        ).fetchone()
+        if not row:
+            raise conflict("REVISION_NOT_FOUND")
+        return row["record"]
+
+    def revisions(self, conn):
+        return [
+            row["record"]
+            for row in conn.execute(
+                "SELECT record FROM revisions WHERE workspace_id=%s", (self.workspace,)
+            )
+        ]
+
+    def history(self, token, recipe):
+        with self.storage.transaction() as (conn, _, _):
+            self.authorize(conn, token, "read")
+            rows = conn.execute(
+                "SELECT record FROM revisions WHERE workspace_id=%s AND recipe=%s ORDER BY created DESC",
+                (self.workspace, recipe),
+            ).fetchall()
+            return [
+                {
+                    key: row["record"][key]
+                    for key in ("recipe", "revision", "parent", "created", "author")
+                }
+                for row in rows
+            ]
+
+    def get_revision(self, token, recipe, revision):
+        with self.storage.transaction() as (conn, _, _):
+            self.authorize(conn, token, "read")
+            return self.revision(conn, recipe, revision)
+
+    def recipes(self, token):
+        with self.storage.transaction() as (conn, _, _):
+            self.authorize(conn, token, "read")
+            rows = conn.execute(
+                """
+                SELECT r.id, r.head, h.record->>'created' AS created,
+                    h.record->>'author' AS author, h.record->'lock'->'plan' AS plan,
+                    (SELECT count(*) FROM revisions v
+                        WHERE v.workspace_id=r.workspace_id AND v.recipe=r.id) AS revisions,
+                    (SELECT jsonb_build_object('id', u.id, 'revision', u.revision,
+                            'state', u.record->>'state', 'created', u.record->>'created')
+                        FROM runs u WHERE u.workspace_id=r.workspace_id AND u.recipe=r.id
+                        ORDER BY u.created DESC, u.id DESC LIMIT 1) AS last_run
+                FROM recipes r JOIN revisions h
+                    ON h.workspace_id=r.workspace_id AND h.recipe=r.id AND h.id=r.head
+                WHERE r.workspace_id=%s ORDER BY r.id
+                """,
+                (self.workspace,),
+            ).fetchall()
+            return [
+                {
+                    "recipe": row["id"],
+                    "head": row["head"],
+                    "revisions": row["revisions"],
+                    "updated": row["created"],
+                    "author": row["author"],
+                    "steps": len(row["plan"]["route"]),
+                    "writeSet": write_set(row["plan"]),
+                    "lastRun": row["last_run"],
+                }
+                for row in rows
+            ]
+
+    def preview_revision(self, token, recipe, revision, inputs=None):
+        """Preview a published revision exactly as `orcheo preview` would.
+
+        The approval is derived from the stored source and published lock, so
+        it names only this revision. Readiness reports whether the revision
+        currently has the evidence and bindings that a submission requires.
+        """
+        with self.storage.transaction() as (conn, _, _):
+            self.authorize(conn, token, "read")
+            record = self.revision(conn, recipe, revision)
+            try:
+                self.executable(conn, record)
+                readiness = {"executable": True}
+            except Diagnostic as exc:
+                readiness = {"executable": False, "blocked": exc.data}
+            head = self.head(conn, recipe)
+        compiled = compile_locked(record["source"], "recipe.py", record["lock"])
+        # The caller chooses the inputs matched against the recipe's patterns.
+        with caller_checks():
+            previewed = preview(compiled, inputs, record["lock"])
+        return {
+            **previewed,
+            "revision": revision,
+            "head": head == revision,
+            "readiness": readiness,
+        }
+
+    def verify_base(self, conn, recipe, base):
+        head = self.head(conn, recipe)
+        if base != head:
+            raise conflict("STALE_BASE", currentRevision=head)
+
+    def pin_for(self, conn, catalog, selector):
+        package = selector["tool"].partition(".")[0]
+        alias = selector.get("connection", package)
+        connection_id = self.aliases(conn).get(alias)
+        if not connection_id:
+            raise conflict("CONNECTION_UNAVAILABLE", connection=alias)
+        binding = self.connection(conn, connection_id)
+        if is_remote(binding):
+            return self.remote_pin(catalog, selector, alias, binding)
+        manifest, contract = catalog.resolve(selector["tool"], selector.get("version"))
+        if (
+            binding["package"] != package
+            or selector["tool"] not in binding["allowedTools"]
+        ):
+            raise conflict("TOOL_NOT_PERMITTED")
+        fingerprint = binding["contracts"].get(selector["tool"])
+        if not fingerprint:
+            raise conflict("CONTRACT_NOT_CURATED")
+        if contract.get("upstreamFingerprint", fingerprint) != fingerprint:
+            raise conflict("CONTRACT_PACKAGE_MISMATCH")
+        frozen = conn.execute(
+            "SELECT fingerprint FROM package_contracts WHERE package=%s AND version=%s AND tool=%s",
+            (package, manifest["version"], selector["tool"]),
+        ).fetchone()
+        if frozen and frozen["fingerprint"] != fingerprint:
+            raise conflict("CONTRACT_PACKAGE_MISMATCH")
+        return {
+            "version": manifest["version"],
+            "manifestDigest": digest(manifest),
+            "connection": alias,
+            "connectionId": connection_id,
+            "policyVersion": binding["policyVersion"],
+            "contractFingerprint": fingerprint,
+        }
+
+    @staticmethod
+    def remote_pin(catalog, selector, alias, binding):
+        """Pin a remote tool to the connection's latest listing. A remote
+        tool has no package version: the step pins its fingerprint."""
+        package = selector["tool"].partition(".")[0]
+        if binding["package"] != package:
+            raise conflict("TOOL_NOT_PERMITTED", tool=selector["tool"])
+        if selector["tool"] in binding["disabledTools"]:
+            raise conflict("TOOL_NOT_PERMITTED", tool=selector["tool"])
+        if not binding["enabled"]:
+            raise conflict("CONNECTION_UNAVAILABLE", connection=alias)
+        version = catalog.recommended.get(package)
+        manifest, contract = catalog.resolve(selector["tool"], version)
+        return {
+            "version": manifest["version"],
+            "manifestDigest": digest(manifest),
+            "connection": alias,
+            "connectionId": binding["id"],
+            "policyVersion": binding["policyVersion"],
+            "contractFingerprint": contract["upstreamFingerprint"],
+        }
+
+    def check_pin(self, conn, step, *, allow_disabled=False):
+        pin = step["pin"]
+        binding = self.connection(conn, pin["connectionId"])
+        if is_remote(binding):
+            if (
+                binding["policyVersion"] != pin["policyVersion"]
+                or binding["package"] != step["tool"].partition(".")[0]
+                or step["tool"] in binding["disabledTools"]
+                or (not allow_disabled and not binding["enabled"])
+            ):
+                raise conflict("PIN_CONFLICT", connectionId=binding["id"])
+            return binding
+        if (
+            binding["policyVersion"] != pin["policyVersion"]
+            or binding["package"] != step["tool"].partition(".")[0]
+            or step["tool"] not in binding["allowedTools"]
+            or binding["contracts"].get(step["tool"]) != pin["contractFingerprint"]
+            or (not allow_disabled and not binding["enabled"])
+        ):
+            raise conflict("PIN_CONFLICT", connectionId=binding["id"])
+        return binding
+
+    def observe_remotes(self, token, recipe, source, base, refresh, refresh_policies):
+        """List the remote servers whose steps will be resolved anew, so
+        their pins come from the server's current tool list."""
+        if refresh_policies:
+            return
+        self.authorize_ahead(token, "publish")
+        try:
+            compiler = Compiler(source, "recipe.py")
+            compiler.parse()
+        except Diagnostic:
+            return
+        with self.storage.transaction() as (conn, _, _):
+            self.authorize(conn, token, "publish")
+            try:
+                previous = (
+                    self.revision(conn, recipe, base)["lock"]["plan"]["steps"]
+                    if base != "new"
+                    else {}
+                )
+            except Diagnostic:
+                return
+            aliases = self.aliases(conn)
+            targets = set()
+            for step, (selector, _, _) in compiler.nodes.items():
+                old = previous.get(step)
+                if (
+                    old
+                    and old["selector"] == selector
+                    and "*" not in refresh
+                    and step not in refresh
+                ):
+                    continue
+                connection_id = aliases.get(
+                    selector.get("connection", selector["tool"].partition(".")[0])
+                )
+                if connection_id:
+                    record = self.connection(conn, connection_id)
+                    if is_remote(record) and record["enabled"]:
+                        targets.add(connection_id)
+        if targets:
+            self.remotes.observe(sorted(targets))
+
+    def resolve(
+        self, token, recipe, source, base, refresh=None, refresh_policies=False
+    ):
+        self.observe_remotes(
+            token, recipe, source, base, refresh or [], refresh_policies
+        )
+        with self.storage.transaction() as (conn, _, _):
+            self.authorize(conn, token, "publish")
+            self.verify_base(conn, recipe, base)
+            catalog = self.catalog(conn)
+            previous = (
+                self.revision(conn, recipe, base)["lock"]["plan"]["steps"]
+                if base != "new"
+                else {}
+            )
+            refresh = refresh or []
+            if refresh and refresh_policies:
+                raise Diagnostic("INCOMPATIBLE_REFRESH")
+            if set(refresh) - {"*"} - previous.keys():
+                raise Diagnostic("UNKNOWN_REFRESH_STEP")
+
+            def resolve_pin(step, selector):
+                old = previous.get(step)
+                if (
+                    old
+                    and old["selector"] == selector
+                    and "*" not in refresh
+                    and step not in refresh
+                ):
+                    pin = dict(old["pin"])
+                    if refresh_policies:
+                        connection = self.connection(conn, pin["connectionId"])
+                        pin["policyVersion"] = connection["policyVersion"]
+                        if is_remote(connection):
+                            listed = catalog.manifests.get(
+                                (connection["package"], catalog.recommended.get(connection["package"]))
+                            )
+                            current = (
+                                (listed or {}).get("tools", {}).get(selector["tool"].partition(".")[2])
+                                or {}
+                            ).get("upstreamFingerprint")
+                        else:
+                            current = connection["contracts"].get(selector["tool"])
+                        if current != pin["contractFingerprint"]:
+                            raise conflict("CONTRACT_REFRESH_REQUIRED", step=step)
+                    return pin
+                if refresh_policies and (not old or old["selector"] != selector):
+                    raise conflict("PIN_RESOLUTION_REQUIRED", step=step)
+                return self.pin_for(conn, catalog, selector)
+
+            result = compile_source(source, catalog=catalog, resolve_pin=resolve_pin)
+            if result.recipe != recipe:
+                raise conflict("LOCK_RECIPE_MISMATCH")
+            lock = self.lock_for(conn, result, base)
+            for step in result.plan["steps"].values():
+                self.check_pin(conn, step)
+            changes = self.pin_changes(previous, result.plan["steps"])
+            return {"lock": lock, "planDigest": result.digest, "pinChanges": changes}
+
+    def lock_for(self, conn, compiled, base, revision=None):
+        plan = compiled.plan
+        lock = {
+            "version": 1,
+            "kind": "published" if revision else "candidate",
+            "workspace": self.workspace,
+            "recipe": compiled.recipe,
+            "base": base,
+            **({"revision": revision} if revision else {}),
+            "sourceDigest": source_digest(compiled.source),
+            "planDigest": compiled.digest,
+            "plan": plan,
+            "manifests": compiled.manifests,
+            "compilerVersion": "0.1.0",
+            "backendVersion": importlib.metadata.version("langgraph"),
+            "connections": {
+                step["pin"]["connectionId"]: safe_connection(
+                    self.connection(conn, step["pin"]["connectionId"])
+                )
+                for step in plan["steps"].values()
+            },
+            "diagnostics": compiled.diagnostics,
+            "sourceMap": compiled.source_map,
+        }
+        lock["serviceSignature"] = self.sign_lock(lock)
+        return lock
+
+    @staticmethod
+    def pin_changes(previous, current):
+        return [
+            {
+                "step": name,
+                "before": previous.get(name, {}).get("pin"),
+                "after": current.get(name, {}).get("pin"),
+            }
+            for name in sorted(set(previous) | set(current))
+            if previous.get(name, {}).get("pin") != current.get(name, {}).get("pin")
+        ]
+
+    def publish(
+        self, token, recipe, source, base, lock, accepted, fixtures, client_digest
+    ):
+        # Even an unsigned lock costs work to check.
+        self.authorize_ahead(token, "publish")
+        check_lock(lock)
+        if not self.issued(lock):
+            raise conflict("LOCK_NOT_ISSUED_BY_SERVICE")
+        if (
+            lock["workspace"] != self.workspace
+            or lock["recipe"] != recipe
+            or (lock.get("revision") if lock["kind"] == "published" else lock["base"])
+            != base
+        ):
+            raise conflict("LOCK_BASE_MISMATCH")
+        result = compile_locked(source, "recipe.py", lock)
+        if result.recipe != recipe or result.digest != client_digest:
+            raise conflict("PLAN_DIGEST_MISMATCH")
+        # Always reparse the submitted source, even if its hash matches the lock.
+        plan_steps = result.plan["steps"]
+
+        def resolve_pin(name, selector):
+            step = plan_steps.get(name)
+            if not step or step["selector"] != selector:
+                raise conflict("PIN_RESOLUTION_REQUIRED", step=name)
+            return step["pin"]
+
+        with self.storage.transaction() as (conn, _, _):
+            self.authorize(conn, token, "publish")
+            authoritative = compile_source(
+                source, catalog=self.catalog(conn), resolve_pin=resolve_pin
+            )
+            if authoritative.digest != result.digest or authoritative.recipe != recipe:
+                raise conflict("PLAN_DIGEST_MISMATCH")
+        if not isinstance(fixtures, dict) or not fixtures:
+            raise Diagnostic("FIXTURES_REQUIRED")
+        for name in fixtures:
+            if not re.fullmatch(r"[a-zA-Z0-9_.-]+\.json", name) or name in (".", ".."):
+                raise Diagnostic("INVALID_FIXTURE_NAME")
+        results = asyncio.run(
+            test_fixtures(authoritative.plan, authoritative.manifests, fixtures)
+        )
+        successful = [
+            item
+            for item in results
+            if item["ok"] and item["workflowOutcome"] == "succeeded"
+        ]
+        covered = {step for item in successful for step in item["observedCalls"]}
+        if (
+            not all(item["ok"] for item in results)
+            or not successful
+            or set(write_set(authoritative.plan)) - covered
+        ):
+            raise Diagnostic("PUBLICATION_FIXTURES_FAILED", fixtures=results)
+        with self.storage.transaction(write=True) as (conn, _, _):
+            actor = self.authorize(conn, token, "publish")
+            self.verify_base(conn, recipe, base)
+            previous = (
+                self.revision(conn, recipe, base)["lock"]["plan"]["steps"]
+                if base != "new"
+                else {}
+            )
+            if (
+                self.pin_changes(previous, plan_steps)
+                and accepted != authoritative.digest
+            ):
+                raise conflict(
+                    "PIN_ACCEPTANCE_REQUIRED", planDigest=authoritative.digest
+                )
+            for step in plan_steps.values():
+                self.check_pin(conn, step)
+                pin = step["pin"]
+                package = step["tool"].partition(".")[0]
+                conn.execute(
+                    "INSERT INTO package_contracts VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                    (package, pin["version"], step["tool"], pin["contractFingerprint"]),
+                )
+                frozen = conn.execute(
+                    "SELECT fingerprint FROM package_contracts WHERE package=%s AND version=%s AND tool=%s",
+                    (package, pin["version"], step["tool"]),
+                ).fetchone()
+                if frozen["fingerprint"] != pin["contractFingerprint"]:
+                    raise conflict("CONTRACT_PACKAGE_MISMATCH")
+            revision = "r_" + new_id()
+            published_lock = self.lock_for(conn, authoritative, base, revision)
+            record = {
+                "recipe": recipe,
+                "revision": revision,
+                "parent": base,
+                "source": source,
+                "lock": published_lock,
+                "fixtures": fixtures,
+                "created": now(),
+                "author": actor,
+            }
+            if base == "new":
+                conn.execute(
+                    "INSERT INTO recipes VALUES (%s,%s,%s)",
+                    (self.workspace, recipe, revision),
+                )
+            else:
+                conn.execute(
+                    "UPDATE recipes SET head=%s WHERE workspace_id=%s AND id=%s",
+                    (revision, self.workspace, recipe),
+                )
+            conn.execute(
+                "INSERT INTO revisions(workspace_id,recipe,id,record) VALUES (%s,%s,%s,%s)",
+                (self.workspace, recipe, revision, Jsonb(record)),
+            )
+            for manifest in authoritative.manifests:
+                if manifest.get("kind") == "remote":
+                    # Already kept in this workspace's remote snapshots.
+                    continue
+                conn.execute(
+                    "INSERT INTO packages VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
+                    (manifest["package"], manifest["version"], Jsonb(manifest)),
+                )
+            self.record_fixture_evidence(conn, record)
+            return {
+                "recipe": recipe,
+                "revision": revision,
+                "planDigest": result.digest,
+                "writeSet": write_set(result.plan),
+                "lock": published_lock,
+            }
+
+    def build_identity(self, binding):
+        if is_remote(binding):
+            # A provider runs a remote server: there is no build to pin.
+            return {"remote": binding["id"]}
+        profile = self.profiles.get(binding["profile"])
+        return {
+            "build": binding["build"],
+            "profile": binding["profile"],
+            "launchDigest": digest(profile) if profile is not None else None,
+        }
+
+    def build_map(self, conn, record, *, allow_disabled=False):
+        return {
+            step["pin"]["connectionId"]: self.build_identity(
+                self.check_pin(conn, step, allow_disabled=allow_disabled)
+            )
+            for step in record["lock"]["plan"]["steps"].values()
+        }
+
+    def evidence_key(self, record, builds):
+        return digest(
+            {"revision": record["revision"], "runtime": self.runtime, "builds": builds}
+        )
+
+    def contract_key(self, binding, step):
+        return digest(
+            {
+                "runtime": self.runtime,
+                "build": self.build_identity(binding),
+                "tool": step["tool"],
+                "pinManifest": step["pin"]["manifestDigest"],
+                "fingerprint": step["pin"]["contractFingerprint"],
+            }
+        )
+
+    def evidence(self, conn, kind, key):
+        row = conn.execute(
+            "SELECT record FROM evidence WHERE workspace_id=%s AND kind=%s AND id=%s",
+            (self.workspace, kind, key),
+        ).fetchone()
+        return bool(row and row["record"]["passed"])
+
+    def set_evidence(self, conn, kind, key, passed):
+        conn.execute(
+            "INSERT INTO evidence VALUES (%s,%s,%s,%s) ON CONFLICT(workspace_id,kind,id) DO UPDATE SET record=excluded.record",
+            (self.workspace, kind, key, Jsonb({"passed": passed, "checked": now()})),
+        )
+
+    def record_fixture_evidence(self, conn, record, passed=True):
+        builds = self.build_map(conn, record, allow_disabled=True)
+        self.set_evidence(conn, "fixture", self.evidence_key(record, builds), passed)
+
+    def executable(self, conn, record):
+        builds = self.build_map(conn, record)
+        if not self.evidence(conn, "fixture", self.evidence_key(record, builds)):
+            raise conflict("FIXTURE_EVIDENCE_REQUIRED")
+        for step in record["lock"]["plan"]["steps"].values():
+            binding = self.check_pin(conn, step)
+            if is_remote(binding):
+                # Checked live before every call instead.
+                continue
+            if not self.evidence(conn, "contract", self.contract_key(binding, step)):
+                raise conflict("CONTRACT_EVIDENCE_REQUIRED")
+        return builds
+
+    def epoch(self, token):
+        with self.storage.transaction(execution=True) as (conn, state, _):
+            self.authorize(conn, token, "execute")
+            return {"epoch": state["committed"]["epoch"]}
+
+    def workspace_status(self, token):
+        """Describe the caller's grant and the workspace's execution state.
+
+        Like run inspection, a restored snapshot with unverified history is
+        visible only to administrators.
+        """
+        with self.storage.transaction(snapshot=True) as (conn, state, verified):
+            grant = self.caller(conn, token)
+            if not verified and "administer" not in grant["permissions"]:
+                raise conflict("HISTORY_UNVERIFIED")
+            result = {
+                "workspace": self.workspace,
+                "actor": grant["actor"],
+                "permissions": sorted(grant["permissions"]),
+                "paused": state["paused"],
+                "verified": verified,
+            }
+            if not verified:
+                result["recoveryStatus"] = "unverified_snapshot"
+            return result
+
+    def submit(self, token, recipe, revision, inputs, writes, reviewed, key):
+        if not isinstance(key, str) or not re.fullmatch(
+            r"[0-9a-f]{32}:[0-9a-f]{32}", key
+        ):
+            raise Diagnostic("INVALID_REQUEST_KEY")
+        if reviewed is not None and (
+            not isinstance(reviewed, dict)
+            or set(reviewed) != {"workspace", "recipe", "revision", "planDigest"}
+            or not all(isinstance(value, str) for value in reviewed.values())
+        ):
+            raise Diagnostic("INVALID_WRITE_APPROVAL")
+        if (
+            not isinstance(writes, list)
+            or not all(isinstance(value, str) for value in writes)
+            or len(writes) != len(set(writes))
+        ):
+            raise Diagnostic("INVALID_WRITE_SET")
+        self.check_ahead(recipe, revision, inputs, token)
+        with self.storage.transaction(write=True, execution=True) as (conn, state, _):
+            actor = self.authorize(conn, token, "execute")
+            return self.queue_run(
+                conn, state, actor, recipe, revision, inputs, writes, reviewed, key
+            )
+
+    def check_ahead(self, recipe, revision, inputs, token=None):
+        """Match inputs against a revision's input schema before the caller
+        takes the workspace lock: the recipe's author wrote its patterns, and
+        one can take seconds. A revision never changes, so the check made under
+        the lock finds the verdict remembered, and reports it in its usual
+        place. Only `SERVICE_BUSY` is reported here, so that no one waits for a
+        check process while holding the lock. A `token` must be allowed to
+        execute."""
+        try:
+            with self.storage.connect() as conn:
+                if token is not None:
+                    self.authorize(conn, token, "execute")
+                record = self.revision(conn, recipe, revision)
+            validate_inputs(inputs, record["lock"]["plan"]["inputs"])
+        except Diagnostic as exc:
+            if exc.data["code"] == "SERVICE_BUSY":
+                raise
+        except (psycopg.Error, TypeError, ValueError):
+            pass  # The check made under the lock meets this and reports it.
+
+    def queue_run(
+        self,
+        conn,
+        state,
+        actor,
+        recipe,
+        revision,
+        inputs,
+        writes,
+        reviewed,
+        key,
+        origin=None,
+    ):
+        """Accept a run for actor in the caller's write transaction. A
+        trigger's firing passes its origin, which the run records."""
+        payload = digest(
+            {
+                "recipe": recipe,
+                "revision": revision,
+                "inputs": inputs,
+                "writes": sorted(writes),
+                "approval": reviewed,
+            }
+        )
+        old = conn.execute(
+            "SELECT record FROM runs WHERE workspace_id=%s AND actor=%s AND request_key=%s",
+            (self.workspace, actor, key),
+        ).fetchone()
+        if old:
+            if old["record"]["payloadDigest"] != payload:
+                raise conflict("REQUEST_KEY_CONFLICT")
+            return self.safe_run(old["record"], include_outputs=True)
+        if key.split(":")[0] != state["committed"]["epoch"]:
+            raise conflict("REQUEST_EPOCH_LOST")
+        record = self.revision(conn, recipe, revision)
+        builds = self.executable(conn, record)
+        plan = record["lock"]["plan"]
+        validate_inputs(inputs, plan["inputs"])
+        if sorted(writes) != sorted(write_set(plan)):
+            raise conflict("WRITE_SET_NOT_AUTHORIZED", expected=write_set(plan))
+        if writes and reviewed != approval(
+            self.workspace, recipe, revision, record["lock"]["planDigest"]
+        ):
+            raise conflict("WRITE_APPROVAL_REQUIRED")
+        run = {
+            "id": "run_" + new_id(),
+            "recipe": recipe,
+            "revision": revision,
+            "actor": actor,
+            "requestKey": key,
+            "payloadDigest": payload,
+            "state": "queued",
+            "created": now(),
+            "writeSet": writes,
+            "approval": reviewed,
+            "inputs": self.encrypt(inputs),
+            "runtime": self.runtime,
+            "builds": builds,
+            "steps": {},
+            "diagnostics": [],
+            "order": plan["route"],
+        }
+        if origin:
+            run.update(origin)
+        conn.execute(
+            "INSERT INTO runs(workspace_id,id,recipe,revision,actor,request_key,record) VALUES (%s,%s,%s,%s,%s,%s,%s)",
+            (self.workspace, run["id"], recipe, revision, actor, key, Jsonb(run)),
+        )
+        return self.safe_run(run)
+
+    def run_record(self, conn, id):
+        row = conn.execute(
+            "SELECT record FROM runs WHERE workspace_id=%s AND id=%s",
+            (self.workspace, id),
+        ).fetchone()
+        if not row:
+            raise conflict("RUN_NOT_FOUND")
+        return row["record"]
+
+    def update_run(self, conn, run):
+        """Store a run. Reaching a final state also records its event, in
+        the same transaction."""
+        row = conn.execute(
+            """
+            UPDATE runs r SET record=%s FROM runs previous
+            WHERE r.workspace_id=%s AND r.id=%s
+              AND previous.workspace_id=r.workspace_id AND previous.id=r.id
+            RETURNING previous.record->>'state' AS state
+            """,
+            (Jsonb(run), self.workspace, run["id"]),
+        ).fetchone()
+        if (
+            row
+            and row["state"] not in FINAL_STATES
+            and run["state"] in FINAL_STATES
+        ):
+            record_event(conn, self.workspace, run_finished(run, run["finished"]))
+            pause_for_run(conn, self.workspace, run)
+
+    def list_events(self, token, after=None, recipe=None, limit=50, wait=0):
+        """Events after a cursor, oldest first, waiting up to `wait` seconds
+        for the next one. Like run inspection, a restored snapshot with
+        unverified history is visible only to administrators."""
+        check_query(after, recipe, limit, wait)
+        deadline = time.monotonic() + wait
+        waiter = self.events_waiter
+
+        def read(after):
+            generation = waiter.generation
+            with self.storage.transaction(snapshot=True) as (conn, _, verified):
+                grant = self.caller(conn, token)
+                if "read" not in grant["permissions"]:
+                    raise PermissionDenied
+                if not verified and "administer" not in grant["permissions"]:
+                    raise conflict("HISTORY_UNVERIFIED")
+                epoch = self.storage.db_head(conn)["epoch"]
+                events, cursor = read_events(
+                    conn, self.workspace, epoch, after, recipe, limit
+                )
+            result = {"events": events, "cursor": cursor}
+            if not verified:
+                result["recoveryStatus"] = "unverified_snapshot"
+            return generation, grant["actor"], result
+
+        generation, actor, result = read(after)
+        if result["events"] or deadline <= time.monotonic():
+            return result
+        with self.waits.hold(actor):
+            while not result["events"] and time.monotonic() < deadline:
+                waiter.wait(generation, max(0, deadline - time.monotonic()))
+                generation, _, result = read(result["cursor"])
+        return result
+
+    def safe_run(self, run, include_outputs=False):
+        fields = (
+            "id",
+            "recipe",
+            "revision",
+            "state",
+            "created",
+            "started",
+            "finished",
+            "runtime",
+            "builds",
+            "diagnostics",
+            "cancelRequested",
+            "payloadExpired",
+            "trigger",
+            "firing",
+        )
+        result = {key: run[key] for key in fields if key in run}
+
+        def priority(step):
+            consequential = (
+                run["state"] != "succeeded"
+                and step in run["writeSet"]
+                and run["steps"][step]["state"]
+                in ("succeeded", "unknown", "dispatching")
+            )
+            return (0 if consequential else 1, run["order"].index(step))
+
+        result["steps"] = [
+            run["steps"][step] for step in sorted(run["steps"], key=priority)
+        ]
+        if include_outputs and "outputs" in run:
+            result["outputs"] = self.decrypt(run["outputs"])
+        return result
+
+    def get_run(self, token, id):
+        with self.storage.transaction(snapshot=True) as (conn, _, verified):
+            self.authorize(conn, token, "read" if verified else "administer")
+            result = self.safe_run(self.run_record(conn, id), include_outputs=verified)
+            if not verified:
+                result["recoveryStatus"] = "unverified_snapshot"
+            return result
+
+    def list_runs(self, token, recipe=None, state=None, limit=50, before=None):
+        """List safe run summaries, newest first, without inputs or outputs.
+
+        `before` is the ID of the last run of the previous page.
+        """
+        if (
+            type(limit) is not int
+            or not 1 <= limit <= 200
+            or (state is not None and state not in RUN_STATES)
+            or not all(
+                value is None or isinstance(value, str) for value in (recipe, before)
+            )
+        ):
+            raise Diagnostic("INVALID_REQUEST")
+        with self.storage.transaction(snapshot=True) as (conn, _, verified):
+            self.authorize(conn, token, "read" if verified else "administer")
+            conditions, params = ["workspace_id=%s"], [self.workspace]
+            if recipe is not None:
+                conditions.append("recipe=%s")
+                params.append(recipe)
+            if state is not None:
+                conditions.append("record->>'state'=%s")
+                params.append(state)
+            if before is not None:
+                anchor = conn.execute(
+                    "SELECT created FROM runs WHERE workspace_id=%s AND id=%s",
+                    (self.workspace, before),
+                ).fetchone()
+                if not anchor:
+                    raise conflict("RUN_NOT_FOUND")
+                conditions.append("(created, id) < (%s, %s)")
+                params.extend([anchor["created"], before])
+            # Summaries have no payloads, so these stay in the database.
+            rows = conn.execute(
+                "SELECT record - 'inputs' - 'outputs' AS record FROM runs WHERE "
+                + " AND ".join(conditions)
+                + " ORDER BY created DESC, id DESC LIMIT %s",
+                (*params, limit + 1),
+            ).fetchall()
+            result = {
+                "runs": [self.safe_run(row["record"]) for row in rows[:limit]],
+                "next": rows[limit - 1]["record"]["id"] if len(rows) > limit else None,
+            }
+            if not verified:
+                result["recoveryStatus"] = "unverified_snapshot"
+            return result
+
+    def cancel(self, token, id):
+        with self.storage.transaction(write=True) as (conn, _, _):
+            self.authorize(conn, token, "execute")
+            run = self.run_record(conn, id)
+            if run["state"] in ("queued", "running"):
+                run["cancelRequested"] = True
+                if run["state"] == "queued":
+                    self.finish_run(run, "cancelled")
+                self.update_run(conn, run)
+            return self.safe_run(run)
+
+    def finish_run(self, run, state, diagnostic=None):
+        run["state"] = state
+        run["finished"] = now()
+        if diagnostic:
+            run["diagnostics"].append(diagnostic)
+        for step in run["order"]:
+            if step not in run["steps"]:
+                run["steps"][step] = {"step": step, "state": "skipped"}
+
+    def expire_payloads(self, *, session=None):
+        """Drop the inputs and outputs of runs that finished longer ago than
+        the retention period, and prune old events and firings. The payloads
+        stay in the database: together they can exceed the service's memory."""
+        cutoff = datetime.now(timezone.utc).timestamp() - self.retention_seconds
+        with self.storage.transaction(session=session) as (conn, _, _):
+            expired = [
+                row["id"]
+                for row in conn.execute(
+                    "SELECT id FROM runs WHERE workspace_id=%s "
+                    "AND record ? 'finished' AND record ? 'inputs' "
+                    "AND extract(epoch FROM (record->>'finished')::timestamptz) <= %s",
+                    (self.workspace, cutoff),
+                )
+            ]
+            old = events_expired(conn, self.workspace) or firings_expired(
+                conn, self.workspace
+            )
+        count = 0
+        for start in range(0, len(expired), EXPIRY_BATCH):
+            if start:
+                time.sleep(EXPIRY_PAUSE)
+            with self.storage.transaction(write=True, session=session) as (conn, _, _):
+                count += conn.execute(
+                    "UPDATE runs SET record = (record - 'inputs' - 'outputs') || %s "
+                    "WHERE workspace_id=%s AND id = ANY(%s) AND record ? 'inputs'",
+                    (
+                        Jsonb({"payloadExpired": True}),
+                        self.workspace,
+                        expired[start : start + EXPIRY_BATCH],
+                    ),
+                ).rowcount
+        if old:
+            with self.storage.transaction(write=True, session=session) as (conn, _, _):
+                prune_events(conn, self.workspace)
+                prune_firings(conn, self.workspace)
+        return count
+
+    def list_grants(self, token):
+        """List every actor's grant for an administrator.
+
+        Token digests are never returned, only whether a grant has a token.
+        """
+        with self.storage.transaction(snapshot=True) as (conn, _, verified):
+            self.authorize(conn, token, "administer")
+            rows = conn.execute(
+                "SELECT actor, permissions, email, token_hash IS NOT NULL AS token FROM grants WHERE workspace_id=%s ORDER BY actor",
+                (self.workspace,),
+            ).fetchall()
+            result = {
+                "grants": [
+                    {
+                        "actor": row["actor"],
+                        "permissions": [
+                            name for name in PERMISSIONS if name in row["permissions"]
+                        ],
+                        "email": row["email"],
+                        "token": row["token"],
+                    }
+                    for row in rows
+                ]
+            }
+            if not verified:
+                result["recoveryStatus"] = "unverified_snapshot"
+            return result
+
+    def list_audit(self, token, action=None, limit=50, before=None):
+        """List recorded administrative actions, newest first.
+
+        `before` is the ID of the last event of the previous page.
+        """
+        if (
+            type(limit) is not int
+            or not 1 <= limit <= 200
+            or not all(
+                value is None or isinstance(value, str) for value in (action, before)
+            )
+        ):
+            raise Diagnostic("INVALID_REQUEST")
+        with self.storage.transaction(snapshot=True) as (conn, _, verified):
+            self.authorize(conn, token, "administer")
+            conditions, params = ["workspace_id=%s"], [self.workspace]
+            if action is not None:
+                conditions.append("record->>'action'=%s")
+                params.append(action)
+            if before is not None:
+                anchor = conn.execute(
+                    "SELECT created FROM audit WHERE workspace_id=%s AND id=%s",
+                    (self.workspace, before),
+                ).fetchone()
+                if not anchor:
+                    raise conflict("AUDIT_EVENT_NOT_FOUND")
+                conditions.append("(created, id) < (%s, %s)")
+                params.extend([anchor["created"], before])
+            rows = conn.execute(
+                "SELECT id, created, record FROM audit WHERE "
+                + " AND ".join(conditions)
+                + " ORDER BY created DESC, id DESC LIMIT %s",
+                (*params, limit + 1),
+            ).fetchall()
+            events = []
+            for row in rows[:limit]:
+                record = dict(row["record"])
+                events.append(
+                    {
+                        "id": row["id"],
+                        "created": row["created"].astimezone(timezone.utc).isoformat(),
+                        "actor": record.pop("actor", None),
+                        "action": record.pop("action", None),
+                        "details": record,
+                    }
+                )
+            result = {
+                "events": events,
+                "next": rows[limit - 1]["id"] if len(rows) > limit else None,
+            }
+            if not verified:
+                result["recoveryStatus"] = "unverified_snapshot"
+            return result
+
+    def change_grant(self, token, actor, permissions, credential=None, email=None):
+        """Create or change an actor's grant.
+
+        A grant needs a token, an email address for emailed sign-in codes,
+        or both. Whatever is omitted keeps its current value, permissions
+        included; an empty list removes them all. Changing the token or the
+        email ends the actor's sessions.
+        """
+        from .auth import normalize_email
+
+        if (
+            not isinstance(actor, str)
+            or not actor
+            or permissions is not None
+            and (
+                not isinstance(permissions, list)
+                or not set(permissions) <= set(PERMISSIONS)
+            )
+        ):
+            raise Diagnostic("INVALID_PERMISSIONS")
+        if email is not None:
+            email = normalize_email(email)
+        # Read committed, so that a session renewing while this ends it doesn't
+        # fail the whole change. The workspace lock keeps out other changes.
+        session = self.storage.connect()
+        session.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
+        with closing(session), self.storage.transaction(
+            write=True, session=session
+        ) as (conn, _, _):
+            admin = self.authorize(conn, token, "administer")
+            row = conn.execute(
+                "SELECT token_hash, email, permissions FROM grants WHERE workspace_id=%s AND actor=%s",
+                (self.workspace, actor),
+            ).fetchone()
+            current = row["permissions"] if row else []
+            if permissions is None:
+                permissions = current
+            if "administer" in current and "administer" not in permissions:
+                # Grants are changed from the CLI, which signs in with a token.
+                if not conn.execute(
+                    "SELECT 1 FROM grants WHERE workspace_id=%s AND actor<>%s AND token_hash IS NOT NULL AND permissions @> %s",
+                    (self.workspace, actor, Jsonb(["administer"])),
+                ).fetchone():
+                    raise conflict("LAST_ADMINISTRATOR")
+            hashed = token_hash(credential) if credential else row and row["token_hash"]
+            email = email or (row and row["email"])
+            if not hashed and not email:
+                raise Diagnostic("CREDENTIAL_REQUIRED")
+            taken = conn.execute(
+                "SELECT 1 FROM grants WHERE workspace_id=%s AND actor<>%s AND (token_hash=%s OR email=%s)",
+                (self.workspace, actor, hashed, email),
+            ).fetchone()
+            if taken:
+                raise conflict("CREDENTIAL_IN_USE")
+            conn.execute(
+                """
+                INSERT INTO grants(workspace_id, actor, token_hash, permissions, email)
+                VALUES (%s,%s,%s,%s,%s)
+                ON CONFLICT(workspace_id,actor) DO UPDATE SET
+                    token_hash=excluded.token_hash,
+                    permissions=excluded.permissions, email=excluded.email
+                """,
+                (self.workspace, actor, hashed, Jsonb(permissions), email),
+            )
+            if row and (hashed, email) != (row["token_hash"], row["email"]):
+                self.end_sign_ins(conn, actor)
+            self.storage.audit(
+                conn,
+                admin,
+                "grant",
+                target=actor,
+                permissions=permissions,
+                email=email,
+            )
+            return {"actor": actor, "permissions": permissions, "email": email}
+
+    def end_sign_ins(self, conn, actor):
+        """End the actor's sessions and unexchanged OAuth approvals for good.
+
+        `caller` already refuses a session whose email or token the grant no
+        longer has, but it could be refreshed, and it would work again if the
+        old value came back.
+        """
+        # Approvals first: this waits for a code being exchanged right now,
+        # whose new session the next statement then sees.
+        conn.execute(
+            """
+            UPDATE oauth_requests SET expires=clock_timestamp()
+            WHERE workspace_id=%s AND consumed IS NULL
+              AND record->'consent'->>'actor'=%s
+            """,
+            (self.workspace, actor),
+        )
+        conn.execute(
+            "UPDATE auth_sessions SET revoked=clock_timestamp() "
+            "WHERE workspace_id=%s AND actor=%s AND revoked IS NULL",
+            (self.workspace, actor),
+        )
+
+    def connections_apply(self, token, records, dry_run, impact=None):
+        if not isinstance(records, list) or not records:
+            raise Diagnostic("INVALID_CONNECTION_CONFIG")
+        if any(isinstance(x, dict) and x.get("kind") == "remote" for x in records):
+            self.remotes.person(token)
+        with self.storage.transaction(write=not dry_run) as (conn, state, _):
+            actor = self.authorize(conn, token, "administer")
+            current = {
+                row["id"]: row["record"]
+                for row in conn.execute(
+                    "SELECT id,record FROM connections WHERE workspace_id=%s",
+                    (self.workspace,),
+                )
+            }
+            aliases = self.aliases(conn)
+            changes, blocked = [], []
+            ids, names = set(), set()
+            declared = {}
+            new_id_form = r"conn_" + state["committed"]["epoch"] + r"_[0-9a-f]{32}"
+            for item in records:
+                remote = isinstance(item, dict) and item.get("kind") == "remote"
+                required = {
+                    "id",
+                    "alias",
+                    "package",
+                    "profile",
+                    "build",
+                    "allowedTools",
+                    "contracts",
+                    "policy",
+                    "enabled",
+                }
+                if not remote and (
+                    not isinstance(item, dict)
+                    or set(item) - (required | {"credentialRef"})
+                    or not required <= item.keys()
+                ):
+                    raise Diagnostic("INVALID_CONNECTION_CONFIG")
+                id, alias = item.get("id"), item.get("alias")
+                if (
+                    not isinstance(id, str)
+                    or not isinstance(alias, str)
+                    or not id
+                    or not alias
+                    or id in ids
+                    or alias in names
+                ):
+                    raise Diagnostic("INVALID_CONNECTION_CONFIG")
+                ids.add(id)
+                names.add(alias)
+                if remote:
+                    if id not in current and not re.fullmatch(new_id_form, id):
+                        raise Diagnostic("INVALID_NEW_CONNECTION_ID")
+                    record = self.remotes.declared(conn, item, current, aliases)
+                    if record:
+                        declared[id] = record
+                    changes.append(
+                        {
+                            "id": id,
+                            "alias": alias,
+                            "previousId": aliases.get(alias),
+                            "policyChanged": record is not None,
+                            "enabled": item["enabled"],
+                        }
+                    )
+                    continue
+                if (
+                    not isinstance(item["enabled"], bool)
+                    or not isinstance(item["policy"], dict)
+                    or not isinstance(item["contracts"], dict)
+                ):
+                    raise Diagnostic("INVALID_CONNECTION_CONFIG")
+                if not isinstance(item["build"], str) or not re.fullmatch(
+                    r"[0-9a-f]{64}", item["build"]
+                ):
+                    raise Diagnostic("INVALID_CONNECTION_CONFIG")
+                if item["package"] == "github":
+                    if (
+                        set(item["policy"]) != {"repositories"}
+                        or not isinstance(item["policy"]["repositories"], list)
+                        or not all(
+                            isinstance(value, str)
+                            and re.fullmatch(r"[^/]+/[^/]+", value)
+                            for value in item["policy"]["repositories"]
+                        )
+                    ):
+                        raise Diagnostic("INVALID_CONNECTION_POLICY")
+                if item["package"] == "filesystem":
+                    if (
+                        item.get("credentialRef")
+                        or set(item["policy"]) != {"extensions"}
+                        or not isinstance(item["policy"]["extensions"], list)
+                        or not all(
+                            isinstance(value, str)
+                            and re.fullmatch(r"\.[a-zA-Z0-9]+", value)
+                            for value in item["policy"]["extensions"]
+                        )
+                    ):
+                        raise Diagnostic("INVALID_CONNECTION_POLICY")
+                if (
+                    not isinstance(item["allowedTools"], list)
+                    or not item["allowedTools"]
+                    or set(item["allowedTools"]) != set(item["contracts"])
+                ):
+                    raise Diagnostic("INVALID_CONNECTION_CONFIG")
+                if any(
+                    not isinstance(tool, str)
+                    or tool.partition(".")[0] != item["package"]
+                    or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+                    for tool, fingerprint in item["contracts"].items()
+                ):
+                    raise Diagnostic("INVALID_CONNECTION_CONFIG")
+                old = current.get(id)
+                if old is None and not re.fullmatch(new_id_form, id):
+                    raise Diagnostic("INVALID_NEW_CONNECTION_ID")
+                reviewed_fields = (
+                    "package",
+                    "profile",
+                    "allowedTools",
+                    "contracts",
+                    "policy",
+                )
+                policy_changed = old is None or any(
+                    old[key] != item[key] for key in reviewed_fields
+                )
+                if old and is_remote(old):
+                    raise conflict("REMOTE_CONNECTION_IN_CONSOLE", connection=id)
+                # A remote connection's alias and package belong to it alone,
+                # so a local connection can take neither.
+                holder = current.get(aliases.get(alias))
+                if holder is not None and is_remote(holder):
+                    raise conflict("ALIAS_IN_USE", alias=alias)
+                if any(
+                    is_remote(other) and other["package"] == item["package"]
+                    for other in current.values()
+                ):
+                    raise conflict("PACKAGE_NAME_IN_USE", package=item["package"])
+                if old and old["package"] != item["package"]:
+                    raise conflict("CONNECTION_PACKAGE_IMMUTABLE")
+                if old and old["build"] != item["build"]:
+                    raise conflict("SERVER_BUILD_APPROVAL_REQUIRED")
+                if old and (policy_changed or old["enabled"] and not item["enabled"]):
+                    for record in self.revisions(conn):
+                        if any(
+                            step["pin"]["connectionId"] == id
+                            for step in record["lock"]["plan"]["steps"].values()
+                        ):
+                            blocked.append(
+                                {
+                                    "recipe": record["recipe"],
+                                    "revision": record["revision"],
+                                    "head": self.head(conn, record["recipe"])
+                                    == record["revision"],
+                                }
+                            )
+                changes.append(
+                    {
+                        "id": id,
+                        "alias": alias,
+                        "previousId": aliases.get(alias),
+                        "policyChanged": policy_changed,
+                        "enabled": item["enabled"],
+                    }
+                )
+            # A declared connection's package is its alone, within this
+            # file too.
+            for record in declared.values():
+                if sum(x["package"] == record["package"] for x in records) > 1:
+                    raise conflict("PACKAGE_NAME_IN_USE", package=record["package"])
+            blocked = sorted({(x["recipe"], x["revision"], x["head"]) for x in blocked})
+            blocked = [
+                {"recipe": recipe, "revision": revision, "head": head}
+                for recipe, revision, head in blocked
+            ]
+            impact_digest = digest(
+                {
+                    "config": records,
+                    "current": current,
+                    "aliases": aliases,
+                    "blocked": blocked,
+                }
+            )
+            result = {
+                "changes": changes,
+                "blocked": blocked,
+                "impactDigest": impact_digest,
+            }
+            if dry_run:
+                return result
+            if blocked and impact != impact_digest:
+                raise conflict("IMPACT_ACCEPTANCE_REQUIRED", **result)
+            for item, change in zip(records, changes):
+                id, alias = item["id"], item["alias"]
+                if item.get("kind") == "remote":
+                    if id not in declared:
+                        continue
+                    record = declared[id]
+                    self.remotes.audit_added(conn, actor, record, alias)
+                else:
+                    record = {k: v for k, v in item.items() if k != "alias"}
+                record["policyVersion"] = (
+                    new_id()
+                    if change["policyChanged"]
+                    else current[id]["policyVersion"]
+                )
+                conn.execute(
+                    "INSERT INTO connections VALUES (%s,%s,%s) ON CONFLICT(workspace_id,id) DO UPDATE SET record=excluded.record",
+                    (self.workspace, id, Jsonb(record)),
+                )
+                conn.execute(
+                    "INSERT INTO aliases VALUES (%s,%s,%s) ON CONFLICT(workspace_id,alias) DO UPDATE SET connection_id=excluded.connection_id",
+                    (self.workspace, alias, id),
+                )
+            self.storage.audit(
+                conn, actor, "connections-apply", impactDigest=impact_digest
+            )
+            return result

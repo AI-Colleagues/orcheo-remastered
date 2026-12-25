@@ -1,0 +1,532 @@
+"""Supervised sequential worker with durable dispatch and outcome records."""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import os
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+from .core import Diagnostic, conflict
+from .mcp import StdioSession, launch
+from .runtime import Executor, check_result, execute
+from .service import now
+
+
+def enforce_policy(binding, definition, args):
+    if binding.get("kind") == "remote":
+        # A remote connection restricts which tools run, not their arguments.
+        return
+    policy = binding["policy"]
+    if binding["package"] == "github":
+        repo = f"{args.get('owner')}/{args.get('repo')}"
+        if repo not in policy.get("repositories", []):
+            raise conflict("REPOSITORY_DENIED")
+    elif binding["package"] == "filesystem":
+        if Path(args["path"]).suffix not in policy.get("extensions", []):
+            raise conflict("DESTINATION_DENIED")
+
+
+def current_cgroup():
+    try:
+        path = next(
+            line.split("::", 1)[1]
+            for line in Path("/proc/self/cgroup").read_text().splitlines()
+            if line.startswith("0::")
+        )
+        if path == "/" or ".service" not in path:
+            return None
+        return path
+    except (OSError, StopIteration):
+        return None
+
+
+def cgroup_clear(path, *, allow_self=False):
+    if (
+        not isinstance(path, str)
+        or not path.startswith("/")
+        or ".." in Path(path).parts
+    ):
+        return False
+    group = Path("/sys/fs/cgroup") / path.lstrip("/")
+    try:
+        if not group.exists():
+            return Path("/sys/fs/cgroup/cgroup.controllers").is_file()
+        files = [group / "cgroup.procs", *group.rglob("*/cgroup.procs")]
+        processes = {int(pid) for file in files for pid in file.read_text().split()}
+        return not processes or (allow_self and processes == {os.getpid()})
+    except (OSError, ValueError):
+        return False
+
+
+@contextmanager
+def execution_slot(storage, *, synthetic=False):
+    import json
+    from .core import canonical
+
+    storage.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = storage.directory / f"{storage.workspace}.worker.lock"
+    with path.open("a+b") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise conflict("WORKER_SLOT_HELD") from None
+        marker = storage.directory / f"{storage.workspace}.worker-active"
+        group = None if synthetic else current_cgroup()
+        try:
+            if not synthetic and (
+                group is None or not cgroup_clear(group, allow_self=True)
+            ):
+                raise conflict("WORKER_CLEANUP_UNCONFIRMED")
+            if marker.exists():
+                try:
+                    old = json.loads(marker.read_text())
+                except (OSError, ValueError):
+                    raise conflict("WORKER_CLEANUP_UNCONFIRMED") from None
+                if synthetic or not cgroup_clear(
+                    old.get("group"), allow_self=old.get("group") == group
+                ):
+                    raise conflict("WORKER_CLEANUP_UNCONFIRMED")
+            # Mark ownership durably before children may start. A replacement
+            # checks the old cgroup even when the advisory session is gone.
+            with marker.open("wb") as file:
+                file.write(canonical({"pid": os.getpid(), "group": group}))
+                file.flush()
+                os.fsync(file.fileno())
+            directory = os.open(storage.directory, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            try:
+                yield
+            finally:
+                if synthetic or cgroup_clear(group, allow_self=True):
+                    marker.unlink(missing_ok=True)
+                    directory = os.open(storage.directory, os.O_RDONLY)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+class LiveExecutor(Executor):
+    def __init__(self, worker, run, record):
+        self.worker = worker
+        self.service = worker.service
+        self.run_id = run["id"]
+        self.record = record
+        self.sessions = {}
+        self.send_lock = threading.Lock()
+        self.stopped = threading.Event()
+        self.deadline = time.monotonic() + self.service.run_timeout
+
+    def stop(self):
+        with self.send_lock:
+            self.stopped.set()
+
+    def prepare(self, definition, args):
+        pin = definition["pin"]
+        connection_id = pin["connectionId"]
+        with self.service.storage.transaction(
+            execution=True, session=self.worker.session
+        ) as (conn, _, _):
+            run = self.service.run_record(conn, self.run_id)
+            self.gate(conn, run)
+            binding = self.service.check_pin(conn, definition)
+        if binding.get("kind") == "remote":
+            return self.prepare_remote(definition, binding, args)
+        expected = {
+            step["tool"]: step["pin"]["contractFingerprint"]
+            for step in self.record["lock"]["plan"]["steps"].values()
+            if step["pin"]["connectionId"] == connection_id
+        }
+        session = self.sessions.get(connection_id)
+        if session is None:
+            profile = self.service.profiles.get(binding["profile"])
+            if not profile:
+                raise conflict("SERVER_PROFILE_UNAVAILABLE")
+            command, env = launch(profile, binding, synthetic=self.worker.synthetic)
+            session = StdioSession(
+                command,
+                env,
+                profile.get("timeout", 30),
+                lifetime=max(1, self.deadline - time.monotonic()),
+            )
+            self.sessions[connection_id] = session
+        session.prepare(expected)
+        return session
+
+    def prepare_remote(self, definition, binding, args):
+        """One transport session per connection per run. Before each call,
+        compare the step's own tool with its pinned fingerprint, listing
+        again unless an acknowledged subscription shows no change, and check
+        the arguments against the live input schema."""
+        connection_id = binding["id"]
+        session = self.sessions.get(connection_id)
+        if session is None:
+            session = self.service.remotes.session(
+                binding, lifetime=max(1, self.deadline - time.monotonic())
+            )
+            self.sessions[connection_id] = session
+        tool = definition["tool"]
+        session.prepare({tool: definition["pin"]["contractFingerprint"]}, {tool: args})
+        return session
+
+    def gate(self, conn, run):
+        if self.stopped.is_set() or time.monotonic() >= self.deadline:
+            raise conflict("RUN_DEADLINE")
+        if run["state"] != "running" or run.get("cancelRequested"):
+            raise conflict("RUN_CANCELLED")
+        if not self.service.grant_valid(conn, run["actor"]):
+            raise conflict("ACCESS_REVOKED")
+        if (
+            self.service.executable(conn, self.record) != run["builds"]
+            or run["runtime"] != self.service.runtime
+        ):
+            raise conflict("RUNTIME_CHANGED")
+
+    async def invoke(self, step, definition, contract, args):
+        # The workspace lock is released as soon as the bounded stdio send
+        # returns. The reply is settled outside that lock.
+        return await asyncio.to_thread(self.dispatch, step, definition, contract, args)
+
+    def dispatch(self, step, definition, contract, args):
+        storage = self.service.storage
+        path = f"/steps/{step}"
+        reserved = False
+        sending = False
+        answered = False
+        try:
+            session = self.prepare(definition, args)
+            with storage.lock():
+                with storage.transaction(
+                    write=True, execution=True, session=self.worker.session, locked=True
+                ) as (conn, _, _):
+                    run = self.service.run_record(conn, self.run_id)
+                    self.gate(conn, run)
+                    binding = self.service.check_pin(conn, definition)
+                    enforce_policy(binding, definition, args)
+                    if step in run["steps"] or (
+                        definition["effect"] == "write" and step not in run["writeSet"]
+                    ):
+                        raise conflict("DISPATCH_NOT_AUTHORIZED", step=step)
+                    run["steps"][step] = {
+                        "step": step,
+                        "tool": definition["tool"],
+                        "effect": definition["effect"],
+                        "state": "dispatching",
+                        "started": now(),
+                    }
+                    self.service.update_run(conn, run)
+                reserved = True
+                # Drain invalidations once more after durable reservation.
+                with self.send_lock:
+                    if self.stopped.is_set() or time.monotonic() >= self.deadline:
+                        raise conflict("RUN_DEADLINE")
+                    session.validate_call(definition["tool"], args)
+                    sending = True
+                    request_id = session.send_call(definition["tool"], args)
+            result = session.call_result(request_id, definition["tool"], contract)
+            if getattr(session, "remote", False):
+                # A remote reply that isn't an error settles the call, so a
+                # write that succeeded is never unknown because of its shape.
+                answered = True
+            else:
+                check_result(contract, result, step)
+        except Diagnostic as exc:
+            if reserved:
+                outcome = (
+                    "unknown"
+                    if sending and definition["effect"] == "write"
+                    else "failed"
+                )
+                self.outcome(
+                    step,
+                    outcome,
+                    {
+                        "code": exc.data["code"],
+                        "step": step,
+                        "path": exc.data.get("path", path),
+                    },
+                    sent=sending,
+                )
+                if outcome == "unknown":
+                    raise Diagnostic(
+                        "WRITE_OUTCOME_UNKNOWN", step=step, path=path
+                    ) from None
+            raise Diagnostic(
+                exc.data["code"], step=step, path=exc.data.get("path", path)
+            ) from None
+        except Exception:
+            # A commit may have succeeded while external finalization failed.
+            # When this process still has its dedicated session and knows
+            # that send never began, record the withheld call after verifying
+            # the history. Otherwise recovery keeps the reservation unresolved.
+            if (
+                not sending
+                and not self.worker.session.closed
+                and not self.worker.session.broken
+            ):
+                with storage.transaction(write=True, session=self.worker.session) as (
+                    conn,
+                    _,
+                    _,
+                ):
+                    run = self.service.run_record(conn, self.run_id)
+                    item = run["steps"].get(step)
+                    if item and item["state"] == "dispatching":
+                        item.update(
+                            state="failed",
+                            sent=False,
+                            finished=now(),
+                            diagnostic={"code": "DISPATCH_WITHHELD", "step": step},
+                        )
+                        self.service.update_run(conn, run)
+                raise Diagnostic("DISPATCH_WITHHELD", step=step, path=path) from None
+            raise
+        self.outcome(step, "succeeded", sent=True)
+        if answered:
+            check_result(contract, result, step)
+        return result
+
+    def outcome(self, step, state, diagnostic=None, *, sent):
+        # `sent` records whether the request began sending, so inspection can
+        # tell a call that never left Orcheo from one the server answered.
+        with self.service.storage.transaction(
+            write=True, session=self.worker.session
+        ) as (conn, _, _):
+            run = self.service.run_record(conn, self.run_id)
+            item = run["steps"][step]
+            item.update(state=state, sent=sent, finished=now())
+            if diagnostic:
+                item["diagnostic"] = diagnostic
+            self.service.update_run(conn, run)
+
+    def close(self):
+        for session in self.sessions.values():
+            session.close()
+
+
+class Worker:
+    def __init__(self, service, *, synthetic=False):
+        self.service = service
+        self.synthetic = synthetic
+        self.session = None
+        self.recovered = False
+
+    @contextmanager
+    def ownership(self):
+        with execution_slot(self.service.storage, synthetic=self.synthetic):
+            with self.service.storage.connect() as conn:
+                acquired = conn.execute(
+                    "SELECT pg_try_advisory_lock(hashtextextended(%s,0)) AS held",
+                    (self.service.workspace,),
+                ).fetchone()["held"]
+                conn.commit()
+                if not acquired:
+                    raise conflict("WORKER_SESSION_HELD")
+                self.session = conn
+                self.recovered = False
+                try:
+                    self.prepare()
+                    yield
+                finally:
+                    self.session = None
+
+    def prepare(self):
+        """Recover interrupted runs once, before the first claim.
+
+        Recovery belongs to execution, so while the workspace is paused it
+        waits for execution to resume and the worker stays up. Returns whether
+        claims may begin. History that cannot be verified still raises.
+        """
+        if not self.recovered:
+            try:
+                self.recover()
+            except Diagnostic as exc:
+                if exc.data["code"] != "WORKSPACE_PAUSED":
+                    raise
+                return False
+            self.recovered = True
+            self.service.expire_payloads(session=self.session)
+        return True
+
+    def recover(self):
+        with self.service.storage.transaction(
+            write=True, execution=True, session=self.session
+        ) as (conn, _, _):
+            rows = conn.execute(
+                "SELECT record FROM runs WHERE workspace_id=%s AND record->>'state'='running'",
+                (self.service.workspace,),
+            ).fetchall()
+            for row in rows:
+                run = row["record"]
+                for step in run["steps"].values():
+                    if step["state"] == "dispatching":
+                        step["state"] = (
+                            "unknown" if step["effect"] == "write" else "failed"
+                        )
+                        step["finished"] = now()
+                unknown = any(
+                    step["state"] == "unknown" for step in run["steps"].values()
+                )
+                self.service.finish_run(
+                    run,
+                    "unknown" if unknown else "failed",
+                    {"code": "WORKER_INTERRUPTED"},
+                )
+                self.service.update_run(conn, run)
+
+    def claim(self):
+        # Avoid advancing the history when the queue is empty.
+        with self.service.storage.lock():
+            with self.service.storage.transaction(
+                execution=True, session=self.session, locked=True
+            ) as (conn, _, _):
+                # A trigger's queued runs wait while it is paused, so that no
+                # write is repeated before someone has looked. They don't hold
+                # back the runs queued after them.
+                row = conn.execute(
+                    """
+                    SELECT record FROM runs r WHERE workspace_id=%s
+                      AND record->>'state'='queued'
+                      AND (record->>'trigger' IS NULL OR EXISTS (
+                        SELECT 1 FROM triggers t
+                        WHERE t.workspace_id=r.workspace_id
+                          AND t.id=r.record->>'trigger'
+                          AND t.record->>'state'='active'))
+                    ORDER BY created LIMIT 1
+                    """,
+                    (self.service.workspace,),
+                ).fetchone()
+            if not row:
+                return None
+            with self.service.storage.transaction(
+                write=True, execution=True, session=self.session, locked=True
+            ) as (conn, _, _):
+                run = row["record"]
+                record = self.service.revision(conn, run["recipe"], run["revision"])
+                try:
+                    if not self.service.grant_valid(conn, run["actor"]):
+                        raise conflict("ACCESS_REVOKED")
+                    run["builds"] = self.service.executable(conn, record)
+                    run["runtime"] = self.service.runtime
+                    run.update(state="running", started=now())
+                except Diagnostic as exc:
+                    self.service.finish_run(run, "failed", exc.data)
+                self.service.update_run(conn, run)
+                return run, record
+
+    def run_once(self):
+        claimed = self.claim()
+        if not claimed:
+            return False
+        run, record = claimed
+        if run["state"] != "running":
+            return True
+        executor = LiveExecutor(self, run, record)
+        diagnostic = None
+        output = None
+        try:
+
+            async def invoke():
+                return await asyncio.wait_for(
+                    execute(
+                        record["lock"]["plan"],
+                        record["lock"]["manifests"],
+                        self.service.decrypt(run["inputs"]),
+                        executor,
+                    ),
+                    timeout=self.service.run_timeout,
+                )
+
+            output = asyncio.run(invoke())
+        except TimeoutError:
+            diagnostic = {"code": "RUN_DEADLINE"}
+        except Diagnostic as exc:
+            diagnostic = exc.data
+        except Exception:
+            diagnostic = {"code": "WORKER_OPERATIONAL_FAILURE"}
+            if self.session.closed or self.session.broken:
+                raise
+        finally:
+            executor.close()
+        with self.service.storage.transaction(write=True, session=self.session) as (
+            conn,
+            _,
+            _,
+        ):
+            run = self.service.run_record(conn, run["id"])
+            if (
+                diagnostic
+                and diagnostic.get("step")
+                and diagnostic["step"] not in run["steps"]
+            ):
+                step = diagnostic["step"]
+                # The step failed before its call was reserved, so nothing
+                # was sent.
+                run["steps"][step] = {
+                    "step": step,
+                    "state": "failed",
+                    "sent": False,
+                    "diagnostic": diagnostic,
+                    "finished": now(),
+                }
+            for step in run["steps"].values():
+                if step["state"] == "dispatching":
+                    step["state"] = (
+                        "unknown" if step.get("effect") == "write" else "failed"
+                    )
+                    step["finished"] = now()
+            unresolved = any(
+                step["state"] == "unknown" and step.get("effect") == "write"
+                for step in run["steps"].values()
+            )
+            state = (
+                "unknown"
+                if unresolved
+                else "cancelled"
+                if run.get("cancelRequested")
+                else "failed"
+                if diagnostic
+                else "succeeded"
+            )
+            if state == "succeeded":
+                run["outputs"] = self.service.encrypt(output)
+            self.service.finish_run(run, state, diagnostic)
+            self.service.update_run(conn, run)
+        return True
+
+    def serve(self, once=False, stop=None):
+        """Claim and execute queued runs until `stop` is set.
+
+        A pause closes dispatch without stopping the worker: it keeps polling
+        and claims again once execution resumes, so resuming needs nothing on
+        the host. Unverified history still stops it, because recovery needs an
+        operator and the execution slot. With `once`, a pause is reported.
+        """
+        stop = stop or threading.Event()
+        with self.ownership():
+            last_cleanup = time.monotonic()
+            while not stop.is_set():
+                if time.monotonic() - last_cleanup >= 3600:
+                    self.service.expire_payloads(session=self.session)
+                    last_cleanup = time.monotonic()
+                try:
+                    if not self.prepare():
+                        raise conflict("WORKSPACE_PAUSED")
+                    worked = self.run_once()
+                except Diagnostic as exc:
+                    if once or exc.data["code"] != "WORKSPACE_PAUSED":
+                        raise
+                    worked = False
+                if once:
+                    return
+                if not worked:
+                    stop.wait(0.5)

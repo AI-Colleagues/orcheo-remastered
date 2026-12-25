@@ -1,0 +1,48 @@
+name: MVP acceptance
+on:
+  push:
+  pull_request:
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: orcheo
+          POSTGRES_PASSWORD: test-only
+          POSTGRES_DB: orcheo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U orcheo"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ORCHEO_TEST_DSN: postgresql://orcheo:test-only@localhost:5432/orcheo_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked --python 3.12
+      - run: uv run --locked python project/checks/langgraph_semantics.py
+      - run: uv run --locked pytest
+
+  # Physical base-backup and WAL recovery drills. Each drill starts and
+  # restores its own PostgreSQL 17 cluster as the runner user, so this job
+  # needs the server binaries rather than a database service.
+  restore-drills:
+    runs-on: ubuntu-latest
+    env:
+      ORCHEO_PHYSICAL_RESTORE: "1"
+      ORCHEO_PG_BINDIR: /usr/lib/postgresql/17/bin
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PostgreSQL 17
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends postgresql-17
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked --python 3.12
+      - run: uv run --locked pytest tests/test_physical_restore.py

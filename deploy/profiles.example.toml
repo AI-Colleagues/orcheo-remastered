@@ -1,0 +1,40 @@
+# Candidate upstream builds for curation. Install and verify exact artifacts
+# before use; paths below assume a self-contained Linux installation.
+# The verified arm64 profile uses /lib. Add /lib64 on architectures requiring that loader path.
+
+[profiles.github]
+package = "github"
+command = ["/opt/orcheo/servers/github/github-mcp-server", "stdio", "--read-only", "--tools", "get_latest_release"]
+artifacts = ["/opt/orcheo/servers/github/github-mcp-server"]
+readOnlyPaths = ["/usr", "/lib", "/opt/orcheo/servers/github", "/etc/ssl/certs", "/etc/resolv.conf"]
+credentialEnv = "GITHUB_PERSONAL_ACCESS_TOKEN"
+testCredentialRef = "ORCHEO_GITHUB_TEST_TOKEN"
+timeout = 30
+
+[[profiles.github.contractTests."github.get_latest_release"]]
+args = { owner = "YOUR_TEST_OWNER", repo = "YOUR_TEST_REPO" }
+# Freeze a release in the test repository and enter its reviewed tag/body.
+expect = { tag_name = "v1.0.0", body = "Test release notes." }
+
+[[profiles.github.contractTests."github.get_latest_release"]]
+args = { owner = "YOUR_TEST_OWNER", repo = "KNOWN_ABSENT_TEST_REPO" }
+expectError = "MCP_TOOL_ERROR"
+
+[profiles.filesystem]
+package = "filesystem"
+command = ["/opt/orcheo/servers/node/bin/node", "/opt/orcheo/servers/filesystem/node_modules/@modelcontextprotocol/server-filesystem/dist/index.js", "--confine-roots", "/exports"]
+artifacts = ["/opt/orcheo/servers/node", "/opt/orcheo/servers/filesystem"]
+readOnlyPaths = ["/usr", "/lib", "/opt/orcheo/servers/node", "/opt/orcheo/servers/filesystem"]
+exportDirectory = "/srv/orcheo/exports"
+testExportDirectory = "/srv/orcheo/contract-test-exports"
+timeout = 15
+
+[[profiles.filesystem.contractTests."filesystem.write_file"]]
+args = { path = "/exports/contract.md", content = "Test release notes." }
+# Use the exact decoded success value observed from the reviewed build.
+expect = "Successfully wrote to /exports/contract.md"
+
+# Create a directory at testExportDirectory/deny.md so write_file fails.
+[[profiles.filesystem.contractTests."filesystem.write_file"]]
+args = { path = "/exports/deny.md", content = "Test release notes." }
+expectError = "MCP_TOOL_ERROR"

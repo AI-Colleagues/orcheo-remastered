@@ -1,0 +1,9 @@
+{
+  "attempt": "authoring-09",
+  "pass": false,
+  "toolCalls": 0,
+  "diagnostics": [
+    "Grader could not validate final artifacts: ValueError: Preview failed: [{'code': 'INVALID_SOURCE'}]",
+    "Agent exit=1, tool calls=0"
+  ]
+}

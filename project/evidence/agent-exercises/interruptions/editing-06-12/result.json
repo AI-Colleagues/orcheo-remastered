@@ -1,0 +1,9 @@
+{
+  "attempt": "editing-06",
+  "pass": false,
+  "toolCalls": 0,
+  "diagnostics": [
+    "Grader could not validate final artifacts: ValueError: Preview failed: [{'code': 'UNKNOWN_ARGUMENT', 'severity': 'error', 'source': {'file': '/tmp/orcheo-release-gates.j9bunK/orcheo-editing-06-51arjjcd/work/release.py', 'line': 13, 'column': 62}, 'step': 'save', 'path': '/steps/save/args/contents', 'expected': ['path', 'content'], 'hint': 'Rename contents to content.'}]",
+    "Agent exit=1, tool calls=0"
+  ]
+}

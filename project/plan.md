@@ -792,6 +792,11 @@ rules forbid nested user namespaces was only simulated, with bubblewrap's
 
 - [ ] On the production host, run `orcheo doctor` and see whether it reports
       `BROWSER_SANDBOX_UNAVAILABLE`.
+- [ ] On Linux, see that a refused sandbox is recognized where the host is
+      what refuses it: under bubblewrap's `--disable-userns`, and on a host
+      whose AppArmor rules forbid nested user namespaces (added 2026-12-25).
+      `orcheo doctor` should report `BROWSER_SANDBOX_UNAVAILABLE` there;
+      `BROWSER_START_FAILED` would mean it wasn't recognized.
 - [x] Hold the browser's limits below page JavaScript, after review showed
       that a page could send a `POST` as it closed and open a WebSocket from a
       worker. A failing page no longer fails its call, a result too large stays
@@ -813,6 +818,14 @@ The test of a WebSocket over HTTP/2 needs `node`.
 server's environment had had no test, whatever the line above says, and now
 have one. Each of the review's fixes has a test that fails without it, and the
 suite passes on macOS with `--synthetic`.
+
+2026-12-25, after a review of the pull request: a page that moved itself on to
+an address that failed was reported as read, and any failure to start Chromium
+turned its sandbox off. Both are fixed. Removing limits and guards one at a
+time then found more than forty that no test held, so the two notes above
+claimed too much. Each of those now has a test, as do the ones the review
+named. That doesn't show none is left. All of this was run on macOS with
+`--synthetic`.
 
 Deferred by the owner on 2026-12-25: whatever else the crawler workflows need
 is settled when they migrate.

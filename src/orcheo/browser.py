@@ -39,6 +39,8 @@ from .mcp import PROTOCOL
 CALL_SECONDS = 100
 PAGE_SECONDS = 60
 CONNECT_SECONDS = 15
+# The longest the browser may take to say what it wants of the proxy.
+OPENING_SECONDS = 30
 CONCURRENCY = 3
 # A page that moves itself is settled again, this often at most.
 MOVES = 5
@@ -355,7 +357,9 @@ class Gate:
         that offers HTTP/2. A WebSocket without TLS starts in plain text, and
         one with TLS offers only HTTP/1.1."""
         try:
-            opening, protocols = await asyncio.wait_for(client_hello(reader), 30)
+            opening, protocols = await asyncio.wait_for(
+                client_hello(reader), OPENING_SECONDS
+            )
         except (
             OSError,
             ValueError,
@@ -390,7 +394,9 @@ class Gate:
     async def handle(self, reader, writer):
         upstream = None
         try:
-            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 30)
+            head = await asyncio.wait_for(
+                reader.readuntil(b"\r\n\r\n"), OPENING_SECONDS
+            )
             line, _, headers = head.partition(b"\r\n")
             method, target, version = line.split(b" ")
             tunnel = method == b"CONNECT"

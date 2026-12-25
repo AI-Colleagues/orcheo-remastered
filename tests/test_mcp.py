@@ -1,12 +1,15 @@
 """Raw protocol decoder checks independent of normalized recipe fixtures."""
 
 import json
+import os
+import sys
+from types import SimpleNamespace
 
 import pytest
 
 from orcheo.catalog import Catalog
 from orcheo.core import Diagnostic
-from orcheo.mcp import decode_result, fingerprint
+from orcheo.mcp import build_digest, decode_result, fingerprint, launch, sandbox
 
 CATALOG = Catalog()
 RELEASE = CATALOG.resolve("github.get_latest_release")[1]
@@ -77,3 +80,27 @@ def test_notifying_server_rechecks_a_changed_expected_tool_set(monkeypatch):
     expected = {"filesystem.write_file": "fingerprint"}
     session.prepare(expected)
     assert calls == [expected]
+
+
+@pytest.mark.parametrize("package", ["filesystem", "github", "tracker"])
+def test_only_github_among_local_servers_reaches_the_network(
+    tmp_path, monkeypatch, package
+):
+    monkeypatch.setattr(os, "uname", lambda: SimpleNamespace(sysname="Linux"))
+    profile = {
+        "command": [sys.executable],
+        "artifacts": [__file__],
+        "exportDirectory": str(tmp_path),
+    }
+    binding = {"package": package, "build": build_digest(profile)}
+    command, _ = launch(profile, binding)
+    assert command[0] == "/usr/bin/bwrap" and "--unshare-all" in command
+    assert ("--share-net" in command) == (package == "github")
+
+
+@pytest.mark.parametrize(
+    "path", ["relative", "/", "/home", "/root", "/exports", "/run", "/var"]
+)
+def test_the_sandbox_is_not_shown_the_hosts_own_directories(path):
+    with pytest.raises(Diagnostic, match="INVALID_SANDBOX_MOUNT"):
+        sandbox(["/usr", path])

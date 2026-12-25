@@ -4,6 +4,7 @@
 import asyncio
 import datetime
 import gzip
+import ipaddress
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import sys
 import threading
 import time
 import tracemalloc
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +29,7 @@ from cryptography.x509.oid import NameOID
 from psycopg.types.json import Jsonb
 
 from orcheo import browser, bundled, doctor, worker
+from orcheo import compatibility as compatibility_module
 from orcheo import service as service_module
 from orcheo.catalog import Catalog
 from orcheo.compatibility import runtime_check
@@ -377,10 +380,71 @@ def test_public_addresses(address):
         "2002:7f00:1::",
         "64:ff9b::a00:1",
         "2001:0:4136:e378:8000:63bf:f5ff:fffe",
+        # Python calls these global: only the address they carry says no.
+        "::ffff:100.64.0.1",
+        "::ffff:224.0.0.1",
     ],
 )
 def test_private_addresses(address):
     assert not browser.is_public(address)
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "::ffff:10.0.0.1",
+        "2002:a00:1::1",  # 6to4
+        "2001:0:4136:e378:8000:63bf:f5ff:fffe",  # Teredo, to 10.0.0.1
+        "64:ff9b::a00:1",  # NAT64
+    ],
+)
+def test_an_address_is_judged_by_the_one_it_carries(address, monkeypatch):
+    """Whatever Python makes of the outer one, which has differed between
+    releases of 3.12."""
+    is_global = ipaddress.IPv6Address.is_global
+    assert is_global
+    monkeypatch.setattr(ipaddress.IPv6Address, "is_global", property(lambda _: True))
+    assert not browser.is_public(address)
+
+
+def test_a_name_that_cannot_be_encoded_does_not_resolve():
+    with pytest.raises(OSError):
+        asyncio.run(browser.Gate().resolve("a" * 70 + ".example", 443))
+
+
+def test_the_gate_leaves_time_for_the_later_addresses(monkeypatch):
+    """An address that never answers mustn't use up the whole wait."""
+
+    async def open_connection(address, port):
+        if address != "1.1.1.1":
+            await asyncio.sleep(60)
+        return "reader", "writer"
+
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
+    monkeypatch.setattr(browser, "CONNECT_SECONDS", 1)
+    found = asyncio.run(browser.Gate().connect(["93.184.216.34", "1.1.1.1"], 443))
+    assert found == ("reader", "writer")
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        # A record that holds nothing, and one longer than TLS allows.
+        b"\x16\x03\x01\x00\x00",
+        b"\x16\x03\x01\x4e\x20\x01\xff\xff\xff" + bytes(19996),
+        # A hello that goes on past what any client sends.
+        (b"\x16\x03\x01\x40\x00\x01\xff\xff\xff" + bytes(16380)) * 6,
+    ],
+)
+def test_the_gate_does_not_go_on_reading_what_is_no_client_hello(data):
+    async def read():
+        reader = asyncio.StreamReader()
+        reader.feed_data(data)
+        reader.feed_eof()
+        return await browser.client_hello(reader)
+
+    with pytest.raises(ValueError):
+        asyncio.run(read())
 
 
 def test_the_gate_checks_every_address_a_name_has(monkeypatch):
@@ -588,6 +652,71 @@ def test_the_gate_passes_one_request_on_a_connection():
     through_the_gate(OPEN, exchange)
 
 
+def test_the_gate_asks_a_site_to_close_and_passes_it_nothing_of_the_proxys():
+    async def exchange(reader, writer, request, received):
+        writer.write(
+            request(
+                "GET",
+                "Connection: keep-alive\r\nProxy-Connection: keep-alive\r\n"
+                "Proxy-Authorization: Basic c2VjcmV0\r\n",
+            )
+        )
+        await reader.read(65536)
+        head = received[0].lower().split(b"\r\n")
+        assert [line for line in head if line.startswith(b"connection:")] == [
+            b"connection: close"
+        ]
+        assert not [line for line in head if line.startswith(b"proxy-")], head
+
+    through_the_gate(OPEN, exchange)
+
+
+@pytest.mark.parametrize(
+    "target", ["https://{}/a", "ftp://{}/a", "/a", "{}"]
+)
+def test_the_gate_sends_nothing_but_plain_http_without_a_tunnel(target):
+    """Anything else would go to the site in the clear."""
+
+    async def exchange(reader, writer, request, received):
+        host = request("GET").split(b"Host: ")[1].split(b"\r\n")[0].decode()
+        line = f"GET {target.format(host)} HTTP/1.1\r\nHost: {host}\r\n\r\n"
+        writer.write(line.encode())
+        assert (await reader.read()).startswith(b"HTTP/1.1 502")
+        assert received == []
+
+    through_the_gate(OPEN, exchange)
+
+
+def test_the_gate_stops_holding_headers_that_do_not_end(monkeypatch):
+    monkeypatch.setattr(browser, "HEAD_BYTES", 100)
+    answer = b"HTTP/1.1 200 OK\r\n" + b"A: " + b"x" * 1000
+
+    async def exchange(reader, writer, request, received):
+        writer.write(request("GET"))
+        # Before the site is done, which it may never be.
+        assert await reader.readexactly(len(answer)) == answer
+
+    through_the_gate(answer, exchange)
+
+
+def test_the_gate_gives_up_on_a_browser_that_says_nothing(monkeypatch):
+    monkeypatch.setattr(browser, "OPENING_SECONDS", 0.2)
+
+    async def silent(reader, writer, request, received):
+        assert (await reader.read()).startswith(b"HTTP/1.1 502")
+        assert received == []
+
+    async def silent_tunnel(reader, writer, request, received):
+        host = request("GET").split(b"Host: ")[1].split(b"\r\n")[0].decode()
+        writer.write(f"CONNECT {host} HTTP/1.1\r\n\r\n".encode())
+        await reader.readuntil(b"\r\n\r\n")
+        assert await reader.read() == b""
+        assert not any(received), received
+
+    through_the_gate(OPEN, silent)
+    through_the_gate(OPEN, silent_tunnel)
+
+
 def test_the_gate_passes_nothing_sent_behind_a_request():
     async def exchange(reader, writer, request, received):
         writer.write(request("GET") + request("POST", "Content-Length: 4\r\n", "data"))
@@ -658,6 +787,28 @@ def test_launch_needs_chromium(monkeypatch, tmp_path):
         bundled.launch(synthetic=True)
 
 
+@pytest.mark.parametrize("returncode, finished", [(1, True), (0, False)])
+def test_a_download_that_did_not_finish_is_reported(
+    monkeypatch, tmp_path, returncode, finished
+):
+    if finished:
+        installation(tmp_path)
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path))
+    result = SimpleNamespace(returncode=returncode)
+    monkeypatch.setattr(bundled.subprocess, "run", lambda *_, **__: result)
+    with pytest.raises(Diagnostic, match="BROWSER_INSTALL_FAILED"):
+        bundled.install()
+
+
+def test_the_browser_is_confined_on_linux_only(monkeypatch):
+    """Elsewhere it runs unconfined only where that is asked for."""
+    monkeypatch.setattr(bundled, "installed", lambda env=None: True)
+    monkeypatch.setattr(os, "uname", lambda: SimpleNamespace(sysname="Darwin"))
+    with pytest.raises(Diagnostic, match="LINUX_SANDBOX_REQUIRED"):
+        bundled.launch()
+    assert bundled.probe() == "LINUX_SANDBOX_REQUIRED"
+
+
 def installation(path):
     """PLAYWRIGHT_BROWSERS_PATH holding what a finished install leaves."""
     name = bundled.locations({"PLAYWRIGHT_BROWSERS_PATH": str(path)})[1].name
@@ -703,6 +854,32 @@ def locked(tmp_path):
     (tmp_path / "locked").chmod(0)
     yield str(tmp_path / "locked" / "browsers")
     (tmp_path / "locked").chmod(0o700)
+
+
+def test_doctor_reports_a_package_that_the_bundled_browser_hides():
+    shipped = browser.manifest()["version"]
+
+    class Conn:
+        def execute(self, query, args=()):
+            rows = []
+            if "FROM packages" in query:
+                rows = [
+                    {"version": shipped, "manifest": {"package": "browser"}},
+                    # The bundled server's own, and a version it doesn't have.
+                    {"version": shipped, "manifest": browser.manifest()},
+                    {"version": "2.0.0", "manifest": {"package": "browser"}},
+                ]
+            # No table of sign-ins, and no connection.
+            return SimpleNamespace(
+                fetchall=lambda: rows, fetchone=lambda: {"name": None}
+            )
+
+    report = doctor.Report()
+    doctor.check_connections(report, {}, {}, Conn(), "workspace")
+    found = [(item["check"], item.get("code")) for item in report.checks]
+    assert [item for item in found if item[0].startswith("package ")] == [
+        (f"package browser {shipped}", "PACKAGE_NAME_IN_USE")
+    ]
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can enter any directory")
@@ -821,6 +998,8 @@ def test_a_page_that_fails_is_data(call, sites):
         "navigation_failed",
     ]
     assert len(private.requests) == seen
+    # Told apart before anything is opened.
+    assert pages[-1]["detail"] == "The name doesn't resolve."
 
 
 def html(body, status=200, *headers):
@@ -1484,6 +1663,26 @@ def test_the_filter_lets_a_request_that_is_gone_be():
     ]
 
 
+def test_the_filter_drops_what_described_the_body_as_it_was():
+    """The body it takes is decoded, so what said how it was sent is stale."""
+    sent = {}
+
+    class Session:
+        async def send(self, method, params):
+            sent[method] = params
+            return {"stream": "1", "data": "<p>", "eof": True}
+
+    stale = ["Content-Encoding", "Content-Length", "Transfer-Encoding"]
+    headers = [{"name": name, "value": "x"} for name in [*stale, "Content-Type"]]
+    event = paused(responseStatusCode=200, responseHeaders=headers)
+    asyncio.run(browser.Filter(Session()).decide(event))
+    kept = sent["Fetch.fulfillRequest"]["responseHeaders"]
+    assert [item["name"] for item in kept] == [
+        "Content-Type",
+        "Content-Security-Policy",
+    ]
+
+
 @chromium
 def test_no_service_worker_script_is_fetched(inside, sites, monkeypatch):
     """A page can reach the real register() past Playwright's override, so the
@@ -1606,6 +1805,19 @@ def test_webrtc_sends_nothing(inside, sites):
             listener.recv(2000)
     finally:
         listener.close()
+
+
+@chromium
+def test_a_page_is_closed_once_it_has_been_read(inside, sites):
+    """With everything it held: its cookies, storage and whatever still ran."""
+    site = sites[0]
+
+    async def steps(server):
+        urls = [site.url + "/", "https://nothing.invalid/"]
+        await visit_all("read_pages", urls)(server)
+        return server.browser.contexts
+
+    assert inside([site.address], steps) == []
 
 
 @chromium
@@ -1841,6 +2053,55 @@ def stubbed(visit):
     return server
 
 
+@pytest.mark.parametrize(
+    "name, arguments",
+    [
+        ("open_page", {"urls": ["https://events.example/"]}),
+        ("read_pages", {"urls": []}),
+        ("read_pages", {"urls": ["https://events.example/"], "headers": {}}),
+        ("read_pages", None),
+        ("read_pages", {"urls": ["https://events.example/"]}),
+    ],
+)
+def test_a_call_that_cannot_be_made_fails_without_saying_why(name, arguments):
+    """What isn't a contract's tool with its arguments opens nothing, and what
+    goes wrong inside, as where Chromium doesn't start, stays inside."""
+    called = []
+
+    class Browser:
+        async def call(self, tool, arguments):
+            called.append(tool)
+            raise RuntimeError("/srv/secret/chromium")
+
+    params = {"name": name, "arguments": arguments}
+    result = asyncio.run(
+        browser.answer(Browser(), browser.manifest(), "tools/call", params)
+    )
+    assert result == {"content": [{"type": "text", "text": "Failed."}], "isError": True}
+    fits = name == "read_pages" and arguments == {"urls": ["https://events.example/"]}
+    assert called == ([name] if fits else [])
+
+
+@pytest.mark.parametrize(
+    "starts, status", [(True, 0), (False, bundled.UNSANDBOXED), (None, 1)]
+)
+def test_the_probe_says_how_chromium_started(monkeypatch, starts, status):
+    closed = []
+
+    async def start(self):
+        if starts is None:
+            raise RuntimeError("no Chromium")
+        self.sandboxed = starts
+
+    async def close(self):
+        closed.append(True)
+
+    monkeypatch.setattr(browser.Browser, "start", start)
+    monkeypatch.setattr(browser.Browser, "close", close)
+    assert asyncio.run(browser.probe()) == status
+    assert closed == [True]
+
+
 def call_stubbed(visit, count):
     urls = [f"https://events.example/{number}" for number in range(count)]
     result = asyncio.run(stubbed(visit).call("run_script", {"urls": urls}))
@@ -1911,6 +2172,26 @@ def test_no_page_can_spoil_the_reply():
     assert pages[0]["value"] == pages[0]["detail"] == "\ufffd"
     assert pages[1]["value"] == {"\ufffd": "a\ufffd"}
     json.dumps(pages, ensure_ascii=False).encode()
+
+
+def test_a_page_whose_reading_raises_is_still_a_page():
+    async def visit(tool, url, arguments):
+        if url.endswith("0"):
+            raise RuntimeError("no context")
+        return {**browser.empty_page(tool, url), "value": float("nan")}
+
+    pages = call_stubbed(visit, 2)
+    assert [page["error"] for page in pages] == ["navigation_failed", "script_failed"]
+    json.dumps(pages, allow_nan=False)
+
+
+@chromium
+def test_a_result_is_measured_in_bytes(call, sites):
+    """The page holds it to a length, which may be far fewer."""
+    (page,) = call(
+        "run_script", urls=[sites[0].url + "/"], script="() => 'é'.repeat(300000)"
+    )
+    assert page["error"] == "result_too_large", page["error"]
 
 
 def test_a_value_too_deep_to_send_does_not_stop_the_server():
@@ -2001,6 +2282,64 @@ def test_strings_a_page_cuts_in_half(call, sites):
 
 
 @chromium
+def test_what_is_read_from_a_page_has_limits(call, sites):
+    site = sites[0]
+    names = "".join(f"<meta property='og:{n}' content='v'>" for n in range(60))
+    long_url = "/" + "u" * 3000
+    links = "".join(f"<a href='/l{n}'>l</a>" for n in range(400))
+    html_type = [("Content-Type", "text/html")]
+    jsonld = "<script type='application/ld+json'>{}</script>"
+    site.pages["/many-links"] = (
+        200,
+        html_type,
+        f"<a href='mailto:a@example.org'>mail</a><a href='{long_url}'>long</a>"
+        f"{links}".encode(),
+    )
+    site.pages["/long-text"] = (
+        200,
+        html_type,
+        f"<meta name='author' content='someone'><meta name='robots' content='all'>"
+        f"{names}<p>{'word ' * 12000}".encode(),
+    )
+    site.pages["/much-data"] = (
+        200,
+        html_type,
+        (jsonld.format('{"n": 1}') + jsonld.format(json.dumps({"n": "x" * 100_000})))
+        .encode(),
+    )
+    many, long, data = call(
+        "read_pages",
+        urls=[site.url + path for path in ("/many-links", "/long-text", "/much-data")],
+    )
+    assert len(many["links"]) == 300 and many["truncated"]
+    assert all(link["url"].startswith("http") for link in many["links"])
+    assert many["links"][0]["url"] == (site.url + long_url)[:2000]
+    assert len(long["text"]) == 50000 and long["truncated"]
+    assert len(long["meta"]) == 50 and all(k.startswith("og:") for k in long["meta"])
+    assert data["jsonld"] == [{"n": 1}] and data["truncated"]
+
+
+def test_what_a_page_gives_is_held_to_the_results_shape():
+    """Its markup can hide the document's own properties behind elements."""
+    found = {
+        "title": {},
+        "text": None,
+        "links": ["no", {"url": 5, "text": None}],
+        "meta": None,
+        "jsonld": None,
+        "truncated": 1,
+    }
+    assert browser.read_fields(found) == {
+        "title": "",
+        "text": "",
+        "links": [{"url": "5", "text": ""}],
+        "meta": {},
+        "jsonld": [],
+        "truncated": True,
+    }
+
+
+@chromium
 def test_a_large_value_does_not_leave_the_page(inside, sites):
     site = sites[0]
     size = 30_000_000
@@ -2014,6 +2353,12 @@ def test_a_large_value_does_not_leave_the_page(inside, sites):
             f"() => {{ const big = 'x'.repeat({size}); JSON.stringify = () => big;"
             " return 1 }",
             "() => { history.pushState(null, '', '/' + 'u'.repeat(100000)); return 1 }",
+            # Nor by giving back what only turns into a string afterwards, or
+            # by keeping a message from being cut.
+            f"() => {{ const big = 'x'.repeat({size});"
+            " JSON.stringify = () => ({toString: () => big}); return 1 }",
+            "() => { String.prototype.slice = function () { return String(this) };"
+            f" throw new Error('x'.repeat({size})) }}",
         ]:
             tracemalloc.start()
             (page,) = await visit_all("run_script", [site.url + "/"], script=script)(
@@ -2029,9 +2374,12 @@ def test_a_large_value_does_not_leave_the_page(inside, sites):
         "script_failed",
         "result_too_large",
         None,
+        "script_failed",
+        "script_failed",
     ]
     assert all(peak < size / 3 for _, peak in results), [p for _, p in results]
     assert len(results[1][0]["detail"]) <= 300
+    assert results[1][0]["detail"].startswith("Error: xxx")
     assert len(results[3][0]["final_url"]) == browser.URL_CHARS
 
 
@@ -2458,6 +2806,7 @@ workflow = graph.compile(name="release-notes", output={"saved": state.save})
     assert result["browser"] == "BROWSER_NOT_INSTALLED"
 
 
+@chromium
 @database
 @pytest.mark.parametrize(
     "version,name",
@@ -2659,6 +3008,90 @@ def test_publish_and_run(tmp_path, monkeypatch):
     assert finished["outputs"] == {"pages": [page]}
     # A call may take longer than a local server is waited for by default.
     assert waits == [bundled.TIMEOUT] and browser.CALL_SECONDS < bundled.TIMEOUT
+
+
+@database
+@pytest.mark.parametrize("synthetic", [False, True])
+def test_the_runtime_check_confines_the_browser_it_starts(
+    tmp_path, monkeypatch, synthetic
+):
+    service, *_ = published_reading(tmp_path)
+    probed = []
+    monkeypatch.setattr(bundled, "probe", lambda **options: probed.append(options))
+    # Which would want Linux's cgroups.
+    monkeypatch.setattr(
+        compatibility_module, "execution_slot", lambda *_, **__: nullcontext()
+    )
+    service.storage.pause(
+        lambda conn: service.authorize(conn, TOKEN, "administer"), True
+    )
+    runtime_check(service, TOKEN, synthetic=synthetic)
+    assert probed == [{"synthetic": synthetic}]
+
+
+@database
+def test_a_failed_browser_check_does_not_outlive_its_runtime(tmp_path, monkeypatch):
+    service, revision, address, _ = published_reading(tmp_path)
+    monkeypatch.setattr(bundled, "probe", lambda **_: "BROWSER_NOT_INSTALLED")
+    assert check_runtime(service)["blocked"] == [revision]
+
+    def start(revision):
+        key = service.epoch(TOKEN)["epoch"] + ":" + new_id()
+        inputs = {"site": address}
+        service.submit(TOKEN, "release-notes", revision, inputs, [], None, key)
+
+    with pytest.raises(Diagnostic, match="CONTRACT_EVIDENCE_REQUIRED"):
+        start(revision)
+    service.runtime = "upgraded-runtime"
+    start(publish_reading(service, revision)[0])
+
+
+@database
+def test_a_build_nothing_tested_is_not_approved(tmp_path):
+    """One that no connection uses has passed no test of its own."""
+    service, _, _ = environment(tmp_path)
+    service.profiles["spare"] = dict(service.profiles["filesystem"])
+    service.storage.pause(
+        lambda conn: service.authorize(conn, TOKEN, "administer"), True
+    )
+    result = runtime_check(
+        service,
+        TOKEN,
+        synthetic=True,
+        profile_name="spare",
+        candidate_build=build_digest(service.profiles["spare"]),
+    )
+    assert result["approved"] is False, result
+
+
+@pytest.mark.parametrize("synthetic", [False, True])
+def test_the_worker_confines_the_browser_it_starts(monkeypatch, synthetic):
+    launched = []
+
+    def launch(**options):
+        launched.append(options)
+        raise Diagnostic("LINUX_SANDBOX_REQUIRED", exit_code=3)
+
+    monkeypatch.setattr(bundled, "launch", launch)
+    service = SimpleNamespace(
+        run_timeout=60,
+        storage=SimpleNamespace(
+            transaction=lambda **_: nullcontext((None, None, None))
+        ),
+        run_record=lambda conn, run_id: None,
+        check_pin=lambda conn, definition: bundled.connection(),
+    )
+    running = SimpleNamespace(service=service, session=None, synthetic=synthetic)
+    record = {"lock": {"plan": {"steps": {}}}}
+    executor = worker.LiveExecutor(running, {"id": "run"}, record)
+    executor.gate = lambda conn, run: None
+    definition = {
+        "tool": "browser.read_pages",
+        "pin": {"connectionId": bundled.CONNECTION_ID},
+    }
+    with pytest.raises(Diagnostic, match="LINUX_SANDBOX_REQUIRED"):
+        executor.prepare(definition, {})
+    assert launched == [{"synthetic": synthetic}]
 
 
 @database

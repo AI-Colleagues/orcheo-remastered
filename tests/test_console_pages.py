@@ -400,6 +400,26 @@ def test_saving_access_does_not_restore_what_was_taken_away(tmp_path):
     assert result == {"refused": True, "sent": [], "stillOpen": 0}
 
 
+def test_the_built_in_server_is_listed_apart_and_cannot_be_removed(tmp_path):
+    result = run_page(
+        tmp_path,
+        """
+        const same = { enabled: true, policyVersion: "1", policy: {}, allowedTools: [] };
+        api.connections = async () => [
+          { ...same, id: "builtin_browser", alias: "browser", package: "browser", kind: "builtin" },
+          { ...same, id: "conn_1", alias: "files", package: "filesystem" },
+        ];
+        dom.mount(await import("./console/page-connections.js"));
+        await dom.settle();
+        report({ shown: dom.text(), removes: dom.buttons("Remove").length });
+        """,
+    )
+    shown = result["shown"]
+    assert shown.index("Built into Orcheo") < shown.index("builtin_browser")
+    assert shown.index("builtin_browser") < shown.index("conn_1")
+    assert shown.count("builtin_browser") == 1 and result["removes"] == 1
+
+
 def test_a_check_says_why_the_browser_did_not_start(tmp_path):
     result = run_page(
         tmp_path,

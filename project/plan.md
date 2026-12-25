@@ -829,13 +829,23 @@ claimed too much. Each of those now has a test, as do the ones the review
 named. That doesn't show none is left. All of this was run on macOS with
 `--synthetic`.
 
+2026-12-26, after the pull request's second review: `read_pages` cuts a long
+page to fit where it had dropped it whole, Chromium gets 30 seconds to start,
+which count in the call's time, and Azure's platform address is refused. The
+requirements now except `run_script` from the ban on arbitrary scripts and
+state the built-in server's evidence rule. Each code fix has a test that fails
+without it, and the suite passes on macOS with `--synthetic`.
+
 Deferred by the owner on 2026-12-25: whatever else the crawler workflows need
 is settled when they migrate.
 
 Open question for the owner, 2026-12-25: should an administrator be able to
-disable the built-in connection? None can today, and a script given `arg` can
-send it to any public host with no write approval, so the only checks on that
-are who may publish and run recipes.
+disable the built-in connection? None can today. Both of its tools are reads,
+so no write approval covers what they send: run data in an address reaches
+that site, and a script given `arg` can send it to any public host. The only
+checks on that are who may publish and run recipes. The second review asked,
+on 2026-12-26, for the answer to be recorded in the requirements before
+release.
 
 ## M7 · Extend the graph language
 

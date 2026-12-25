@@ -26,7 +26,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from psycopg.types.json import Jsonb
 
-from orcheo import browser, bundled, doctor
+from orcheo import browser, bundled, doctor, worker
 from orcheo import service as service_module
 from orcheo.catalog import Catalog
 from orcheo.compatibility import runtime_check
@@ -1426,6 +1426,64 @@ def test_the_filter_refuses_a_signed_exchange(types):
     assert sent == ["Fetch.failRequest"]
 
 
+def decided(event, failing=None, error=RuntimeError):
+    """Have the filter decide `event` over a session that fails at `failing`.
+    Returns what it asked Chromium for, in order."""
+    sent = []
+
+    class Session:
+        async def send(self, method, params):
+            sent.append(method)
+            if method == failing:
+                raise error("gone")
+            return {"stream": "1", "data": "", "eof": True}
+
+    asyncio.run(browser.Filter(Session()).decide(event))
+    return sent
+
+
+def paused(kind="Document", method="GET", **response):
+    request = {"url": "https://events.example/", "method": method, "headers": {}}
+    return {"requestId": "1", "request": request, "resourceType": kind, **response}
+
+
+@pytest.mark.parametrize(
+    "event, failing",
+    [
+        (paused(responseStatusCode=200), "Fetch.takeResponseBodyAsStream"),
+        (paused(responseStatusCode=200), "IO.read"),
+        (paused(responseStatusCode=200), "IO.close"),
+        (paused(responseStatusCode=200), "Fetch.fulfillRequest"),
+        (paused("Script", responseStatusCode=200), "Fetch.continueResponse"),
+        (paused(responseStatusCode=302, responseHeaders=[{"name": "Location", "value": "/"}]),
+         "Fetch.continueRequest"),
+        (paused(), "Fetch.continueRequest"),
+    ],
+)
+def test_the_filter_ends_what_it_cannot_decide(event, failing):
+    """Released as it is, a document would reach the page without the policy."""
+    sent = decided(event, failing)
+    assert sent[-1] == "Fetch.failRequest" and sent.count("Fetch.failRequest") == 1
+    assert sent.index(failing) == len(sent) - 2 or failing == "IO.read", sent
+
+
+def test_the_filter_ends_what_raises_before_anything_is_sent(monkeypatch):
+    async def respond(self, event):
+        raise KeyError("responseStatusCode")
+
+    monkeypatch.setattr(browser.Filter, "respond", respond)
+    assert decided(paused(responseStatusCode=200)) == ["Fetch.failRequest"]
+
+
+def test_the_filter_lets_a_request_that_is_gone_be():
+    from playwright.async_api import Error
+
+    assert decided(paused(method="POST"), "Fetch.failRequest", Error) == [
+        "Fetch.failRequest",
+        "Fetch.failRequest",
+    ]
+
+
 @chromium
 def test_no_service_worker_script_is_fetched(inside, sites, monkeypatch):
     """A page can reach the real register() past Playwright's override, so the
@@ -1762,6 +1820,14 @@ def test_the_sandbox_stays_on_through_any_other_failure(fails_at, failure):
     assert [options["chromium_sandbox"] for options in launched] == [True]
     assert isinstance(raised, Error) and server.browser is None
     assert all(made.closed for made in browsers)
+
+
+@pytest.mark.parametrize("fails_at", ["new_page", "session", "Fetch.enable"])
+def test_nothing_is_opened_unless_the_filter_is_in_place(fails_at):
+    """A browser kept without it would serve the next call unfiltered."""
+    server, launched, [made], raised = start_with(RuntimeError("no"), fails_at=fails_at)
+    assert str(raised) == "no"
+    assert made.closed and server.browser is None and server.filter is None
 
 
 def stubbed(visit):
@@ -2576,13 +2642,39 @@ def run_reading(service, revision, address):
 
 @database
 @chromium
-def test_publish_and_run(tmp_path):
+def test_publish_and_run(tmp_path, monkeypatch):
     """A recipe reaches it with no profile, connections file or approval."""
+    waits = []
+
+    class Session(worker.StdioSession):
+        def __init__(self, command, env, timeout=30, lifetime=600):
+            super().__init__(command, env, timeout, lifetime)
+            waits.append(self.timeout)
+
+    monkeypatch.setattr(worker, "StdioSession", Session)
     service, revision, address, page = published_reading(tmp_path)
     compatibility(service)
     finished = run_reading(service, revision, address)
     assert finished["state"] == "succeeded", finished
     assert finished["outputs"] == {"pages": [page]}
+    # A call may take longer than a local server is waited for by default.
+    assert waits == [bundled.TIMEOUT] and browser.CALL_SECONDS < bundled.TIMEOUT
+
+
+@database
+def test_a_browser_without_its_own_sandbox_passes_the_runtime_check(
+    tmp_path, monkeypatch
+):
+    """Where the host refuses Chromium's sandbox, the tools still work."""
+    service, revision, _, _ = published_reading(tmp_path)
+    monkeypatch.setattr(
+        bundled, "probe", lambda **_: "BROWSER_SANDBOX_UNAVAILABLE"
+    )
+    result = check_runtime(service)
+    assert result["browser"] is None and result["contractTestsPassed"] is True
+    assert result["blocked"] == [] and result["checkedRevisions"] == [revision]
+    with service.storage.transaction() as (conn, _, _):
+        assert service.recorded(conn, "contract", service.browser_key()) is True
 
 
 def check_runtime(service):

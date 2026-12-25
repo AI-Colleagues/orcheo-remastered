@@ -1,5 +1,5 @@
 import { api, getToken, setSession } from "./api.js";
-import { callout, errorCallout, h, icon, replace, spinner } from "./ui.js";
+import { brandMark, callout, errorCallout, h, replace, spinner } from "./ui.js";
 
 const NOTICE_KEY = "orcheo.console.notice";
 
@@ -215,7 +215,7 @@ export function mount(root, ctx) {
       h(
         "div",
         { class: "signin-card" },
-        h("div", { class: "brand brand-large" }, icon("logo", { size: 30 }), h("span", null, "Orcheo")),
+        h("div", { class: "brand brand-large" }, brandMark(30), h("span", null, "Orcheo")),
         h("h1", { class: "signin-title", tabindex: "-1" }, consent ? "Sign in to connect an agent" : "Sign in to the console"),
         h(
           "p",

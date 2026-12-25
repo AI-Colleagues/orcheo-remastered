@@ -57,7 +57,6 @@ export function uid(prefix = "id") {
 const circle = (cx, cy, r) => `M${cx - r} ${cy}a${r} ${r} 0 1 0 ${2 * r} 0a${r} ${r} 0 1 0 ${-2 * r} 0`;
 
 const ICONS = {
-  logo: [circle(6, 6, 2.5), circle(18, 12, 2.5), circle(6, 18, 2.5), "M8.3 7.2 15.7 10.8M8.3 16.8l7.4-3.6M6 8.5v7"],
   overview: ["M4 4h6v7H4zM14 4h6v4h-6zM14 12h6v8h-6zM4 15h6v5H4z"],
   recipes: ["M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z", "M14 3v5h5M9 13h6M9 17h4"],
   runs: [circle(12, 12, 9), "M10 8.5v7l6-3.5z"],
@@ -85,6 +84,11 @@ const ICONS = {
   chevron: ["M9 6l6 6-6 6"],
   minus: ["M6 12h12"],
 };
+
+// The Orcheo mark, beside its name.
+export function brandMark(size) {
+  return h("img", { class: "brand-mark", src: "favicon.svg", width: size, height: size, alt: "" });
+}
 
 export function icon(name, { size = 16, label } = {}) {
   const svg = document.createElementNS(SVG_NS, "svg");

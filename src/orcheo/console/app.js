@@ -1,7 +1,7 @@
 // Orcheo console: hash router, session and application shell.
 
 import { api, claimSession, clearToken, getToken, isSession, releaseSession, setToken } from "./api.js";
-import { button, callout, errorCallout, h, icon, loading, pageHeader, poll, replace, statusPill } from "./ui.js";
+import { brandMark, button, callout, errorCallout, h, icon, loading, pageHeader, poll, replace, statusPill } from "./ui.js";
 import * as catalog from "./page-catalog.js";
 import * as connections from "./page-connections.js";
 import * as consent from "./page-consent.js";
@@ -219,7 +219,7 @@ function handleSessionError(error) {
       h(
         "div",
         { class: "boot-card" },
-        h("div", { class: "brand brand-large" }, icon("logo", { size: 28 }), h("span", null, "Orcheo")),
+        h("div", { class: "brand brand-large" }, brandMark(28), h("span", null, "Orcheo")),
         errorCallout(error, { retry: () => render() }),
         h("p", null, button("Sign out", { iconName: "logout", onClick: () => signOut() })),
       ),
@@ -271,7 +271,7 @@ function ensureShell() {
     h(
       "aside",
       { class: "sidebar" },
-      h("a", { class: "brand", href: "#/" }, icon("logo", { size: 22 }), h("span", null, "Orcheo"), h("span", { class: "brand-tag" }, "console")),
+      h("a", { class: "brand", href: "#/" }, brandMark(22), h("span", null, "Orcheo"), h("span", { class: "brand-tag" }, "console")),
       h("nav", { class: "nav", "aria-label": "Primary" }, h("ul", null, nav.map((item) => h("li", null, item.link)))),
       h("p", { class: "sidebar-footer" }, "Private workspace"),
     ),

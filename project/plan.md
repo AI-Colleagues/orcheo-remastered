@@ -740,7 +740,7 @@ Until it is attached, `orcheo doctor` passes with
 
 2026-12-25: the installation's other blockers and open questions, numbered as
 in the [operator findings](evidence/m6/operator-experience.md#findings), are
-deferred. Until each is done the
+still open. Until each is done the
 [operator guide](../deploy/README.md#installation) tells operators what to do
 by hand, and the owner decides whether the release gate can close without it.
 

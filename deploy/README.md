@@ -494,10 +494,17 @@ resumes. The console's compatibility check is `orcheo runtime check` and has the
 same requirements: execution paused and the worker service stopped, because the
 check takes the host's execution slot. Stop it with
 `systemctl stop orcheo-worker@<workspace>` and start it again after resuming.
-Connections files, package registration, grant tokens, server approval and
-loss acknowledgment stay in the CLI. A browser can't hold whole numbers beyond
-±9007199254740991 exactly, so the console refuses them; an agent or the HTTP
-API can send such inputs.
+Connections files, package registration, server approval, loss acknowledgment
+and setting an actor's token to a chosen value stay in the CLI. A browser can't
+hold whole numbers beyond ±9007199254740991 exactly, so the console refuses
+them; an agent or the HTTP API can send such inputs.
+
+The publish page keeps what you haven't published until the tab is closed or
+reloaded. If someone else publishes meanwhile, your draft stays on the revision
+it was written against until you choose to build on the new one. **Discard
+draft** starts again from the head. A form for a trigger, a connection's tools
+or a user's access saves nothing if someone changed those settings after you
+opened it; open it again and repeat your change.
 
 ## Sign-in by email
 

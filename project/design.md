@@ -904,7 +904,7 @@ loopback port in `ORCHEO_PORT`, 8745 by default, which `orcheo serve` binds.
 | `GET /runs/{id}` | Return state, step history, safe diagnostics and authorized named outputs. Each settled step records whether its call began sending, so a step that failed before dispatch reads as not sent. When the run did not succeed, list completed and unresolved writes first. |
 | `GET /runs` | List safe run summaries newest first, without inputs or outputs, optionally filtered by recipe and state. Page with `limit` (1 to 200, default 50) and `before`, the last run ID of the previous page. While history is unverified, only administer access may read it, as a snapshot. |
 | `POST /runs/{id}/cancel` | Cancel a queued run, or durably record the cancellation of a running run under the same lock used for dispatch and transport send. Acknowledgment guarantees that no new request will be sent for the run. Calls already sent still settle and record their outcomes. |
-| `GET /triggers`, `POST /triggers`, `PATCH /triggers/{id}`, `DELETE /triggers/{id}` | List triggers with read access. Create, update, pause, resume and delete them with execute access, as [schedules and webhooks](#schedules-and-webhooks) describes. Creating a trigger or pointing it at a revision checks the approval as `POST /runs` does. The caller becomes its owner, as they do when changing its inputs, schedule or webhook mapping. |
+| `GET /triggers`, `POST /triggers`, `PATCH /triggers/{id}`, `DELETE /triggers/{id}` | List triggers with read access. Create, update, pause, resume and delete them with execute access, as [schedules and webhooks](#schedules-and-webhooks) describes. Creating a trigger or pointing it at a revision checks the approval as `POST /runs` does. The caller becomes its owner, as they do when changing its inputs, schedule or webhook mapping. `GET /triggers/{id}?text=1` also returns the fixed inputs and the conditions as JSON text, for a form that sends them back. |
 | `POST /triggers/{id}/secret`, `POST /triggers/{id}/map`, `GET /triggers/{id}/firings` | Rotate a webhook secret and return it once, to a first-party sign-in only; the caller becomes the trigger's owner. Show the inputs and condition results a sample delivery would produce. List firings, newest first. |
 | `POST /hooks/{trigger_id}` | Public. Verify a webhook delivery and start at most one run for it, as [schedules and webhooks](#schedules-and-webhooks) describes. |
 
@@ -930,9 +930,21 @@ describes, and adds and
 changes users (their email address and permissions) on the Workspace page.
 With publish access it checks a recipe, shows the pins to accept, edits
 fixtures and publishes a new recipe or revision. A revision's page downloads
-its source, lock and fixtures. Grant tokens, connections files, package
-registration, server approval and loss acknowledgment remain CLI operations. A browser rounds whole numbers beyond
-±2⁵³, so the console refuses one that was typed into it. When the reply to a
+its source, lock and fixtures. Connections files, package registration, server
+approval, loss acknowledgment and setting an actor's token to a chosen value
+remain CLI operations.
+
+The publish page keeps an unpublished draft in the tab with the revision it
+builds on, so that a publication made meanwhile is refused as stale instead of
+overwritten. An unchanged draft follows the head, and any draft can be
+discarded. A form that sends a whole setting, such as a trigger's inputs or
+webhook mapping, a connection's disabled tools or an actor's permissions,
+reads the current value before saving and sends nothing if it changed since
+the form was filled. That is a check, not a lock: a change made between the
+two requests is still overwritten. JSON that was typed, or that the service
+returned as text, is sent as written, since JavaScript would write `1.0` back
+as `1`, which a webhook condition doesn't match. A browser rounds whole numbers
+beyond ±2⁵³, so the console refuses one that was typed into it. When the reply to a
 submission is lost, the launch page keeps that submission's request key for
 the same inputs, including after they are reviewed again, so submitting them
 can't start a second run.

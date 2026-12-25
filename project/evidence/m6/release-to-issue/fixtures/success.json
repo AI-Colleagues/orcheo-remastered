@@ -1,0 +1,24 @@
+{
+  "inputs": { "owner": "acme", "repo": "widget", "title": "Release v1.0.0" },
+  "steps": {
+    "fetch": {
+      "expectTarget": { "tool": "github_oauth.get_latest_release", "connection": "github", "connectionId": "conn_00741968ccdd46ef8641f7614f375511_9e537d06c5864c5bb772838caf9ffb5a" },
+      "expectArgs": { "owner": "acme", "repo": "widget" },
+      "returns": {
+        "id": 1,
+        "tag_name": "v1.0.0",
+        "html_url": "https://github.com/acme/widget/releases/tag/v1.0.0",
+        "prerelease": false,
+        "draft": false,
+        "body": "Notes"
+      }
+    },
+    "record": {
+      "expectTarget": { "tool": "linear.CreateIssue", "connection": "tracker", "connectionId": "conn_00741968ccdd46ef8641f7614f375511_2f620cdad42e46298fc15f8711350eb1" },
+      "expectArgs": { "title": "Release v1.0.0", "description": "Notes", "team": { "key": "ORCH" } },
+      "returns": {}
+    }
+  },
+  "expectCalls": ["fetch", "record"],
+  "expectOutputs": { "tag": "v1.0.0" }
+}

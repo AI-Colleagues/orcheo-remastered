@@ -31,11 +31,21 @@ Through `https://app.orcheo.cloud`:
 
 Remote connections `tracker` (`linear`, OAuth) and `source` (`github_remote`,
 GitHub's read-only repository tools, static token) are declared from the host
-with `orcheo connections apply`. Neither is signed in yet.
+with `orcheo connections apply`.
+
+`tracker` was then signed in from the console. So was `github`, a third
+connection that signs in to GitHub with OAuth through a GitHub App. `source`
+was never given a token and is now disabled, so **no static-token server is
+connected**, which the plan's trigger item still requires.
+
+A recipe published over MCP ran once against the real services: it read a test
+repository's release through `github` and created one Linear issue through
+`tracker` (see the [interface test](interface-test.md)). No trigger was
+involved.
 
 ## Not yet run
 
-- Remote connections, the release webhook, the 24-hour schedule, worker
-  takeover with a call in flight, upgrade checks, and authoring through `/mcp`:
-  these need the connections signed in from the console.
+- A static-token server, the release webhook and its event, the 24-hour
+  schedule, worker takeover with a call in flight, upgrade checks, and
+  authoring through `/mcp`.
 - Restore checks: deferred until a second disk is attached.

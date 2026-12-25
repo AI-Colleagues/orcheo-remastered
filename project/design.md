@@ -1493,6 +1493,32 @@ number fails with `script_failed`. In any text, half of a surrogate pair,
 which UTF-8 can't carry, becomes U+FFFD. A call loads three pages at once,
 gives each 60 seconds and returns what it has after 100.
 
+A result is about the document that was read, which needn't be the first
+answer: a page can move itself on, with a script, a `meta` or header refresh
+or a form. The address asked for has to answer with a status under 400. The
+server then follows the tab's main frame. It waits up to 5 seconds for the
+network to go quiet, then for a `wait_for` selector, then for a navigation
+that is under way, up to 10 seconds, after which the page is `timeout`. If the
+page has moved meanwhile, the waits start over for where it is now. The server
+reads in a JavaScript context that belongs to one document, so nothing from
+another can be read in its place, and judges that document: `status` and
+`final_url` are its own. A status of 400 or more is `http_<status>`. An
+address that couldn't be reached or was refused is `navigation_failed`,
+`blocked_address` or `page_too_large`, and a form that posts is one of these,
+since no `POST` leaves the browser. A document that no site sent, such as
+`about:blank` or a `blob:` one, is `navigation_failed`. If the page moves
+while it is being read, `read_pages` judges and reads where it went.
+`run_script` never runs a script twice, so there the page fails, with the
+destination's error if it has one and else `script_failed`. A page still
+moving after five rounds of this is `navigation_failed`.
+
+Two things are read as content and not judged. A page is read once its
+network goes quiet, so one that moves itself after a delay is read before it
+moves, unless `wait_for` names something that only the destination has. And
+what a page's own script does to one document, from rewriting it to changing
+its address without loading another, is that page's content, an application's
+own "not found" view included.
+
 A page's result is capped at 500 kB and a call's at 1.5 MB, so long pages
 can't all come back from one call. A result over the page's cap stays in the
 page. The caps bound what a page hands back, not the memory it can make

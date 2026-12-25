@@ -40,6 +40,10 @@ CALL_SECONDS = 100
 PAGE_SECONDS = 60
 CONNECT_SECONDS = 15
 CONCURRENCY = 3
+# A page that moves itself is settled again, this often at most.
+MOVES = 5
+# The longest to wait for a page that has set off to arrive.
+ARRIVAL_SECONDS = 10
 # A result must fit Orcheo's 2 MiB limit on one message.
 PAGE_BYTES = 500_000
 RESULT_BYTES = 1_500_000
@@ -167,6 +171,12 @@ class Refused(Exception):
 
 class ScriptError(Exception):
     """What a script raised in the page."""
+
+
+class Unreadable(Exception):
+    """A page with no document to read. Its arguments are the error, the detail,
+    and the status and address the page's result gives."""
+
 
 def is_public(address):
     ip = ipaddress.ip_address(address.split("%")[0])
@@ -560,6 +570,65 @@ class Filter:
             await self.session.send("IO.close", {"handle": handle})
 
 
+class Tab:
+    """What a tab's main frame shows and where it is going, from the page's own
+    DevTools events. A page can move itself once it has answered, so what was
+    asked for doesn't say what there is to read."""
+
+    def __init__(self, session):
+        self.session = session
+        # Each document's answer, by the ID of the load that brought it.
+        self.answers = {}
+        # Documents asked for and neither shown nor dropped yet: the frame each
+        # is for, by request ID.
+        self.asked = {}
+        # The main frame as it last navigated.
+        self.shown = None
+
+    async def watch(self):
+        self.session.on("Network.requestWillBeSent", self.ask)
+        self.session.on("Network.responseReceived", self.hear)
+        self.session.on("Network.loadingFailed", self.fail)
+        self.session.on("Page.frameNavigated", self.show)
+        self.session.on("Page.frameStoppedLoading", self.stop)
+        await self.session.send("Page.enable")
+        # No response body is kept for this session.
+        await self.session.send(
+            "Network.enable", {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0}
+        )
+
+    def ask(self, event):
+        if event.get("type") == "Document":
+            self.asked[event["requestId"]] = event.get("frameId")
+
+    def hear(self, event):
+        if event.get("type") == "Document":
+            self.answers[event["loaderId"]] = event["response"]
+
+    def fail(self, event):
+        self.asked.pop(event["requestId"], None)
+
+    def show(self, event):
+        frame = event["frame"]
+        if not frame.get("parentId"):
+            self.shown = frame
+            self.asked.pop(frame["loaderId"], None)
+
+    def stop(self, event):
+        for request, frame in list(self.asked.items()):
+            if frame == event["frameId"]:
+                del self.asked[request]
+
+    def moving(self):
+        """Whether the main frame has set off for another document."""
+        return self.shown is not None and self.shown["id"] in self.asked.values()
+
+    async def arrive(self):
+        """Wait until the frame shows where it was going, or gives it up."""
+        while self.moving():
+            await asyncio.sleep(0.05)
+
+
 def allowed(event):
     """Whether this request may be sent."""
     request = event["request"]
@@ -682,7 +751,13 @@ async def isolated_world(session):
         "Page.createIsolatedWorld",
         {"frameId": tree["frameTree"]["frame"]["id"], "worldName": "orcheo"},
     )
-    return {"executionContextId": world["executionContextId"]}
+    reply = await session.send(
+        "Runtime.evaluate",
+        {"expression": "this", "contextId": world["executionContextId"]},
+    )
+    # Named by an object of it, which no other document can have, as the
+    # number of a world in another process could.
+    return {"objectId": reply["result"]["objectId"]}
 
 
 class Browser:
@@ -735,6 +810,39 @@ class Browser:
         if self.playwright:
             await self.playwright.stop()
 
+    def blame(self, url, error, detail):
+        """The failure of an address the browser couldn't load, naming what of
+        this server's refused it, if anything did."""
+        if endpoint(url) in self.gate.refused:
+            return "blocked_address", None
+        if urldefrag(url).url in self.filter.oversized:
+            return "page_too_large", None
+        return error, detail
+
+    def judge(self, seen):
+        """Why the document a tab shows isn't a site's answer to read, as the
+        arguments of Unreadable, or None if it is one."""
+        frame = seen.shown
+        answer = seen.answers.get(frame["loaderId"])
+        # Chromium's own error page keeps the address it couldn't show apart.
+        unreachable = frame.get("unreachableUrl")
+        address = unreachable or frame["url"]
+        marked = answer is not None and any(
+            name.lower() == MARK and value == self.gate.mark
+            for name, value in answer["headers"].items()
+        )
+        if answer and not marked and answer["status"] >= 400:
+            return f"http_{answer['status']}", None, answer["status"], address
+        if unreachable or marked:
+            detail = "The address couldn't be reached."
+        elif urlsplit(address).scheme not in ("http", "https"):
+            detail = "The page left for one that no site sent."
+        elif answer is None:
+            detail = "No answer was seen for the page."
+        else:
+            return None
+        return *self.blame(address, "navigation_failed", detail), None, None
+
     async def visit(self, tool, url, arguments):
         from playwright.async_api import Error, TimeoutError
 
@@ -756,18 +864,29 @@ class Browser:
         page = empty_page(tool, url)
         navigations = [url]
         stage = "navigation_failed"
+        seen = None
+
+        def answered(status, address):
+            page["status"] = status
+            page["final_url"] = address and address[:URL_CHARS]
 
         def fail(error, detail=None):
-            target = navigations[-1]
-            if endpoint(target) in self.gate.refused:
-                error, detail = "blocked_address", None
-            elif urldefrag(target).url in self.filter.oversized:
-                error, detail = "page_too_large", None
             return {
                 **empty_page(tool, url, error, detail),
                 "status": page["status"],
                 "final_url": page["final_url"],
             }
+
+        def stopped(error, detail=None):
+            """A page that stopped short of being read. What is wrong with the
+            document it shows comes first, and then what refused the address it
+            was going to."""
+            if seen and seen.shown and (wrong := self.judge(seen)):
+                error, detail, *shown = wrong
+                answered(*shown)
+            elif page["status"] is None:
+                error, detail = self.blame(navigations[-1], error, detail)
+            return fail(error, detail)
 
         try:
             tab = await context.new_page()
@@ -779,36 +898,82 @@ class Browser:
                 if request.is_navigation_request() and request.frame == tab.main_frame
                 else None,
             )
+            seen = Tab(await context.new_cdp_session(tab))
+            await seen.watch()
             response = await tab.goto(url, wait_until="domcontentloaded", timeout=20000)
+            # The address asked for has to answer. What the page shows after
+            # that is judged when it is read.
             if response and response.headers.get(MARK) == self.gate.mark:
-                return fail("navigation_failed", "The address couldn't be reached.")
-            page["status"] = response.status if response else None
-            page["final_url"] = tab.url[:URL_CHARS]
+                detail = "The address couldn't be reached."
+                return fail(*self.blame(response.url, "navigation_failed", detail))
             if response and response.status >= 400:
+                answered(response.status, response.url)
                 return fail(f"http_{response.status}")
-            try:
-                await tab.wait_for_load_state("networkidle", timeout=5000)
-            except TimeoutError:
-                pass  # Some pages never stop asking for more.
-            if selector := arguments.get("wait_for"):
-                stage = "selector_not_found"
-                await tab.wait_for_selector(selector, state="attached", timeout=10000)
-            stage = "script_failed"
 
-            async def take():
-                session = await context.new_cdp_session(tab)
-                if tool == "run_script":
-                    return await evaluate(
-                        session,
-                        await page_world(session),
-                        arguments["script"],
-                        arguments.get("arg"),
-                    )
-                return await evaluate(
-                    session, await isolated_world(session), READ_PAGE
-                )
+            async def read():
+                """Let the page settle, judge the document it then shows and
+                read that one, starting over if the page moves first."""
+                nonlocal stage
+                for _ in range(MOVES):
+                    stage = "navigation_failed"
+                    settling = seen.shown["loaderId"]
+                    await tab.wait_for_load_state("domcontentloaded", timeout=20000)
+                    try:
+                        await tab.wait_for_load_state("networkidle", timeout=5000)
+                    except TimeoutError:
+                        pass  # Some pages never stop asking for more.
+                    if selector := arguments.get("wait_for"):
+                        stage = "selector_not_found"
+                        await tab.wait_for_selector(
+                            selector, state="attached", timeout=10000
+                        )
+                    if seen.moving():
+                        try:
+                            await asyncio.wait_for(seen.arrive(), ARRIVAL_SECONDS)
+                        except asyncio.TimeoutError:
+                            detail = "The page left for an address that didn't answer."
+                            raise Unreadable("timeout", detail, None, None) from None
+                        continue
+                    loader = seen.shown["loaderId"]
+                    if loader != settling:
+                        continue  # It moved as it was waited for: settle anew.
+                    stage = "script_failed"
+                    ran = False
+                    try:
+                        # A world is one document's: what runs in it reads that
+                        # document or fails.
+                        if tool == "run_script":
+                            world = await page_world(seen.session)
+                        else:
+                            world = await isolated_world(seen.session)
+                        if seen.shown["loaderId"] != loader:
+                            continue
+                        if wrong := self.judge(seen):
+                            raise Unreadable(*wrong)
+                        answered(seen.answers[loader]["status"], tab.url)
+                        ran = tool == "run_script"
+                        found = await evaluate(
+                            seen.session,
+                            world,
+                            arguments["script"] if tool == "run_script" else READ_PAGE,
+                            arguments.get("arg") if tool == "run_script" else None,
+                        )
+                    except (Error, ScriptError):
+                        # A move that cuts this short is heard of only after
+                        # it has, so ask once more before looking. A script
+                        # isn't run a second time.
+                        await seen.session.send("Page.getFrameTree")
+                        if not ran and seen.shown["loaderId"] != loader:
+                            continue
+                        raise
+                    if seen.shown["loaderId"] == loader:
+                        # A script or the page may have renamed the address.
+                        answered(page["status"], tab.url)
+                    return found
+                detail = "The page kept moving elsewhere."
+                raise Unreadable("navigation_failed", detail, None, None)
 
-            found = await unless(crashed, take())
+            found = await unless(crashed, read())
             if found is TOO_LARGE:
                 return fail("result_too_large")
             if tool == "run_script":
@@ -816,12 +981,15 @@ class Browser:
             else:
                 fields, size = as_json(read_fields(found))
                 page.update(fields)
-            page["final_url"] = tab.url[:URL_CHARS]
             return page if size <= PAGE_BYTES else fail("result_too_large")
+        except Unreadable as exc:
+            error, detail, *shown = exc.args
+            answered(*shown)
+            return fail(error, detail)
         except TimeoutError:
-            return fail(stage if stage == "selector_not_found" else "timeout")
+            return stopped(stage if stage == "selector_not_found" else "timeout")
         except (Error, ScriptError) as exc:
-            return fail(stage, str(exc).partition("\n")[0][:300])
+            return stopped(stage, str(exc).partition("\n")[0][:300])
         except (AttributeError, TypeError, ValueError, RecursionError):
             return fail("script_failed", "The page or script returned a value that isn't JSON.")
         finally:

@@ -183,6 +183,8 @@ class Site:
         self.requests = requests = []
         # Path to (status, headers, body), for a test's own pages.
         self.pages = pages = {}
+        # Path to the seconds its answer waits.
+        self.delays = delays = {}
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -203,6 +205,7 @@ class Site:
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
+                time.sleep(delays.get(self.path, 0))
                 body = SCRIPTS.get(self.path, PAGE)
                 status = 404 if self.path == "/missing" else 200
                 kind = "text/javascript" if self.path in SCRIPTS else "text/html"
@@ -258,7 +261,9 @@ def elsewhere():
 @pytest.fixture(scope="module")
 def call(sites, elsewhere):
     command, env = bundled.launch(synthetic=True)
-    env[browser.ALLOW] = f"{sites[0].address},{elsewhere.address}"
+    # The other site by name too, which makes it another site to Chromium.
+    across = f"localhost:{elsewhere.server.server_port}"
+    env[browser.ALLOW] = f"{sites[0].address},{elsewhere.address},{across}"
     session = StdioSession(command, env, bundled.TIMEOUT)
     contracts = bundled.connection()["contracts"]
 
@@ -745,6 +750,410 @@ def test_a_page_that_fails_is_data(call, sites):
         "navigation_failed",
     ]
     assert len(private.requests) == seen
+
+
+def html(body, status=200, *headers):
+    return status, [("Content-Type", "text/html"), *headers], body.encode()
+
+
+# The ways a page moves itself once it has answered, each with {to}.
+MOVES = {
+    "script": html("<p>stub</p><script>location.replace('{to}')</script>"),
+    "meta refresh": html("<meta http-equiv=refresh content='0;url={to}'><p>stub"),
+    "refresh header": html("<p>stub", 200, ("Refresh", "0;url={to}")),
+    "later": html(
+        "<p>stub</p><script>setTimeout(() => location.href = '{to}', 200)</script>"
+    ),
+}
+
+
+def moving(site, path, way, to):
+    status, headers, body = MOVES[way]
+    site.pages[path] = (
+        status,
+        [(name, value.replace("{to}", to)) for name, value in headers],
+        body.replace(b"{to}", to.encode()),
+    )
+    return site.url + path
+
+
+def shows(url, status=None, mark=None, unreachable=None):
+    """A tab that shows this document, as Chromium's events described it."""
+    seen = browser.Tab(None)
+    seen.show({"frame": {"id": "main", "loaderId": "1", "url": url}})
+    if unreachable:
+        seen.shown["unreachableUrl"] = unreachable
+    if status:
+        answer = {"status": status, "headers": {"X-Orcheo-Proxy": mark} if mark else {}}
+        seen.hear({"type": "Document", "loaderId": "1", "response": answer})
+    return seen
+
+
+@pytest.mark.parametrize(
+    "shown, error",
+    [
+        ({"url": "http://events.example/", "status": 200}, None),
+        ({"url": "https://events.example/", "status": 302}, None),
+        ({"url": "http://events.example/", "status": 500}, "http_500"),
+        ({"url": "http://events.example/", "status": 502, "mark": True}, "navigation_failed"),
+        # A site can't speak as the proxy does: it doesn't know the mark.
+        ({"url": "http://events.example/", "status": 404, "mark": "guess"}, "http_404"),
+        ({"url": "chrome-error://chromewebdata/", "unreachable": "https://events.example/"},
+         "navigation_failed"),
+        ({"url": "about:blank"}, "navigation_failed"),
+        ({"url": "blob:http://events.example/1", "status": 200}, "navigation_failed"),
+        (
+            {"url": "chrome-error://chromewebdata/", "status": 200,
+             "unreachable": "https://events.example/"},
+            "navigation_failed",
+        ),
+        # A document nobody saw answered isn't taken for a good one.
+        ({"url": "http://events.example/"}, "navigation_failed"),
+    ],
+)
+def test_only_a_sites_own_answer_is_read(shown, error):
+    server = browser.Browser(browser.Gate())
+    server.filter = browser.Filter(None)
+    if shown.get("mark") is True:
+        shown = {**shown, "mark": server.gate.mark}
+    wrong = server.judge(shows(**shown))
+    assert (wrong and wrong[0]) == error
+
+
+@chromium
+@pytest.mark.parametrize(
+    "tool, way",
+    [("run_script", "script"), *(("read_pages", way) for way in MOVES)],
+)
+def test_where_a_page_moves_itself_is_judged(inside, sites, monkeypatch, way, tool):
+    """The document that is read is judged, not only the first answer."""
+    monkeypatch.setattr(browser, "DOCUMENT_BYTES", 1000)
+    site, private = sites
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        silent = f"127.0.0.1:{closed.getsockname()[1]}"
+        site.pages["/gone"] = html("<p>Not here</p>", 404)
+        site.pages["/gone-empty"] = html("", 410)
+        site.pages["/long"] = html("<p>" + "x" * 2000)
+        destinations = {
+            private.url + "/moved": ("blocked_address", None),
+            private.url.replace("http", "https") + "/moved": ("blocked_address", None),
+            f"http://{silent}/": ("navigation_failed", None),
+            f"https://{silent}/": ("navigation_failed", None),
+            "http://nothing.invalid/": ("navigation_failed", None),
+            "about:blank": ("navigation_failed", None),
+            site.url + "/gone": ("http_404", 404),
+            site.url + "/gone-empty": ("http_410", 410),
+            site.url + "/long": ("page_too_large", None),
+        }
+        urls = [
+            moving(site, f"/move-{number}", way, to)
+            for number, to in enumerate(destinations)
+        ]
+        arguments = (
+            {"script": "() => document.querySelectorAll('li').length"}
+            if tool == "run_script"
+            else {}
+        )
+        seen = len(private.requests)
+        pages = inside(
+            [site.address, silent], visit_all(tool, urls, **arguments)
+        )
+    assert len(private.requests) == seen
+    for to, page in zip(destinations, pages):
+        error, status = destinations[to]
+        assert (page["ok"], page["error"], page["status"]) == (False, error, status), (
+            to,
+            page,
+        )
+
+
+@chromium
+@pytest.mark.parametrize(
+    "script",
+    [
+        "location.replace(URL.createObjectURL("
+        "new Blob(['<p>made here'], {type: 'text/html'})))",
+        # Back to the empty page that the tab started with.
+        "history.back()",
+    ],
+)
+def test_a_page_that_leaves_for_one_no_site_sent(inside, sites, script):
+    site = sites[0]
+    site.pages["/away"] = html(f"<p>stub</p><script>setTimeout(() => {script}, 100)</script>")
+    (page,) = inside([site.address], visit_all("read_pages", [site.url + "/away"]))
+    assert (page["error"], page["status"], page["final_url"]) == (
+        "navigation_failed",
+        None,
+        None,
+    ), page
+    assert page["detail"] == "The page left for one that no site sent."
+
+
+@chromium
+def test_a_page_that_moves_on_by_posting_fails(call, sites):
+    """No POST leaves the browser, so there is nothing where it went."""
+    site = sites[0]
+    site.pages["/posts"] = html(
+        "<form method=post action=/posted></form><script>"
+        "setTimeout(() => document.forms[0].submit(), 100)</script>"
+    )
+    emptied(site)
+    (page,) = call("read_pages", urls=[site.url + "/posts"])
+    assert (page["error"], page["status"]) == ("navigation_failed", None), page
+    assert writes_and_sockets(site) == []
+
+
+@chromium
+def test_a_page_that_moves_itself_to_a_good_one_is_read_there(call, sites, elsewhere):
+    """With the destination's status and address, not the first answer's."""
+    site = sites[0]
+    site.pages["/arrived"] = (299, [("Content-Type", "text/html")], b"<p>arrived")
+    # Slower than the longest wait for the network to go quiet.
+    site.pages["/slow"] = html("<p>arrived late")
+    site.delays["/slow"] = 6
+    # A document still waiting for a script when the network is given up on.
+    site.pages["/blocked"] = html("<script src=/heavy.js></script><p>after it")
+    site.pages["/heavy.js"] = (200, [("Content-Type", "text/javascript")], b"")
+    site.delays["/heavy.js"] = 12
+    # To another site, which Chromium shows in another process.
+    across = elsewhere.url.replace("127.0.0.1", "localhost")
+    elsewhere.pages["/across"] = html("<p>arrived across")
+    urls = [
+        moving(site, "/quick-move", "script", site.url + "/arrived"),
+        # After it has loaded, so that the first load doesn't wait for it.
+        moving(site, "/slow-move", "later", site.url + "/slow"),
+        moving(site, "/blocked-move", "later", site.url + "/blocked"),
+        moving(site, "/far-move", "later", across + "/across"),
+    ]
+    quick, slow, blocked, far = call("read_pages", urls=urls)
+    assert (blocked["ok"], blocked["text"]) == (True, "after it"), blocked
+    assert (far["text"], far["final_url"]) == ("arrived across", across + "/across")
+    assert (quick["text"], quick["status"]) == ("arrived", 299), quick
+    assert quick["final_url"] == site.url + "/arrived"
+    assert (slow["ok"], slow["text"]) == (True, "arrived late"), slow
+    (ran,) = call("run_script", urls=[urls[0]], script="() => document.body.innerText")
+    assert (ran["value"], ran["status"]) == ("arrived", 299), ran
+
+
+@chromium
+def test_an_address_that_answers_with_an_error_has_failed(inside, sites):
+    """Wherever it then goes, as a site's own "not found" page may."""
+    site = sites[0]
+    site.pages["/lost"] = html(
+        "<script>setTimeout(() => location.replace('/'), 100)</script>", 404
+    )
+    (page,) = inside([site.address], visit_all("read_pages", [site.url + "/lost"]))
+    assert (page["error"], page["status"], page["text"]) == ("http_404", 404, None)
+    assert page["final_url"] == site.url + "/lost"
+
+
+@chromium
+def test_a_page_that_never_arrives_is_not_read(inside, sites, monkeypatch):
+    monkeypatch.setattr(browser, "ARRIVAL_SECONDS", 0.5)
+    site = sites[0]
+    site.pages["/never"] = html("<p>never")
+    site.delays["/never"] = 9
+    url = moving(site, "/stuck", "later", site.url + "/never")
+    (page,) = inside([site.address], visit_all("read_pages", [url]))
+    assert (page["error"], page["text"], page["status"]) == ("timeout", None, None), page
+    assert page["detail"] == "The page left for an address that didn't answer."
+
+
+@chromium
+def test_a_page_that_keeps_moving_is_not_read(inside, sites, monkeypatch):
+    monkeypatch.setattr(browser, "MOVES", 2)
+    site = sites[0]
+    # Each page sets off for the next as soon as it has settled.
+    settled = "<p>step</p><script>addEventListener('load', () => "
+    site.pages["/loop"] = html(
+        settled + "setTimeout(() => location.href = '/loop?again', 0))</script>"
+    )
+    site.pages["/loop?again"] = html(
+        settled + "setTimeout(() => location.href = '/loop', 0))</script>"
+    )
+    (page,) = inside([site.address], visit_all("read_pages", [site.url + "/loop"]))
+    assert not page["ok"] and page["error"] == "navigation_failed", page
+    assert page["detail"] == "The page kept moving elsewhere."
+
+
+@chromium
+@pytest.mark.parametrize("to", ["/nothing", "/attached"])
+def test_a_move_that_shows_nothing_new_leaves_the_page(inside, sites, to):
+    """No content, and a download that is refused, keep the document."""
+    site = sites[0]
+    site.pages["/nothing"] = (204, [], b"")
+    site.pages["/attached"] = (200, [("Content-Disposition", "attachment")], b"x")
+    url = moving(site, "/stays", "later", site.url + to)
+    emptied(site)
+    (page,) = inside([site.address], visit_all("read_pages", [url]))
+    assert (page["ok"], page["text"], page["status"]) == (True, "stub", 200), page
+    assert page["final_url"] == url
+    assert to in [path for _, path, _ in site.requests]
+
+
+@chromium
+def test_what_a_page_does_to_its_own_document_is_its_content(inside, sites):
+    """Only another document has an answer of its own to judge."""
+    site = sites[0]
+    site.pages["/rewrites"] = html(
+        "<p>before</p><script>setTimeout(() => { history.pushState(null, '', '/renamed');"
+        " document.body.innerHTML = '<p>after' }, 100)</script>"
+    )
+    (page,) = inside([site.address], visit_all("read_pages", [site.url + "/rewrites"]))
+    assert (page["ok"], page["text"], page["status"]) == (True, "after", 200), page
+    assert page["final_url"] == site.url + "/renamed"
+
+
+@chromium
+@pytest.mark.parametrize("to", ["/gone", "/arrived"])
+@pytest.mark.parametrize("tool", ["read_pages", "run_script"])
+def test_a_page_that_moves_as_it_is_read_is_judged_again(
+    inside, sites, monkeypatch, tool, to
+):
+    """Between judging a document and reading it, it can be replaced."""
+    site = sites[0]
+    site.pages["/gone"] = html("<p>Not here", 404)
+    site.pages["/arrived"] = html("<p>arrived")
+    site.pages["/first"] = html("<p>first")
+    evaluate, moved = browser.evaluate, []
+
+    async def late(session, target, script, arg=None):
+        if not moved:
+            moved.append(True)
+            go = {"expression": f"location.replace('{to}')"}
+            await session.send("Runtime.evaluate", go)
+            await asyncio.sleep(0.5)
+        return await evaluate(session, target, script, arg)
+
+    monkeypatch.setattr(browser, "evaluate", late)
+    arguments = (
+        {"script": "() => document.body.innerText"} if tool == "run_script" else {}
+    )
+    (page,) = inside(
+        [site.address], visit_all(tool, [site.url + "/first"], **arguments)
+    )
+    read = page.get("value", page.get("text"))
+    if to == "/gone":
+        assert (page["error"], page["status"], read) == ("http_404", 404, None), page
+    elif tool == "read_pages":
+        assert (page["ok"], read, page["final_url"]) == (True, "arrived", site.url + to)
+    else:
+        # A script isn't run a second time.
+        assert (page["error"], read) == ("script_failed", None), page
+
+
+@chromium
+def test_a_read_that_a_move_cuts_short_is_made_again(inside, sites, monkeypatch):
+    """The failure can be known of before the move is."""
+    site = sites[0]
+    site.pages["/arrived"] = html("<p>arrived")
+    site.pages["/first"] = html("<p>first")
+    evaluate, moved = browser.evaluate, []
+
+    async def cut_short(session, target, script, arg=None):
+        if not moved:
+            moved.append(True)
+            script = (
+                "async () => { setTimeout(() => location.replace('/arrived'), 100);"
+                " await new Promise(done => setTimeout(done, 30000)) }"
+            )
+        return await evaluate(session, target, script, arg)
+
+    monkeypatch.setattr(browser, "evaluate", cut_short)
+    (page,) = inside([site.address], visit_all("read_pages", [site.url + "/first"]))
+    assert (page["ok"], page["text"]) == (True, "arrived"), page
+
+
+@chromium
+@pytest.mark.parametrize("to", ["/gone", "/arrived"])
+def test_a_script_waits_for_a_page_that_moves_as_it_is_set_up(
+    inside, sites, monkeypatch, to
+):
+    """It hasn't run yet, so it runs on where the page went."""
+    site = sites[0]
+    site.pages["/gone"] = html("<p>Not here", 404)
+    site.pages["/arrived"] = html("<p>arrived")
+    site.pages["/first"] = html("<p>first")
+    page_world, moved = browser.page_world, []
+
+    async def late(session):
+        world = await page_world(session)
+        if not moved:
+            moved.append(True)
+            go = {"expression": f"location.replace('{to}')"}
+            await session.send("Runtime.evaluate", go)
+            await asyncio.sleep(0.5)
+        return world
+
+    monkeypatch.setattr(browser, "page_world", late)
+    script = "() => document.body.innerText"
+    (page,) = inside(
+        [site.address],
+        visit_all("run_script", [site.url + "/first"], script=script),
+    )
+    if to == "/gone":
+        assert (page["error"], page["status"], page["value"]) == ("http_404", 404, None)
+    else:
+        assert (page["ok"], page["value"]) == (True, "arrived"), page
+
+
+def test_the_isolated_world_is_named_by_an_object_of_it():
+    """A world's number could name another in the process a move goes to."""
+    replies = {
+        "Page.getFrameTree": {"frameTree": {"frame": {"id": "main"}}},
+        "Page.createIsolatedWorld": {"executionContextId": 5},
+        "Runtime.evaluate": {"result": {"objectId": "1.5.1"}},
+    }
+
+    class Session:
+        async def send(self, method, params=None):
+            return replies[method]
+
+    assert asyncio.run(browser.isolated_world(Session())) == {"objectId": "1.5.1"}
+
+
+def test_the_tab_knows_when_its_frame_is_on_its_way():
+    seen = browser.Tab(None)
+
+    def ask(frame="main", kind="Document", request="2"):
+        seen.ask({"requestId": request, "frameId": frame, "type": kind})
+
+    ask()
+    assert not seen.moving()  # Nothing is shown yet: goto is waiting for it.
+    seen.show({"frame": {"id": "main", "loaderId": "1", "url": "http://a.example/"}})
+    assert seen.moving()
+    # It gives the move up: the request fails, or the frame stops loading.
+    seen.fail({"requestId": "2"})
+    assert not seen.moving()
+    ask()
+    seen.stop({"frameId": "child"})
+    assert seen.moving()
+    seen.stop({"frameId": "main"})
+    assert not seen.moving()
+    # Or it gets there.
+    ask()
+    seen.show({"frame": {"id": "main", "loaderId": "2", "url": "http://b.example/"}})
+    assert not seen.moving() and seen.shown["loaderId"] == "2"
+    # Other frames and other requests aren't it.
+    ask(frame="child", request="3")
+    ask(kind="XHR", request="4")
+    assert not seen.moving()
+    seen.show(
+        {"frame": {"id": "child", "parentId": "main", "loaderId": "3", "url": "x:"}}
+    )
+    assert seen.shown["loaderId"] == "2"
+
+
+@chromium
+def test_a_failed_move_is_reported_before_what_it_stopped(inside, sites):
+    site = sites[0]
+    site.pages["/gone"] = html("<p>Not here", 404)
+    url = moving(site, "/elsewhere", "script", site.url + "/gone")
+    (page,) = inside(
+        [site.address], visit_all("read_pages", [url], wait_for="#listing")
+    )
+    assert (page["error"], page["status"]) == ("http_404", 404), page
 
 
 @chromium

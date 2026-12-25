@@ -1,10 +1,11 @@
 # Console and MCP test (ORCH-106)
 
-Against revision `719db05` on the production host, 2026-12-25. **Incomplete.**
+Against the production host, 2026-12-25, first at revision `719db05`; the console
+row is for the later email sign-in change. **Incomplete.**
 
 | Path | Step | Result |
 | --- | --- | --- |
-| Console | Open `https://app.orcheo.cloud` | Reaches the host (302 to the console); sign-in and everything after it not yet run |
+| Console | Open `https://app.orcheo.cloud` | Pass: the sign-in page offers email only; signing in and everything after it not yet run |
 | MCP, stdio over SSH | Initialize (2025-11-25) | Pass |
 | MCP | List tools | Pass: 26 tools |
 | MCP | `workspace_status`, `list_connections`, `list_recipes`, `search_nodes` | Pass, on an empty workspace |

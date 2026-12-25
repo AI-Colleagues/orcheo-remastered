@@ -2396,7 +2396,7 @@ that introduces it.
 | `SERVER_PROFILE_UNAVAILABLE` | The worker has no profile for the connection's server. |
 | `BROWSER_NOT_INSTALLED` | The bundled browser server has no Chromium to drive. |
 | `BROWSER_INSTALL_FAILED` | `orcheo browser install` couldn't download Chromium. |
-| `BROWSER_START_FAILED` | Chromium is installed but doesn't start in the sandbox. |
+| `BROWSER_START_FAILED` | Chromium doesn't start in the sandbox, or this user can't read the directory it belongs in. |
 | `BROWSER_SANDBOX_UNAVAILABLE` | Chromium starts only without its own sandbox. |
 | `INVALID_SERVER_PROFILE` | A server profile's command isn't valid. |
 | `INVALID_SANDBOX_MOUNT` | A profile asks to mount a path the sandbox doesn't allow. |

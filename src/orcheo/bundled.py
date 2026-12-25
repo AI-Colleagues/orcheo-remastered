@@ -72,6 +72,8 @@ def locations(env):
 
 
 def installed(env=None):
+    """Whether Chromium is there. Raises OSError where that can't be seen, as
+    under a directory this user may not enter."""
     _, directory = locations(os.environ if env is None else env)
     return (directory / "INSTALLATION_COMPLETE").is_file()
 
@@ -79,13 +81,18 @@ def installed(env=None):
 def install():
     """Download the Chromium build this Playwright version drives."""
     configured, directory = locations(os.environ)
+    # -I: whoever runs this, often root, runs no code from where they stand.
     # Its progress goes to stderr: stdout carries the command's JSON reply.
     result = subprocess.run(
-        [sys.executable, "-m", "playwright", "install", "--only-shell", "chromium"],
+        [sys.executable, "-I", "-m", "playwright", "install", "--only-shell", "chromium"],
         env={**os.environ, "PLAYWRIGHT_BROWSERS_PATH": configured},
         stdout=sys.stderr,
     )
-    if result.returncode or not (directory / "INSTALLATION_COMPLETE").is_file():
+    try:
+        complete = not result.returncode and installed()
+    except OSError:
+        complete = False
+    if not complete:
         raise Diagnostic("BROWSER_INSTALL_FAILED", exit_code=1)
     return {"browser": str(directory)}
 
@@ -114,7 +121,11 @@ def mounts(configured):
 def launch(*, synthetic=False, environment=None):
     environment = os.environ if environment is None else environment
     configured, _ = locations(environment)
-    if not installed(environment):
+    try:
+        found = installed(environment)
+    except OSError:
+        raise Diagnostic("BROWSER_START_FAILED", exit_code=3) from None
+    if not found:
         raise Diagnostic("BROWSER_NOT_INSTALLED", exit_code=3)
     command = [sys.executable, "-I", "-m", "orcheo.browser"]
     env = {

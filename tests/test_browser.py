@@ -6,6 +6,7 @@ import datetime
 import gzip
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -655,6 +656,76 @@ def test_launch_needs_chromium(monkeypatch, tmp_path):
     assert not bundled.installed()
     with pytest.raises(Diagnostic, match="BROWSER_NOT_INSTALLED"):
         bundled.launch(synthetic=True)
+
+
+def installation(path):
+    """PLAYWRIGHT_BROWSERS_PATH holding what a finished install leaves."""
+    name = bundled.locations({"PLAYWRIGHT_BROWSERS_PATH": str(path)})[1].name
+    (path / name).mkdir(parents=True)
+    (path / name / "INSTALLATION_COMPLETE").touch()
+    return path / name
+
+
+def test_install_takes_no_code_from_the_current_directory(monkeypatch, tmp_path):
+    """Operators run it as the installing user, often root, from anywhere."""
+    directory = installation(tmp_path / "browsers")
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "browsers"))
+    stub = tmp_path / "here" / "playwright"
+    stub.mkdir(parents=True)
+    (stub / "__init__.py").write_text("")
+    (stub / "__main__.py").write_text("open('ran', 'w')\n")
+    monkeypatch.chdir(tmp_path / "here")
+    run = subprocess.run
+
+    def version_only(command, **options):
+        # The same interpreter and options, without a download.
+        assert command[-3:] == ["install", "--only-shell", "chromium"]
+        return run(command[:-3] + ["--version"], **options)
+
+    monkeypatch.setattr(bundled.subprocess, "run", version_only)
+    assert bundled.install() == {"browser": str(directory)}
+    assert not (tmp_path / "here" / "ran").exists()
+
+
+def test_documented_python_commands_take_no_code_from_the_current_directory():
+    root = Path(__file__).parents[1]
+    for document in ("deploy/README.md", ".github/workflows/acceptance.yml"):
+        for line in (root / document).read_text().splitlines():
+            if re.search(r"\bpython3? .*-[mc] |\bpython3? -[mc] ", line):
+                if "project/checks" not in line:
+                    assert re.search(r"python3? -I -[mc] ", line), (document, line)
+
+
+@pytest.fixture
+def locked(tmp_path):
+    """A directory with Chromium in it that this user may not enter."""
+    installation(tmp_path / "locked" / "browsers")
+    (tmp_path / "locked").chmod(0)
+    yield str(tmp_path / "locked" / "browsers")
+    (tmp_path / "locked").chmod(0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can enter any directory")
+def test_a_browser_directory_that_cannot_be_read_is_reported(locked, monkeypatch):
+    env = {"PLAYWRIGHT_BROWSERS_PATH": locked}
+    report = doctor.diagnose(env)[0]
+    checks = {item["check"]: item for item in report["checks"]}
+    assert (checks["browser"]["status"], checks["browser"]["code"]) == (
+        "warn",
+        "BROWSER_START_FAILED",
+    )
+    assert "can't read" in checks["browser"]["hint"]
+    # And the rest of the report is there.
+    assert {"user", "platform", "configuration"} <= set(checks)
+    with pytest.raises(Diagnostic, match="BROWSER_START_FAILED"):
+        bundled.launch(synthetic=True, environment=env)
+    assert bundled.probe(synthetic=True, environment=env) == "BROWSER_START_FAILED"
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", locked)
+    monkeypatch.setattr(
+        bundled.subprocess, "run", lambda *_, **__: SimpleNamespace(returncode=0)
+    )
+    with pytest.raises(Diagnostic, match="BROWSER_INSTALL_FAILED"):
+        bundled.install()
 
 
 def test_launch_is_sandboxed_with_the_network(monkeypatch):

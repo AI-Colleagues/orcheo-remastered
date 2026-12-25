@@ -111,10 +111,28 @@ def check_user(report):
     return report.add("user", "pass", uid=os.geteuid())
 
 
+def browser_installed(env):
+    """Whether the bundled server's Chromium is there, or None where this user
+    can't tell."""
+    try:
+        return bundled.installed(env)
+    except OSError:
+        return None
+
+
 def check_browser(report, env, run=subprocess.run):
     """Start the bundled browser server's Chromium in its sandbox. Every result
     is at most a warning: a workspace may call only other servers."""
-    if not bundled.installed(env):
+    installed = browser_installed(env)
+    if installed is None:
+        return report.add(
+            "browser",
+            "warn",
+            "BROWSER_START_FAILED",
+            "This user can't read the directory that Chromium belongs in. Give "
+            "it access to the installation, or to PLAYWRIGHT_BROWSERS_PATH.",
+        )
+    if not installed:
         return report.add(
             "browser",
             "warn",
@@ -1070,7 +1088,7 @@ def diagnose(env=None, *, root=Path("/")):
     # A profile file that can't be read may configure local servers, and the
     # bundled browser needs the sandbox too.
     linux = check_platform(
-        report, root, local=profiles != {} or bundled.installed(env)
+        report, root, local=profiles != {} or browser_installed(env) is not False
     )
     check_browser(report, env)
     configured = check_configuration(report, env)

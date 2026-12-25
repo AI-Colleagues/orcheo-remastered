@@ -21,7 +21,7 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
 
    ```sh
    sudo apt-get install -y libatomic1
-   sudo /opt/orcheo/.venv/bin/python -m playwright install-deps chromium
+   sudo /opt/orcheo/.venv/bin/python -I -m playwright install-deps chromium
    /opt/orcheo/.venv/bin/orcheo browser install
    ```
 3. **Create the database.** Create a standalone database and login for
@@ -54,7 +54,7 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
    account needs either. Fill it in, quoting a value that has spaces or
    shell characters, since `sh` reads it too; single quotes take a value
    exactly as written. Create the payload key once with
-   `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`
+   `/opt/orcheo/.venv/bin/python -I -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`
    and back it up independently: a restored workspace needs the same key.
    Generate a high-entropy operator token. Credentials belong in the
    service's environment or credential store.
@@ -304,7 +304,7 @@ orcheo grants apply runner --permission read --permission execute --token-env RU
 Orcheo accepts any non-empty token you set, and grants don't expire. On a
 public address a weak token can be guessed and a leaked one works until it is
 replaced, so set only long random ones, such as from
-`python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`, and remove
+`python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))'`, and remove
 those no longer used.
 
 Revocation uses the same command with the permissions that remain, or
@@ -921,7 +921,7 @@ Run local `orcheo` commands as in [Installation](#installation).
 
      ```sh
      sudo apt-get install -y libatomic1
-     sudo /opt/orcheo/.venv/bin/python -m playwright install-deps chromium
+     sudo /opt/orcheo/.venv/bin/python -I -m playwright install-deps chromium
      /opt/orcheo/.venv/bin/orcheo browser install
      ```
 

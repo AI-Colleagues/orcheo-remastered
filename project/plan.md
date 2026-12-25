@@ -800,6 +800,10 @@ rules forbid nested user namespaces was only simulated, with bubblewrap's
       needs.
 - [ ] Repeat the 2026-12-25 Linux check with these changes: the request filter,
       the worker's peak memory and process count, and cleanup.
+- [ ] On Linux, have a page pass the worker's memory limit and see that the
+      worker keeps running (`OOMPolicy=continue`, added 2026-12-25) and the
+      page fails alone. Run `orcheo runtime check` in the API unit, too: it
+      starts Chromium there, under limits no host has tried.
 
 2026-12-25, on macOS with `--synthetic`: each limit has a test that fails when
 it is removed, the suite passes, and both tools read public sites over HTTPS.

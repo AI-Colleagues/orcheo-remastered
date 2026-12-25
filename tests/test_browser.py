@@ -1071,6 +1071,43 @@ def test_webrtc_sends_nothing(inside, sites):
 
 
 @chromium
+def test_a_page_whose_process_ends_fails_alone(inside, sites, monkeypatch):
+    """As when the kernel ends one for using too much memory."""
+    site, _ = sites
+    evaluate, crashes = browser.evaluate, []
+
+    async def crashing(session, target, script, arg=None):
+        where = {"expression": "location.pathname", "returnByValue": True}
+        found = await session.send("Runtime.evaluate", where)
+        if found["result"]["value"] == "/heavy":
+            # Once the script is running, and never to finish.
+            asyncio.get_running_loop().call_later(
+                0.5,
+                lambda: crashes.append(
+                    asyncio.ensure_future(session.send("Page.crash"))
+                ),
+            )
+        return await evaluate(session, target, script, arg)
+
+    monkeypatch.setattr(browser, "evaluate", crashing)
+    monkeypatch.setattr(browser, "PAGE_SECONDS", 20)
+    script = "() => location.pathname === '/heavy' ? new Promise(() => {}) : 'read'"
+    urls = [site.url + path for path in ("/heavy", "/a", "/b", "/c")]
+
+    async def steps(server):
+        first = await server.call("run_script", {"urls": urls, "script": script})
+        again = await server.call("run_script", {"urls": urls[1:2], "script": script})
+        await asyncio.gather(*crashes, return_exceptions=True)
+        return first["pages"], again["pages"]
+
+    (heavy, *others), again = inside([site.address], steps)
+    assert len(crashes) == 1
+    assert heavy["error"] == "script_failed", heavy
+    assert heavy["detail"] == "The page's process ended."
+    assert [page["value"] for page in others + again] == ["read"] * 4
+
+
+@chromium
 def test_downloads_are_refused(inside, sites):
     site = sites[0]
     site.pages["/file"] = (

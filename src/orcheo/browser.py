@@ -656,6 +656,19 @@ async def evaluate(session, target, script, arg=None):
     return json.loads(text[1:])
 
 
+async def unless(ended, step):
+    """Await `step` unless `ended` is done first: a DevTools session never
+    answers for a page whose process has ended, as when memory ran out."""
+    task = asyncio.ensure_future(step)
+    try:
+        await asyncio.wait([task, ended], return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        task.cancel()  # Which does nothing to a finished one.
+    if ended.done():
+        raise ScriptError("The page's process ended.")
+    return task.result()
+
+
 async def page_world(session):
     """The page's own JavaScript world."""
     reply = await session.send("Runtime.evaluate", {"expression": "this"})
@@ -758,6 +771,8 @@ class Browser:
 
         try:
             tab = await context.new_page()
+            crashed = asyncio.get_running_loop().create_future()
+            tab.once("crash", lambda _: crashed.done() or crashed.set_result(None))
             tab.on(
                 "request",
                 lambda request: navigations.append(request.url)
@@ -779,16 +794,21 @@ class Browser:
                 stage = "selector_not_found"
                 await tab.wait_for_selector(selector, state="attached", timeout=10000)
             stage = "script_failed"
-            session = await context.new_cdp_session(tab)
-            if tool == "run_script":
-                found = await evaluate(
-                    session,
-                    await page_world(session),
-                    arguments["script"],
-                    arguments.get("arg"),
+
+            async def take():
+                session = await context.new_cdp_session(tab)
+                if tool == "run_script":
+                    return await evaluate(
+                        session,
+                        await page_world(session),
+                        arguments["script"],
+                        arguments.get("arg"),
+                    )
+                return await evaluate(
+                    session, await isolated_world(session), READ_PAGE
                 )
-            else:
-                found = await evaluate(session, await isolated_world(session), READ_PAGE)
+
+            found = await unless(crashed, take())
             if found is TOO_LARGE:
                 return fail("result_too_large")
             if tool == "run_script":

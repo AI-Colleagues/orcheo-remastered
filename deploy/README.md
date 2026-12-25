@@ -680,7 +680,9 @@ loopback. Chromium adds its own sandbox around each page where the host allows
 it; `orcheo doctor` reports `BROWSER_SANDBOX_UNAVAILABLE` where it doesn't, as
 on an Ubuntu host whose AppArmor rules restrict user namespaces. The worker
 unit allows 2 GB and 512 tasks for the browser, and the API unit 1.5 GB and
-512 tasks, for the runtime check.
+512 tasks, for the runtime check. A page that needs more memory than the worker
+has should fail alone: the unit sets `OOMPolicy=continue`, so that the kernel
+ending one of the browser's processes doesn't stop the worker.
 
 ## Remote MCP servers
 

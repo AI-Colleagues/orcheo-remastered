@@ -20,6 +20,9 @@ SendSIGKILL=yes
 UMask=0077
 NoNewPrivileges=yes
 MemoryMax=2G
+# A page can make Chromium take that much. The kernel then ends one of the
+# worker's processes, and the browser server reports the page.
+OOMPolicy=continue
 TasksMax=512
 CPUQuota=200%
 

@@ -1838,6 +1838,13 @@ workspace mutations use this protocol under the lock:
    verifying the preceding head. Otherwise retain it on an uncertain
    commit, rollback or external update.
 
+Every database session turns synchronous commits on and sets 15-second
+statement and lock timeouts and UTF8 client encoding, with a statement after
+connecting: a connection pooler may silently drop startup options. A pooler
+must give each client connection its own server session, as a session-mode
+pooler does, since the worker's and scheduler's advisory locks and event
+notifications belong to a session. Transaction-mode poolers aren't supported.
+
 If a process stops with a reservation pending, another process can finalize
 it after acquiring the lock and verifying that a fresh database snapshot
 contains the exact reserved head, including the transaction ID. If the

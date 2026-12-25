@@ -389,7 +389,12 @@ def test_database_must_use_utf8(monkeypatch, tmp_path):
         def __init__(self, encoding):
             self.info = Info(encoding)
             self.closed = False
+            self.autocommit = False
             self.isolation_level = None
+            self.executed = []
+
+        def execute(self, statement):
+            self.executed.append((statement, self.autocommit))
 
         def close(self):
             self.closed = True
@@ -397,7 +402,6 @@ def test_database_must_use_utf8(monkeypatch, tmp_path):
     opened = []
 
     def connect(dsn, **options):
-        assert "client_encoding=UTF8" in options["options"]
         opened.append(Connection(encoding))
         return opened[-1]
 
@@ -408,8 +412,11 @@ def test_database_must_use_utf8(monkeypatch, tmp_path):
         store.connect()
     assert err.value.data["code"] == "DATABASE_ENCODING_UNSUPPORTED"
     assert err.value.data["found"] == "SQL_ASCII" and opened[-1].closed
+    assert not opened[-1].executed
     encoding = "UTF8"
     assert store.connect() is opened[-1] and not opened[-1].closed
+    assert opened[-1].executed == [(storage_module.SESSION_SETTINGS, True)]
+    assert not opened[-1].autocommit
 
 
 @pytest.mark.parametrize("separator", ["\x0c", "\x0c\n", "\r\n"])

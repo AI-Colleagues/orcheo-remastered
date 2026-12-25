@@ -11,6 +11,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import psycopg
 import pytest
 from cryptography.fernet import Fernet
 from jsonschema import Draft202012Validator
@@ -546,6 +547,32 @@ def test_runtime_evidence_required_and_rechecked_at_claim(tmp_path):
     ready, _, _ = submit(service, first)
     work(service)
     assert service.get_run(TOKEN, ready["id"])["state"] == "succeeded"
+
+
+def test_session_settings_survive_a_pooler_that_drops_startup_options(
+    tmp_path, monkeypatch
+):
+    service, _, _ = environment(tmp_path)
+    real = psycopg.connect
+
+    def pooled(dsn, **options):
+        # What a session has when the pooler passes none of Orcheo's on.
+        options["options"] = (
+            "-c synchronous_commit=off -c statement_timeout=120000 -c lock_timeout=0"
+        )
+        return real(dsn, **options)
+
+    monkeypatch.setattr(psycopg, "connect", pooled)
+    with service.storage.connect() as conn:
+        assert conn.isolation_level == psycopg.IsolationLevel.REPEATABLE_READ
+        conn.execute("SELECT 1")
+        conn.rollback()
+        settings = conn.execute(
+            "SELECT current_setting('synchronous_commit') AS commit, "
+            "current_setting('statement_timeout') AS statement, "
+            "current_setting('lock_timeout') AS lock"
+        ).fetchone()
+    assert settings == {"commit": "on", "statement": "15s", "lock": "15s"}
 
 
 def test_pending_head_requires_exact_transaction_identity(tmp_path):

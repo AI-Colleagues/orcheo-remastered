@@ -146,6 +146,16 @@ CREATE TABLE IF NOT EXISTS oauth_requests (
 """
 
 
+# What every session needs. A statement sets it, because a connection pooler may
+# silently drop the same settings sent as startup options.
+SESSION_SETTINGS = (
+    "SELECT set_config('synchronous_commit', 'on', false), "
+    "set_config('statement_timeout', '15000', false), "
+    "set_config('lock_timeout', '15000', false), "
+    "set_config('client_encoding', 'UTF8', false)"
+)
+
+
 class Storage:
     def __init__(self, dsn, workspace, state_dir):
         self.dsn = dsn
@@ -160,12 +170,7 @@ class Storage:
         self.lock_path = self.directory / f"{workspace}.lock"
 
     def connect(self):
-        conn = psycopg.connect(
-            self.dsn,
-            row_factory=dict_row,
-            connect_timeout=5,
-            options="-c synchronous_commit=on -c statement_timeout=15000 -c lock_timeout=15000 -c client_encoding=UTF8",
-        )
+        conn = psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=5)
         # Text from a database that isn't UTF-8, such as SQL_ASCII, arrives
         # undecoded and would fail far from its cause. The server reports its
         # encoding when the session starts, so this check costs no round trip.
@@ -179,6 +184,10 @@ class Storage:
                 found=encoding,
                 hint="Create the Orcheo database with UTF8 encoding, for example createdb -E UTF8 -T template0.",
             )
+        # Outside a transaction, so that no later rollback undoes them.
+        conn.autocommit = True
+        conn.execute(SESSION_SETTINGS)
+        conn.autocommit = False
         conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
         return conn
 

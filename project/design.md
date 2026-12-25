@@ -1529,9 +1529,13 @@ step around it.
   world, where the page can see `arg` and can forge what the script reads.
   Treat both tools' results as untrusted data.
 
-A read can still carry data out: a recipe can put an earlier step's result
-into an address, which the site receives, without any write approval. Review
-where a recipe's addresses come from as you would a tool that sends.
+A read can still carry data out, without any write approval. A recipe can put
+an earlier step's result into an address, which the site receives. A script
+given `arg` can send it in a `GET` to any public host, whatever `urls` says,
+and so can a hostile page that the script runs in. Review where a recipe's
+addresses come from, and every script that is given `arg`, as you would a tool
+that sends. An administrator can't disable or remove the built-in connection:
+where Chromium was never installed, its runs fail.
 
 Chromium is the headless build that the installed Playwright version drives,
 downloaded by `orcheo browser install` into the application's environment.

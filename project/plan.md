@@ -808,6 +808,11 @@ The test of a WebSocket over HTTP/2 needs `node`.
 Deferred by the owner on 2026-12-25: whatever else the crawler workflows need
 is settled when they migrate.
 
+Open question for the owner, 2026-12-25: should an administrator be able to
+disable the built-in connection? None can today, and a script given `arg` can
+send it to any public host with no write approval, so the only checks on that
+are who may publish and run recipes.
+
 ## M7 · Extend the graph language
 
 Use the [PR triage recipe](examples/pr_triage.py) as a second acceptance

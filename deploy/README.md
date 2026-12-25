@@ -666,6 +666,13 @@ arguments. The [design](../project/design.md#the-bundled-browser-server) lists
 what the browser refuses: anything but `GET`, `HEAD` and `OPTIONS`, private
 addresses, ports other than 80 and 443, WebSockets and downloads.
 
+Both tools are reads, so no approval stands between a recipe and what they
+send. An address built from run state reaches that site, and a script given
+`arg` can send it to any public host, as can the page it runs in. Review
+either as you would a tool that sends. An administrator can't disable or
+remove the `browser` connection; where Chromium was never installed, its runs
+fail.
+
 It opens pages nobody has reviewed. The server is confined by bubblewrap with
 read-only system, Python and application files, but shares the host's network,
 so keep a password on PostgreSQL over TCP and on anything else that listens on

@@ -10,6 +10,7 @@ import {
   callout,
   card,
   chip,
+  confirmDialog,
   diagnosticLine,
   errorCallout,
   h,
@@ -29,8 +30,13 @@ import {
 import { href, routeFlow, writeSetChips } from "./views.js";
 
 // Unpublished work, so that looking something up in the catalog doesn't lose
-// it. Held in this page's memory only, for the actor who wrote it.
+// it. Held in this page's memory only, for the actor who wrote it. A draft
+// keeps the revision it builds on, so that a publication made meanwhile is
+// refused as stale instead of overwritten.
 const drafts = new Map();
+
+// What a draft holds, to tell whether anyone has changed it.
+const contents = ({ source, pins, fixtures }) => JSON.stringify([source, pins, fixtures.map(({ name, text }) => [name, text])]);
 
 const EXAMPLE = `from orcheo import END, START, Input, StateGraph, state, tool
 
@@ -67,35 +73,38 @@ export function mount(root, ctx) {
     return;
   }
 
-  const keyFor = (name) => [ctx.status.workspace, ctx.status.actor, name ?? "", name === recipe ? (from ?? "") : ""].join("\n");
-  const key = keyFor(recipe);
+  const keyFor = (name, copied = "") => [ctx.status.workspace, ctx.status.actor, name ?? "", copied].join("\n");
+  const key = keyFor(recipe, from ?? "");
 
   async function load() {
     replace(root, header, loading());
     try {
-      // A new revision always builds on the head, whichever one it copies.
+      // A new revision builds on the head, whichever one it copies.
       const history = recipe ? await api.history(recipe, { signal: ctx.signal }) : [];
-      const head = history[0]?.revision ?? null;
+      const head = history[0]?.revision ?? "new";
       let draft = drafts.get(key);
+      // Nothing is lost by reading an unchanged draft again once the head moves.
+      if (draft && draft.base !== head && contents(draft) === draft.loaded) draft = undefined;
       if (!draft) {
-        draft = { source: "", fixtures: [], pins: "keep" };
-        if (head) {
+        draft = { source: "", fixtures: [], pins: "keep", base: head };
+        if (head !== "new") {
           const record = await api.revisionText(recipe, from ?? head, { signal: ctx.signal });
           draft.source = record.source;
           draft.fixtures = Object.entries(record.fixtureTexts ?? {}).map(([name, text]) => ({ name, text }));
         }
+        draft.loaded = contents(draft);
       }
       if (!ctx.alive()) return;
       drafts.set(key, draft);
-      editor(draft, head ?? "new");
+      editor(draft, head);
     } catch (error) {
       if (ctx.alive()) replace(root, header, errorCallout(error, { retry: load }));
     }
   }
 
   function editor(draft, head) {
-    let base = head;
     let checked = null;
+    let checking = false;
     let accepted = false;
     // Counts edits, so a reply for text that has since changed is never shown.
     let edits = 0;
@@ -108,6 +117,9 @@ export function mount(root, ctx) {
     const fixtureList = h("div", { class: "fixture-editors" });
     const fixtureNote = h("div", { "aria-live": "polite" });
     const outcome = h("div", { "aria-live": "polite" });
+    const notice = h("div", { "aria-live": "polite" });
+    const pinsField = h("div", { class: "field" }, h("label", { class: "label", for: (pins.id = uid("pins")) }, "Tool versions and policies"), pins);
+    const catalogHint = h("p", { class: "hint" }, "Look up tools and their arguments in the ", h("a", { href: "#/catalog" }, "catalog"), ". Each connection's name is its alias.");
     const check = button("Check recipe", { kind: "primary", onClick: runCheck });
     const publishButton = button("Publish revision", { kind: "primary", iconName: "commit", onClick: publish, disabled: true });
     const addStarting = button("Add a starting fixture", { onClick: addFixture, disabled: true });
@@ -121,14 +133,58 @@ export function mount(root, ctx) {
       edits += 1;
       draft.source = source.value;
       draft.pins = pins.value;
-      if (checked) replace(review, callout("info", "The recipe changed", h("p", null, "Check it again before publishing.")));
+      if (checked || checking) replace(review, callout("info", "The recipe changed", h("p", null, "Check it again before publishing.")));
       checked = null;
+      checking = false;
       accepted = false;
       replace(outcome);
       ready();
     }
     source.addEventListener("input", changed);
     pins.addEventListener("change", changed);
+
+    // Which fields a new recipe or a new revision of one takes.
+    function showBase() {
+      pinsField.hidden = draft.base === "new";
+      catalogHint.hidden = !pinsField.hidden;
+    }
+
+    function buildOn(revision) {
+      draft.base = revision;
+      showBase();
+      replace(notice);
+    }
+
+    const revisionLink = (revision, text) => (revision === "new" ? text : h("a", { href: href.revision(recipe, revision) }, text));
+
+    function headMoved() {
+      return callout(
+        "warning",
+        "The recipe's head changed since you started this draft",
+        h("p", null, "Your text is unchanged and still builds on ", revisionLink(draft.base, "what you started from"), ". Compare it with ", revisionLink(head, "the new head"), " before building on that."),
+        button("Build on the new head", {
+          size: "sm",
+          onClick: () => {
+            changed();
+            buildOn(head);
+          },
+        }),
+      );
+    }
+
+    async function discardDraft() {
+      if (contents(draft) !== draft.loaded) {
+        const confirmed = await confirmDialog({
+          title: "Discard this draft?",
+          body: h("p", null, "Its unpublished recipe text and fixtures are lost."),
+          confirmLabel: "Discard",
+          tone: "danger",
+        });
+        if (!confirmed || !ctx.alive()) return;
+      }
+      drafts.delete(key);
+      load();
+    }
 
     async function runCheck() {
       if (!source.value.trim()) {
@@ -137,19 +193,23 @@ export function mount(root, ctx) {
       }
       changed();
       const call = edits;
+      checking = true;
       check.disabled = true;
       replace(review, spinner("Checking"));
+      const { base } = draft;
       const body = { source: source.value, base };
       if (base !== "new" && pins.value === "policies") body.refreshPolicies = true;
       if (base !== "new" && pins.value === "all") body.refresh = ["*"];
       try {
         const result = await api.resolve(body, { recipe, signal: ctx.signal });
         if (!ctx.alive() || call !== edits) return;
-        checked = result;
-        replace(review, planCards(result));
+        // Publication names the base that the plan was checked against.
+        checked = { ...result, base };
+        replace(review, planCards(checked));
       } catch (error) {
         if (ctx.alive() && call === edits) replace(review, problem(error));
       } finally {
+        if (call === edits) checking = false;
         check.disabled = false;
         ready();
       }
@@ -177,11 +237,11 @@ export function mount(root, ctx) {
         return callout(
           "warning",
           "Someone published a newer revision",
-          h("p", null, "Your text is unchanged. Compare it with ", current ? h("a", { href: href.revision(recipe, current) }, "the new head") : "the new head", ", then check again to build on it."),
+          h("p", null, "Your text is unchanged. Compare it with ", revisionLink(current, "the new head"), ", then check again to build on it."),
           button("Build on the new head", {
             size: "sm",
             onClick: () => {
-              base = current;
+              buildOn(current);
               runCheck();
             },
           }),
@@ -192,21 +252,29 @@ export function mount(root, ctx) {
         "warning",
         "A recipe with this name already exists",
         h("p", null, "Change the name in compile(...), or publish this as a new revision of it."),
-        name
-          ? button(`Continue as a revision of ${name}`, {
-              size: "sm",
-              onClick: () => {
-                drafts.set(keyFor(name), { ...draft });
-                drafts.delete(key);
-                location.hash = href.publish(name);
-              },
-            })
-          : null,
+        name ? button(`Continue as a revision of ${name}`, { size: "sm", onClick: () => continueAs(name, current) }) : null,
       );
     }
 
+    async function continueAs(name, head) {
+      const other = drafts.get(keyFor(name));
+      if (other && contents(other) !== other.loaded) {
+        const confirmed = await confirmDialog({
+          title: `Replace your draft of ${name}?`,
+          body: h("p", null, "This tab holds an unpublished revision of it. Continuing replaces that draft with this text."),
+          confirmLabel: "Replace draft",
+          tone: "danger",
+        });
+        if (!confirmed || !ctx.alive()) return;
+      }
+      // It builds on the head that the refusal named. Never read again by itself.
+      drafts.set(keyFor(name), { ...draft, base: head, loaded: "" });
+      drafts.delete(key);
+      location.hash = href.publish(name);
+    }
+
     function planCards(result) {
-      const { lock, pinChanges } = result;
+      const { lock, pinChanges, base } = result;
       const plan = lock.plan;
       const notes = lock.diagnostics ?? [];
       const accept = h("input", { type: "checkbox", id: uid("accept"), class: "checkbox" });
@@ -361,6 +429,8 @@ export function mount(root, ctx) {
       }
       const call = edits;
       const result = checked;
+      const sent = contents(draft);
+      const fixtures = Object.fromEntries(draft.fixtures.map(({ name, text }) => [name, text]));
       publishButton.disabled = true;
       replace(outcome, spinner("Publishing"));
       try {
@@ -368,29 +438,44 @@ export function mount(root, ctx) {
           result.lock.recipe,
           {
             source: source.value,
-            base,
+            base: result.base,
             // Sent as the text the server signed, and as typed, so that no
             // number changes on the way.
             lock: result.lockText,
             accepted: accepted ? result.planDigest : null,
-            fixtures: Object.fromEntries(draft.fixtures.map(({ name, text }) => [name, text])),
+            fixtures,
             planDigest: result.planDigest,
           },
           { signal: ctx.signal },
         );
-        drafts.delete(key);
+        // What was sent is published now. A draft that holds more than that,
+        // or that the user may have come back to, is kept on the new revision.
+        const more = contents(draft) !== sent;
+        if (!more && ctx.alive()) {
+          drafts.delete(key);
+        } else {
+          draft.base = published.revision;
+          draft.loaded = sent;
+          // Where "New revision" looks for it, unless that would replace work.
+          const next = keyFor(published.recipe);
+          const other = drafts.get(next);
+          if (next !== key && (!other || contents(other) === other.loaded)) {
+            drafts.delete(key);
+            drafts.set(next, draft);
+          }
+        }
         if (!ctx.alive()) return;
-        toast(`Published ${shortId(published.revision)}`, "success");
+        toast(`Published ${shortId(published.revision)}${more ? ". Your later edits are kept as a draft" : ""}`, "success");
         location.hash = href.revision(published.recipe, published.revision);
       } catch (error) {
         if (!ctx.alive() || call !== edits) return;
         ready();
-        if (error.code === "PUBLICATION_FIXTURES_FAILED") replace(outcome, fixtureResults(result.lock, error.details?.fixtures ?? []));
+        if (error.code === "PUBLICATION_FIXTURES_FAILED") replace(outcome, fixtureResults(result.lock, fixtures, error.details?.fixtures ?? []));
         else replace(outcome, problem(error));
       }
     }
 
-    function fixtureResults(lock, results) {
+    function fixtureResults(lock, fixtures, results) {
       const passing = results.filter((item) => item.ok && item.workflowOutcome === "succeeded");
       const reached = new Set(passing.flatMap((item) => item.observedCalls));
       const missed = writeSet(lock.plan).filter((step) => !reached.has(step));
@@ -406,15 +491,16 @@ export function mount(root, ctx) {
               "li",
               null,
               h("p", null, h("strong", { class: "mono" }, item.file), " ", badge(item.ok ? "passed" : "failed", item.ok ? "success" : "danger")),
-              item.ok ? null : fixtureFailure(lock, item),
+              item.ok ? null : fixtureFailure(lock, fixtures, item),
             ),
           ),
         ),
       );
     }
 
-    function fixtureFailure(lock, item) {
-      const fixture = JSON.parse(draft.fixtures.find(({ name }) => name === item.file)?.text ?? "null");
+    function fixtureFailure(lock, fixtures, item) {
+      // As it was sent: the editor may hold something else by now.
+      const fixture = JSON.parse(fixtures[item.file] ?? "null");
       const shown = (title, value) => (value === undefined ? null : [h("p", { class: "hint" }, title), jsonView(value, { label: title })]);
       // A failed assertion is both the workflow's failure and the fixture's.
       const found = new Map([...item.workflowDiagnostics, ...item.diagnostics].map((each) => [JSON.stringify(each), each]));
@@ -445,10 +531,10 @@ export function mount(root, ctx) {
         body: h(
           "div",
           { class: "input-form input-form-wide" },
+          notice,
           source,
-          head === "new"
-            ? h("p", { class: "hint" }, "Look up tools and their arguments in the ", h("a", { href: "#/catalog" }, "catalog"), ". Each connection's name is its alias.")
-            : h("div", { class: "field" }, h("label", { class: "label", for: (pins.id = uid("pins")) }, "Tool versions and policies"), pins),
+          catalogHint,
+          pinsField,
           h(
             "div",
             { class: "form-actions" },
@@ -457,6 +543,7 @@ export function mount(root, ctx) {
               source.value = file.text;
               changed();
             }),
+            button("Discard draft", { onClick: discardDraft }),
           ),
           review,
         ),
@@ -482,6 +569,8 @@ export function mount(root, ctx) {
       }),
       card({ body: h("div", { class: "input-form input-form-wide" }, outcome, h("div", { class: "form-actions" }, publishButton)) }),
     );
+    showBase();
+    if (draft.base !== head) replace(notice, headMoved());
     renderFixtures();
   }
 

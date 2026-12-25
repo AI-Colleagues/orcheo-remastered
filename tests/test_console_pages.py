@@ -1,0 +1,290 @@
+"""What the console's pages keep and send, run in node with the API stood in
+for: an unpublished recipe, a check in flight, and forms filled from settings
+that someone else has changed since."""
+
+from console_page import needs_node, run_page
+
+pytestmark = needs_node
+
+# A recipe whose head another person can move, and a server that refuses a
+# publication or a check built on any other revision, as the service does.
+PUBLISH = """
+const sources = { rev_1: "# r1\\n" };
+let head = "rev_1";
+let revisions = 1;
+const sent = { resolve: [], publish: [] };
+const stale = () => new ApiError("STALE_BASE", { details: { currentRevision: head } });
+const plan = { inputs: {}, route: [], steps: {}, output: {} };
+const moveHead = (source) => {
+  head = `rev_${++revisions}`;
+  sources[head] = source;
+  return head;
+};
+api.history = async () => (head === "new" ? [] : [{ revision: head }]);
+api.revisionText = async (recipe, revision) => ({ source: sources[revision], fixtureTexts: { "success.json": "{}" } });
+api.resolve = async (body) => {
+  sent.resolve.push(body.base);
+  if (body.base !== head) throw stale();
+  return { lock: { recipe: "notes", plan }, lockText: "{}", planDigest: "digest", pinChanges: [] };
+};
+api.publish = async (recipe, body) => {
+  sent.publish.push({ base: body.base, source: body.source });
+  if (body.base !== head) throw stale();
+  return { recipe, revision: moveHead(body.source) };
+};
+const publishPage = await import("./console/page-publish.js");
+const open = async (recipe = "notes") => {
+  const leave = dom.mount(publishPage, { params: recipe ? { recipe } : {} });
+  await dom.settle();
+  return leave;
+};
+const source = () => dom.one((node) => node.getAttribute("aria-label") === "Recipe source", "recipe source");
+const edit = (value) => dom.type(source(), value);
+const publishDisabled = () => dom.buttons("Publish revision")[0].disabled;
+const spinners = () => dom.all((node) => node.className === "spinner").length;
+"""
+
+
+def publish_page(tmp_path, scenario):
+    return run_page(tmp_path, PUBLISH + scenario)
+
+
+def test_an_unchanged_draft_is_read_again_once_the_head_moves(tmp_path):
+    result = publish_page(
+        tmp_path,
+        """
+        (await open())();
+        moveHead("# r2, by someone else\\n");
+        await open();
+        const shown = source().value;
+        edit(shown + "# mine\\n");
+        await dom.press("Check recipe");
+        await dom.press("Publish revision");
+        report({ shown, sent });
+        """,
+    )
+    assert result["shown"] == "# r2, by someone else\n"
+    assert result["sent"]["publish"] == [
+        {"base": "rev_2", "source": "# r2, by someone else\n# mine\n"}
+    ]
+
+
+def test_an_edited_draft_keeps_the_revision_it_was_built_on(tmp_path):
+    result = publish_page(
+        tmp_path,
+        """
+        let leave = await open();
+        edit("# r1, edited\\n");
+        leave();
+        moveHead("# r2, by someone else\\n");
+        await open();
+        const shown = source().value;
+        const warned = dom.text().includes("head changed since you started");
+        await dom.press("Check recipe");
+        const refused = dom.text().includes("Someone published a newer revision");
+        const blocked = publishDisabled();
+        const checkedOn = [...sent.resolve];
+        // Building on the new head is the user's decision.
+        await dom.press("Build on the new head", dom.one((node) => node.className.includes("callout-warning") && node.textContent.includes("Someone published"), "refusal"));
+        const warnedAfter = dom.text().includes("head changed since you started");
+        await dom.press("Publish revision");
+        report({ shown, warned, refused, blocked, checkedOn, warnedAfter, sent });
+        """,
+    )
+    assert result["shown"] == "# r1, edited\n"
+    assert result["warned"] and result["refused"] and result["blocked"]
+    assert result["checkedOn"] == ["rev_1"]
+    assert not result["warnedAfter"]
+    assert result["sent"]["resolve"] == ["rev_1", "rev_2"]
+    assert result["sent"]["publish"] == [{"base": "rev_2", "source": "# r1, edited\n"}]
+
+
+def test_a_draft_can_be_discarded(tmp_path):
+    result = publish_page(
+        tmp_path,
+        """
+        await open();
+        edit("# unwanted\\n");
+        moveHead("# r2\\n");
+        await dom.press("Discard draft");
+        // Changes are lost only once confirmed.
+        const dialog = () => dom.all((node) => node.tagName === "DIALOG");
+        await dom.press("Cancel", dialog()[0]);
+        const kept = source().value;
+        await dom.press("Discard draft");
+        await dom.press("Discard", dialog()[0]);
+        const discarded = source().value;
+        // An unchanged draft has nothing to lose, so nothing is asked.
+        await dom.press("Discard draft");
+        report({ kept, discarded, dialogs: dialog().length, warned: dom.text().includes("head changed since you started") });
+        """,
+    )
+    assert result == {
+        "kept": "# unwanted\n",
+        "discarded": "# r2\n",
+        "dialogs": 0,
+        "warned": False,
+    }
+
+
+def test_an_edit_during_a_check_ends_the_checking_state(tmp_path):
+    result = publish_page(
+        tmp_path,
+        """
+        const answer = api.resolve;
+        let release;
+        api.resolve = async (body) => {
+          await new Promise((resolve) => (release = resolve));
+          return answer(body);
+        };
+        await open();
+        await dom.press("Check recipe");
+        const during = spinners();
+        edit("# changed while it was checked\\n");
+        const afterEdit = spinners();
+        release();
+        await dom.settle();
+        report({ during, afterEdit, after: spinners(), says: dom.text().includes("The recipe changed"), blocked: publishDisabled() });
+        """,
+    )
+    assert result == {
+        "during": 1,
+        "afterEdit": 0,
+        "after": 0,
+        "says": True,
+        "blocked": True,
+    }
+
+
+def test_edits_made_while_publishing_are_not_lost(tmp_path):
+    result = publish_page(
+        tmp_path,
+        """
+        const answer = api.publish;
+        let release;
+        api.publish = async (recipe, body) => {
+          await new Promise((resolve) => (release = resolve));
+          return answer(recipe, body);
+        };
+        const leave = await open();
+        edit("# published\\n");
+        await dom.press("Check recipe");
+        await dom.press("Publish revision");
+        edit("# published\\n# and then some\\n");
+        release();
+        await dom.settle();
+        leave();
+        await open();
+        report({ shown: source().value, warned: dom.text().includes("head changed since you started"), sent: sent.publish });
+        """,
+    )
+    assert result["sent"] == [{"base": "rev_1", "source": "# published\n"}]
+    assert result["shown"] == "# published\n# and then some\n"
+    # The kept draft builds on the revision that was just published.
+    assert not result["warned"]
+
+
+def test_a_published_draft_is_not_offered_again(tmp_path):
+    result = publish_page(
+        tmp_path,
+        """
+        const leave = await open();
+        edit("# published\\n");
+        await dom.press("Check recipe");
+        await dom.press("Publish revision");
+        leave();
+        moveHead("# r3\\n");
+        await open();
+        report({ shown: source().value });
+        """,
+    )
+    assert result == {"shown": "# r3\n"}
+
+
+def test_a_new_recipe_continued_as_a_revision_builds_on_the_head_it_was_told_of(tmp_path):
+    result = publish_page(
+        tmp_path,
+        """
+        const named = '# mine\\nworkflow = graph.compile(name="notes")\\n';
+        const leave = await open(null);
+        edit(named);
+        await dom.press("Check recipe");
+        await dom.press("Continue as a revision of notes");
+        leave();
+        await open();
+        const shown = source().value;
+        await dom.press("Check recipe");
+        report({ shown: shown === named, sent: sent.resolve, warned: dom.text().includes("head changed since you started") });
+        """,
+    )
+    assert result == {"shown": True, "sent": ["new", "rev_1"], "warned": False}
+
+
+def test_continuing_as_a_revision_asks_before_replacing_another_draft(tmp_path):
+    result = publish_page(
+        tmp_path,
+        """
+        let leave = await open();
+        edit("# an unpublished revision\\n");
+        leave();
+        leave = await open(null);
+        edit('workflow = graph.compile(name="notes")\\n');
+        await dom.press("Check recipe");
+        await dom.press("Continue as a revision of notes");
+        const asked = dom.all((node) => node.tagName === "DIALOG").length;
+        await dom.press("Cancel", dom.all((node) => node.tagName === "DIALOG")[0]);
+        leave();
+        await open();
+        report({ asked, shown: source().value });
+        """,
+    )
+    assert result == {"asked": 1, "shown": "# an unpublished revision\n"}
+
+
+def test_fixture_results_read_the_fixtures_that_were_sent(tmp_path):
+    result = publish_page(
+        tmp_path,
+        """
+        let refuse;
+        api.publish = () => new Promise((_, reject) => (refuse = reject));
+        await open();
+        await dom.press("Check recipe");
+        await dom.press("Publish revision");
+        dom.type(dom.one((node) => node.getAttribute("aria-label") === "Fixture success.json", "fixture"), "{ unfinished");
+        const failed = { file: "success.json", ok: false, workflowDiagnostics: [], diagnostics: [], observedCalls: [], workflowOutcome: "failed" };
+        refuse(new ApiError("PUBLICATION_FIXTURES_FAILED", { details: { fixtures: [failed] } }));
+        await dom.settle();
+        report({ spinners: spinners(), shown: dom.text().includes("success.json failed") });
+        """,
+    )
+    assert result == {"spinners": 0, "shown": True}
+
+
+def test_later_edits_are_offered_under_the_published_recipe(tmp_path):
+    result = publish_page(
+        tmp_path,
+        """
+        head = "new";
+        const answer = api.publish;
+        let release;
+        api.publish = async (recipe, body) => {
+          await new Promise((resolve) => (release = resolve));
+          return answer(recipe, body);
+        };
+        const leave = await open(null);
+        edit("# first\\n");
+        await dom.press("Check recipe");
+        await dom.press("Add a starting fixture");
+        await dom.press("Publish revision");
+        edit("# first, continued\\n");
+        // The reply arrives after the user has left the page.
+        leave();
+        release();
+        await dom.settle();
+        (await open(null))();
+        const offeredAsNew = source().value.includes("continued");
+        await open();
+        report({ offeredAsNew, shown: source().value });
+        """,
+    )
+    assert result == {"offeredAsNew": False, "shown": "# first, continued\n"}

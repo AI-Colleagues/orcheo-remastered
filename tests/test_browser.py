@@ -859,7 +859,20 @@ def test_no_web_bundle_is_loaded(inside, sites):
     assert "/events.wbn" not in [path for _, path, _ in site.requests]
 
 
-def test_the_filter_refuses_a_signed_exchange():
+@pytest.mark.parametrize(
+    "types",
+    [
+        ["application/signed-exchange;v=b3"],
+        # Every way Chromium still takes it for one: in any case, and as one
+        # of several types a response lists.
+        ["Application/Signed-Exchange;v=b3"],
+        ["text/html, application/signed-exchange;v=b3"],
+        ["application/signed-exchange;v=b3", "*/*"],
+        ["application/signed-exchange;v=b3", "garbage"],
+        ["application/signed-exchange;v=b3", ""],
+    ],
+)
+def test_the_filter_refuses_a_signed_exchange(types):
     """Loading a real one takes a certificate that can sign it."""
     sent = []
 
@@ -872,9 +885,7 @@ def test_the_filter_refuses_a_signed_exchange():
         "request": {"url": "https://events.example/", "method": "GET", "headers": {}},
         "resourceType": "Document",
         "responseStatusCode": 200,
-        "responseHeaders": [
-            {"name": "Content-Type", "value": "application/signed-exchange;v=b3"}
-        ],
+        "responseHeaders": [{"name": "Content-Type", "value": kind} for kind in types],
     }
     asyncio.run(browser.Filter(Session()).decide(event))
     assert sent == ["Fetch.failRequest"]

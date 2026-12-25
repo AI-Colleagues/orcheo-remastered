@@ -493,7 +493,12 @@ class Filter:
             await self.send("Fetch.continueRequest", event)
             return
         # The document inside would bring its own headers, without the policy.
-        if values.get("content-type", "").startswith("application/signed-exchange"):
+        # Chromium picks one type from all a response lists, in any case.
+        if any(
+            "application/signed-exchange" in item["value"].lower()
+            for item in headers
+            if item["name"].lower() == "content-type"
+        ):
             await self.refuse(event)
             return
         policy = {"name": "Content-Security-Policy", "value": POLICY}

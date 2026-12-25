@@ -2006,6 +2006,7 @@ def test_a_refusal_in_chromiums_own_words_is_recognized(monkeypatch):
     them has it say."""
     neither = ["--disable-namespace-sandbox", "--disable-setuid-sandbox"]
     monkeypatch.setattr(browser, "FLAGS", [*browser.FLAGS, *neither])
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", bundled.locations(os.environ)[0])
 
     async def go():
         server = browser.Browser(browser.Gate())
@@ -2015,7 +2016,7 @@ def test_a_refusal_in_chromiums_own_words_is_recognized(monkeypatch):
         finally:
             await server.close()
 
-    assert asyncio.run(go()) is False
+    assert asyncio.run(go()) is False, "Chromium started with neither sandbox"
 
 
 @pytest.mark.parametrize("fails_at", ["launch", "new_page"])

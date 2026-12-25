@@ -10,13 +10,14 @@ import os
 import socket
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from orcheo.api import API, PUBLIC_SIGN_IN, SIGN_IN
 from orcheo.auth import Auth
 from orcheo.core import Diagnostic
-from orcheo.web import PUBLIC_ROUTES, Limits, create_server
+from orcheo.web import PUBLIC_ROUTES, Limits, create_server, kernel_queue
 
 TOKEN = "web-test-token"
 
@@ -336,6 +337,51 @@ def test_a_client_that_reads_slowly_is_not_cut_off(buffered):
     # Longer than a client may take none of it.
     assert time.monotonic() - started > 2
     assert len(reply) > 2_000_000 and reply.endswith(b"}")
+
+
+def test_the_kernel_says_what_a_client_has_yet_to_take():
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        client = unread(listener.getsockname()[1])
+        server, _ = listener.accept()
+    with client, server:
+        transport = SimpleNamespace(get_extra_info=lambda name: server)
+        assert kernel_queue(transport) == 0
+        server.setblocking(False)
+        sent = 0
+        with pytest.raises(BlockingIOError):
+            while True:
+                sent += server.send(b"x" * 65536)
+        assert kernel_queue(transport) > 0
+        while sent:
+            sent -= len(client.recv(65536))
+        deadline = time.monotonic() + 5
+        while kernel_queue(transport) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert kernel_queue(transport) == 0
+
+
+def test_bytes_leaving_the_kernels_queue_count_as_the_client_reading(
+    buffered, monkeypatch
+):
+    """Linux takes no more from the transport until a third of its send buffer
+    has drained, so for a slow reader the transport's buffer can stand still
+    for longer than the timeout."""
+    held, taken = [10**9], [1]
+
+    def draining(transport):
+        held[0] -= taken[0]
+        return held[0]
+
+    monkeypatch.setattr("orcheo.web.kernel_queue", draining)
+    instance = buffered(LargeReplies(4_000_000), read_seconds=0.2, keepalive_seconds=1)
+    connection = unread(instance.server_port)
+    connection.sendall(request_bytes("/workspace", TOKEN))
+    time.sleep(0.2)
+    assert instance.uvicorn.server_state.connections
+    assert not released(instance, 1)
+    taken[0] = 0
+    assert released(instance, 2)
+    connection.close()
 
 
 def test_connections_beyond_the_limit_get_503(limited):

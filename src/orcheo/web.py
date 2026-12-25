@@ -12,10 +12,13 @@ memory.
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import logging
 import os
 import re
 import socket
+import sys
+import termios
 import threading
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, fields as dataclass_fields
@@ -228,6 +231,25 @@ class Linger:
         await self.app(scope, read, reply)
 
 
+# macOS's socket option for the bytes in a send buffer, which Python doesn't name.
+SO_NWRITE = 0x1024
+
+
+def kernel_queue(transport):
+    """The bytes the kernel still holds for a client, or 0 where the system
+    doesn't say."""
+    sock = transport.get_extra_info("socket")
+    try:
+        if sys.platform == "linux":
+            held = fcntl.ioctl(sock.fileno(), termios.TIOCOUTQ, bytes(4))
+            return int.from_bytes(held, sys.byteorder)
+        if sys.platform == "darwin":
+            return sock.getsockopt(socket.SOL_SOCKET, SO_NWRITE)
+    except OSError:
+        pass
+    return 0
+
+
 class GuardedProtocol(H11Protocol):
     """Uvicorn's HTTP/1.1 protocol with a deadline for request headers, one
     for a client to take more of a reply and a cap on connections.
@@ -284,10 +306,15 @@ class GuardedProtocol(H11Protocol):
         self.stop_reply_timer()
         super().resume_writing()
 
+    def untaken(self):
+        """The bytes of a reply the client has yet to take. The kernel's count
+        too: Linux takes no more from the transport until a third of its send
+        buffer has drained, which can outlast the timeout for a slow reader."""
+        return self.transport.get_write_buffer_size() + kernel_queue(self.transport)
+
     def await_reader(self):
-        unsent = self.transport.get_write_buffer_size()
         self.reply_timer = self.loop.call_later(
-            self.limits.read_seconds, self.reader_overdue, unsent
+            self.limits.read_seconds, self.reader_overdue, self.untaken()
         )
 
     def stop_reply_timer(self):
@@ -295,9 +322,9 @@ class GuardedProtocol(H11Protocol):
             self.reply_timer.cancel()
             self.reply_timer = None
 
-    def reader_overdue(self, unsent):
+    def reader_overdue(self, untaken):
         self.reply_timer = None
-        if self.transport.get_write_buffer_size() < unsent:
+        if self.untaken() < untaken:
             # The client is reading, if slowly.
             self.await_reader()
         else:

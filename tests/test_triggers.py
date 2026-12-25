@@ -1097,3 +1097,27 @@ def test_one_schedule_never_stops_the_others(tmp_path):
     assert broken["state"] == "paused" and broken["pausedReason"] == "INVALID_SCHEDULE"
     [event] = events(service)
     assert event["trigger"] == daily["id"]
+
+
+@needs_database
+def test_a_trigger_pauses_when_its_connection_is_removed(tmp_path):
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    trigger = schedule(service, published, reviewed, cron="* * * * *")
+    source = service.connections(TOKEN)[-1]
+    preview = service.remotes.remove(TOKEN, source["id"], dry_run=True)
+    assert preview["triggers"] == [
+        {
+            "id": trigger["id"],
+            "recipe": RECIPE,
+            "revision": published["revision"],
+            "kind": "schedule",
+            "state": "active",
+        }
+    ]
+    service.remotes.remove(TOKEN, source["id"], accept=preview["impactDigest"])
+    clock.moment = at("2026-12-21T08:01:00+00:00")
+    [firing] = service.triggers.fire_due(clock.moment)
+    assert (firing["outcome"], firing["code"]) == ("refused", "CONNECTION_REMOVED")
+    paused = service.triggers.get(TOKEN, trigger["id"])
+    assert (paused["state"], paused["pausedReason"]) == ("paused", "CONNECTION_REMOVED")

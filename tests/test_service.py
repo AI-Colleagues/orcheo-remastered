@@ -1483,3 +1483,31 @@ def test_a_caller_is_refused_before_their_request_costs_work(tmp_path, monkeypat
             with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
                 operation()
     assert not worked
+
+
+def test_a_removed_local_connection_stays_out_of_checks_and_the_file(tmp_path):
+    service, connections, _ = environment(tmp_path)
+    published = publish(service)
+    compatibility(service)
+    source = connections[0]
+    preview = service.remotes.remove(TOKEN, source["id"], dry_run=True)
+    assert [item["revision"] for item in preview["blocked"]] == [published["revision"]]
+    service.remotes.remove(TOKEN, source["id"], accept=preview["impactDigest"])
+    assert [item["alias"] for item in service.connections(TOKEN)] == ["docs"]
+
+    # A file that still lists it can't bring it back; one without it applies.
+    with pytest.raises(Diagnostic, match="CONNECTION_REMOVED"):
+        service.connections_apply(TOKEN, connections, True)
+    service.connections_apply(TOKEN, connections[1:], False)
+
+    # A runtime check neither tests it nor reports its revisions.
+    admin = lambda conn: service.authorize(conn, TOKEN, "administer")
+    service.storage.pause(admin, True)
+    result = runtime_check(service, TOKEN, synthetic=True)
+    service.storage.pause(admin, False)
+    assert result["contractTestsPassed"]
+    assert published["revision"] not in result["blocked"]
+    with service.storage.transaction() as (conn, _, _):
+        record = service.revision(conn, RECIPE, published["revision"])
+        with pytest.raises(Diagnostic, match="CONNECTION_REMOVED"):
+            service.executable(conn, record)

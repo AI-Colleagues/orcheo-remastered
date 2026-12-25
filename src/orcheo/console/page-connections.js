@@ -48,7 +48,7 @@ export function mount(root, ctx) {
     callout(
       "info",
       null,
-      h("p", null, "Remote servers are added and signed in to here; a tool is a write unless the server marks it read-only. Local servers change only from a reviewed file with ", h("code", null, "orcheo connections apply"), ". A change that blocks published revisions needs its impact accepted."),
+      h("p", null, "Remote servers are added and signed in to here; a tool is a write unless the server marks it read-only. Local servers are set up only from a reviewed file with ", h("code", null, "orcheo connections apply"), ". Either kind can be removed here. A change that blocks published revisions needs its impact accepted."),
     ),
     adder,
     body,
@@ -67,7 +67,7 @@ export function mount(root, ctx) {
               remote.length ? h("h2", { class: "section-title" }, "Remote servers") : null,
               remote.length ? h("div", { class: "connection-grid" }, remote.map((c) => remoteCard(c))) : null,
               local.length ? h("h2", { class: "section-title" }, "Local servers") : null,
-              local.length ? h("div", { class: "connection-grid" }, local.map(connectionCard)) : null,
+              local.length ? h("div", { class: "connection-grid" }, local.map((c) => connectionCard(c, admin ? () => remove(c) : null))) : null,
             ]
           : card({ body: emptyState({ icon: "connections", title: "No connections yet", body: admin ? "Add a remote server, or apply reviewed local connections on the host." : "An administrator adds connections." }) }),
       );
@@ -124,6 +124,7 @@ export function mount(root, ctx) {
                 connection.enabled
                   ? button("Disconnect", { size: "sm", kind: "danger", onClick: () => disconnect(connection) })
                   : button("Enable", { size: "sm", onClick: () => update(connection, { enabled: true }, "Connection enabled") }),
+                button("Remove", { size: "sm", kind: "danger", onClick: () => remove(connection) }),
               ]
             : null,
         ),
@@ -294,6 +295,43 @@ export function mount(root, ctx) {
     }
   }
 
+  // Removal is for good, so it always asks, whatever depends on the connection.
+  async function remove(connection) {
+    try {
+      const preview = await api.removeConnection(connection.id, { dryRun: true }, { signal: ctx.signal });
+      const remote = connection.kind === "remote";
+      const ok = await confirmDialog({
+        title: `Remove ${connection.alias}?`,
+        body: h(
+          "div",
+          null,
+          h("p", null, `This can't be undone. Its alias and package name become free${remote ? ", and any sign-in or access token is deleted" : ""}.`),
+          preview.blocked.length
+            ? impactBody(preview.blocked, "Existing recipes stop working: these published revisions can never run again. Publish a new revision against another connection to run them. Run history stays.")
+            : h("p", null, "No published revision uses it."),
+          preview.triggers.length
+            ? h(
+                "div",
+                null,
+                h("p", null, "These triggers run those revisions, and pause when they next fire:"),
+                h("ul", null, preview.triggers.map((item) => h("li", null, `${item.kind} trigger on `, h("code", null, `${item.recipe}@${item.revision.slice(0, 8)}`)))),
+              )
+            : null,
+          remote ? null : h("p", null, "Then delete its entry from the connections file, or the next ", h("code", null, "orcheo connections apply"), " is refused."),
+        ),
+        confirmLabel: "Remove",
+        tone: "danger",
+      });
+      if (!ok) return;
+      const result = await api.removeConnection(connection.id, { acceptImpact: preview.impactDigest }, { signal: ctx.signal });
+      const unconfirmed = result.revoked === false;
+      toast(unconfirmed ? "Removed; the provider didn't confirm revocation" : "Connection removed", unconfirmed ? "warning" : "success");
+      load();
+    } catch (error) {
+      if (ctx.alive()) toast(error.code, "danger");
+    }
+  }
+
   load();
 }
 
@@ -435,7 +473,7 @@ async function callback(root, ctx) {
   }
 }
 
-function connectionCard(connection) {
+function connectionCard(connection, onRemove) {
   return card({
     title: h("span", { class: "mono" }, connection.alias),
     subtitle: h("span", null, "Package ", h("code", null, connection.package)),
@@ -447,5 +485,6 @@ function connectionCard(connection) {
       ["Allowed tools", connection.allowedTools.map((tool) => h("a", { class: "plain-link", href: href.tool(tool) }, chip(tool)))],
       ["Restrictions", policySummary(connection.policy)],
     ]),
+    footer: onRemove ? h("div", { class: "row-actions" }, button("Remove", { size: "sm", kind: "danger", onClick: onRemove })) : null,
   });
 }

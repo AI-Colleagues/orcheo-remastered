@@ -709,8 +709,20 @@ and deletes them; signing in again or replacing the token, then choosing
 **Enable**, reconnects it.
 Disabling a tool, disabling the connection or disconnecting it blocks the
 published revisions that use it, and asks you to accept that first.
-Adding, signing in, listing again, changing and disconnecting are recorded
-in the audit log. `orcheo doctor` checks that `ORCHEO_CREDENTIAL_KEY` reads
+
+**Remove** takes a connection out of the workspace for good, whether it's
+remote or local. It is always allowed and can't be undone. First it lists the
+published revisions that will never run again and the triggers on them, which
+pause when they next fire. It then deletes the connection's sign-in or token,
+after revoking a sign-in at the provider, and frees its alias and package
+name. Past runs and revisions stay readable. To run an affected recipe again,
+resolve it with `refresh_steps` against another connection and publish.
+`orcheo doctor` warns while a recipe's head revision still uses a removed
+connection. For a connection that a connections file declares, delete its
+entry too, or the next `orcheo connections apply` is refused.
+
+Adding, signing in, listing again, changing, disconnecting and removing are
+recorded in the audit log. `orcheo doctor` checks that `ORCHEO_CREDENTIAL_KEY` reads
 every stored sign-in, without contacting the servers.
 
 ## Schedules and webhooks

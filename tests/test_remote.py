@@ -2908,7 +2908,14 @@ def test_the_console_signs_in_through_the_api_and_agents_see_remote_tools(tmp_pa
             assert status == 200 and updated["connection"]["disabledTools"] == ["tracker.notes"]
             status, _, gone = call(port, "POST", f"/connections/{added['id']}/disconnect", {})
             assert status == 200 and gone["revoked"] is True
-            scan(service, server, probed, added, started, finished, tools, refreshed, updated, gone)
+            remove = f"/connections/{added['id']}/remove"
+            status, _, refused = call(port, "POST", remove, {}, token=READER)
+            assert status == 409 and refused["diagnostics"][0]["code"] == "ACCESS_DENIED"
+            status, _, removed = call(port, "POST", remove, {})
+            assert status == 200 and removed["removed"] is True
+            status, _, listed = call(port, "GET", "/connections")
+            assert status == 200 and listed == []
+            scan(service, server, probed, added, started, finished, tools, refreshed, updated, gone, removed)
     finally:
         instance.shutdown()
         instance.server_close()
@@ -3106,3 +3113,130 @@ def test_composed_arguments_reach_the_server(tmp_path):
         assert result["state"] == "succeeded", result
         sent = [call["arguments"] for call in calls(server, "get_issue")]
         assert sent == [{"key": "ENG-7"}]
+
+
+@needs_database
+def test_removing_a_connection_is_always_possible_after_accepting_its_impact(tmp_path):
+    service = workspace(tmp_path)
+    with RemoteServer(auth="oauth") as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        sign_in(service, added["id"])
+        published, _ = publish(service)
+        queued = submit(service, published)
+        tokens = set(server.access) | set(server.refresh)
+        preview = service.remotes.remove(TOKEN, added["id"], dry_run=True)
+        assert preview["blocked"] == [
+            {"recipe": RECIPE, "revision": published["revision"], "head": True}
+        ]
+        assert preview["triggers"] == []
+        with pytest.raises(Diagnostic, match="IMPACT_ACCEPTANCE_REQUIRED"):
+            service.remotes.remove(TOKEN, added["id"])
+        with pytest.raises(Diagnostic, match="REMOTE_REQUIRES_CONSOLE"):
+            service.remotes.remove(MCPToken(TOKEN), added["id"], accept=preview["impactDigest"])
+        result = service.remotes.remove(TOKEN, added["id"], accept=preview["impactDigest"])
+        assert result["removed"] is True and result["revoked"] is True
+        assert tokens <= set(server.revoked)
+        assert service.connections(TOKEN) == []
+        with service.remotes.db() as conn:
+            for table in ("remote_credentials", "remote_sign_ins", "aliases"):
+                assert conn.execute(
+                    f"SELECT count(*) AS n FROM {table} WHERE workspace_id=%s",
+                    (service.workspace,),
+                ).fetchone()["n"] == 0
+
+        # Nothing brings it back.
+        for action in (
+            lambda: service.remotes.remove(TOKEN, added["id"]),
+            lambda: service.remotes.disconnect(TOKEN, added["id"]),
+            lambda: service.remotes.update(TOKEN, added["id"], {"enabled": True}),
+            lambda: service.remotes.begin_sign_in(TOKEN, added["id"]),
+            lambda: service.remotes.refresh(TOKEN, added["id"]),
+        ):
+            with pytest.raises(Diagnostic, match="CONNECTION_REMOVED"):
+                action()
+
+        # The queued run and every later one fail before sending anything.
+        work(service)
+        failed = service.get_run(TOKEN, queued["id"])
+        assert failed["state"] == "failed"
+        assert "CONNECTION_REMOVED" in json.dumps(failed)
+        assert not calls(server, "get_issue")
+        with pytest.raises(Diagnostic, match="CONNECTION_REMOVED"):
+            submit(service, published)
+
+        # Its alias and package name are free for a new connection, and a
+        # recipe moves to it only by refreshing its pins.
+        again = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        sign_in(service, again["id"])
+        with pytest.raises(Diagnostic, match="CONNECTION_REMOVED"):
+            service.resolve(TOKEN, RECIPE, SOURCE, published["revision"])
+        with pytest.raises(Diagnostic, match="CONNECTION_REMOVED"):
+            service.resolve(
+                TOKEN, RECIPE, SOURCE, published["revision"], refresh_policies=True
+            )
+        renewed, candidate = publish(
+            service, base=published["revision"], refresh=["*"]
+        )
+        assert {
+            step["pin"]["connectionId"]
+            for step in candidate["lock"]["plan"]["steps"].values()
+        } == {again["id"]}
+
+
+@needs_database
+def test_an_unused_connection_is_removed_without_acceptance(tmp_path):
+    service = workspace(tmp_path)
+    with RemoteServer(auth="oauth") as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        preview = service.remotes.remove(TOKEN, added["id"], dry_run=True)
+        assert preview["blocked"] == [] and preview["triggers"] == []
+        result = service.remotes.remove(TOKEN, added["id"])
+        # It never signed in, so there was nothing to revoke.
+        assert result["removed"] is True and result["revoked"] is None
+        assert service.connections(TOKEN) == []
+        replaced = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        assert replaced["id"] != added["id"]
+
+
+@needs_database
+def test_a_sign_in_finishing_after_removal_stores_nothing(tmp_path):
+    service = workspace(tmp_path)
+    with RemoteServer(auth="oauth") as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        started = service.remotes.begin_sign_in(TOKEN, added["id"])
+        answer = authorize(started["authorizationUrl"])
+        service.remotes.remove(TOKEN, added["id"])
+        with pytest.raises(Diagnostic):
+            service.remotes.finish_sign_in(TOKEN, answer["state"], answer["code"])
+        with service.remotes.db() as conn:
+            for table in ("remote_credentials", "remote_sign_ins"):
+                assert conn.execute(
+                    f"SELECT count(*) AS n FROM {table} WHERE workspace_id=%s",
+                    (service.workspace,),
+                ).fetchone()["n"] == 0
+
+
+@needs_database
+def test_a_removal_while_the_provider_answers_leaves_no_sign_in(tmp_path, monkeypatch):
+    service = workspace(tmp_path)
+    with RemoteServer(auth="oauth") as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        started = service.remotes.begin_sign_in(TOKEN, added["id"])
+        answer = authorize(started["authorizationUrl"])
+        issued = service.remotes.tokens
+
+        def removed_meanwhile(status, body):
+            tokens = issued(status, body)
+            service.remotes.remove(TOKEN, added["id"])
+            return tokens
+
+        monkeypatch.setattr(service.remotes, "tokens", removed_meanwhile)
+        with pytest.raises(Diagnostic, match="CONNECTION_REMOVED"):
+            service.remotes.finish_sign_in(TOKEN, answer["state"], answer["code"])
+        # The tokens the provider had just issued are revoked, not kept.
+        assert set(server.access) | set(server.refresh) <= set(server.revoked)
+        with service.remotes.db() as conn:
+            assert conn.execute(
+                "SELECT count(*) AS n FROM remote_credentials WHERE workspace_id=%s",
+                (service.workspace,),
+            ).fetchone()["n"] == 0

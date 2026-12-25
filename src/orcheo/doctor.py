@@ -823,6 +823,8 @@ def check_connections(report, env, profiles, conn, workspace):
     local = []
     for row in rows:
         record = row["record"]
+        if record.get("removed"):
+            continue
         name = f"connection {row['alias'] or record.get('alias') or record['id']}"
         if not record.get("enabled"):
             report.skip(name, "disabled")
@@ -931,7 +933,8 @@ def check_recipes(report, service, conn):
             "These head revisions can't run yet. After installing a new Orcheo "
             "build or server build, *_EVIDENCE_REQUIRED clears once you pause "
             "execution, stop the worker and run orcheo runtime check. A "
-            "PIN_CONFLICT needs a revision republished with refreshed pins.",
+            "PIN_CONFLICT needs a revision republished with refreshed pins, and "
+            "so does CONNECTION_REMOVED.",
             blocked=blocked,
             ready=len(rows) - len(blocked),
         )

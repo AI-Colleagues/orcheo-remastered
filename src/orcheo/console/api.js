@@ -301,6 +301,7 @@ export const api = {
   refreshRemote: (id, options) => request("POST", `/connections/${segment(id)}/refresh`, { ...options, body: {} }),
   updateRemote: (id, change, options) => request("PATCH", `/connections/${segment(id)}`, { ...options, body: change }),
   disconnectRemote: (id, body, options) => request("POST", `/connections/${segment(id)}/disconnect`, { ...options, body }),
+  removeConnection: (id, body, options) => request("POST", `/connections/${segment(id)}/remove`, { ...options, body }),
   recipes: (options) => request("GET", "/recipes", options),
   history: (recipe, options) =>
     request("GET", `/recipes/${segment(recipe)}/revisions`, options),

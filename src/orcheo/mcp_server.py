@@ -147,6 +147,7 @@ HINTS = {
     "PIN_RESOLUTION_REQUIRED": "A step's tool selector changed, so its pins must be resolved. Call resolve_recipe and use the lock it returns.",
     "UNKNOWN_REFRESH_STEP": "refresh_steps names a step that the base revision's lock doesn't have. Name steps from that lock, as get_revision lists them, or pass [\"*\"] to refresh every pin. A new step is resolved without being named.",
     "INVALID_FIXTURE_NAME": "Name each fixture with letters, digits, dots, hyphens and underscores only, ending in .json, such as success.json.",
+    "CONNECTION_REMOVED": "A connection this revision uses was removed, for good. Resolve again with refresh_steps against a current connection from list_connections, then review and publish a new revision.",
     "PIN_CONFLICT": "A connection this revision uses changed or was disabled. Resolve with refresh_policies or refreshed pins, then review and publish a new revision.",
     "LOCK_BASE_MISMATCH": "The lock doesn't belong to this recipe and base. Use the lock from get_revision for the base revision, or resolve against the base.",
     "LOCK_NOT_ISSUED_BY_SERVICE": "Pass a lock exactly as resolve_recipe, get_revision or publish_recipe returned it.",

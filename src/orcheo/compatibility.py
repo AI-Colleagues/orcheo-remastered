@@ -132,8 +132,8 @@ def runtime_check(
         blocked = []
         affected = set()
         for id, binding in selected.items():
-            if binding.get("kind") == "remote":
-                # A provider runs it: no build to contract-test.
+            if binding.get("kind") == "remote" or binding.get("removed"):
+                # A provider runs it, or nothing does: no build to test.
                 continue
             if profile_name and binding["profile"] != profile_name:
                 continue
@@ -152,6 +152,12 @@ def runtime_check(
                 )
         for record in records:
             steps = record["lock"]["plan"]["steps"]
+            if any(
+                bindings.get(step["pin"]["connectionId"], {}).get("removed")
+                for step in steps.values()
+            ):
+                # It can never run again, so it says nothing about this runtime.
+                continue
             if profile_name and not any(
                 selected.get(step["pin"]["connectionId"], {}).get("profile")
                 == profile_name

@@ -1110,7 +1110,8 @@ credential, as [administration](#administration) describes.
   token fails with `TOKEN_NOT_OFFERED`.
 
 The audit log records adding, signing in to, refreshing and disconnecting
-each remote connection, with actor and time and without tokens.
+each remote connection, and removing any connection, with actor and time and
+without tokens.
 
 ### Administration
 
@@ -1122,10 +1123,38 @@ operation.
 | --- | --- | --- |
 | Change connections | `orcheo connections apply connections.toml --dry-run` | Create connections, change secret handles, retarget aliases, enable or disable connections and issue policy versions from a reviewed file that holds no secrets. The dry run lists each change and the recipe heads and revisions it would block, with an impact digest. Applying a change that blocks anything requires `--accept-impact` with that digest, and the service rejects it if the impact has changed since. |
 | Manage remote connections | Console Connections page | Add a remote connection, sign in or sign in again, replace its access token, refresh its tool list, disable tools, rename its alias, or disable or disconnect it, as [signing in to remote servers](#signing-in-to-remote-servers) describes. Each change that issues a policy version or blocks revisions shows the same impact list and requires confirming it, as the dry run does. Refreshing the tool list changes no pin. `connections apply` can also declare remote connections without credentials, which then need a sign-in in the console: an entry with `kind = "remote"`, a new connection ID, an unused alias and package name, `url`, `auth` (`oauth`, or `token` for a static token), `enabled` and optionally `disabledTools`. Applying it contacts no server, so the connection lists no tools until someone signs in or enters its token there. An entry that matches an existing remote connection changes nothing, and any other entry for one is refused with `REMOTE_CONNECTION_IN_CONSOLE`. |
+| Remove a connection | Console Connections page | Take a remote or local connection out of the workspace for good, as [removing a connection](#removing-a-connection) describes. It is always allowed: the console first lists the published revisions that will never run again and the triggers on them, and the request must accept that impact. |
 | Approve a server build | `orcheo servers approve <profile> --build <digest>` | The digest must be the one the profiles the API read when it started produce, or the approval is refused with `SERVER_BUILD_MISMATCH`, or with `SERVER_PROFILE_MISSING` for a profile it lacks. Requires passing package contract tests with the active runtime against the candidate build and, for a profile that verifies once per process, a recorded fixed-list finding for that build. Rerun affected revisions' stored fixtures and report any that would be blocked before activation. |
 | Check a runtime | `orcheo runtime check` | Run from a candidate installation. Reruns stored fixtures and package contract tests with its runtime and the selected server builds, records passing evidence for that combination and lists the revisions that would be blocked. |
 | Pause or resume execution | `orcheo workspace pause`, `orcheo workspace resume` | Pause closes dispatch under the send lock and remains set across restarts. The worker keeps running while paused, without claiming runs or recovering interrupted ones, and resumes claiming when execution resumes, so neither operation needs a restart. Unverified history still stops the worker. Resuming requires the database's history head to match the external state exactly, with no pending transaction. |
 | Acknowledge a loss | `orcheo workspace acknowledge-loss --reason <text>` | Allowed only while paused with incomplete history, as [backup and restore](#backup-and-restore) describes. Pauses every trigger, because a sender may redeliver a webhook whose run the restore lost, and the new epoch would give it a new request key. |
+
+#### Removing a connection
+
+Disabling or disconnecting a connection can be undone. Removing it can't, and
+nothing prevents it, so it is always preceded by a warning: published
+revisions that pin the connection stop working, and nothing brings them back.
+`POST /connections/{connection}/remove` previews with `dryRun`, returning the
+blocked revisions, the triggers on them and an impact digest, and applies with
+`acceptImpact` when any revision is blocked. Removing:
+
+- disables the connection and marks its record removed. The record, its tool
+  snapshots and every revision and run that names it stay readable;
+- frees its alias and package name for a new connection;
+- deletes its tokens and pending sign-ins, revoking a sign-in at the provider
+  when it supports that;
+- fails every later use of a pinned step with `CONNECTION_REMOVED`, before
+  anything is sent: queued runs, running runs at their next step, new runs,
+  resolving from a revision that carries the pin and trigger firings, which
+  pause their trigger. A recipe runs again once it is resolved with
+  `refresh_steps` against a current connection and published;
+- leaves those revisions out of `orcheo runtime check`, which has nothing to
+  test for them. `orcheo doctor` still warns about a recipe whose head
+  revision is one.
+
+A removed connection can't be enabled, signed in to or renamed, and a
+connections file that still lists its ID is refused with `CONNECTION_REMOVED`,
+so delete the entry after removing a connection that a file declares.
 
 Cancelling a run with `orcheo runs cancel run_42` needs execute access, not
 administer access. `orcheo runs list` and `orcheo recipes list` page through
@@ -1541,7 +1570,7 @@ documents stand for actual identifiers returned by the service.
 
 | Record | Data and invariants |
 | --- | --- |
-| Connection | Stable connection ID, server profile and approved build, grant, secret handle, policy version and enabled state. An active alias names one connection in the workspace. Credential rotation preserves the connection ID. Changing reviewed connection restrictions requires a new, never-reused policy version for that connection. Retargeting points the alias at another connection ID. Retain the old connection record for referenced revisions. A remote connection holds its URL, package name and sign-in state instead of a server profile and build, and its disabled tools are its policy. Its package belongs to it alone, so its alias isn't retargeted: moving to another server means adding that server and resolving the recipe against its tools. `connections apply` refuses to give a local connection a remote connection's alias or package name. |
+| Connection | Stable connection ID, server profile and approved build, grant, secret handle, policy version and enabled state. An active alias names one connection in the workspace. Credential rotation preserves the connection ID. Changing reviewed connection restrictions requires a new, never-reused policy version for that connection. Retargeting points the alias at another connection ID. Retain the old connection record for referenced revisions. A remote connection holds its URL, package name and sign-in state instead of a server profile and build, and its disabled tools are its policy. Its package belongs to it alone, so its alias isn't retargeted: moving to another server means adding that server and resolving the recipe against its tools. `connections apply` refuses to give a local connection a remote connection's alias or package name. A removed connection keeps its record, marked removed, with no alias and no credentials. |
 | Remote tool snapshot | Connection ID, never-reused snapshot ID, time and each listed tool's name, schemas, annotations and fingerprint. Immutable. The newest is the connection's generated package; retain older ones while a revision's lock refers to them. |
 | Sign-in | Connection ID, kind (OAuth or static token), encrypted tokens, expiry, OAuth client registration and authorization server, and the time of the last refresh or failure. Kept outside the fenced history and never returned by any operation. |
 | Event | Workspace ID, restore epoch, never-reused sequence number, time, kind, recipe, revision and run IDs, any trigger ID, final state or pause reason, and any failed step and safe diagnostic code. Inserted in the transaction that records the run's final state or the trigger's pause, and deleted after 30 days. |
@@ -2186,6 +2215,7 @@ that introduces it.
 | `INVALID_ALIAS` | A connection alias isn't valid. |
 | `ALIAS_IN_USE` | Another connection has that alias. |
 | `CONNECTION_UNAVAILABLE` | No connection has that ID or alias, or it is disabled. |
+| `CONNECTION_REMOVED` | The connection was removed from the workspace, for good. |
 | `INVALID_CONNECTION_CONFIG` | The connections file doesn't have the required shape. |
 | `INVALID_CONNECTION_POLICY` | A connection's policy isn't valid for its package. |
 | `INVALID_NEW_CONNECTION_ID` | A new connection's ID doesn't carry the current epoch. |
@@ -2241,7 +2271,7 @@ that introduces it.
 | `PUBLIC_URL_REQUIRED` | OAuth needs `ORCHEO_PUBLIC_URL`. |
 | `CREDENTIAL_KEY_REQUIRED` | Storing or reading a sign-in needs `ORCHEO_CREDENTIAL_KEY`. |
 | `CREDENTIAL_KEY_MISMATCH` | The credential key isn't the one the sign-ins were stored with. |
-| `REMOTE_REQUIRES_CONSOLE` | Agents can't add, sign in to or change remote connections. |
+| `REMOTE_REQUIRES_CONSOLE` | Agents can't add, sign in to or change remote connections, or remove any connection. |
 
 ### Tool sessions and calls
 

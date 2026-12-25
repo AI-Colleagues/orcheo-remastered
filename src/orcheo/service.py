@@ -321,7 +321,9 @@ class Service:
         with self.storage.transaction(write=True) as (conn, _, _):
             actor = self.authorize(conn, token, "administer")
             if any(
-                is_remote(row["record"]) and row["record"]["package"] == package
+                is_remote(row["record"])
+                and not row["record"].get("removed")
+                and row["record"]["package"] == package
                 for row in conn.execute(
                     "SELECT record FROM connections WHERE workspace_id=%s",
                     (self.workspace,),
@@ -554,6 +556,8 @@ class Service:
     def check_pin(self, conn, step, *, allow_disabled=False):
         pin = step["pin"]
         binding = self.connection(conn, pin["connectionId"])
+        if binding.get("removed"):
+            raise conflict("CONNECTION_REMOVED", connectionId=binding["id"])
         if is_remote(binding):
             if (
                 binding["policyVersion"] != pin["policyVersion"]
@@ -647,6 +651,8 @@ class Service:
                     pin = dict(old["pin"])
                     if refresh_policies:
                         connection = self.connection(conn, pin["connectionId"])
+                        if connection.get("removed"):
+                            raise conflict("CONNECTION_REMOVED", connectionId=connection["id"])
                         pin["policyVersion"] = connection["policyVersion"]
                         if is_remote(connection):
                             listed = catalog.manifests.get(
@@ -1486,6 +1492,9 @@ class Service:
                     raise Diagnostic("INVALID_CONNECTION_CONFIG")
                 ids.add(id)
                 names.add(alias)
+                if current.get(id, {}).get("removed"):
+                    # A file can't bring a removed connection back.
+                    raise conflict("CONNECTION_REMOVED", connection=id)
                 if remote:
                     if id not in current and not re.fullmatch(new_id_form, id):
                         raise Diagnostic("INVALID_NEW_CONNECTION_ID")
@@ -1569,7 +1578,9 @@ class Service:
                 if holder is not None and is_remote(holder):
                     raise conflict("ALIAS_IN_USE", alias=alias)
                 if any(
-                    is_remote(other) and other["package"] == item["package"]
+                    is_remote(other)
+                    and not other.get("removed")
+                    and other["package"] == item["package"]
                     for other in current.values()
                 ):
                     raise conflict("PACKAGE_NAME_IN_USE", package=item["package"])

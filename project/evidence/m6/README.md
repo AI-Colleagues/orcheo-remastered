@@ -35,8 +35,9 @@ with `orcheo connections apply`.
 
 `tracker` was then signed in from the console. So was `github`, a third
 connection that signs in to GitHub with OAuth through a GitHub App. `source`
-was never given a token and is now disabled, so **no static-token server is
-connected**, which the plan's trigger item still requires.
+was never given a token. It was disabled, then removed on 25 December 2026
+with the new Remove action, so **no static-token server is connected**, which
+the plan's trigger item still requires.
 
 A recipe published over MCP ran once against the real services: it read a test
 repository's release through `github` and created one Linear issue through

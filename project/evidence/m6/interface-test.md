@@ -13,6 +13,7 @@ GitHub App changes. **Incomplete.**
 | Console | Sign in to `github` with OAuth | Pass: the connection is active and lists 13 tools; the app is installed on one test repository |
 | Console | Inspect the run published and submitted over MCP | Pass: both steps, the named output and timings, with no browser errors. The console does not publish |
 | Console | Disconnect the unused `source` connection | Pass: it asks first, then shows the connection as disabled |
+| API | Remove the unused `source` connection (25 December 2026) | Pass: the preview listed no revisions or triggers, the connection left the list, and `connections apply --dry-run` accepts the file without its entry. The console's Remove button was checked only on a local synthetic workspace |
 | MCP, stdio over SSH | Initialize (2025-11-25) | Pass |
 | MCP | List tools | Pass: 26 tools |
 | MCP | `workspace_status`, `list_connections`, `list_recipes`, `search_nodes` | Pass, on an empty workspace |
@@ -32,4 +33,4 @@ GitHub's remote MCP server advertises OAuth but no client registration, so at
 registers (finding 15 in the operator notes). The app here belongs to the
 project's organization, can be installed only there, and reads repository
 contents. A third connection, `github`, was declared from the host for it, and
-the unused `source` is now disabled.
+the unused `source` was disabled and later removed.

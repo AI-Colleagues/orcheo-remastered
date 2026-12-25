@@ -509,14 +509,21 @@ class Remotes:
 
     def catalog(self, conn, catalog):
         """Add every snapshot to a catalog, recommending each connection's
-        latest listing."""
+        latest listing. A removed connection's listings stay resolvable,
+        since old locks name them, but are never recommended."""
         for row in conn.execute(
-            "SELECT record->'manifest' AS manifest FROM remote_snapshots WHERE workspace_id=%s ORDER BY listed",
+            """
+            SELECT s.record->'manifest' AS manifest, c.record->'removed' AS removed
+            FROM remote_snapshots s JOIN connections c
+                ON c.workspace_id=s.workspace_id AND c.id=s.connection_id
+            WHERE s.workspace_id=%s ORDER BY s.listed
+            """,
             (self.workspace,),
         ):
             generated = row["manifest"]
             catalog.register(generated)
-            catalog.recommended[generated["package"]] = generated["version"]
+            if not row["removed"]:
+                catalog.recommended[generated["package"]] = generated["version"]
         return catalog
 
     def observe(self, connection_ids):
@@ -582,6 +589,8 @@ class Remotes:
 
     def remote(self, conn, connection_id):
         record = self.service.connection(conn, connection_id)
+        if record.get("removed"):
+            raise conflict("CONNECTION_REMOVED", connection=connection_id)
         if not is_remote(record):
             raise conflict("REMOTE_CONNECTION_REQUIRED")
         return record
@@ -594,6 +603,7 @@ class Remotes:
             for row in conn.execute(
                 "SELECT record FROM connections WHERE workspace_id=%s", (self.workspace,)
             )
+            if not row["record"].get("removed")
         }
         return names
 
@@ -1135,8 +1145,14 @@ class Remotes:
         # client when one token is revoked, which would void the new ones.
         self.store_credentials(connection_id, value)
         with self.storage.transaction() as (conn, _, _):
-            record = self.remote(conn, connection_id)
-            alias = self.alias(conn, connection_id)
+            removed = self.service.connection(conn, connection_id).get("removed")
+            if not removed:
+                record = self.remote(conn, connection_id)
+                alias = self.alias(conn, connection_id)
+        if removed:
+            # Removed while the provider answered.
+            self.forget_sign_in(connection_id)
+            raise conflict("CONNECTION_REMOVED", connection=connection_id)
         listing = None
         snapshot = None
         try:
@@ -1170,6 +1186,8 @@ class Remotes:
         snapshot = self.listing(record, alias, StaticAuth(static))
         with self.storage.transaction(write=True) as (conn, _, _):
             actor = self.service.authorize(conn, token, "administer")
+            # It may have been removed while the server was listed.
+            self.remote(conn, connection_id)
             self.save_snapshot(conn, snapshot)
             self.write_credentials(conn, connection_id, sealed)
             self.storage.audit(
@@ -1375,8 +1393,18 @@ class Remotes:
                 (Jsonb(updated), self.workspace, connection_id),
             )
             self.storage.audit(conn, actor, "remote-disconnect", connection=connection_id)
+        revoked = bool(self.forget_sign_in(connection_id))
+        with self.storage.transaction() as (conn, _, _):
+            return {**result, "revoked": revoked, "connection": self.view(conn, updated)}
+
+    def forget_sign_in(self, connection_id):
+        """Delete a connection's tokens and pending sign-ins, revoking an
+        OAuth sign-in at its provider first. Returns whether the provider
+        confirmed that, or None when there was nothing to revoke."""
         value = self.existing(connection_id)
-        revoked = bool(value and value.get("kind") == "oauth" and self.revoke(value))
+        revoked = None
+        if value and value.get("kind") == "oauth":
+            revoked = self.revoke(value)
         with self.db() as conn:
             conn.execute(
                 "DELETE FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
@@ -1386,5 +1414,68 @@ class Remotes:
                 "DELETE FROM remote_sign_ins WHERE workspace_id=%s AND connection_id=%s",
                 (self.workspace, connection_id),
             )
-        with self.storage.transaction() as (conn, _, _):
-            return {**result, "revoked": revoked, "connection": self.view(conn, updated)}
+        return revoked
+
+    def triggers_on(self, conn, blocked):
+        """The triggers that run one of these revisions."""
+        revisions = {(item["recipe"], item["revision"]) for item in blocked}
+        rows = conn.execute(
+            "SELECT record FROM triggers WHERE workspace_id=%s ORDER BY created, id",
+            (self.workspace,),
+        ).fetchall()
+        return [
+            {key: row["record"][key] for key in ("id", "recipe", "revision", "kind", "state")}
+            for row in rows
+            if (row["record"]["recipe"], row["record"]["revision"]) in revisions
+        ]
+
+    def remove(self, token, connection_id, dry_run=False, accept=None):
+        """Take a connection, remote or local, out of the workspace for good:
+        free its alias and package name and delete its sign-in. Its record
+        stays, so revisions and runs that name it can still be read, but no
+        revision pinned to it runs again."""
+        self.person(token)
+        if not isinstance(dry_run, bool):
+            raise Diagnostic("INVALID_REQUEST")
+        with self.storage.transaction(write=not dry_run) as (conn, _, _):
+            actor = self.service.authorize(conn, token, "administer")
+            record = self.service.connection(conn, connection_id)
+            if record.get("removed"):
+                raise conflict("CONNECTION_REMOVED", connection=connection_id)
+            alias = self.alias(conn, connection_id)
+            blocked = self.pinned(conn, connection_id)
+            triggers = self.triggers_on(conn, blocked)
+            impact = digest(
+                {
+                    "connection": record,
+                    "remove": True,
+                    "blocked": blocked,
+                    "triggers": triggers,
+                }
+            )
+            result = {"blocked": blocked, "triggers": triggers, "impactDigest": impact}
+            if dry_run:
+                return result
+            if blocked and accept != impact:
+                raise conflict("IMPACT_ACCEPTANCE_REQUIRED", **result)
+            conn.execute(
+                "UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
+                (
+                    Jsonb({**record, "enabled": False, "removed": True}),
+                    self.workspace,
+                    connection_id,
+                ),
+            )
+            conn.execute(
+                "DELETE FROM aliases WHERE workspace_id=%s AND connection_id=%s",
+                (self.workspace, connection_id),
+            )
+            self.storage.audit(
+                conn,
+                actor,
+                "connection-remove",
+                connection=connection_id,
+                alias=alias,
+                package=record["package"],
+            )
+        return {**result, "removed": True, "revoked": self.forget_sign_in(connection_id)}

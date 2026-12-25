@@ -159,7 +159,7 @@ export function mount(root, ctx) {
       spellcheck: false,
       required: true,
       "aria-describedby": "token-help",
-      placeholder: "Paste an operator-issued token",
+      placeholder: "Paste your access token",
     });
     const feedback = h("div", { "aria-live": "polite" });
     const submit = submitButton("Sign in");

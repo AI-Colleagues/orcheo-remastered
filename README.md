@@ -45,15 +45,15 @@ offline as above. It has no commands to publish, run or manage triggers.
 See the [operator guide](deploy/README.md) for installing the API and worker
 on Linux, curating MCP server artifacts and connections, publishing a recipe,
 approving a write, and recovering interrupted execution. The API listens on
-loopback and accepts an operator-issued bearer token. Offline authoring needs
+loopback and accepts a bearer token tied to a grant. Offline authoring needs
 neither the API nor a database. On the service host, `orcheo doctor --json`
 checks the prerequisites before starting or after upgrading the services.
 
 ## Web console
 
 The API serves an operations console at <http://127.0.0.1:8745/ui/>. Sign in
-with a 6-digit code emailed to the address on your grant, or with an
-operator-issued token. An administrator adds people on the Workspace page.
+with a 6-digit code emailed to the address on your grant, or with an access
+token. An administrator adds people and creates tokens on the Workspace page.
 The first administrator's address is added on the host:
 
 ```sh

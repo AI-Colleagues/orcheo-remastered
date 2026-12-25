@@ -91,7 +91,7 @@ people publish and run recipes and manage triggers and users, and an
 [MCP server](../README.md#mcp-server) through which agents author, publish,
 run and operate them. Both act through the API with the permissions of a
 grant. The CLI sets up and administers the host and checks recipes offline,
-and has no commands to publish, run or manage triggers. People sign in with an operator-issued
+and has no commands to publish, run or manage triggers. People sign in with an access
 token or a code emailed to the address on their grant, and agents connect
 with a token or with OAuth, approved by a signed-in person. Because the API
 is served on the public internet, that sign-in is its only access control.

@@ -967,11 +967,13 @@ existing database, and follow the same rules.
   session is removed. Console sessions last 12 hours and agent sessions 30
   days.
 - A session belongs to an actor and acts with the grant's current
-  permissions. It ends when it is signed out or disconnected, when the grant's
-  email or token changes, or when the restore epoch changes. Changing a
-  grant's email or token revokes every session of its actor, and any approval
-  an agent hasn't yet exchanged for tokens; the old value coming back revives
-  nothing. Sessions sit outside the fenced history, so signing in never
+  permissions. It ends when it is signed out or disconnected, when the email
+  or token it began with stops being the grant's, or when the restore epoch
+  changes. Changing a grant's email, or setting its token with
+  `orcheo grants apply`, revokes every session of its actor, and any approval
+  an agent hasn't yet exchanged for tokens. Creating, replacing or removing a
+  token with `tokenAction` revokes only those approved with the old token, so
+  email sign-ins stay. The old value coming back revives nothing. Sessions sit outside the fenced history, so signing in never
   advances the history head.
 - Anyone can register a client and start an authorization, so what that
   stores is bounded. Authorization requests are limited per client address, a
@@ -1138,9 +1140,19 @@ address and whether it has a token, never a token or its digest.
 `POST /grants` (`orcheo grants apply`, or **Add user** and **Edit** on the
 console's Workspace page) changes them. Whatever a request leaves out keeps
 its value, so replacing a token keeps the permissions, and removing every
-permission takes `--no-permissions` or clearing every box. Only the CLI sets
-tokens, and `--token-env` must name a variable that is set. A change that
-would leave no administrator with a token is refused with
+permission takes `--no-permissions` or clearing every box.
+
+A token is set in one of two ways. `orcheo grants apply --token-env` takes it
+from a variable on the host, which must be set. A request with `tokenAction`
+`issue`, sent by **Create token**, **Replace token** or **Add user** on the
+Workspace page, has the server make a random one, which the reply carries that
+once; `tokenAction` `remove`, sent by **Remove token**, takes the actor's token
+away. A token doesn't expire. An account whose token was removed keeps its
+permissions, though nobody can sign in as it without an email address. A
+request that names both a token and a `tokenAction`, or another action, is
+refused with `INVALID_REQUEST`.
+
+A change that would leave no administrator with a token is refused with
 `LAST_ADMINISTRATOR`, so the host can still change grants if email sign-in
 stops working. `GET /grants` also reports whether email sign-in is on and which
 domains may use it, so the console can refuse an address that couldn't sign

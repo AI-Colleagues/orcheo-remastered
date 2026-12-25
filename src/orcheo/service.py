@@ -8,6 +8,7 @@ import hmac
 import importlib.metadata
 import platform
 import re
+import secrets
 import time
 from contextlib import closing
 from datetime import datetime, timezone
@@ -1343,13 +1344,25 @@ class Service:
                 result["recoveryStatus"] = "unverified_snapshot"
             return result
 
-    def change_grant(self, token, actor, permissions, credential=None, email=None):
+    def change_grant(
+        self,
+        token,
+        actor,
+        permissions,
+        credential=None,
+        email=None,
+        token_action=None,
+    ):
         """Create or change an actor's grant.
 
-        A grant needs a token, an email address for emailed sign-in codes,
+        A new grant needs a token, an email address for emailed sign-in codes,
         or both. Whatever is omitted keeps its current value, permissions
-        included; an empty list removes them all. Changing the token or the
-        email ends the actor's sessions.
+        included; an empty list removes them all. Changing the email, or
+        setting a token from `credential`, ends all the actor's sessions.
+
+        `token_action` "issue" gives the actor a new random token, returned
+        this once, in place of any it had, and "remove" takes its token away.
+        Either ends only the sessions approved with the old token.
         """
         from .auth import normalize_email
 
@@ -1363,8 +1376,13 @@ class Service:
             )
         ):
             raise Diagnostic("INVALID_PERMISSIONS")
+        if token_action not in (None, "issue", "remove") or (
+            token_action and credential
+        ):
+            raise Diagnostic("INVALID_REQUEST")
         if email is not None:
             email = normalize_email(email)
+        issued = secrets.token_urlsafe(32) if token_action == "issue" else None
         # Read committed, so that a session renewing while this ends it doesn't
         # fail the whole change. The workspace lock keeps out other changes.
         session = self.storage.connect()
@@ -1380,7 +1398,10 @@ class Service:
             current = row["permissions"] if row else []
             if permissions is None:
                 permissions = current
-            if "administer" in current and "administer" not in permissions:
+            old = row["token_hash"] if row else None
+            if "administer" in current and (
+                "administer" not in permissions or token_action == "remove" and old
+            ):
                 # Keep a token able to administer, so the host CLI can still change
                 # grants if email sign-in stops working.
                 if not conn.execute(
@@ -1388,9 +1409,13 @@ class Service:
                     (self.workspace, actor, Jsonb(["administer"])),
                 ).fetchone():
                     raise conflict("LAST_ADMINISTRATOR")
-            hashed = token_hash(credential) if credential else row and row["token_hash"]
+            secret = issued or credential
+            hashed = token_hash(secret) if secret else old
+            if token_action == "remove":
+                hashed = None
             email = email or (row and row["email"])
-            if not hashed and not email:
+            # An account whose token was removed may have neither.
+            if not row and not hashed and not email:
                 raise Diagnostic("CREDENTIAL_REQUIRED")
             taken = conn.execute(
                 "SELECT 1 FROM grants WHERE workspace_id=%s AND actor<>%s AND (token_hash=%s OR email=%s)",
@@ -1408,20 +1433,22 @@ class Service:
                 """,
                 (self.workspace, actor, hashed, Jsonb(permissions), email),
             )
-            if row and (hashed, email) != (row["token_hash"], row["email"]):
+            if row and (email != row["email"] or credential and hashed != old):
                 self.end_sign_ins(conn, actor)
-            self.storage.audit(
-                conn,
-                admin,
-                "grant",
-                target=actor,
-                permissions=permissions,
-                email=email,
-            )
-            return {"actor": actor, "permissions": permissions, "email": email}
+            elif old and hashed != old:
+                self.end_sign_ins(conn, actor, old)
+            details = {"permissions": permissions, "email": email}
+            if token_action and hashed != old:
+                details["token"] = "issued" if issued else "removed"
+            self.storage.audit(conn, admin, "grant", target=actor, **details)
+            result = {"actor": actor, "permissions": permissions, "email": email}
+            if issued:
+                result["token"] = issued
+            return result
 
-    def end_sign_ins(self, conn, actor):
-        """End the actor's sessions and unexchanged OAuth approvals for good.
+    def end_sign_ins(self, conn, actor, grant_token=None):
+        """End the actor's sessions and unexchanged OAuth approvals for good,
+        or only those approved with the token whose digest is `grant_token`.
 
         `caller` already refuses a session whose email or token the grant no
         longer has, but it could be refreshed, and it would work again if the
@@ -1434,13 +1461,15 @@ class Service:
             UPDATE oauth_requests SET expires=clock_timestamp()
             WHERE workspace_id=%s AND consumed IS NULL
               AND record->'consent'->>'actor'=%s
+              AND (%s::text IS NULL OR record->'consent'->>'grantToken'=%s)
             """,
-            (self.workspace, actor),
+            (self.workspace, actor, grant_token, grant_token),
         )
         conn.execute(
             "UPDATE auth_sessions SET revoked=clock_timestamp() "
-            "WHERE workspace_id=%s AND actor=%s AND revoked IS NULL",
-            (self.workspace, actor),
+            "WHERE workspace_id=%s AND actor=%s AND revoked IS NULL "
+            "AND (%s::text IS NULL OR token_hash=%s)",
+            (self.workspace, actor, grant_token, grant_token),
         )
 
     def connections_apply(self, token, records, dry_run, impact=None):

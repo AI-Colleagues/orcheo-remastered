@@ -52,7 +52,7 @@ const MESSAGES = {
   INVALID_WEBHOOK: ["Invalid webhook settings", "Check the highlighted setting: header names, JSON pointers and conditions."],
   INVALID_WRITE_APPROVAL: ["Invalid write approval"],
   INVALID_WRITE_SET: ["Invalid write set"],
-  LAST_ADMINISTRATOR: ["An administrator with a token must remain", "Keep administer on this actor, or first give another administrator a token on the host."],
+  LAST_ADMINISTRATOR: ["An administrator with a token must remain", "Keep administer and a token on this actor, or first create a token for another administrator."],
   LOCK_RECIPE_MISMATCH: ["The recipe has another name", "A new revision keeps the recipe's name in compile(...)."],
   MCP_CALL_TIMEOUT: ["The MCP server didn't reply in time"],
   MCP_CONNECT_FAILED: ["Couldn't reach the MCP server", "Check the address, and that the server is running."],

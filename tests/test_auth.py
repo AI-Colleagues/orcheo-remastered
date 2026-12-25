@@ -715,6 +715,92 @@ def test_a_session_renewing_during_a_grant_change_does_not_fail_it(api, monkeypa
 
 
 @needs_db
+def test_an_administrator_creates_and_removes_access_tokens(api):
+    _, client, _, token, _ = api
+
+    def grant(actor, caller=token, **body):
+        return client.call("POST", "/grants", {"actor": actor, **body}, token=caller)
+
+    def refused(value):
+        with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+            client.call("GET", "/workspace", token=value)
+
+    # A script's account needs no email: the server makes its token.
+    first = grant("robot", permissions=["read"], tokenAction="issue")["token"]
+    assert client.call("GET", "/workspace", token=first)["actor"] == "robot"
+    listed = client.call("GET", "/grants", token=token)["grants"]
+    assert {g["actor"]: (g["email"], g["token"]) for g in listed}["robot"] == (
+        None,
+        True,
+    )
+
+    second = grant("robot", tokenAction="issue")["token"]
+    refused(first)
+    assert client.call("GET", "/workspace", token=second)["permissions"] == ["read"]
+
+    assert "token" not in grant("robot", tokenAction="remove")
+    refused(second)
+    # The account stays without a way to sign in, and can still be changed.
+    assert grant("robot", permissions=["read", "execute"])["email"] is None
+    with pytest.raises(Diagnostic, match="CREDENTIAL_REQUIRED"):
+        grant("nobody", permissions=["read"])
+    for bad in ({"tokenAction": "rotate"}, {"tokenAction": "issue", "credential": "x"}):
+        with pytest.raises(Diagnostic, match="INVALID_REQUEST"):
+            grant("robot", **bad)
+
+    events = client.call("GET", "/audit?action=grant", token=token)["events"]
+    assert [e["details"].get("token") for e in events] == [
+        None,
+        "removed",
+        "issued",
+        "issued",
+    ]
+    assert first not in str(events) and second not in str(events)
+
+    # The last administrator's token can be replaced, but not removed.
+    with pytest.raises(Diagnostic, match="LAST_ADMINISTRATOR"):
+        grant("operator", tokenAction="remove")
+    replaced = grant("operator", tokenAction="issue")["token"]
+    refused(token)
+    assert client.call("GET", "/workspace", token=replaced)["actor"] == "operator"
+
+
+@needs_db
+def test_a_new_token_ends_only_what_used_the_old_one(api):
+    service, client, mailbox, token, _ = api
+    service.change_grant(token, "ada", ["read"], email="ada@example.com")
+    session = sign_in(client, mailbox, "ada@example.com", 1)
+
+    def change(action):
+        body = {"actor": "ada", "tokenAction": action}
+        return client.call("POST", "/grants", body, token=token).get("token")
+
+    def signed_in():
+        status = client.call("GET", "/workspace", token=session["accessToken"])
+        return status["actor"] == "ada"
+
+    def agent(approver):
+        exchange = approve_agent(client, approver, "read")
+        status, tokens, _ = client.raw("POST", "/oauth/token", exchange, form=True)
+        assert status == 200, tokens
+        return tokens["access_token"]
+
+    # A first token invalidates nothing.
+    current = change("issue")
+    assert signed_in()
+    for action in ("issue", "remove"):
+        by_token = agent(current)
+        by_email = agent(session["accessToken"])
+        pending = approve_agent(client, current, "read")
+        current = change(action)
+        assert client.mcp(by_token, "tools/list")[0] == 401
+        assert client.mcp(by_email, "tools/list")[0] == 200
+        status, problem, _ = client.raw("POST", "/oauth/token", pending, form=True)
+        assert status == 400 and problem["error"] == "invalid_grant"
+        assert signed_in()
+
+
+@needs_db
 def test_email_sign_in_is_rate_limited(api):
     _, client, _, _, _ = api
     for _ in range(5):

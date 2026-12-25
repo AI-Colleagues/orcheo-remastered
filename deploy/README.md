@@ -250,8 +250,15 @@ Revocation uses the same command with the permissions that remain, or
 `orcheo grants apply editor --token-env EDITOR_TOKEN` replaces only the token.
 A variable that is unset or empty is an error (`CREDENTIAL_REQUIRED`), and the
 last administrator with a token keeps `administer` (`LAST_ADMINISTRATOR`).
-Administrators also add and change users on the console's Workspace page, by
-email address; only the CLI sets tokens.
+Administrators also add and change users on the console's Workspace page, and
+create, replace and remove their access tokens there. **Add user** takes an
+email address, **Create an access token**, or both; a script's or agent's
+account needs no email address. Orcheo makes the token and shows it once. It
+doesn't expire, so remove it when its job ends. Replacing or removing one there
+stops it at once and disconnects the agents approved with it; email sign-ins
+stay. Removing the last administrator token is refused
+(`LAST_ADMINISTRATOR`). Setting a token with `orcheo grants apply` ends every
+session and agent connection of that actor.
 
 Review who has access there or with `orcheo grants list --json`, which shows each
 actor's permissions, email address and whether it has a token, never the
@@ -484,7 +491,8 @@ reach the API without the proxy.
 
 Signing in starts a session: an access token valid for 15 minutes, renewed by
 the console with a refresh token that changes on every use. A session ends
-after 12 hours, when you sign out, when the grant's email or token changes, or
+after 12 hours, when you sign out, when the grant's email or token changes (a
+token changed on the Workspace page ends only what the old token approved), or
 when history is recovered from a backup. It always acts with the grant's
 current permissions. The database stores only digests of codes and tokens.
 

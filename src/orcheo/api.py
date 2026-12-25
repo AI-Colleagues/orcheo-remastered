@@ -440,6 +440,7 @@ def _change_grant(call):
         body.get("permissions"),
         body.get("credential"),
         body.get("email"),
+        body.get("tokenAction"),
     )
 
 

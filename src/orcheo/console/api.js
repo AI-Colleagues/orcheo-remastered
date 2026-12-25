@@ -1,7 +1,7 @@
 // Client for the Orcheo private API.
 //
-// The console authenticates every request with a bearer token: an
-// operator-issued grant token, exactly like the CLI, or a short-lived session
+// The console authenticates every request with a bearer token: a grant's
+// access token, exactly like the CLI, or a short-lived session
 // token from signing in with an emailed code. Session tokens are renewed with
 // their refresh token shortly before they expire. Both are kept in this tab's
 // session storage only and are sent only to the API that served the console.
@@ -48,7 +48,7 @@ export function getToken() {
   return readSession()?.access || storage()?.getItem(TOKEN_KEY) || "";
 }
 
-// Sign in with an operator-issued grant token.
+// Sign in with a grant's access token.
 export function setToken(token) {
   storage()?.removeItem(SESSION_KEY);
   storage()?.setItem(TOKEN_KEY, token);

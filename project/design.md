@@ -1332,7 +1332,9 @@ than a surprise after one.
    connection's timeout, 30 seconds by default, and its reply by the
    payload size limit. The timeout is a deadline for the whole request, from
    connecting to the last byte of the reply, so bytes that keep trickling in
-   don't extend it, and no request outlasts the run's deadline. Sign-in and
+   don't extend it, and no request outlasts the run's deadline. Each of a
+   name's addresses that is tried gets an equal share of the time left, so
+   one that answers nothing leaves time for the next. Sign-in and
    metadata requests are bounded the same way, and closing a session ends
    its subscription. Refuse sampling, elicitation and roots requests, and
    never advertise those capabilities. A lost reply, a timeout or an error

@@ -1101,6 +1101,31 @@ def test_every_address_of_a_server_is_tried_within_one_deadline(monkeypatch):
     )
 
 
+def test_an_address_that_answers_nothing_leaves_time_for_the_next(monkeypatch):
+    real_getaddrinfo = socket.getaddrinfo
+    real_connect = socket.socket.connect
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        dead = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", port))
+        return [dead, *real_getaddrinfo(host, port, *args, **kwargs)]
+
+    def connect(sock, address):
+        if address[0] == "192.0.2.1":
+            time.sleep(sock.gettimeout())
+            raise TimeoutError
+        return real_connect(sock, address)
+
+    with RemoteServer() as server:
+        monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+        monkeypatch.setattr(socket.socket, "connect", connect)
+        started = time.monotonic()
+        session = HTTPSession(server.url, timeout=2)
+        session.close()
+        # Every request waits out its share of the first address's silence.
+        assert session.version == "2026-07-28"
+        assert time.monotonic() - started < 2
+
+
 @pytest.mark.parametrize("kind", [None, "headers"], ids=["open", "unanswered"])
 def test_closing_a_session_ends_its_subscription(kind):
     """The stream ends only when its connection does, so closing must too."""

@@ -758,15 +758,16 @@ class Timed:
 
     def dial(self, address, *ignored):
         """`socket.create_connection`, but with one deadline for all of a
-        name's addresses instead of a whole timeout for each."""
+        name's addresses instead of a whole timeout for each. Each gets an
+        equal share of the time left, so one that answers nothing leaves
+        time for the next."""
         failure = OSError()
-        for family, kind, protocol, _, where in socket.getaddrinfo(
-            *address, type=socket.SOCK_STREAM
-        ):
+        found = socket.getaddrinfo(*address, type=socket.SOCK_STREAM)
+        for tried, (family, kind, protocol, _, where) in enumerate(found):
             sock = None
             try:
                 sock = socket.socket(family, kind, protocol)
-                sock.settimeout(self.remaining())
+                sock.settimeout(self.remaining() / (len(found) - tried))
                 sock.connect(where)
                 # What is left then bounds a TLS handshake.
                 sock.settimeout(self.remaining())

@@ -2325,6 +2325,46 @@ def test_what_is_read_from_a_page_has_limits(call, sites):
     assert data["jsonld"] == [{"n": 1}] and data["truncated"]
 
 
+@chromium
+def test_a_page_too_long_to_send_is_cut_to_fit(call, sites):
+    """What is taken from a page can add up to more than a page's cap. Links
+    go first, then JSON-LD, then text, and meta tags last."""
+    site = sites[0]
+    html_type = [("Content-Type", "text/html; charset=utf-8")]
+    links = "".join(f"<a href='/{n}/{'u' * 1700}'>l</a>" for n in range(300))
+    jsonld = json.dumps({"n": "€" * 40_000}, ensure_ascii=False)
+    wide = "€" * 2000
+    meta = "".join(f"<meta property='og:{n}' content='{wide}'>" for n in range(50))
+    data = f"<script type='application/ld+json'>{jsonld}</script>" * 2
+    # Six bytes a character, as JSON writes it.
+    control = "&#1;" * 2000
+    heavy = "".join(
+        f"<meta property='og:{n}' content='{control}'>" for n in range(50)
+    )
+    site.pages["/long-links"] = (200, html_type, f"<p>One line</p>{links}".encode())
+    site.pages["/much-of-all"] = (
+        200,
+        html_type,
+        f"{meta}{data}<p>{'€' * 50_000}".encode(),
+    )
+    site.pages["/much-meta"] = (200, html_type, f"{heavy}<p>One line".encode())
+    paths = ("/long-links", "/much-of-all", "/much-meta")
+    pages = call("read_pages", urls=[site.url + path for path in paths])
+    assert [page["error"] for page in pages] == [None] * 3
+    assert all(page["truncated"] for page in pages)
+    read = ("title", "text", "links", "meta", "jsonld", "truncated")
+    sizes = [browser.as_json({key: page[key] for key in read})[1] for page in pages]
+    assert all(size <= browser.PAGE_BYTES for size in sizes), sizes
+    many, mixed, tagged = pages
+    assert many["text"].startswith("One line") and 0 < len(many["links"]) < 300
+    # As many as fit: the next one wouldn't.
+    assert sizes[0] > browser.PAGE_BYTES - 2000
+    assert mixed["jsonld"] == [] and len(mixed["text"]) == 50_000
+    assert len(mixed["meta"]) == 50
+    assert (tagged["text"], tagged["links"], tagged["jsonld"]) == ("", [], [])
+    assert 0 < len(tagged["meta"]) < 50
+
+
 def test_what_a_page_gives_is_held_to_the_results_shape():
     """Its markup can hide the document's own properties behind elements."""
     found = {

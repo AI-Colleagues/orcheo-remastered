@@ -663,9 +663,11 @@ recipes again.
 Recipes call `browser.read_pages` for a page's title, text, links, meta tags
 and JSON-LD, and `browser.run_script` to run a literal script in each page and
 return what it returns. `orcheo nodes show browser.run_script --json` gives the
-arguments. The [design](../project/design.md#the-bundled-browser-server) lists
-what the browser refuses: anything but `GET`, `HEAD` and `OPTIONS`, private
-addresses, ports other than 80 and 443, WebSockets and downloads.
+arguments. A page too long for its 500 kB result is cut by `read_pages`, which
+sets `truncated`. The [design](../project/design.md#the-bundled-browser-server)
+lists what the browser refuses: anything but `GET`, `HEAD` and `OPTIONS`,
+private addresses and Azure's platform address, ports other than 80 and 443,
+WebSockets and downloads.
 
 Both tools are reads, so no approval stands between a recipe and what they
 send. An address built from run state reaches that site, and a script given

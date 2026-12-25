@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import bisect
 import ipaddress
 import json
 import os
@@ -49,6 +50,9 @@ ARRIVAL_SECONDS = 10
 # A result must fit Orcheo's 2 MiB limit on one message.
 PAGE_BYTES = 500_000
 RESULT_BYTES = 1_500_000
+# READ_PAGE's own cuts keep its reply under this many characters of JSON,
+# which is then cut to PAGE_BYTES outside the page.
+READ_CHARS = 10_000_000
 # A document is held whole while its policy is added.
 DOCUMENT_BYTES = 10_000_000
 URL_CHARS = 8000
@@ -714,16 +718,42 @@ def read_fields(found):
     }
 
 
+def fit(fields):
+    """Cut what was read until it fits a page's cap: links first, then JSON-LD,
+    then text, and meta tags last. Each keeps as much of its start as fits."""
+
+    def size(value):
+        return len(json.dumps(value, ensure_ascii=False).encode())
+
+    for name in ("links", "jsonld", "text", "meta"):
+        if size(fields) <= PAGE_BYTES:
+            break
+        whole = fields[name]
+
+        def keeping(count):
+            part = whole[:count] if name != "meta" else dict([*whole.items()][:count])
+            return {**fields, name: part, "truncated": True}
+
+        # The first count that is too long, less one.
+        count = bisect.bisect_right(
+            range(len(whole) + 1), PAGE_BYTES, key=lambda n: size(keeping(n))
+        )
+        fields = keeping(max(count - 1, 0))
+    return fields
+
+
 async def evaluate(session, target, script, arg=None):
     """Run a function in the page, in the world `target` names, and return its
-    value, or TOO_LARGE. No more than PAGE_BYTES of text leaves the page."""
+    value, or TOO_LARGE. No more than PAGE_BYTES of a script's text leaves the
+    page. READ_PAGE cuts what it takes itself, and `fit` then cuts it down."""
+    limit = READ_CHARS if script is READ_PAGE else PAGE_BYTES
     reply = await session.send(
         "Runtime.callFunctionOn",
         {
             "functionDeclaration": CALL.replace(
                 "__SCRIPT__", script.strip().rstrip(";")
             ),
-            "arguments": [{"value": arg}, {"value": PAGE_BYTES}],
+            "arguments": [{"value": arg}, {"value": limit}],
             "awaitPromise": True,
             "returnByValue": True,
             "userGesture": True,
@@ -998,10 +1028,10 @@ class Browser:
                 return fail("result_too_large")
             if tool == "run_script":
                 page["value"], size = as_json(found)
-            else:
-                fields, size = as_json(read_fields(found))
-                page.update(fields)
-            return page if size <= PAGE_BYTES else fail("result_too_large")
+                return page if size <= PAGE_BYTES else fail("result_too_large")
+            fields, _ = as_json(read_fields(found))
+            page.update(fit(fields))
+            return page
         except Unreadable as exc:
             error, detail, *shown = exc.args
             answered(*shown)

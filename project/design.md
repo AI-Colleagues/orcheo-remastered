@@ -1520,13 +1520,16 @@ its address without loading another, is that page's content, an application's
 own "not found" view included.
 
 A page's result is capped at 500 kB and a call's at 1.5 MB, so long pages
-can't all come back from one call. A result over the page's cap stays in the
-page. The caps bound what a page hands back, not the memory it can make
-Chromium use, which only the worker's memory limit bounds. At that limit the
-kernel ends one of the unit's processes. The unit sets `OOMPolicy=continue`,
-so that systemd doesn't then stop the whole worker, and a page whose process
-ends fails alone while the others are still read. The unit's part hasn't been
-tried on Linux.
+can't all come back from one call. A script's value over the page's cap stays
+in the page, and the page is `result_too_large`: the script can return less.
+`read_pages` has no argument that asks for less, so what it reads is cut to
+fit instead. Links go first, then `jsonld`, then `text` and last `meta`, each
+keeping as much of its start as fits, and `truncated` is true. The caps bound
+what a page hands back, not the memory it can make Chromium use, which only
+the worker's memory limit bounds. At that limit the kernel ends one of the
+unit's processes. The unit sets `OOMPolicy=continue`, so that systemd doesn't
+then stop the whole worker, and a page whose process ends fails alone while
+the others are still read. The unit's part hasn't been tried on Linux.
 
 Pages are untrusted, and so are the addresses a recipe passes in. What a page
 may send is enforced below its JavaScript, so that a page or a script can't

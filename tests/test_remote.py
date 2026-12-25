@@ -41,7 +41,7 @@ from orcheo.remote import (
     manifest,
 )
 from orcheo.runtime import check_arguments, check_result, resolve_value
-from orcheo.schemas import bounded_error, first_error
+from orcheo.schemas import bounded_error, first_error, schema_validator
 from orcheo.service import MCPToken, Service, token_hash
 from orcheo.storage import Storage
 from orcheo.worker import Worker
@@ -680,6 +680,176 @@ def test_only_what_a_cut_reference_weakens_is_relaxed():
     # A property is only a name, whatever it spells, and so keeps its schema.
     named = inline_refs(recursive(held(**{"not": SELF, "oneOf": SELF, "if": SELF})))
     assert named["properties"]["v"]["properties"] == {"not": {}, "oneOf": {}, "if": {}}
+
+
+DRAFT201909 = "https://json-schema.org/draft/2019-09/schema"
+# A target closed to any name but `k`.
+CLOSED = {"type": "object", "properties": {"k": TEXT}, "additionalProperties": False}
+NUMBER = {"type": "integer"}
+
+
+def referring(target, **siblings):
+    """A schema whose `v` is a `$ref` to `target` with `siblings` beside it."""
+    return {**held(v={"$ref": "#/$defs/t", **siblings}), "$defs": {"t": target}}
+
+
+# What stands beside each `$ref`, with values of `v` and whether they fit.
+BESIDE_A_REF = {
+    "closed-target-under-oneOf": (
+        {
+            **held(
+                v={
+                    "oneOf": [
+                        {"$ref": "#/$defs/t", "properties": {"x": {}}},
+                        {"type": "object", "required": ["x"]},
+                    ]
+                }
+            ),
+            "$defs": {"t": CLOSED},
+        },
+        [({"x": 1}, True), ({"k": "a", "x": 1}, True), ({"k": 1}, False)],
+    ),
+    "closed-target-under-not": (
+        {
+            **held(v={"not": {"$ref": "#/$defs/t", "properties": {"x": {}}}}),
+            "$defs": {"t": CLOSED},
+        },
+        [({"x": 1}, True), ({"k": "a"}, False)],
+    ),
+    "closed-sibling": (
+        referring(held(x=TEXT), additionalProperties=False),
+        [({}, True), ({"x": "a"}, False)],
+    ),
+    "both-closed": (
+        referring(CLOSED, properties={"x": TEXT}, additionalProperties=False),
+        [({}, True), ({"k": "a"}, False), ({"x": "a"}, False)],
+    ),
+    "both-unevaluated": (
+        referring(
+            {"properties": {"k": TEXT}, "unevaluatedProperties": True},
+            unevaluatedProperties=False,
+        ),
+        [({"k": "a", "x": 1}, True), ({"k": 1}, False)],
+    ),
+    "closed-unevaluated-target": (
+        referring(
+            {"properties": {"k": TEXT}, "unevaluatedProperties": False},
+            properties={"x": TEXT},
+        ),
+        [({"k": "a"}, True), ({"x": "a"}, False)],
+    ),
+    "a-name-in-both": (
+        referring(held(x={"minLength": 2}), properties={"x": {"maxLength": 3}}),
+        [({"x": "ab"}, True), ({"x": "a"}, False), ({"x": "abcd"}, False)],
+    ),
+    "a-name-in-both-that-evaluates": (
+        referring(
+            held(x=held(k=TEXT)),
+            properties={"x": {"unevaluatedProperties": False}},
+        ),
+        [({"x": {}}, True), ({"x": {"k": "a"}}, False)],
+    ),
+    "a-pattern-in-both": (
+        referring(
+            {"patternProperties": {"^x": {"minLength": 2}}},
+            patternProperties={"^x": {"maxLength": 3}},
+        ),
+        [({"x": "ab"}, True), ({"x": "a"}, False), ({"x": "abcd"}, False)],
+    ),
+    "tuple-beside-items": (
+        referring(
+            {"type": "array", "items": NUMBER},
+            prefixItems=[{"minimum": 0}],
+        ),
+        [([1], True), ([-1], False), (["a"], False)],
+    ),
+    "if-beside-then": (
+        referring({"then": False}, **{"if": {"type": "string"}}),
+        [("a", True)],
+    ),
+    "types-that-overlap": (
+        referring({"type": ["string", "null"]}, type="string"),
+        [("a", True), (None, False)],
+    ),
+    "equal-as-python-has-it": (
+        referring({"const": 1}, const=True),
+        [(1, False), (True, False)],
+    ),
+    "draft-07": (
+        {"$schema": DRAFT7, **referring(TEXT, maxLength=1, type="null")},
+        [("ab", True), (1, False)],
+    ),
+    "draft-04": (
+        {"$schema": DRAFT4, **referring(TEXT, maxLength=1)},
+        [("ab", True), (1, False)],
+    ),
+    "2019-09": (
+        {"$schema": DRAFT201909, **referring(TEXT, maxLength=1)},
+        [("a", True), ("ab", False)],
+    ),
+}
+
+
+@pytest.mark.parametrize("schema, values", BESIDE_A_REF.values(), ids=BESIDE_A_REF)
+def test_what_stands_beside_a_ref_is_combined_without_loss(schema, values):
+    copy = inline_refs(schema)
+    for value, fits in values:
+        for read in (schema, copy):
+            found = first_error({"v": value}, read, schema_validator(read))
+            assert (found is None) == fits, (value, read)
+
+
+def test_a_referred_type_stays_where_the_compiler_reads_it():
+    target = held(a=TEXT)
+    # Annotations, and keywords that change nothing else, join the target's.
+    described = referring(target, description="d", type="object", required=["a"])
+    assert inline_refs(described)["properties"]["v"] == {
+        **target,
+        "description": "d",
+        "required": ["a"],
+    }
+    # What would change the target's meaning stands apart, leaving it in place.
+    closed = referring(CLOSED, type="object", properties={"x": TEXT})
+    assert inline_refs(closed)["properties"]["v"] == {
+        **CLOSED,
+        "allOf": [{"properties": {"x": TEXT}}],
+    }
+    for keyword in ("unevaluatedProperties", "unevaluatedItems"):
+        wrapped = referring(
+            {**target, "required": ["a"], keyword: True}, properties={"x": TEXT}
+        )
+        found = inline_refs(wrapped)["properties"]["v"]
+        assert (found["type"], found["required"]) == ("object", ["a"])
+    # The arguments of a tool are still those of both.
+    listed = {
+        "type": "object",
+        "$ref": "#/$defs/t",
+        "properties": {"x": TEXT},
+        "$defs": {"t": {**CLOSED, "required": ["k"]}},
+    }
+    arguments = manifest("t", "t", {"f": {"name": "f", "inputSchema": listed}})
+    arguments = arguments["tools"]["f"]["arguments"]
+    assert arguments["properties"] == {"k": TEXT, "x": TEXT}
+    assert arguments["required"] == ["k"]
+
+
+def test_an_argument_named_beside_a_ref_is_kept_where_the_ref_hides_it():
+    """Before 2019-09 nothing beside a `$ref` applies, but a tool may still
+    read what it names there."""
+    listed = {
+        "$schema": DRAFT7,
+        "type": "object",
+        "$ref": "#/definitions/t",
+        "properties": {"x": TEXT},
+        "required": ["x"],
+        "definitions": {"t": held(k=TEXT)},
+    }
+    package = manifest("t", "t", {"f": check_tool({"name": "f", "inputSchema": listed})})
+    arguments = package["tools"]["f"]["arguments"]
+    assert arguments["properties"] == {"k": TEXT, "x": {}}
+    assert arguments["type"] == "object"
+    assert "required" not in arguments
+    check_arguments(package["tools"]["f"], {"k": "a"}, "one")
 
 
 def test_only_a_composed_schema_changes_the_generated_arguments():

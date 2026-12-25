@@ -29,6 +29,13 @@ import threading
 import time
 from urllib.parse import urlsplit, urlunsplit
 
+from jsonschema import (
+    Draft3Validator,
+    Draft4Validator,
+    Draft6Validator,
+    Draft7Validator,
+)
+
 from . import __version__
 from .core import MAX_BYTES, Diagnostic, canonical, digest, parse_json
 from .schemas import (
@@ -235,22 +242,123 @@ def resolve_ref(root, ref):
     return node
 
 
+# Keywords that don't decide which values are valid: annotations, and those
+# that name a schema or its dialect.
+ANNOTATIONS = frozenset(
+    (
+        "$anchor",
+        "$comment",
+        "$dynamicAnchor",
+        "$id",
+        "$schema",
+        "$vocabulary",
+        "default",
+        "deprecated",
+        "description",
+        "examples",
+        "readOnly",
+        "title",
+        "writeOnly",
+    )
+)
+# Keywords whose meaning depends on the others of their group beside them.
+GROUPS = (
+    ("properties", "patternProperties", "additionalProperties"),
+    ("prefixItems", "items", "additionalItems"),
+    ("if", "then", "else"),
+    ("contains", "minContains", "maxContains"),
+)
+GROUPED = frozenset(key for group in GROUPS for key in group)
+UNEVALUATED = frozenset(("unevaluatedProperties", "unevaluatedItems"))
+# Keywords that evaluate properties or items, which the two above pass over.
+EVALUATING = (
+    GROUPED
+    | UNEVALUATED
+    | {"allOf", "anyOf", "oneOf", "dependentSchemas", "dependencies"}
+)
+# Dialects in which nothing beside a `$ref` applies.
+REF_ALONE = (Draft3Validator, Draft4Validator, Draft6Validator, Draft7Validator)
+
+
+def same(first, second):
+    """Whether two parts of a schema say the same, which `==` would answer
+    wrongly because Python has 1 == True."""
+    return canonical(first) == canonical(second)
+
+
+def both(first, second):
+    """A schema for two schemas that apply to one value from different places,
+    so that neither sees what the other evaluates."""
+    if second is True or first is False or same(first, second):
+        return first
+    if first is True or second is False:
+        return second
+    if (
+        isinstance(first, dict)
+        and isinstance(second, dict)
+        and not (first.keys() | second.keys()) & UNEVALUATED
+    ):
+        return beside(first, second)
+    return {"allOf": [first, second]}
+
+
 def beside(target, siblings):
-    """One schema for a `$ref`'s target and the keywords beside it. Both
-    apply, so neither may hide the arguments the other declares."""
-    merged = {**target, **siblings}
-    ours, theirs = siblings.get("properties"), target.get("properties")
-    if isinstance(ours, dict) and isinstance(theirs, dict):
-        merged["properties"] = {**theirs, **ours}
-    ours, theirs = siblings.get("allOf"), target.get("allOf")
-    if isinstance(ours, list) and isinstance(theirs, list):
-        merged["allOf"] = theirs + ours
-    ours, theirs = siblings.get("required"), target.get("required")
-    if isinstance(ours, list) and isinstance(theirs, list):
-        named = {name for name in theirs if isinstance(name, str)}
-        merged["required"] = theirs + [
-            name for name in ours if not (isinstance(name, str) and name in named)
-        ]
+    """One schema for a `$ref`'s target and the keywords beside it. Both apply,
+    so it accepts what both accept and nothing else. The target's keywords stay
+    at the top, where the compiler reads a value's type and properties. A
+    keyword beside the `$ref` joins them unless that would change what one of
+    them means, or what it means itself, and otherwise goes into a schema of
+    its own under `allOf`."""
+    if target.keys() & UNEVALUATED and siblings.keys() & EVALUATING:
+        # At the top, the target's would pass over what the siblings evaluate.
+        wrapped = {**siblings, "allOf": [target, *siblings.get("allOf", [])]}
+        # Repeated from the target, where the compiler reads them.
+        for key in ("type", "required"):
+            if key in target:
+                wrapped.setdefault(key, target[key])
+        return wrapped
+    merged, apart = dict(target), {}
+    for group in GROUPS:
+        ours = {key: siblings[key] for key in group if key in siblings}
+        theirs = {key: target[key] for key in group if key in target}
+        if not theirs or same(ours, theirs):
+            merged.update(ours)
+        elif (
+            "properties" in group
+            and "additionalProperties" not in ours.keys() | theirs.keys()
+            and all(isinstance(v, dict) for v in (*ours.values(), *theirs.values()))
+        ):
+            # Without it, each name and pattern applies on its own.
+            for key, declarations in ours.items():
+                found = dict(merged.get(key, {}))
+                for name, declaration in declarations.items():
+                    found[name] = (
+                        both(found[name], declaration) if name in found else declaration
+                    )
+                merged[key] = found
+        else:
+            apart.update(ours)
+    for key, value in siblings.items():
+        if key in GROUPED:
+            continue
+        if key not in target or key in ANNOTATIONS:
+            merged[key] = value
+            continue
+        theirs = target[key]
+        listed = isinstance(value, list) and isinstance(theirs, list)
+        if key == "allOf" and listed:
+            merged[key] = theirs + value
+        elif key == "required" and listed:
+            named = {name for name in theirs if isinstance(name, str)}
+            merged[key] = theirs + [
+                name
+                for name in value
+                if not (isinstance(name, str) and name in named)
+            ]
+        elif not same(theirs, value):
+            apart[key] = value
+    if apart:
+        merged["allOf"] = [*merged.get("allOf", []), apart]
     return merged
 
 
@@ -295,6 +403,8 @@ def inline_refs(schema, limit=MAX_BYTES, spare=None):
         own = min(limit, GROWTH * len(canonical(schema)))
         limit = min(limit, own + spare[0])
     budget = [limit]
+    # Whether what stands beside a `$ref` is left out of the copy.
+    alone = schema_validator(schema) in REF_ALONE
     # How many references were replaced by something that accepts more.
     cuts = [0]
     # The budget is spent on what the serialized result would hold: one for
@@ -331,8 +441,9 @@ def inline_refs(schema, limit=MAX_BYTES, spare=None):
         inlined = {}
         weakened = set()
         for key, value in node.items():
-            if key == "$ref" and reference is not None:
-                continue
+            if reference is not None:
+                if key == "$ref" or (alone and key not in ANNOTATIONS):
+                    continue
             if node is schema and key in ("$defs", "definitions"):
                 continue
             if key in ("$dynamicRef", "$recursiveRef") and not names:
@@ -436,6 +547,10 @@ def argument_schema(source, spare=None):
         properties = {name: {} for name in names}
         return {"type": "object", "properties": properties, "required": required}
     names, required = declared(arguments)
+    # Also the arguments named beside a `$ref` that the copy leaves out.
+    for name in declared(source)[0]:
+        names.setdefault(name, [])
+    arguments.setdefault("type", "object")
     if not isinstance(arguments.get("properties"), dict):
         arguments["properties"] = {}
     for name, found in names.items():

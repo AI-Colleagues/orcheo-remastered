@@ -1276,7 +1276,12 @@ than a surprise after one.
    Past that, the package keeps only the argument names, and of an output
    schema its `type`, and the live schema still checks each call. The inlined copy checks literals as a recipe
    compiles and results as they arrive, so a part it can't keep may make it
-   accept more, never refuse more. A recursive reference, one that names no
+   accept more, never refuse more. A `$ref` and the keywords beside it both
+   apply, and the copy loses neither: the target's keywords stay where they
+   are, and one beside the `$ref` that would change what one of them means,
+   or what it means itself, goes in a schema of its own under `allOf`.
+   Before 2019-09 nothing beside a `$ref` applies, so the copy leaves it
+   out, though what it names is still an argument. A recursive reference, one that names no
    definition, a `$dynamicRef` or a `$recursiveRef` becomes `{}`, and where
    accepting more could fail a value, as under `oneOf`, `not`, `if` or
    `maxContains`, or beside `unevaluatedProperties` or `unevaluatedItems`,

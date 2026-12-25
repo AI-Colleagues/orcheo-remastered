@@ -1184,3 +1184,41 @@ def test_the_console_keeps_the_numbers_of_a_webhook(hooks, tmp_path):
         if item["id"] != trigger["id"]
     ]
     assert type(created["webhook"]["conditions"]["/version"]) is float
+
+
+@needs_node
+@needs_database
+def test_the_console_does_not_save_over_a_newer_trigger_setting(hooks, tmp_path):
+    service, published, reviewed, server = hooks
+    trigger = webhook(service, published, reviewed)
+
+    result = triggers_page(
+        tmp_path,
+        server,
+        """
+        await press("Edit");
+        enter("Conditions", '{"/action": "edited"}');
+        // Someone else changes the mapping while the form is open.
+        await api.updateTrigger(id, { webhook: { ...config, queueLimit: 7 } });
+        await press("Save");
+        const refused = dom.text().includes("changed since you opened it");
+        await press("Load current settings");
+        const reloaded = dom.labelled("Queue limit").value;
+
+        await press("Re-point");
+        await press("Review approval");
+        authorize();
+        // A pause made meanwhile isn't undone either.
+        await api.updateTrigger(id, { paused: true });
+        await press("Re-point trigger");
+        const kept = dom.text().includes("changed since you opened it");
+        report({ refused, reloaded, kept });
+        """,
+        id=trigger["id"],
+        config=GITHUB,
+    )
+    assert result == {"refused": True, "reloaded": "7", "kept": True}
+    current = service.triggers.get(TOKEN, trigger["id"])
+    assert current["webhook"]["conditions"] == GITHUB["conditions"]
+    assert current["webhook"]["queueLimit"] == 7
+    assert current["state"] == "paused"

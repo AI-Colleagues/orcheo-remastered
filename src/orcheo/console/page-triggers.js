@@ -113,7 +113,7 @@ export function mount(root, ctx) {
       details.element.scrollIntoView({ block: "nearest" });
       try {
         const current = await api.trigger(trigger.id, { signal: ctx.signal });
-        if (ctx.alive()) settle(card(ctx, current, close, done));
+        if (ctx.alive()) settle(card(ctx, current, close, done, () => form(trigger, card, done)));
       } catch (error) {
         if (ctx.alive()) settle(errorCallout(error, { retry: () => form(trigger, card, done) }));
       }
@@ -347,8 +347,33 @@ function webhookFields(current) {
   );
 }
 
+// What a form that changes a trigger was filled from.
+const SETTINGS = {
+  revision: (trigger) => trigger.revision,
+  inputs: (trigger) => trigger.inputsText,
+  schedule: (trigger) => [trigger.schedule.cron, trigger.schedule.timezone],
+  webhook: (trigger) => trigger.webhook,
+  state: (trigger) => [trigger.state, trigger.pausedReason],
+};
+
+// Whether any of these settings changed since the form was filled. A form sends
+// a setting whole, so it would put back what that change replaced.
+async function changedSince(ctx, trigger, names) {
+  const latest = await api.trigger(trigger.id, { signal: ctx.signal });
+  return names.some((name) => JSON.stringify(SETTINGS[name](latest)) !== JSON.stringify(SETTINGS[name](trigger)));
+}
+
+function changedElsewhere(reload) {
+  return callout(
+    "warning",
+    "This trigger changed since you opened it",
+    h("p", null, "Nothing was sent, so that change stays. Load the current settings and make yours again."),
+    button("Load current settings", { size: "sm", onClick: reload }),
+  );
+}
+
 // Changes a trigger's fixed inputs, schedule or webhook mapping.
-function editCard(ctx, trigger, close, saved) {
+function editCard(ctx, trigger, close, saved, reload) {
   const inputs = inputsFields(trigger.inputs, trigger.inputsText);
   const when = trigger.kind === "schedule" ? scheduleFields(trigger.schedule) : webhookFields(trigger.webhook);
   const feedback = h("div", { "aria-live": "polite" });
@@ -367,6 +392,11 @@ function editCard(ctx, trigger, close, saved) {
     }
     save.disabled = true;
     try {
+      if (await changedSince(ctx, trigger, ["revision", ...Object.keys(patch)])) {
+        save.disabled = false;
+        if (ctx.alive()) replace(feedback, changedElsewhere(reload));
+        return;
+      }
       await api.updateTrigger(trigger.id, patch, { signal: ctx.signal });
       if (ctx.alive()) saved();
     } catch (error) {
@@ -451,7 +481,7 @@ function approvalReview(ctx, preview, label, send) {
 // Points a trigger at another revision, with that revision's approval. Its
 // inputs and webhook mapping can change in the same request, as a revision
 // with different inputs needs.
-function repointCard(ctx, trigger, close, moved) {
+function repointCard(ctx, trigger, close, moved, reload) {
   const revision = h("select", { class: "select", disabled: true });
   const inputs = inputsFields(trigger.inputs, trigger.inputsText);
   const mapping = trigger.kind === "webhook" ? webhookFields(trigger.webhook) : null;
@@ -490,6 +520,11 @@ function repointCard(ctx, trigger, close, moved) {
       replace(
         review,
         approvalReview(ctx, preview, "Re-point trigger", async (approval) => {
+          // Re-pointing also resumes the trigger, so a pause since then counts.
+          if (await changedSince(ctx, trigger, ["revision", "state", ...Object.keys(patch)])) {
+            if (ctx.alive()) replace(review, changedElsewhere(reload));
+            return;
+          }
           await api.updateTrigger(trigger.id, { ...patch, revision: chosen, ...approval }, { signal: ctx.signal });
           moved();
         }),

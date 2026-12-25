@@ -343,3 +343,58 @@ def test_run_inputs_are_sent_as_typed_and_offered_again(tmp_path):
     assert result["sent"] == [exact, exact]
     assert "2.0" in result["shown"] and "1.0" in result["shown"]
     assert result["again"] == ["2.0", '{"version": 1.0}']
+
+
+def test_saving_tools_does_not_undo_a_change_made_meanwhile(tmp_path):
+    result = run_page(
+        tmp_path,
+        """
+        let disabled = [];
+        const sent = [];
+        const connection = () => ({ id: "conn_1", alias: "tracker", package: "tracker", kind: "remote", url: "https://mcp.example.com/mcp", auth: "none", signIn: null, enabled: true, snapshot: null, disabledTools: [...disabled] });
+        const tools = ["create_issue", "get_issue"].map((tool) => ({ tool, title: "", summary: "", effect: "write", revisions: [], fingerprint: "f" }));
+        api.connections = async () => [connection()];
+        api.remoteTools = async () => ({ connection: connection(), tools: tools.map((t) => ({ ...t, disabled: disabled.includes(t.tool) })) });
+        api.updateRemote = async (id, change) => {
+          sent.push(change);
+          return { blocked: [] };
+        };
+        dom.mount(await import("./console/page-connections.js"));
+        await dom.settle();
+        await dom.press("Tools");
+        // Someone else turns a tool off while the table is open.
+        disabled = ["create_issue"];
+        await dom.press("Save enabled tools");
+        const refused = dom.text().includes("changed since you opened them");
+        const sentThen = sent.length;
+        await dom.press("Save enabled tools");
+        report({ refused, sentThen, sent });
+        """,
+    )
+    assert result["refused"] and result["sentThen"] == 0
+    assert result["sent"][-1] == {"disabledTools": ["create_issue"]}
+
+
+def test_saving_access_does_not_restore_what_was_taken_away(tmp_path):
+    result = run_page(
+        tmp_path,
+        """
+        let grant = { actor: "sam", permissions: ["read", "execute"], email: "sam@example.com", token: false };
+        const sent = [];
+        api.grants = async () => ({ grants: [{ ...grant }], signIn: { email: true, domains: [] } });
+        api.audit = async () => ({ events: [], next: null });
+        api.agents = async () => ({ agents: [] });
+        api.changeGrant = async (body) => (sent.push(body), {});
+        dom.mount(await import("./console/page-workspace.js"));
+        await dom.settle();
+        await dom.press("Edit");
+        // Someone else ends this person's access while the form is open.
+        grant = { ...grant, permissions: [] };
+        dom.one((node) => node.tagName === "FORM", "grant form").dispatch("submit");
+        await dom.settle();
+        const refused = dom.text().includes("access changed since you opened this form");
+        await dom.press("Load current access");
+        report({ refused, sent, stillOpen: dom.all((node) => node.tagName === "FORM").length });
+        """,
+    )
+    assert result == {"refused": True, "sent": [], "stillOpen": 0}

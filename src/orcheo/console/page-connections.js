@@ -160,19 +160,37 @@ export function mount(root, ctx) {
     }
   }
 
-  async function showTools(connection, area) {
+  async function showTools(connection, area, notice = null) {
     replace(area, loading());
     try {
       // The reply's connection is as current as its tools.
       const { connection: current, tools } = await api.remoteTools(connection.id, { signal: ctx.signal });
       if (!ctx.alive()) return;
-      replace(area, toolTable(current, tools));
+      replace(area, notice, toolTable(current, tools, area));
     } catch (error) {
-      if (ctx.alive()) replace(area, errorCallout(error, { retry: () => showTools(connection, area) }));
+      if (ctx.alive()) replace(area, errorCallout(error, { retry: () => showTools(connection, area, notice) }));
     }
   }
 
-  function toolTable(connection, tools) {
+  // Saving sends the whole list, so it must not undo what someone disabled or
+  // enabled since this table was read.
+  async function saveTools(connection, disabledTools, area) {
+    const list = (tools) => JSON.stringify([...tools].sort());
+    try {
+      const { connection: latest } = await api.remoteTools(connection.id, { signal: ctx.signal });
+      if (!ctx.alive()) return;
+      if (list(latest.disabledTools) !== list(connection.disabledTools)) {
+        showTools(connection, area, callout("warning", "The enabled tools changed since you opened them", h("p", null, "Nothing was saved, so that change stays. Here is what's enabled now.")));
+        return;
+      }
+    } catch (error) {
+      if (ctx.alive()) toast(error.code, "danger");
+      return;
+    }
+    update(connection, { disabledTools }, "Tools updated");
+  }
+
+  function toolTable(connection, tools, area) {
     if (!tools.length) return emptyState({ icon: "catalog", title: "No tools listed", body: connection.signIn === "required" ? "Sign in to list the server's tools." : "List the server again." });
     const boxes = new Map();
     const columns = [
@@ -204,7 +222,7 @@ export function mount(root, ctx) {
       ...[...boxes].filter(([, box]) => !box.checked).map(([tool]) => tool),
     ];
     const save = admin
-      ? button("Save enabled tools", { size: "sm", kind: "primary", onClick: () => update(connection, { disabledTools: disabled() }, "Tools updated") })
+      ? button("Save enabled tools", { size: "sm", kind: "primary", onClick: () => saveTools(connection, disabled(), area) })
       : null;
     return h("div", null, table({ columns, rows: tools, caption: `Tools of ${connection.alias}` }), save ? h("div", { class: "row-actions" }, save) : null);
   }

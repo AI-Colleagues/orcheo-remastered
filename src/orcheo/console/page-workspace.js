@@ -235,6 +235,15 @@ export function mount(root, ctx) {
       save.disabled = true;
       replace(outcome, spinner("Saving"));
       try {
+        // Saving sends every permission, so it must not put back what someone
+        // took away since this form was filled.
+        const { grants: latest } = await api.grants({ signal: ctx.signal });
+        if (!ctx.alive()) return;
+        const access = (grant) => JSON.stringify(grant ? [[...grant.permissions].sort(), grant.email ?? null] : null);
+        if (access(latest.find((grant) => grant.actor === name)) !== access(row)) {
+          replace(outcome, callout("warning", `${name}'s access changed since you opened this form`, h("p", null, "Nothing was saved, so that change stays."), button("Load current access", { size: "sm", onClick: loadGrants })));
+          return;
+        }
         const tokenAction = !row && create.checked ? "issue" : null;
         const { token } = await api.changeGrant({ actor: name, permissions, email: address || null, tokenAction }, { signal: ctx.signal });
         if (!ctx.alive()) return;

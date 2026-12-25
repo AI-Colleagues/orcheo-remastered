@@ -1627,18 +1627,24 @@ def test_downloads_are_refused(inside, sites):
     assert saved == [None]
 
 
-def start_with(refuses_sandbox=False):
-    """Start a server over a stand-in for Playwright. Returns the server and
-    the options of each attempt to launch Chromium."""
-    from playwright.async_api import Error
+def start_with(*failures, fails_at="launch"):
+    """Start a server over a stand-in for Playwright, whose step `fails_at`
+    raises each of `failures` in turn and then works. Returns the server, the
+    options of each attempt to launch Chromium, the browsers it gave and what
+    start() raised."""
+    launched, browsers, failures = [], [], list(failures)
 
-    launched = []
+    def step(name):
+        if name == fails_at and failures:
+            if failure := failures.pop(0):
+                raise failure
 
     class Session:
         def on(self, *args):
             pass
 
-        async def send(self, *args, **kwargs):
+        async def send(self, method, params=None):
+            step(method)
             return {}
 
     class Page:
@@ -1646,10 +1652,20 @@ def start_with(refuses_sandbox=False):
             pass
 
     class Chromium:
+        closed = False
+
+        def is_connected(self):
+            return not self.closed
+
+        async def close(self):
+            self.closed = True
+
         async def new_page(self):
+            step("new_page")
             return Page()
 
         async def new_browser_cdp_session(self):
+            step("session")
             return Session()
 
     class Playwright:
@@ -1657,24 +1673,28 @@ def start_with(refuses_sandbox=False):
             @staticmethod
             async def launch(**options):
                 launched.append(options)
-                if refuses_sandbox and options["chromium_sandbox"]:
-                    raise Error("No usable sandbox")
-                return Chromium()
+                step("launch")
+                browsers.append(Chromium())
+                return browsers[-1]
 
     async def go():
         server = browser.Browser(browser.Gate())
         server.playwright = Playwright()
-        await server.start()
+        try:
+            await server.start()
+            raised = None
+        except Exception as exc:
+            raised = exc
         server.gate.server.close()
-        return server
+        return server, launched, browsers, raised
 
-    return asyncio.run(go()), launched
+    return asyncio.run(go())
 
 
 def test_launch_keeps_off_what_the_limits_cannot_hold():
     """Some of these change nothing a test can see while the proxy is in
     place, so they are checked as the arguments Chromium gets."""
-    server, [launched] = start_with()
+    server, [launched], _, raised = start_with()
     assert set(launched["args"]) == {
         "--disable-shared-workers",
         "--disable-blink-features=FetchLaterAPI",
@@ -1684,12 +1704,64 @@ def test_launch_keeps_off_what_the_limits_cannot_hold():
     assert launched["proxy"]["bypass"] == "<-loopback>"
     # Chromium's own sandbox, unless it can't be had.
     assert launched["chromium_sandbox"] is True and server.sandboxed is True
+    assert raised is None
 
 
-def test_chromium_goes_without_its_sandbox_only_when_refused():
-    server, launched = start_with(refuses_sandbox=True)
+# What Chromium, and Playwright for it, say of a host that refuses the sandbox.
+REFUSALS = [
+    "BrowserType.launch: Chromium sandboxing failed!",
+    "FATAL:zygote_host_impl_linux.cc(128)] No usable sandbox! If you are running on",
+    "ERROR: Running as root without --no-sandbox is not supported. See https://crbug.com/638180.",
+    "FATAL: The SUID sandbox helper binary was found, but is not configured correctly."
+    " See https://crbug.com/357670",
+]
+
+
+@pytest.mark.parametrize("says", REFUSALS)
+@pytest.mark.parametrize("fails_at", ["launch", "new_page"])
+def test_chromium_goes_without_its_sandbox_only_when_refused(says, fails_at):
+    from playwright.async_api import Error
+
+    server, launched, browsers, raised = start_with(Error(says), fails_at=fails_at)
     assert [options["chromium_sandbox"] for options in launched] == [True, False]
-    assert server.sandboxed is False
+    assert server.sandboxed is False and raised is None
+    # The one that was refused isn't left running.
+    assert [made.closed for made in browsers[:-1]] == [True] * (len(browsers) - 1)
+
+
+@chromium
+@pytest.mark.skipif(sys.platform != "linux", reason="Chromium's Linux sandbox")
+def test_a_refusal_in_chromiums_own_words_is_recognized(monkeypatch):
+    """Left with neither of its sandboxes, it says what a host that forbids
+    them has it say."""
+    neither = ["--disable-namespace-sandbox", "--disable-setuid-sandbox"]
+    monkeypatch.setattr(browser, "FLAGS", [*browser.FLAGS, *neither])
+
+    async def go():
+        server = browser.Browser(browser.Gate())
+        try:
+            await server.start()
+            return server.sandboxed
+        finally:
+            await server.close()
+
+    assert asyncio.run(go()) is False
+
+
+@pytest.mark.parametrize("fails_at", ["launch", "new_page"])
+@pytest.mark.parametrize(
+    "failure", ["BrowserType.launch: Timeout 180000ms exceeded.", "Page crashed"]
+)
+def test_the_sandbox_stays_on_through_any_other_failure(fails_at, failure):
+    """A slow start or a page that ran out of memory says nothing about the
+    host, and the pages read next must not lose the sandbox for it."""
+    from playwright.async_api import Error, TimeoutError
+
+    kind = TimeoutError if "Timeout" in failure else Error
+    server, launched, browsers, raised = start_with(kind(failure), fails_at=fails_at)
+    assert [options["chromium_sandbox"] for options in launched] == [True]
+    assert isinstance(raised, Error) and server.browser is None
+    assert all(made.closed for made in browsers)
 
 
 def stubbed(visit):

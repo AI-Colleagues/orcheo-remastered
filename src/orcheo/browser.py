@@ -94,6 +94,14 @@ MARK = "x-orcheo-proxy"
 # worker builds this process's environment itself, so neither a recipe nor a
 # workspace's settings can set it.
 ALLOW = "ORCHEO_BROWSER_TEST_ALLOW"
+# What Chromium, and Playwright for it, say when a host won't let Chromium make
+# its own sandbox.
+REFUSED_SANDBOX = (
+    "Chromium sandboxing failed",
+    "No usable sandbox",
+    "crbug.com/638180",  # Running as root.
+    "crbug.com/357670",  # A setuid sandbox helper that isn't set up.
+)
 
 # Runs a function in a page. Only a short text leaves it: V and the value's
 # JSON, L when that is over the limit, or E and the error. The page can replace
@@ -780,7 +788,11 @@ class Browser:
         # host can refuse. bubblewrap still confines the server without it.
         try:
             await self.launch(True)
-        except Error:
+        except Error as exc:
+            # A slow start, or a process that died, says nothing of the host:
+            # this call fails and the next one tries with the sandbox again.
+            if not any(refusal in str(exc) for refusal in REFUSED_SANDBOX):
+                raise
             await self.launch(False)
 
     async def launch(self, sandboxed):

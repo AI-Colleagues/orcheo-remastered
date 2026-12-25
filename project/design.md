@@ -1577,9 +1577,13 @@ downloaded by `orcheo browser install` into the application's environment.
 Unlike other local servers, this one shares the host's network, so a page that
 exploits the browser can reach the host's loopback services. Chromium's own
 sandbox is on where the host lets it make user namespaces inside bubblewrap's,
-and off where it doesn't, as Ubuntu's AppArmor rules can forbid; there
-bubblewrap alone confines the server. `orcheo doctor` starts Chromium in the
-sandbox and reports which.
+and off where Chromium says at startup that the host refuses it, as Ubuntu's
+AppArmor rules can; there bubblewrap alone confines the server. No other
+failure turns it off: after a timeout or a process that died, the call fails
+with `MCP_TOOL_ERROR` and the next one tries with the sandbox again. So a host
+that refused it without saying so would have no browser, which `orcheo doctor`
+and the runtime check report as `BROWSER_START_FAILED`. `orcheo doctor` starts
+Chromium in the sandbox and reports which of these it is.
 
 ### First package contracts
 

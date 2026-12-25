@@ -21,7 +21,13 @@ import pytest
 from orcheo.api import create_server
 from orcheo.cli import api
 from orcheo.core import Diagnostic
-from orcheo.mcp_server import LEGACY_VERSIONS, MODERN_VERSIONS, TOOLS, Server
+from orcheo.mcp_server import (
+    HINTS,
+    LEGACY_VERSIONS,
+    MODERN_VERSIONS,
+    TOOLS,
+    Server,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "project/examples/release.py"
@@ -249,6 +255,19 @@ def test_offline_tools_author_without_a_server(offline):
         offline, "validate_recipe", {"source": SOURCE, "lock": "lock_0123456789abcdef"}
     )
     assert unknown["code"] == "UNKNOWN_LOCK" and "get_revision" in unknown["hint"]
+
+
+@pytest.mark.parametrize(
+    "code, says",
+    [
+        # Running the check again can't help while Chromium doesn't start.
+        ("CONTRACT_EVIDENCE_REQUIRED", ["under browser", "orcheo doctor"]),
+        ("BROWSER_START_FAILED", ["orcheo doctor"]),
+        ("BROWSER_NOT_INSTALLED", ["orcheo browser install"]),
+    ],
+)
+def test_hints_say_what_a_browser_that_does_not_start_needs(code, says):
+    assert all(words in HINTS[code] for words in says), HINTS[code]
 
 
 def test_every_tool_declares_a_valid_contract():

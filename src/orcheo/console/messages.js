@@ -15,7 +15,7 @@ const MESSAGES = {
   BUILTIN_CONNECTION: ["This connection is built in", "It ships with Orcheo and can't be removed."],
   CONNECTION_REMOVED: ["The connection was removed", "Removal is for good. Publish a new revision against a current connection."],
   CONNECTION_UNAVAILABLE: ["A pinned connection is unavailable", "The connection this revision is bound to no longer exists in the workspace."],
-  CONTRACT_EVIDENCE_REQUIRED: ["Contract evidence is missing", `No passing contract test is recorded for the active runtime and server build, or the browser didn't start in the last check. ${RUNTIME_CHECK}`],
+  CONTRACT_EVIDENCE_REQUIRED: ["Contract evidence is missing", `No passing contract test is recorded for the active runtime and server build, or the browser didn't start in the last check. ${RUNTIME_CHECK} A browser that didn't start needs an operator first: the check says why, and orcheo doctor on the host says more.`],
   CONTRACT_NOT_CURATED: ["The tool isn't approved for this connection", "The connection has no approved contract for it."],
   CONTRACT_PACKAGE_MISMATCH: ["Tool contract mismatch", "The server's reviewed tool contract differs from the package version."],
   CONTRACT_REFRESH_REQUIRED: ["A tool contract changed", "Refreshing only policies won't do. Take current tool versions and policies."],

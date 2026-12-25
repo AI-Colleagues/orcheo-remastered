@@ -779,6 +779,29 @@ BESIDE_A_REF = {
         referring({"prefixItems": [NUMBER], "items": True}, items=TEXT),
         [([1], False), (["a", "b"], False)],
     ),
+    "additional-items-beside-items": (
+        {
+            "$schema": DRAFT201909,
+            **referring({"type": "array", "items": True}, additionalItems=False),
+        },
+        [([1], True), ("a", False)],
+    ),
+    "an-evaluating-items-beside-a-tuple": (
+        {
+            "$schema": DRAFT201909,
+            **referring({"items": [NUMBER]}, items={}, unevaluatedItems=False),
+        },
+        [([1, "a"], True), (["a"], False)],
+    ),
+    "additional-items-that-evaluate-nothing": (
+        {
+            "$schema": DRAFT201909,
+            **referring(
+                {"items": [NUMBER]}, additionalItems=True, unevaluatedItems=False
+            ),
+        },
+        [([1], True), ([1, "a"], False)],
+    ),
     "if-beside-then": (
         referring({"then": False}, **{"if": {"type": "string"}}),
         [("a", True)],

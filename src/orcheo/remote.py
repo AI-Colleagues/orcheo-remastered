@@ -330,14 +330,18 @@ def beside(target, siblings):
         theirs = {key: target[key] for key in group if key in target}
         if not ours:
             continue
-        if all(map(lets_through, theirs, theirs.values())) or same(ours, theirs):
+        # Beside a tuple, `true` and `{}` still say which items were evaluated.
+        tuples = any(isinstance(side.get("items"), list) for side in (ours, theirs))
+        if (
+            not theirs
+            or same(ours, theirs)
+            or (not tuples and all(map(lets_through, theirs, theirs.values())))
+        ):
             # The target has nothing here that ours could change.
             merged.update(ours)
-        elif all(map(lets_through, ours, ours.values())):
+        elif not tuples and all(map(lets_through, ours, ours.values())):
             merged.update({**ours, **theirs})
-        elif ours.keys() == theirs.keys() == {"items"} and not any(
-            isinstance(side["items"], list) for side in (ours, theirs)
-        ):
+        elif ours.keys() == theirs.keys() == {"items"} and not tuples:
             # With no tuple beside them, both apply to every item.
             merged["items"] = both(theirs["items"], ours["items"])
         elif "properties" in group and all(
@@ -360,6 +364,9 @@ def beside(target, siblings):
                 merged[key] = found
         else:
             apart.update(ours)
+    if not isinstance(merged.get("items"), list):
+        # It says nothing then, and jsonschema fails on it beside `items: true`.
+        merged.pop("additionalItems", None)
     for key, value in siblings.items():
         if key in GROUPED:
             continue

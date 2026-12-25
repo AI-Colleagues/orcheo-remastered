@@ -4,9 +4,14 @@ Against the production host, 2026-12-25. The first MCP rows are at revision
 `719db05`; the console rows and the live run are after the email sign-in and
 GitHub App changes. **Incomplete.**
 
+This repository is public, so `app.example.com` stands for the public address.
+The [recorded fixture](release-to-issue/fixtures/success.json) has placeholders
+for the two connection IDs; to run it, put in the IDs that your own connections
+list.
+
 | Path | Step | Result |
 | --- | --- | --- |
-| Console | Open `https://app.orcheo.cloud` | Pass: the sign-in page offers email only |
+| Console | Open `https://app.example.com` | Pass: the sign-in page offers email only |
 | Console | Sign in with an emailed code | Pass: the code arrived and the owner signed in |
 | Console | Overview, Connections, Catalog, Triggers, Runs | Pass: each loads with no browser errors, on an empty workspace |
 | Console | Sign in to `tracker` (Linear) with OAuth | Pass: the connection is active |

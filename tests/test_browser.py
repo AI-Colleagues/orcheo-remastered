@@ -2,17 +2,30 @@
 `orcheo browser install`; service cases also need ORCHEO_TEST_DSN."""
 
 import asyncio
+import datetime
+import gzip
+import json
 import os
+import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+from psycopg.types.json import Jsonb
 
-from orcheo import browser, bundled
+from orcheo import browser, bundled, doctor
+from orcheo.compatibility import runtime_check
 from orcheo.compiler import compile_locked
 from orcheo.core import Diagnostic, new_id
 from orcheo.mcp import StdioSession, fingerprint
@@ -29,7 +42,10 @@ PAGE = b"""<html><head><title>Town events</title>
 <meta name="description" content="What is on">
 <meta property="og:title" content="Events">
 <script type="application/ld+json">{"@type": "Event", "name": "Fair"}</script>
+<style>@font-face {font-family: poster; src: url(/poster.woff)}
+h1 {font-family: poster}</style>
 </head><body><h1>This week</h1><a href="/fair">The fair</a><img src="/poster.png">
+<video src="/trailer.mp4" preload="auto"></video>
 </body></html>"""
 
 SCRIPTS = {
@@ -43,9 +59,45 @@ SCRIPTS = {
     b"fetch('/from-service', {method: 'POST'})))",
 }
 
+# A socket from each kind of place a page's script can run in.
+SOCKETS = r"""
+async (elsewhere) => {
+  const target = elsewhere.replace('http', 'ws');
+  const code = (name) => `new WebSocket('${target}/${name}')`;
+  const blob = (source) => URL.createObjectURL(new Blob([source], {type: 'text/javascript'}));
+  const attempt = (make) => { try { make(); } catch (error) {} };
+  attempt(() => new WebSocket(target + '/page'));
+  attempt(() => new WebSocketStream(target + '/stream'));
+  attempt(() => new Worker(blob(code('blob-worker'))));
+  attempt(() => new Worker(blob(`new Worker('${blob(code('nested-worker'))}')`)));
+  attempt(() => new Worker('data:text/javascript,' + encodeURIComponent(code('data-worker'))));
+  attempt(() => new Worker('/socket-worker.js#' + target));
+  attempt(() => new Worker('/socket-worker.js#' + target + '/module', {type: 'module'}));
+  const frame = document.createElement('iframe');
+  document.body.append(frame);
+  attempt(() => new frame.contentWindow.WebSocket(target + '/frame'));
+  const inline = document.createElement('iframe');
+  inline.srcdoc = `<script>${code('inline-frame')}</scr` + `ipt>`;
+  document.body.append(inline);
+  const svg = document.createElement('iframe');
+  svg.src = '/socket.svg#' + target;
+  document.body.append(svg);
+  attempt(() => new (window.open('about:blank').WebSocket)(target + '/popup'));
+  await new Promise((done) => setTimeout(done, 2000));
+  return 'done';
+}
+"""
+SCRIPTS["/socket-worker.js"] = b"new WebSocket(self.location.hash.slice(1) + '/network-worker')"
+
 # Every way a page's script can try to send something or reach elsewhere.
 ESCAPES = r"""
 async (elsewhere) => {
+  // These run when Orcheo is done with the page and closes it.
+  addEventListener('pagehide', () => {
+    navigator.sendBeacon(elsewhere + '/unload-beacon', 'x');
+    fetch(elsewhere + '/unload-keepalive',
+          {method: 'POST', mode: 'no-cors', body: 'x', keepalive: true});
+  });
   const go = async (attempt) => {
     try {
       await Promise.race([attempt(), new Promise((_, no) => setTimeout(no, 1500))]);
@@ -117,6 +169,8 @@ class Site:
 
     def __init__(self):
         self.requests = requests = []
+        # Path to (status, headers, body), for a test's own pages.
+        self.pages = pages = {}
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -133,11 +187,20 @@ class Site:
                     self.end_headers()
                     return
                 body = SCRIPTS.get(self.path, PAGE)
-                self.send_response(404 if self.path == "/missing" else 200)
-                self.send_header(
-                    "Content-Type",
-                    "text/javascript" if self.path in SCRIPTS else "text/html",
-                )
+                status = 404 if self.path == "/missing" else 200
+                kind = "text/javascript" if self.path in SCRIPTS else "text/html"
+                headers = [("Content-Type", kind)]
+                if self.path == "/socket.svg":
+                    headers = [("Content-Type", "image/svg+xml")]
+                    body = (
+                        b"<svg xmlns='http://www.w3.org/2000/svg'><script>"
+                        b"new WebSocket(location.hash.slice(1) + '/svg')</script></svg>"
+                    )
+                if self.path in pages:
+                    status, headers, body = pages[self.path]
+                self.send_response(status)
+                for name, value in headers:
+                    self.send_header(name, value)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -167,9 +230,17 @@ def sites():
 
 
 @pytest.fixture(scope="module")
-def call(sites):
+def elsewhere():
+    """Another origin the browser may reach."""
+    site = Site()
+    yield site
+    site.close()
+
+
+@pytest.fixture(scope="module")
+def call(sites, elsewhere):
     command, env = bundled.launch(synthetic=True)
-    env[browser.ALLOW] = sites[0].address
+    env[browser.ALLOW] = f"{sites[0].address},{elsewhere.address}"
     session = StdioSession(command, env, bundled.TIMEOUT)
     contracts = bundled.connection()["contracts"]
 
@@ -182,6 +253,45 @@ def call(sites):
 
     yield run
     session.close()
+
+
+@pytest.fixture
+def inside(monkeypatch):
+    """Run steps against a server in this process, which a test can change."""
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", bundled.locations(os.environ)[0])
+
+    def run(allow, steps):
+        async def go():
+            server = browser.Browser(browser.Gate(allow))
+            try:
+                await server.start()
+                return await steps(server)
+            finally:
+                await server.close()
+
+        return asyncio.run(go())
+
+    return run
+
+
+def visit_all(tool, urls, **arguments):
+    async def steps(server):
+        result = await server.call(tool, {"urls": urls, **arguments})
+        return result["pages"]
+
+    return steps
+
+
+def emptied(*sites):
+    for site in sites:
+        site.requests.clear()
+
+
+def writes_and_sockets(site):
+    """The requests a site got that reading a page never sends."""
+    return [
+        item for item in site.requests if item[0] not in browser.METHODS or item[2]
+    ]
 
 
 def test_manifest_matches_the_server():
@@ -238,7 +348,11 @@ def test_the_gate_checks_every_address_a_name_has(monkeypatch):
         )
         return await browser.Gate().resolve("events.example", port)
 
-    assert asyncio.run(check(["93.184.216.34"])) == "93.184.216.34"
+    assert asyncio.run(check(["93.184.216.34"])) == ["93.184.216.34"]
+    assert asyncio.run(check(["93.184.216.34", "1.1.1.1", "93.184.216.34"])) == [
+        "93.184.216.34",
+        "1.1.1.1",
+    ]
     for answers, port in [
         (["93.184.216.34", "10.0.0.1"], 443),
         ([], 443),
@@ -247,6 +361,129 @@ def test_the_gate_checks_every_address_a_name_has(monkeypatch):
     ]:
         with pytest.raises(browser.Refused):
             asyncio.run(check(answers, port))
+
+
+def test_the_gate_tries_each_address_of_a_name(monkeypatch):
+    tried = []
+
+    async def open_connection(address, port):
+        tried.append(address)
+        if address != "1.1.1.1":
+            raise ConnectionRefusedError
+        return "reader", "writer"
+
+    async def go(addresses):
+        monkeypatch.setattr(asyncio, "open_connection", open_connection)
+        return await browser.Gate().connect(addresses, 443)
+
+    assert asyncio.run(go(["93.184.216.34", "1.1.1.1"])) == ("reader", "writer")
+    assert tried == ["93.184.216.34", "1.1.1.1"]
+    with pytest.raises(ConnectionRefusedError):
+        asyncio.run(go(["93.184.216.34", "8.8.8.8"]))
+
+
+def client_hello(protocols):
+    """The first bytes a TLS client that offers these protocols sends."""
+    context = ssl.create_default_context()
+    context.set_alpn_protocols(protocols)
+    sent = ssl.MemoryBIO()
+    client = context.wrap_bio(ssl.MemoryBIO(), sent, server_hostname="events.example")
+    with pytest.raises(ssl.SSLWantReadError):
+        client.do_handshake()
+    return sent.read()
+
+
+def records(hello, size):
+    """The same ClientHello split into records of at most `size` bytes."""
+    message = hello[5:]
+    return b"".join(
+        hello[:3] + len(part).to_bytes(2, "big") + part
+        for part in (message[i : i + size] for i in range(0, len(message), size))
+    )
+
+
+def test_the_gate_reads_what_a_client_hello_offers():
+    async def read(data):
+        reader = asyncio.StreamReader()
+        reader.feed_data(data)
+        reader.feed_eof()
+        return await browser.client_hello(reader)
+
+    hello = client_hello(["h2", "http/1.1"])
+    for data in (hello, records(hello, 100)):
+        raw, protocols = asyncio.run(read(data + b"later bytes"))
+        assert raw == data and protocols == [b"h2", b"http/1.1"]
+    assert asyncio.run(read(client_hello(["http/1.1"])))[1] == [b"http/1.1"]
+    for data in (b"GET / HTTP/1.1\r\n", b"\x16\x03\x01\x00\x04\x02\x00\x00\x00"):
+        with pytest.raises(ValueError):
+            asyncio.run(read(data))
+
+
+def test_the_gate_relays_only_reads_and_http2_tls():
+    """What the proxy lets through needs no browser to check."""
+
+    async def go():
+        received = []
+
+        async def serve(reader, writer):
+            data = await reader.read(65536)
+            received.append(data)
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            writer.close()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        address = f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        gate = browser.Gate([address])
+        await gate.start()
+
+        async def send(request, opening=None):
+            reader, writer = await asyncio.open_connection("127.0.0.1", gate.port)
+            writer.write(request.format(address).encode())
+            if opening is not None:
+                assert b"200" in await reader.readuntil(b"\r\n\r\n")
+                writer.write(opening)
+            answer = await asyncio.wait_for(reader.read(), 5)
+            writer.close()
+            return answer
+
+        def arrived():
+            # A refused tunnel was connected, but nothing was sent on it.
+            items, received[:] = [data for data in received if data], []
+            return items
+
+        tunnel = "CONNECT {0} HTTP/1.1\r\nHost: {0}\r\n\r\n"
+        hello = client_hello(["h2", "http/1.1"])
+        assert await send(tunnel, hello)
+        assert arrived() == [hello]
+        # A WebSocket's start: plain text, or TLS that offers only HTTP/1.1.
+        for opening in (
+            b"GET /socket HTTP/1.1\r\nUpgrade: websocket\r\n\r\n",
+            client_hello(["http/1.1"]),
+        ):
+            assert await send(tunnel, opening) == b""
+            assert arrived() == []
+
+        plain = "{1} http://{0}/a HTTP/1.1\r\nHost: {0}\r\n{2}\r\n"
+        for method in ("GET", "HEAD", "OPTIONS"):
+            answer = await send(plain.replace("{1}", method).replace("{2}", ""))
+            assert answer.startswith(b"HTTP/1.1 200") and len(arrived()) == 1
+        for method, extra in [
+            ("POST", ""),
+            ("PUT", ""),
+            ("DELETE", ""),
+            ("PATCH", ""),
+            ("GET", "Upgrade: websocket\r\n"),
+        ]:
+            answer = await send(plain.replace("{1}", method).replace("{2}", extra))
+            assert answer.startswith(b"HTTP/1.1 403")
+            assert gate.mark.encode() in answer
+            assert arrived() == []
+        # Refusing what was sent says nothing about the address.
+        assert not gate.refused
+        gate.server.close()
+        server.close()
+
+    asyncio.run(go())
 
 
 def test_launch_needs_chromium(monkeypatch, tmp_path):
@@ -288,8 +525,9 @@ def test_reads_a_page(call, sites):
     assert page["meta"] == {"description": "What is on", "og:title": "Events"}
     assert page["jsonld"] == [{"@type": "Event", "name": "Fair"}]
     assert not page["truncated"]
-    # Images aren't loaded.
-    assert all(path != "/poster.png" for _, path, _ in site.requests)
+    # Images, media and fonts aren't loaded.
+    skipped = {"/poster.png", "/poster.woff", "/trailer.mp4"}
+    assert not skipped & {path for _, path, _ in site.requests}
 
 
 @chromium
@@ -328,19 +566,672 @@ def test_a_page_that_fails_is_data(call, sites):
 
 
 @chromium
-def test_nothing_but_reads_leaves_the_browser(call, sites):
+def test_nothing_but_reads_leaves_the_browser(call, sites, elsewhere):
     site, private = sites
-    start, seen = len(site.requests), len(private.requests)
-    (page,) = call(
-        "run_script", urls=[site.url + "/"], script=ESCAPES, arg=private.url
+    for target in (elsewhere, private):
+        emptied(site, elsewhere, private)
+        (page,) = call(
+            "run_script", urls=[site.url + "/"], script=ESCAPES, arg=target.url
+        )
+        assert page["ok"] and page["value"] == "done", page
+        time.sleep(1)
+        assert ("GET", "/worker.js", None) in site.requests  # The attempts did run.
+        assert writes_and_sockets(site) == writes_and_sockets(elsewhere) == []
+        assert private.requests == []
+
+
+# Each of the two places that refuses writes must do it without the other: the
+# proxy sees nothing inside TLS, and the filter is all that stands there.
+@chromium
+@pytest.mark.parametrize("without", [None, "proxy check", "request filter"])
+def test_a_page_that_sends_as_it_leaves(inside, sites, elsewhere, monkeypatch, without):
+    """A request sent while a page unloads never reaches Playwright's routing."""
+    site = sites[0]
+    if without == "request filter":
+        monkeypatch.setattr(browser, "allowed", lambda event: True)
+    site.pages["/leaving"] = (
+        200,
+        [("Content-Type", "text/html")],
+        f"""<script>
+addEventListener('pagehide', () => {{
+  navigator.sendBeacon('{elsewhere.url}/beacon', 'data');
+  fetch('{elsewhere.url}/post',
+        {{method: 'POST', mode: 'no-cors', body: 'data', keepalive: true}});
+  fetch('{elsewhere.url}/read', {{mode: 'no-cors', keepalive: true}});
+}});
+addEventListener('load', () => setTimeout(() => location.href = '/left', 200));
+</script>""".encode(),
     )
+    wait = "() => new Promise((done) => setTimeout(done, 1500))"
+
+    async def steps(server):
+        if without == "proxy check":
+            server.gate.permits = lambda method, fields: True
+        url = site.url + "/leaving"
+        for tool, arguments in [("read_pages", {}), ("run_script", {"script": wait})]:
+            emptied(site, elsewhere)
+            (page,) = await visit_all(tool, [url], **arguments)(server)
+            assert page["ok"], page
+            await asyncio.sleep(1)
+            # A read sent the same way arrives, so the handler did run.
+            assert ("GET", "/read", None) in elsewhere.requests
+            assert writes_and_sockets(elsewhere) == []
+
+    inside([site.address, elsewhere.address], steps)
+
+
+# Each of the two places that refuses sockets must do it without the other.
+@chromium
+@pytest.mark.parametrize("without", [None, "proxy check", "page policy"])
+def test_no_socket_opens_from_any_realm(inside, sites, elsewhere, monkeypatch, without):
+    site = sites[0]
+    if without == "page policy":
+        monkeypatch.setattr(browser, "POLICY", "img-src *")
+
+    async def steps(server):
+        if without == "proxy check":
+
+            async def admit(reader):
+                return b""
+
+            server.gate.admit = admit
+        pages = await visit_all(
+            "run_script", [site.url + "/"], script=SOCKETS, arg=elsewhere.url
+        )(server)
+        await asyncio.sleep(1)
+        return pages
+
+    emptied(site, elsewhere)
+    (page,) = inside([site.address, elsewhere.address], steps)
     assert page["ok"] and page["value"] == "done", page
-    time.sleep(1)
-    sent = site.requests[start:]
-    assert ("GET", "/worker.js", None) in sent  # The attempts did run.
-    assert [item for item in sent if item[0] not in browser.METHODS] == []
-    assert [item for item in sent if item[2]] == []
-    assert private.requests[seen:] == []
+    assert ("GET", "/socket-worker.js", None) in site.requests
+    assert elsewhere.requests == []
+
+
+# Documents that would reach the page without the policy. With the proxy's own
+# check off, the policy is all that keeps their sockets shut.
+def sockets_with_the_policy_alone(inside, allow, visit):
+    async def steps(server):
+        async def admit(reader):
+            return b""
+
+        server.gate.admit = admit
+        pages = await visit(server)
+        await asyncio.sleep(1)
+        return pages
+
+    return inside(allow, steps)
+
+
+@chromium
+@pytest.mark.parametrize("speculation", ["prefetch", "prerender"])
+def test_no_socket_opens_from_a_prefetched_page(inside, sites, elsewhere, speculation):
+    site = sites[0]
+    html = [("Content-Type", "text/html")]
+    target = elsewhere.url.replace("http", "ws")
+    rules = json.dumps({speculation: [{"urls": ["/next"], "eagerness": "immediate"}]})
+    site.pages["/before"] = (
+        200,
+        html,
+        f"""<script type="speculationrules">{rules}</script><script>
+setTimeout(() => location.href = '/next', 1500)</script>""".encode(),
+    )
+    site.pages["/next"] = (
+        200,
+        html,
+        f"<script>new WebSocket('{target}/next')</script><p id=next>".encode(),
+    )
+    emptied(site, elsewhere)
+    (page,) = sockets_with_the_policy_alone(
+        inside,
+        [site.address, elsewhere.address],
+        visit_all("read_pages", [site.url + "/before"], wait_for="#next"),
+    )
+    assert page["ok"] and page["final_url"] == site.url + "/next", page
+    # Prefetched, and then asked for again when the page was about to show.
+    assert [path for _, path, _ in site.requests].count("/next") == 2
+    assert elsewhere.requests == []
+
+
+@chromium
+@pytest.mark.parametrize("status", [300, 302])
+def test_no_socket_opens_from_a_3xx_page(inside, sites, elsewhere, status):
+    """Only a redirect with somewhere to go isn't shown."""
+    site = sites[0]
+    target = elsewhere.url.replace("http", "ws")
+    site.pages["/choices"] = (
+        status,
+        [("Content-Type", "text/html")],
+        f"<title>Choices</title><script>new WebSocket('{target}/x')</script>".encode(),
+    )
+    emptied(elsewhere)
+    (page,) = sockets_with_the_policy_alone(
+        inside,
+        [site.address, elsewhere.address],
+        visit_all("read_pages", [site.url + "/choices"]),
+    )
+    assert page["title"] == "Choices" and page["status"] == status, page
+    assert elsewhere.requests == []
+
+
+@chromium
+def test_no_web_bundle_is_loaded(inside, sites):
+    site = sites[0]
+    name = "uuid-in-package:429fcc4e-0696-4bad-b099-ee9175f023ae"
+    rules = json.dumps({"source": "/events.wbn", "resources": [name]})
+    site.pages["/packaged"] = (
+        200,
+        [("Content-Type", "text/html")],
+        f'<script type="webbundle">{rules}</script><iframe src="{name}"></iframe>'.encode(),
+    )
+    emptied(site)
+    (page,) = inside([site.address], visit_all("read_pages", [site.url + "/packaged"]))
+    assert page["ok"], page
+    assert "/events.wbn" not in [path for _, path, _ in site.requests]
+
+
+def test_the_filter_refuses_a_signed_exchange():
+    """Loading a real one takes a certificate that can sign it."""
+    sent = []
+
+    class Session:
+        async def send(self, method, params):
+            sent.append(method)
+
+    event = {
+        "requestId": "1",
+        "request": {"url": "https://events.example/", "method": "GET", "headers": {}},
+        "resourceType": "Document",
+        "responseStatusCode": 200,
+        "responseHeaders": [
+            {"name": "Content-Type", "value": "application/signed-exchange;v=b3"}
+        ],
+    }
+    asyncio.run(browser.Filter(Session()).decide(event))
+    assert sent == ["Fetch.failRequest"]
+
+
+@chromium
+def test_no_service_worker_script_is_fetched(inside, sites, monkeypatch):
+    """A page can reach the real register() past Playwright's override, so the
+    request for the script is refused too."""
+    monkeypatch.delitem(browser.CONTEXT, "service_workers")
+    site = sites[0]
+    emptied(site)
+    register = """() => Promise.race([
+      navigator.serviceWorker.register('/service.js'),
+      new Promise((done) => setTimeout(done, 2000)),
+    ]).then(() => 'registered', () => 'refused')"""
+    (page,) = inside([site.address], visit_all("run_script", [site.url + "/"], script=register))
+    assert page["value"] == "refused", page
+    assert [path for _, path, _ in site.requests if path == "/service.js"] == []
+
+
+# Chromium sends a WebSocket over an HTTP/2 connection it already has, which
+# the proxy can't see into.
+H2_SERVER = r"""
+const http2 = require('http2'), fs = require('fs');
+const server = http2.createSecureServer({
+  key: fs.readFileSync(process.argv[2]), cert: fs.readFileSync(process.argv[3]),
+  settings: {enableConnectProtocol: true}});
+server.on('stream', (stream, headers) => {
+  console.log(headers[':method'], headers[':path'], headers[':protocol'] || '-');
+  if (headers[':method'] === 'CONNECT') return stream.respond({':status': 200});
+  stream.respond({':status': 200, 'content-type': 'text/html'});
+  stream.end('<p>secure</p>');
+});
+server.listen(0, '127.0.0.1', () => console.log(server.address().port));
+"""
+
+
+@chromium
+@pytest.mark.skipif(not shutil.which("node"), reason="requires node")
+def test_no_socket_opens_over_http2(inside, tmp_path, monkeypatch):
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "events.example")])
+    today = datetime.datetime.now(datetime.timezone.utc)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(1)
+        .not_valid_before(today - datetime.timedelta(days=1))
+        .not_valid_after(today + datetime.timedelta(days=1))
+        .sign(key, hashes.SHA256())
+    )
+    (tmp_path / "key.pem").write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    (tmp_path / "cert.pem").write_bytes(
+        certificate.public_bytes(serialization.Encoding.PEM)
+    )
+    (tmp_path / "server.js").write_text(H2_SERVER)
+    monkeypatch.setitem(browser.CONTEXT, "ignore_https_errors", True)
+    script = """async () => {
+      const open = 'new Promise((done) => {' +
+        "const socket = new WebSocket(location.origin.replace('https', 'wss') + PATH);" +
+        "socket.onopen = () => done('open'); socket.onerror = () => done('refused');})";
+      await fetch('/again');
+      const page = await eval(open.replace('PATH', "'/from-page'"));
+      const source = open.replace('location.origin', "'" + location.origin + "'")
+        .replace('PATH', "'/from-worker'") + '.then(postMessage)';
+      const worker = await new Promise((done) => {
+        const url = URL.createObjectURL(new Blob([source], {type: 'text/javascript'}));
+        new Worker(url).onmessage = (event) => done(event.data);
+      });
+      return [page, worker];
+    }"""
+    node = subprocess.Popen(
+        ["node", "server.js", "key.pem", "cert.pem"],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        port = int(node.stdout.readline())
+        url = f"https://127.0.0.1:{port}/"
+        (page,) = inside(
+            [f"127.0.0.1:{port}"], visit_all("run_script", [url], script=script)
+        )
+    finally:
+        node.terminate()
+        seen = node.communicate(timeout=10)[0].splitlines()
+    assert page["value"] == ["refused", "refused"], page
+    assert seen == ["GET / -", "GET /again -"]
+
+
+@chromium
+def test_webrtc_sends_nothing(inside, sites):
+    listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.settimeout(1)
+    script = """async (port) => {
+      const connection = new RTCPeerConnection({iceServers: [{urls: `stun:127.0.0.1:${port}`}]});
+      connection.createDataChannel('data');
+      await connection.setLocalDescription(await connection.createOffer());
+      await new Promise((done) => setTimeout(done, 2000));
+      return 'done';
+    }"""
+    site = sites[0]
+    try:
+        (page,) = inside(
+            [site.address],
+            visit_all(
+                "run_script",
+                [site.url + "/"],
+                script=script,
+                arg=listener.getsockname()[1],
+            ),
+        )
+        assert page["value"] == "done", page
+        with pytest.raises(socket.timeout):
+            listener.recv(2000)
+    finally:
+        listener.close()
+
+
+@chromium
+def test_downloads_are_refused(inside, sites):
+    site = sites[0]
+    site.pages["/file"] = (
+        200,
+        [("Content-Type", "text/plain"), ("Content-Disposition", "attachment")],
+        b"contents",
+    )
+    saved = []
+
+    async def steps(server):
+        new_context = server.browser.new_context
+
+        async def watched(**options):
+            context = await new_context(**options)
+
+            async def record(download):
+                try:
+                    saved.append(await download.path())
+                except Exception:
+                    saved.append(None)
+
+            context.on("page", lambda page: page.on("download", record))
+            return context
+
+        server.browser.new_context = watched
+        script = """async () => {
+          const link = document.createElement('a');
+          link.href = '/file';
+          document.body.append(link);
+          link.click();
+          await new Promise((done) => setTimeout(done, 1500));
+        }"""
+        return await visit_all("run_script", [site.url + "/"], script=script)(server)
+
+    (page,) = inside([site.address], steps)
+    assert page["ok"], page
+    assert saved == [None]
+
+
+def test_launch_keeps_off_what_the_limits_cannot_hold():
+    """Some of these change nothing a test can see while the proxy is in
+    place, so they are checked as the arguments Chromium gets."""
+    launched = {}
+
+    class Session:
+        def on(self, *args):
+            pass
+
+        async def send(self, *args, **kwargs):
+            return {}
+
+    class Page:
+        async def close(self):
+            pass
+
+    class Chromium:
+        async def new_page(self):
+            return Page()
+
+        async def new_browser_cdp_session(self):
+            return Session()
+
+    class Playwright:
+        class chromium:
+            @staticmethod
+            async def launch(**options):
+                launched.update(options)
+                return Chromium()
+
+    async def go():
+        server = browser.Browser(browser.Gate())
+        server.playwright = Playwright()
+        await server.launch(True)
+
+    asyncio.run(go())
+    assert set(launched["args"]) == {
+        "--disable-shared-workers",
+        "--disable-blink-features=FetchLaterAPI",
+        "--disable-quic",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    }
+    assert launched["proxy"]["bypass"] == "<-loopback>"
+
+
+def stubbed(visit):
+    """A server whose pages come from `visit`, with no Chromium."""
+    server = browser.Browser(browser.Gate())
+
+    async def start():
+        pass
+
+    server.start, server.visit = start, visit
+    return server
+
+
+def call_stubbed(visit, count):
+    urls = [f"https://events.example/{number}" for number in range(count)]
+    result = asyncio.run(stubbed(visit).call("run_script", {"urls": urls}))
+    assert [page["url"] for page in result["pages"]] == urls
+    return result["pages"]
+
+
+def test_a_call_keeps_its_result_within_one_message():
+    async def visit(tool, url, arguments):
+        return {**browser.empty_page(tool, url), "value": "x" * 400_000}
+
+    pages = call_stubbed(visit, 5)
+    assert [page["error"] for page in pages] == [None] * 3 + ["result_too_large"] * 2
+    assert browser.as_json(pages)[1] < browser.RESULT_BYTES + 2000
+
+
+def test_a_call_opens_three_pages_at_once():
+    open_pages, most = 0, 0
+
+    async def visit(tool, url, arguments):
+        nonlocal open_pages, most
+        open_pages += 1
+        most = max(most, open_pages)
+        await asyncio.sleep(0.05)
+        open_pages -= 1
+        return browser.empty_page(tool, url)
+
+    call_stubbed(visit, 8)
+    assert most == browser.CONCURRENCY == 3
+
+
+@pytest.mark.parametrize(
+    "limits, errors",
+    [
+        ({"PAGE_SECONDS": 0.2}, [None, "timeout", None, "timeout", None]),
+        ({"CALL_SECONDS": 0.2}, [None, "deadline", None, "deadline", None]),
+    ],
+)
+def test_a_call_settles_in_time(monkeypatch, limits, errors):
+    for name, value in limits.items():
+        monkeypatch.setattr(browser, name, value)
+
+    async def visit(tool, url, arguments):
+        if int(url.rsplit("/", 1)[1]) % 2:
+            await asyncio.sleep(5)
+        return browser.empty_page(tool, url)
+
+    started = time.monotonic()
+    assert [page["error"] for page in call_stubbed(visit, 5)] == errors
+    assert time.monotonic() - started < 3
+
+
+def nested(depth):
+    value = "leaf"
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def test_no_page_can_spoil_the_reply():
+    values = ["\ud800", {"\udfff": "a\ud83d"}]
+
+    async def visit(tool, url, arguments):
+        number = int(url.rsplit("/", 1)[1])
+        return {**browser.empty_page(tool, url, detail="\ud800"), "value": values[number]}
+
+    pages = call_stubbed(visit, len(values))
+    assert pages[0]["value"] == pages[0]["detail"] == "\ufffd"
+    assert pages[1]["value"] == {"\ufffd": "a\ufffd"}
+    json.dumps(pages, ensure_ascii=False).encode()
+
+
+def test_a_value_too_deep_to_send_does_not_stop_the_server():
+    """The reply holds a page's value deeper than the value is on its own, and
+    JSON has a limit."""
+
+    def fits(depth):
+        try:
+            json.dumps(nested(depth))
+            return True
+        except RecursionError:
+            return False
+
+    low, high = 1, 1_000_000
+    while high - low > 1:
+        middle = (low + high) // 2
+        low, high = (middle, high) if fits(middle) else (low, middle)
+    depth = 0
+
+    async def visit(tool, url, arguments):
+        return {**browser.empty_page(tool, url), "value": nested(depth)}
+
+    async def replies():
+        nonlocal depth
+        server, package = stubbed(visit), browser.manifest()
+        errors = []
+        for depth in range(low - 40, low + 2):
+            result = await browser.answer(
+                server,
+                package,
+                "tools/call",
+                {
+                    "name": "run_script",
+                    "arguments": {"urls": ["https://events.example/"], "script": "1"},
+                },
+            )
+            # As the server writes it out.
+            json.dumps({"jsonrpc": "2.0", "id": 1, "result": result}).encode()
+            errors.append(result["structuredContent"]["pages"][0]["error"])
+        return errors
+
+    errors = asyncio.run(replies())
+    assert errors[0] is None and errors[-1] == "script_failed"
+
+
+@chromium
+def test_strings_a_page_cuts_in_half(call, sites):
+    site = sites[0]
+    face = "\U0001f600"
+    # Each value has the emoji across the limit, as UTF-16 counts it.
+    markup = (
+        f"<meta charset=utf-8><title>{'t' * 499}{face}</title>"
+        f'<meta name="description" content="{"d" * 1999}{face}">'
+        f'<meta property="og:{"k" * 196}{face}" content="long key">'
+        f'<script type="application/ld+json">{{"name": "\\ud800"}}</script>'
+        f'<body><a href="/fair">{"l" * 199}{face}</a>'
+        f"<p>{'b' * (50000 - 201 - 1)}{face}</p></body>"
+    )
+    site.pages["/emoji"] = (200, [("Content-Type", "text/html")], markup.encode())
+    # A page that replaces what would read it.
+    site.pages["/hostile"] = (
+        200,
+        [("Content-Type", "text/html")],
+        b"<title>Hostile</title><script>"
+        b"document.querySelectorAll = () => { throw new Error('\\ud800') };"
+        b"String.prototype.slice = () => '\\ud800';</script>",
+    )
+    emoji, hostile = call(
+        "read_pages", urls=[site.url + "/emoji", site.url + "/hostile"]
+    )
+    assert emoji["ok"], emoji
+    assert emoji["title"] == "t" * 499
+    assert emoji["meta"] == {"description": "d" * 1999, "og:" + "k" * 196: "long key"}
+    assert emoji["links"] == [{"url": site.url + "/fair", "text": "l" * 199}]
+    assert emoji["text"].endswith("b") and "\ufffd" not in emoji["text"]
+    assert len(emoji["text"]) == 49999
+    assert emoji["jsonld"] == [{"name": "\ufffd"}]
+    assert hostile["ok"] and hostile["title"] == "Hostile", hostile
+
+    failed, fine = call(
+        "run_script",
+        urls=[site.url + "/", site.url + "/fair"],
+        script="() => { if (location.pathname === '/') throw new Error('\\ud800');"
+        " return ['\\ud83d', {'\\udc00': 1}] }",
+    )
+    assert failed["error"] == "script_failed" and failed["detail"] == "Error: \ufffd"
+    assert fine["value"] == ["\ufffd", {"\ufffd": 1}]
+
+
+@chromium
+def test_a_large_value_does_not_leave_the_page(inside, sites):
+    site = sites[0]
+    size = 30_000_000
+
+    async def steps(server):
+        results = []
+        for script in [
+            f"() => 'x'.repeat({size})",
+            f"() => {{ throw new Error('x'.repeat({size})) }}",
+            # The page's own functions can't make the value leave it.
+            f"() => {{ const big = 'x'.repeat({size}); JSON.stringify = () => big;"
+            " return 1 }",
+            "() => { history.pushState(null, '', '/' + 'u'.repeat(100000)); return 1 }",
+        ]:
+            tracemalloc.start()
+            (page,) = await visit_all("run_script", [site.url + "/"], script=script)(
+                server
+            )
+            results.append((page, tracemalloc.get_traced_memory()[1]))
+            tracemalloc.stop()
+        return results
+
+    results = inside([site.address], steps)
+    assert [page["error"] for page, _ in results] == [
+        "result_too_large",
+        "script_failed",
+        "result_too_large",
+        None,
+    ]
+    assert all(peak < size / 3 for _, peak in results), [p for _, p in results]
+    assert len(results[1][0]["detail"]) <= 300
+    assert len(results[3][0]["final_url"]) == browser.URL_CHARS
+
+
+@chromium
+def test_a_document_too_large_to_take_in(inside, sites, monkeypatch):
+    monkeypatch.setattr(browser, "DOCUMENT_BYTES", 1000)
+    site = sites[0]
+    site.pages["/long"] = (200, [("Content-Type", "text/html")], b"<p>" + b"x" * 2000)
+    long, short = inside(
+        [site.address], visit_all("read_pages", [site.url + "/long", site.url + "/"])
+    )
+    assert long["error"] == "page_too_large" and short["ok"], (long, short)
+
+
+@chromium
+def test_documents_arrive_as_the_site_sent_them(call, sites):
+    """Each document passes through the filter, which adds its policy."""
+    site = sites[0]
+    html = ("Content-Type", "text/html")
+    site.pages.update(
+        {
+            "/packed": (200, [html, ("Content-Encoding", "gzip")], gzip.compress(b"<p>packed")),
+            "/untyped": (200, [], b"<title>sniffed</title><p>untyped"),
+            "/latin": (
+                200,
+                [("Content-Type", "text/html; charset=iso-8859-1")],
+                "<title>café</title>".encode("latin-1"),
+            ),
+            "/signs-in": (
+                302,
+                [("Set-Cookie", "a=1"), ("Set-Cookie", "b=2"), ("Location", "/signed")],
+                b"",
+            ),
+            "/signed": (
+                200,
+                [html, ("Set-Cookie", "c=3")],
+                b"<script>document.title = document.cookie</script>",
+            ),
+            "/own-policy": (
+                200,
+                [html, ("Content-Security-Policy", "script-src 'none'")],
+                b"<title>quiet</title><script>document.title = 'ran'</script>",
+            ),
+        }
+    )
+    paths = ["/packed", "/untyped", "/latin", "/signs-in", "/own-policy"]
+    pages = call("read_pages", urls=[site.url + path for path in paths])
+    assert all(page["ok"] and page["status"] == 200 for page in pages), pages
+    assert [page["text"] for page in pages[:2]] == ["packed", "untyped"]
+    assert [page["title"] for page in pages[1:]] == [
+        "sniffed",
+        "café",
+        "a=1; b=2; c=3",
+        "quiet",
+    ]
+
+
+@chromium
+def test_a_plain_address_that_does_not_answer(inside, sites):
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        address = f"127.0.0.1:{closed.getsockname()[1]}"
+        site = sites[0]
+        site.pages["/onward"] = (302, [("Location", f"http://{address}/")], b"")
+        direct, redirected = inside(
+            [site.address, address],
+            visit_all("read_pages", [f"http://{address}/", site.url + "/onward"]),
+        )
+    for page in (direct, redirected):
+        assert page["error"] == "navigation_failed" and page["status"] is None, page
 
 
 @chromium
@@ -389,10 +1280,23 @@ def test_every_workspace_has_it(tmp_path):
         service.remotes.disconnect(TOKEN, bundled.CONNECTION_ID)
     with pytest.raises(Diagnostic, match="PACKAGE_NAME_IN_USE"):
         service.register_package(TOKEN, browser.manifest())
-    # Its names are taken for new connections.
+    # Its names are taken for new connections, and its alias for old ones.
     taken = {**connections[0], "id": connections[0]["id"][:-32] + "0" * 32}
-    with pytest.raises(Diagnostic, match="ALIAS_IN_USE"):
-        service.connections_apply(TOKEN, [{**taken, "alias": "browser"}], True)
+    for record in (taken, connections[0]):
+        for dry_run in (True, False):
+            with pytest.raises(Diagnostic, match="ALIAS_IN_USE"):
+                service.connections_apply(
+                    TOKEN, [{**record, "alias": "browser"}], dry_run
+                )
+    named = {
+        **taken,
+        "alias": "other",
+        "package": "browser",
+        "allowedTools": ["browser.fetch"],
+        "contracts": {"browser.fetch": "0" * 64},
+    }
+    with pytest.raises(Diagnostic, match="PACKAGE_NAME_IN_USE"):
+        service.connections_apply(TOKEN, [named], True)
     with service.storage.transaction() as (conn, _, _):
         for package, alias, code in [
             ("browser", "other", "PACKAGE_NAME_IN_USE"),
@@ -400,6 +1304,88 @@ def test_every_workspace_has_it(tmp_path):
         ]:
             with pytest.raises(Diagnostic, match=code):
                 service.remotes.check_names(conn, package, alias)
+
+
+@database
+def test_a_connection_that_already_had_the_alias_keeps_it(tmp_path):
+    service, connections, _ = environment(tmp_path)
+    # As an earlier release would have stored it.
+    with service.storage.transaction(write=True) as (conn, _, _):
+        conn.execute(
+            "UPDATE aliases SET alias='browser' WHERE workspace_id=%s AND connection_id=%s",
+            (service.workspace, connections[0]["id"]),
+        )
+    service.connections_apply(TOKEN, [{**connections[0], "alias": "browser"}], False)
+    listed = {item["alias"]: item for item in service.connections(TOKEN)}
+    assert listed["browser"]["id"] == connections[0]["id"]
+
+
+@database
+def test_a_package_that_had_the_name_is_ignored(tmp_path):
+    """An earlier release let a package be registered as `browser`, and every
+    workspace shares the packages."""
+    service, connections, _ = environment(tmp_path)
+    publish(service)
+    packaged = browser.manifest()
+    stored = [
+        {**packaged, "tools": {"fetch": packaged["tools"]["read_pages"]}},
+        {**packaged, "version": "0.9.0"},
+    ]
+
+    def forget(conn):
+        conn.execute("DELETE FROM packages WHERE package='browser'")
+
+    def change(conn, record, **fields):
+        conn.execute(
+            "UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
+            (Jsonb({**record, **fields}), service.workspace, record["id"]),
+        )
+
+    with service.storage.transaction(write=True) as (conn, _, _):
+        forget(conn)
+        for manifest in stored:
+            conn.execute(
+                "INSERT INTO packages VALUES (%s,%s,%s)",
+                ("browser", manifest["version"], Jsonb(manifest)),
+            )
+        conn.execute(
+            "INSERT INTO recommendations VALUES (%s,'browser','0.9.0')",
+            (service.workspace,),
+        )
+    try:
+        with service.storage.transaction() as (conn, _, _):
+            catalog = service.catalog(conn)
+            report = doctor.Report()
+            doctor.check_connections(report, {}, None, conn, service.workspace)
+        assert catalog.resolve("browser.read_pages")[0] == packaged
+        # Another version still resolves when named, as an earlier bundled one
+        # would have to, and is never what an unversioned name means.
+        assert catalog.resolve("browser.read_pages", "0.9.0")[0]["version"] == "0.9.0"
+        assert [
+            item["check"]
+            for item in report.checks
+            if item.get("code") == "PACKAGE_NAME_IN_USE"
+        ] == ["package browser 1.0.0"]
+
+        # A connection to it, as one of the older release's would be. The
+        # runtime check still finishes, and blocks what uses the connection.
+        with service.storage.transaction(write=True) as (conn, _, _):
+            record = service.connection(conn, connections[0]["id"])
+            change(
+                conn,
+                record,
+                package="browser",
+                allowedTools=["browser.fetch"],
+                contracts={"browser.fetch": "0" * 64},
+            )
+        service.storage.pause(
+            lambda conn: service.authorize(conn, TOKEN, "administer"), True
+        )
+        result = runtime_check(service, TOKEN, synthetic=True)
+        assert len(result["blocked"]) == 1, result
+    finally:
+        with service.storage.transaction(write=True) as (conn, _, _):
+            forget(conn)
 
 
 @database

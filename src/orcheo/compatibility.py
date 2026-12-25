@@ -129,6 +129,15 @@ def runtime_check(
             for id, binding in bindings.items()
         }
         selected[bundled.CONNECTION_ID] = bundled.connection()
+        # Connections to a package that an earlier release let take the
+        # bundled server's name. The catalog ignores the package, so they
+        # can't be checked, and the rest of the workspace still can.
+        hidden = {
+            id
+            for id, binding in bindings.items()
+            if binding["package"] == bundled.NAME
+            and binding.get("kind") not in ("remote", "builtin")
+        }
         contract_results = {}
         fixture_results = {}
         blocked = []
@@ -137,6 +146,8 @@ def runtime_check(
             if binding.get("kind") in ("remote", "builtin") or binding.get("removed"):
                 # A provider runs it, the runtime holds it, or nothing runs
                 # it: no build to test.
+                continue
+            if id in hidden:
                 continue
             if profile_name and binding["profile"] != profile_name:
                 continue
@@ -168,6 +179,9 @@ def runtime_check(
             ):
                 continue
             affected.add(record["revision"])
+            if any(step["pin"]["connectionId"] in hidden for step in steps.values()):
+                blocked.append(record["revision"])
+                continue
             valid = True
             keys = []
             builds = {}

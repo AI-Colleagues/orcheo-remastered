@@ -792,6 +792,18 @@ rules forbid nested user namespaces was only simulated, with bubblewrap's
 
 - [ ] On the production host, run `orcheo doctor` and see whether it reports
       `BROWSER_SANDBOX_UNAVAILABLE`.
+- [x] Hold the browser's limits below page JavaScript, after review showed
+      that a page could send a `POST` as it closed and open a WebSocket from a
+      worker. A failing page no longer fails its call, a result too large stays
+      in the page, a proxy failure isn't taken for the site's answer, the name
+      `browser` is reserved, and the upgrade steps install what the browser
+      needs.
+- [ ] Repeat the 2026-12-25 Linux check with these changes: the request filter,
+      the worker's peak memory and process count, and cleanup.
+
+2026-12-25, on macOS with `--synthetic`: each limit has a test that fails when
+it is removed, the suite passes, and both tools read public sites over HTTPS.
+The test of a WebSocket over HTTP/2 needs `node`.
 
 Deferred by the owner on 2026-12-25: whatever else the crawler workflows need
 is settled when they migrate.

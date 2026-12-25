@@ -1,23 +1,32 @@
 """The bundled `browser` MCP server: headless Chromium over stdio.
 
 The worker starts it for a run that calls a browser tool, and Chromium starts
-on the first call. The tools read public web pages. Each page gets a fresh
-anonymous context, sends only GET, HEAD and OPTIONS requests, and reaches the
-network only through a proxy in this process, which refuses every address
-that isn't public. Pages are untrusted: a page that fails is returned as data,
-so that one bad address doesn't fail a run.
+on the first call. The tools read public web pages, each in a fresh anonymous
+context. What a page may send is decided below its JavaScript:
+
+- `Filter` sees every request at Chromium's browser target and lets only GET,
+  HEAD and OPTIONS through. It also gives each document and worker a policy
+  that allows no WebSocket.
+- `Gate`, a proxy in this process, is the only way out. It refuses every
+  address that isn't public, a plain request other than those three, and a
+  tunnel that isn't TLS offering HTTP/2, which a WebSocket's never is.
+
+Pages are untrusted: a page that fails is returned as data, so that one bad
+address doesn't fail a run.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import ipaddress
 import json
 import os
+import secrets
 import socket
 import sys
 from importlib.resources import files
-from urllib.parse import urlsplit
+from urllib.parse import urldefrag, urlsplit
 
 from jsonschema import Draft202012Validator
 
@@ -27,22 +36,90 @@ from .mcp import PROTOCOL
 # Orcheo waits 120 seconds for a reply, so a call settles what it has first.
 CALL_SECONDS = 100
 PAGE_SECONDS = 60
+CONNECT_SECONDS = 15
 CONCURRENCY = 3
 # A result must fit Orcheo's 2 MiB limit on one message.
 PAGE_BYTES = 500_000
 RESULT_BYTES = 1_500_000
+# A document is held whole while its policy is added.
+DOCUMENT_BYTES = 10_000_000
+URL_CHARS = 8000
 METHODS = {"GET", "HEAD", "OPTIONS"}
 PORTS = {80, 443}
-SKIPPED = {"image", "media", "font"}
+SKIPPED = {"Image", "Media", "Font"}
 NAT64 = ipaddress.ip_network("64:ff9b::/96")
+# What a document or a worker may connect to. It names no ws: or wss: source,
+# so none of them opens a WebSocket, over HTTP/1.1 or HTTP/2.
+POLICY = "connect-src http: https: data: blob:"
+# Neither QUIC nor WebRTC would go through the proxy. The filter isn't relied
+# on for what a shared worker or fetchLater sends.
+FLAGS = [
+    "--disable-shared-workers",
+    "--disable-blink-features=FetchLaterAPI",
+    "--disable-quic",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+]
+CONTEXT = {"accept_downloads": False, "service_workers": "block"}
+REDIRECTS = {301, 302, 303, 307, 308}
+# A speculation rules prefetch passes the filter by, and so does the
+# navigation that then takes its document, which has no policy. Run before any
+# of the document's own scripts, this stops it and asks for it again.
+REFETCH = """
+(() => {
+  const [entry] = performance.getEntriesByType('navigation');
+  if (document.prerendering) {
+    stop();
+    document.addEventListener('prerenderingchange', () => location.reload());
+  } else if (entry?.deliveryType === 'navigational-prefetch') {
+    stop();
+    location.reload();
+  }
+})();
+"""
+# The header of an answer that is the proxy's own, not a site's.
+MARK = "x-orcheo-proxy"
 # For tests only: host:port pairs that skip the address and port checks. The
 # worker builds this process's environment itself, so neither a recipe nor a
 # workspace's settings can set it.
 ALLOW = "ORCHEO_BROWSER_TEST_ALLOW"
 
+# Runs a function in a page. Only a short text leaves it: V and the value's
+# JSON, L when that is over the limit, or E and the error. The page can replace
+# the functions used here, but not `typeof` or a string's length.
+CALL = r"""
+async function (arg, limit) {
+  try {
+    const target = (__SCRIPT__
+    );
+    const value = await (typeof target === 'function' ? target(arg) : target);
+    const text = JSON.stringify(value, (key, item) => {
+      if (typeof item === 'number' && item - item !== 0) throw new TypeError(item + " isn't JSON");
+      return item;
+    });
+    if (text === undefined) return 'Vnull';
+    if (typeof text !== 'string') return 'E';
+    return text.length > limit ? 'L' : 'V' + text;
+  } catch (error) {
+    try {
+      let message = `${error}`;
+      if (message.length > 300) message = message.slice(0, 300);
+      return typeof message === 'string' && message.length <= 300 ? 'E' + message : 'E';
+    } catch (another) {
+      return 'E';
+    }
+  }
+}
+"""
+
+# Runs in an isolated world, which shares the page's DOM but none of its
+# JavaScript. A cut never leaves half a surrogate pair.
 READ_PAGE = r"""
 () => {
-  const clean = (value, size) => (value || '').replace(/\s+/g, ' ').trim().slice(0, size);
+  const cut = (value, size) => {
+    const text = value.slice(0, size);
+    return /[\uD800-\uDBFF]$/.test(text) ? text.slice(0, -1) : text;
+  };
+  const clean = (value, size) => cut((value || '').replace(/\s+/g, ' ').trim(), size);
   const full = (document.body ? document.body.innerText : '').trim();
   let truncated = full.length > 50000;
   const links = [];
@@ -52,14 +129,15 @@ READ_PAGE = r"""
     if (typeof url !== 'string' || !/^https?:/.test(url) || seen.has(url)) continue;
     if (links.length >= 300) { truncated = true; break; }
     seen.add(url);
-    links.push({url: url.slice(0, 2000), text: clean(anchor.innerText, 200)});
+    links.push({url: cut(url, 2000), text: clean(anchor.innerText, 200)});
   }
   const meta = {};
   for (const element of document.querySelectorAll('meta[content]')) {
-    const key = element.getAttribute('property') || element.getAttribute('name');
+    let key = element.getAttribute('property') || element.getAttribute('name');
     if (!key || !/^(description$|og:|twitter:|article:)/.test(key)) continue;
+    key = cut(key, 200);
     if (Object.keys(meta).length >= 50 || key in meta) continue;
-    meta[key] = element.getAttribute('content').slice(0, 2000);
+    meta[key] = cut(element.getAttribute('content'), 2000);
   }
   const jsonld = [];
   let size = 0;
@@ -68,15 +146,19 @@ READ_PAGE = r"""
     if (size > 100000) { truncated = true; break; }
     try { jsonld.push(JSON.parse(element.textContent)); } catch (error) {}
   }
-  return {title: document.title.slice(0, 500), text: full.slice(0, 50000),
+  return {title: cut(document.title, 500), text: cut(full, 50000),
           links, meta, jsonld, truncated};
 }
 """
+TOO_LARGE = object()
 
 
 class Refused(Exception):
     """An address the browser must not reach."""
 
+
+class ScriptError(Exception):
+    """What a script raised in the page."""
 
 def is_public(address):
     ip = ipaddress.ip_address(address.split("%")[0])
@@ -102,9 +184,47 @@ async def pipe(source, sink):
         sink.close()
 
 
+async def client_hello(reader):
+    """Read a TLS ClientHello: its bytes and the protocols it offers (ALPN).
+    Anything else raises ValueError."""
+    raw = message = b""
+    while len(message) < 4 or len(message) < 4 + int.from_bytes(message[1:4], "big"):
+        header = await reader.readexactly(5)
+        length = int.from_bytes(header[3:], "big")
+        # A handshake record, of the size TLS allows.
+        if header[:2] != b"\x16\x03" or not 0 < length <= 16384 or len(message) > 65536:
+            raise ValueError
+        record = await reader.readexactly(length)
+        raw, message = raw + header + record, message + record
+    if message[0] != 1:
+        raise ValueError
+    return raw, offered(message[4 : 4 + int.from_bytes(message[1:4], "big")])
+
+
+def offered(hello):
+    """The protocol names in a ClientHello's ALPN extension."""
+
+    def skip(position, width):
+        return position + width + int.from_bytes(hello[position : position + width], "big")
+
+    # Past the version and random, the session ID, cipher suites and
+    # compression methods, and the extensions' own length.
+    position = skip(skip(skip(34, 1), 2), 1) + 2
+    while position + 4 <= len(hello):
+        kind = int.from_bytes(hello[position : position + 2], "big")
+        if kind == 16:
+            names, at, end = [], position + 6, skip(position + 2, 2)
+            while at < end:
+                names.append(hello[at + 1 : skip(at, 1)])
+                at = skip(at, 1)
+            return names
+        position = skip(position + 2, 2)
+    return []
+
+
 class Gate:
     """The HTTP proxy that all of the browser's traffic goes through. It
-    resolves each name itself and connects to the address it checked, so a
+    resolves each name itself and connects to an address it checked, so a
     name can't resolve to something else in between."""
 
     def __init__(self, allow=()):
@@ -112,10 +232,14 @@ class Gate:
         self.refused = set()
         self.server = None
         self.port = None
+        # Chromium takes the proxy's answer to a plain HTTP request for the
+        # site's own, so it carries a mark that no site can guess.
+        self.mark = secrets.token_hex(16)
 
     async def resolve(self, host, port):
+        """The addresses to try for this host, every one of them public."""
         if f"{host}:{port}" in self.allow:
-            return host
+            return [host]
         if host and port in PORTS:
             try:
                 found = await asyncio.get_running_loop().getaddrinfo(
@@ -123,11 +247,54 @@ class Gate:
                 )
             except UnicodeError:
                 raise OSError("unresolvable") from None
-            addresses = [item[4][0] for item in found]
+            addresses = list(dict.fromkeys(item[4][0] for item in found))
             if addresses and all(is_public(address) for address in addresses):
-                return addresses[0]
+                return addresses
         self.refused.add((host, port))
         raise Refused
+
+    async def connect(self, addresses, port):
+        """A connection to the first address that answers, as a browser would
+        find it."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + CONNECT_SECONDS
+        for index, address in enumerate(addresses):
+            # Leave the later addresses their share of the time.
+            share = (deadline - loop.time()) / (len(addresses) - index)
+            try:
+                return await asyncio.wait_for(
+                    asyncio.open_connection(address, port), share
+                )
+            except (OSError, asyncio.TimeoutError):
+                if index == len(addresses) - 1:
+                    raise
+
+    async def admit(self, reader):
+        """What a tunnel starts with, if it may be relayed: a TLS ClientHello
+        that offers HTTP/2. A WebSocket without TLS starts in plain text, and
+        one with TLS offers only HTTP/1.1."""
+        try:
+            opening, protocols = await asyncio.wait_for(client_hello(reader), 30)
+        except (
+            OSError,
+            ValueError,
+            asyncio.TimeoutError,
+            asyncio.IncompleteReadError,
+        ):
+            return None
+        return opening if b"h2" in protocols else None
+
+    def permits(self, method, fields):
+        """Whether a request without TLS may be sent."""
+        return method in METHODS and not any(
+            field.lower().startswith(b"upgrade:") for field in fields
+        )
+
+    def answer(self, writer, status):
+        writer.write(
+            f"HTTP/1.1 {status}\r\n{MARK}: {self.mark}\r\nContent-Length: 0\r\n"
+            "Connection: close\r\n\r\n".encode()
+        )
 
     async def start(self):
         if self.server is None:
@@ -142,22 +309,29 @@ class Gate:
             method, target, version = line.split(b" ")
             tunnel = method == b"CONNECT"
             parts = urlsplit(("//" if tunnel else "") + target.decode("ascii"))
-            if not tunnel and parts.scheme != "http":
-                raise ValueError
+            fields = headers.split(b"\r\n")
+            if not tunnel:
+                if parts.scheme != "http":
+                    raise ValueError
+                if not self.permits(method.decode("ascii"), fields):
+                    self.answer(writer, "403 Forbidden")
+                    return
             port = parts.port or 80
-            address = await self.resolve(parts.hostname, port)
-            incoming, upstream = await asyncio.wait_for(
-                asyncio.open_connection(address, port), 15
-            )
+            addresses = await self.resolve(parts.hostname, port)
+            incoming, upstream = await self.connect(addresses, port)
             if tunnel:
                 writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                opening = await self.admit(reader)
+                if opening is None:
+                    return
+                upstream.write(opening)
             else:
                 path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
                 kept = [
-                    header
-                    for header in headers.split(b"\r\n")
-                    if header
-                    and not header.lower().startswith((b"connection:", b"proxy-"))
+                    field
+                    for field in fields
+                    if field
+                    and not field.lower().startswith((b"connection:", b"proxy-"))
                 ]
                 # One request per connection: the next may name another host.
                 upstream.write(
@@ -173,7 +347,7 @@ class Gate:
                 )
             await asyncio.gather(pipe(reader, upstream), pipe(incoming, writer))
         except Refused:
-            writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            self.answer(writer, "403 Forbidden")
         except (
             OSError,
             ValueError,
@@ -181,23 +355,140 @@ class Gate:
             asyncio.IncompleteReadError,
             asyncio.LimitOverrunError,
         ):
-            writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            self.answer(writer, "502 Bad Gateway")
         finally:
             writer.close()
             if upstream:
                 upstream.close()
 
 
-async def filter_request(route):
-    request = route.request
-    if request.method not in METHODS or request.resource_type in SKIPPED:
-        await route.abort()
-    else:
-        await route.continue_()
+class Filter:
+    """Decides every request of every page, frame and worker at Chromium's
+    browser target. That includes what a page sends while it unloads, which
+    Playwright's own routing lets through unseen."""
+
+    def __init__(self, session):
+        self.session = session
+        # The addresses of documents too large to take in.
+        self.oversized = set()
+
+    async def start(self):
+        self.session.on("Fetch.requestPaused", self.decide)
+        await self.session.send(
+            "Fetch.enable",
+            {
+                "patterns": [
+                    {"requestStage": "Request"},
+                    # Documents, and the scripts that workers start from.
+                    *(
+                        {"resourceType": kind, "requestStage": "Response"}
+                        for kind in ("Document", "Script", "Other")
+                    ),
+                ]
+            },
+        )
+
+    async def send(self, method, event, **params):
+        await self.session.send(method, {"requestId": event["requestId"], **params})
+
+    async def refuse(self, event):
+        await self.send("Fetch.failRequest", event, errorReason="BlockedByClient")
+
+    async def decide(self, event):
+        from playwright.async_api import Error
+
+        try:
+            if "responseStatusCode" in event:
+                await self.respond(event)
+            elif "responseErrorReason" in event or allowed(event):
+                await self.send("Fetch.continueRequest", event)
+            else:
+                await self.refuse(event)
+        except Exception:
+            # A request left paused is never sent. End it, so that its page
+            # doesn't wait for it; it may already be gone with its page.
+            try:
+                await self.refuse(event)
+            except Error:
+                pass
+
+    async def respond(self, event):
+        status = event["responseStatusCode"]
+        headers = event.get("responseHeaders", [])
+        values = {item["name"].lower(): item["value"] for item in headers}
+        # Chromium shows any other 3xx answer as a page.
+        if status in REDIRECTS and values.get("location"):
+            await self.send("Fetch.continueRequest", event)
+            return
+        # The document inside would bring its own headers, without the policy.
+        if values.get("content-type", "").startswith("application/signed-exchange"):
+            await self.refuse(event)
+            return
+        policy = {"name": "Content-Security-Policy", "value": POLICY}
+        if event.get("resourceType") != "Document":
+            # A worker takes its policy from its script's headers.
+            await self.send(
+                "Fetch.continueResponse",
+                event,
+                responseCode=status,
+                responseHeaders=[*headers, policy],
+            )
+            return
+        # Chromium has read a document's headers by now, so a policy takes
+        # hold only if the response is given to it again, body and all.
+        body = await self.body(event)
+        if body is None:
+            self.oversized.add(event["request"]["url"])
+            await self.refuse(event)
+            return
+        stale = ("content-encoding", "content-length", "transfer-encoding")
+        await self.send(
+            "Fetch.fulfillRequest",
+            event,
+            responseCode=status,
+            responseHeaders=[
+                *(item for item in headers if item["name"].lower() not in stale),
+                policy,
+            ],
+            body=base64.b64encode(body).decode(),
+        )
+
+    async def body(self, event):
+        """The response's body, or None if it is over the limit."""
+        taken = await self.session.send(
+            "Fetch.takeResponseBodyAsStream", {"requestId": event["requestId"]}
+        )
+        handle, data = taken["stream"], bytearray()
+        try:
+            while True:
+                chunk = await self.session.send(
+                    "IO.read", {"handle": handle, "size": 1 << 20}
+                )
+                data += (
+                    base64.b64decode(chunk["data"])
+                    if chunk.get("base64Encoded")
+                    else chunk["data"].encode()
+                )
+                if len(data) > DOCUMENT_BYTES:
+                    return None
+                if chunk["eof"]:
+                    return bytes(data)
+        finally:
+            await self.session.send("IO.close", {"handle": handle})
 
 
-async def refuse_socket(socket_route):
-    await socket_route.close()
+def allowed(event):
+    """Whether this request may be sent."""
+    request = event["request"]
+    headers = {name.lower(): value for name, value in request["headers"].items()}
+    return (
+        request["method"] in METHODS
+        and event.get("resourceType") not in SKIPPED
+        # A service worker would outlive its page's checks.
+        and "service-worker" not in headers
+        # A web bundle's documents bring their own headers, without the policy.
+        and "application/webbundle" not in headers.get("accept", "")
+    )
 
 
 def endpoint(url):
@@ -229,15 +520,18 @@ def empty_page(tool, url, error=None, detail=None):
 
 
 def as_json(value):
-    """The value as JSON carries it, and its size. A script or a page can
-    return numbers and strings that JSON can't hold."""
-    data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
+    """The value as a reply can carry it, and its size in bytes. A page or a
+    script can return a number that JSON can't hold, which raises, and half of
+    a surrogate pair in any string, which UTF-8 can't and which is replaced."""
+    text = json.dumps(value, ensure_ascii=False, allow_nan=False)
+    text = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    data = text.encode()
     return json.loads(data), len(data)
 
 
 def read_fields(found):
-    """Hold what the page's own script world returned to the result's shape:
-    a page can replace the functions that collect it."""
+    """Hold what was read from the page to the result's shape: its markup can
+    hide the document's own properties behind elements of the same name."""
     return {
         "title": str(found.get("title") or ""),
         "text": str(found.get("text") or ""),
@@ -252,11 +546,55 @@ def read_fields(found):
     }
 
 
+async def evaluate(session, target, script, arg=None):
+    """Run a function in the page, in the world `target` names, and return its
+    value, or TOO_LARGE. No more than PAGE_BYTES of text leaves the page."""
+    reply = await session.send(
+        "Runtime.callFunctionOn",
+        {
+            "functionDeclaration": CALL.replace(
+                "__SCRIPT__", script.strip().rstrip(";")
+            ),
+            "arguments": [{"value": arg}, {"value": PAGE_BYTES}],
+            "awaitPromise": True,
+            "returnByValue": True,
+            "userGesture": True,
+            **target,
+        },
+    )
+    if details := reply.get("exceptionDetails"):
+        thrown = details.get("exception", {})
+        raise ScriptError(thrown.get("description") or details.get("text", ""))
+    text = reply["result"].get("value")
+    if text == "L":
+        return TOO_LARGE
+    if not isinstance(text, str) or not text.startswith("V"):
+        raise ScriptError(text[1:] if isinstance(text, str) else "")
+    return json.loads(text[1:])
+
+
+async def page_world(session):
+    """The page's own JavaScript world."""
+    reply = await session.send("Runtime.evaluate", {"expression": "this"})
+    return {"objectId": reply["result"]["objectId"]}
+
+
+async def isolated_world(session):
+    """A world with the page's DOM and none of its JavaScript."""
+    tree = await session.send("Page.getFrameTree")
+    world = await session.send(
+        "Page.createIsolatedWorld",
+        {"frameId": tree["frameTree"]["frame"]["id"], "worldName": "orcheo"},
+    )
+    return {"executionContextId": world["executionContextId"]}
+
+
 class Browser:
     def __init__(self, gate):
         self.gate = gate
         self.playwright = None
         self.browser = None
+        self.filter = None
         self.sandboxed = False
 
     async def start(self):
@@ -270,13 +608,11 @@ class Browser:
         # Chromium's own sandbox makes namespaces inside bubblewrap's, which a
         # host can refuse. bubblewrap still confines the server without it.
         try:
-            self.browser, self.sandboxed = await self.launch(True), True
+            await self.launch(True)
         except Error:
-            self.browser, self.sandboxed = await self.launch(False), False
+            await self.launch(False)
 
     async def launch(self, sandboxed):
-        from playwright.async_api import Error
-
         browser = await self.playwright.chromium.launch(
             chromium_sandbox=sandboxed,
             # Chromium skips a proxy for loopback unless told otherwise.
@@ -284,23 +620,18 @@ class Browser:
                 "server": f"http://127.0.0.1:{self.gate.port}",
                 "bypass": "<-loopback>",
             },
-            # Neither QUIC nor WebRTC would go through the proxy, and the
-            # request filter can't see what a shared worker or fetchLater
-            # sends, so both are off.
-            args=[
-                "--disable-shared-workers",
-                "--disable-blink-features=FetchLaterAPI",
-                "--disable-quic",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-            ],
+            args=FLAGS,
         )
         try:
             # A sandbox can also fail only when a page's process starts.
             await (await browser.new_page()).close()
-        except Error:
+            # Nothing is opened unless the filter is in place.
+            watcher = Filter(await browser.new_browser_cdp_session())
+            await watcher.start()
+        except BaseException:
             await browser.close()
             raise
-        return browser
+        self.browser, self.filter, self.sandboxed = browser, watcher, sandboxed
 
     async def close(self):
         if self.browser:
@@ -324,24 +655,25 @@ class Browser:
             return empty_page(tool, url, "blocked_address")
         except OSError:
             return empty_page(tool, url, "navigation_failed", "The name doesn't resolve.")
-        context = await self.browser.new_context(
-            accept_downloads=False, service_workers="block"
-        )
+        context = await self.browser.new_context(**CONTEXT)
+        await context.add_init_script(REFETCH)
         page = empty_page(tool, url)
         navigations = [url]
         stage = "navigation_failed"
 
         def fail(error, detail=None):
-            refused = endpoint(navigations[-1]) in self.gate.refused
+            target = navigations[-1]
+            if endpoint(target) in self.gate.refused:
+                error, detail = "blocked_address", None
+            elif urldefrag(target).url in self.filter.oversized:
+                error, detail = "page_too_large", None
             return {
-                **empty_page(tool, url, "blocked_address" if refused else error, detail),
+                **empty_page(tool, url, error, detail),
                 "status": page["status"],
                 "final_url": page["final_url"],
             }
 
         try:
-            await context.route("**/*", filter_request)
-            await context.route_web_socket(lambda _: True, refuse_socket)
             tab = await context.new_page()
             tab.on(
                 "request",
@@ -350,8 +682,10 @@ class Browser:
                 else None,
             )
             response = await tab.goto(url, wait_until="domcontentloaded", timeout=20000)
+            if response and response.headers.get(MARK) == self.gate.mark:
+                return fail("navigation_failed", "The address couldn't be reached.")
             page["status"] = response.status if response else None
-            page["final_url"] = tab.url
+            page["final_url"] = tab.url[:URL_CHARS]
             if response and response.status >= 400:
                 return fail(f"http_{response.status}")
             try:
@@ -362,20 +696,30 @@ class Browser:
                 stage = "selector_not_found"
                 await tab.wait_for_selector(selector, state="attached", timeout=10000)
             stage = "script_failed"
+            session = await context.new_cdp_session(tab)
             if tool == "run_script":
-                found = await tab.evaluate(arguments["script"], arguments.get("arg"))
+                found = await evaluate(
+                    session,
+                    await page_world(session),
+                    arguments["script"],
+                    arguments.get("arg"),
+                )
+            else:
+                found = await evaluate(session, await isolated_world(session), READ_PAGE)
+            if found is TOO_LARGE:
+                return fail("result_too_large")
+            if tool == "run_script":
                 page["value"], size = as_json(found)
             else:
-                found = await tab.evaluate(READ_PAGE)
                 fields, size = as_json(read_fields(found))
                 page.update(fields)
-            page["final_url"] = tab.url
+            page["final_url"] = tab.url[:URL_CHARS]
             return page if size <= PAGE_BYTES else fail("result_too_large")
         except TimeoutError:
             return fail(stage if stage == "selector_not_found" else "timeout")
-        except Error as exc:
+        except (Error, ScriptError) as exc:
             return fail(stage, str(exc).partition("\n")[0][:300])
-        except (AttributeError, TypeError, ValueError, UnicodeError, RecursionError):
+        except (AttributeError, TypeError, ValueError, RecursionError):
             return fail("script_failed", "The page or script returned a value that isn't JSON.")
         finally:
             try:
@@ -410,9 +754,15 @@ class Browser:
                 page = empty_page(tool, url, "navigation_failed")
             else:
                 page = task.result()
-            size = as_json(page)[1]
+            try:
+                # As deep as the reply holds it, which JSON also limits.
+                wrapped, size = as_json([[[[page]]]])
+                page = wrapped[0][0][0][0]
+            except (ValueError, RecursionError):
+                detail = "The result can't be sent as JSON."
+                page, size = as_json(empty_page(tool, url, "script_failed", detail))
             if total + size > RESULT_BYTES:
-                page = empty_page(tool, url, "result_too_large")
+                page = as_json(empty_page(tool, url, "result_too_large"))[0]
             else:
                 total += size
             pages.append(page)

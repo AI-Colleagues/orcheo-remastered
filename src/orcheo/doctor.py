@@ -858,8 +858,23 @@ def check_credential_key(report, env, conn, workspace):
 def check_connections(report, env, profiles, conn, workspace):
     """Each enabled connection's approved build is the installed one and its
     credential is set: otherwise a run is accepted and then fails."""
+    from .catalog import Catalog
     from .mcp import build_digest
 
+    packaged = Catalog().manifests
+    for row in conn.execute(
+        "SELECT version, manifest FROM packages WHERE package=%s ORDER BY version",
+        (bundled.NAME,),
+    ).fetchall():
+        current = packaged.get((bundled.NAME, row["version"]))
+        if current is not None and row["manifest"] != current:
+            report.add(
+                f"package {bundled.NAME} {row['version']}",
+                "warn",
+                "PACKAGE_NAME_IN_USE",
+                "This registered package is ignored: the bundled browser server "
+                "has its name and version. Register it under another name.",
+            )
     rows = conn.execute(
         "SELECT a.alias, c.record FROM connections c LEFT JOIN aliases a "
         "ON a.workspace_id=c.workspace_id AND a.connection_id=c.id "

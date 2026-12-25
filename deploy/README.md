@@ -640,6 +640,12 @@ Playwright version. Until then its tools fail with `BROWSER_NOT_INSTALLED` and
 `PLAYWRIGHT_BROWSERS_PATH` both for that command and in the workspace's
 environment file.
 
+The name `browser` is now Orcheo's. A connection of yours that already has the
+alias keeps it, and recipes can't call the bundled server while it does;
+renaming a remote one in the console frees the name. Register a package
+`browser` of yours under another name: where its version is the bundled one's
+it is ignored, and `orcheo doctor` warns with `PACKAGE_NAME_IN_USE`.
+
 Recipes call `browser.read_pages` for a page's title, text, links, meta tags
 and JSON-LD, and `browser.run_script` to run a literal script in each page and
 return what it returns. `orcheo nodes show browser.run_script --json` gives the
@@ -877,9 +883,23 @@ Run local `orcheo` commands as in [Installation](#installation).
    ```
 
 3. **Install the candidate.** For a new Orcheo build, update `/opt/orcheo` and
-   run `uv sync --locked --no-dev` and `orcheo browser install`. For a patched
-   server build, install its
-   reviewed artifacts and profile.
+   run `uv sync --locked --no-dev`. Then update what that leaves as it was:
+
+   - **The systemd units.** Copy [orcheo-api@.service](orcheo-api@.service) and
+     [orcheo-worker@.service](orcheo-worker@.service) over the installed ones,
+     keeping any changes of your own, then run `systemctl daemon-reload`. An
+     old worker unit keeps its old memory and task limits, which can be too low
+     for the [browser server](#the-browser-server).
+   - **The browser server.** Run these as in [Installation](#installation),
+     step 2. A host that has never run it needs all three:
+
+     ```sh
+     sudo apt-get install -y libatomic1
+     sudo /opt/orcheo/.venv/bin/python -m playwright install-deps chromium
+     /opt/orcheo/.venv/bin/orcheo browser install
+     ```
+
+   For a patched server build, install its reviewed artifacts and profile.
 4. **Restart the API** after a new Orcheo build, migrating first, and after
    any change to the profile file, which it reads only when it starts.
    Execution stays paused. Skip this step only for a server build that leaves
@@ -907,7 +927,8 @@ Run local `orcheo` commands as in [Installation](#installation).
    `SERVER_BUILD_MISMATCH` or `SERVER_PROFILE_MISSING`: restart the API as in
    step 4.
 
-6. **Check the host** with `orcheo doctor --json`. No check should fail, and
+6. **Check the host** with `orcheo doctor --json`. No check should fail,
+   `browser` should pass rather than warn unless you don't use it, and
    `recipes` should list no blocked head that you mean to run.
 7. **Resume and start the worker.**
 

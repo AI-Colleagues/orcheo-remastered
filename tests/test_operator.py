@@ -59,6 +59,22 @@ def test_the_environment_example_loads_in_a_shell():
     assert {name: loaded.get(name) for name in expected} == expected
 
 
+def test_an_update_installs_what_uv_sync_leaves_alone():
+    """A host that predates the browser has none of its system libraries, and
+    keeps its old unit's limits."""
+    guide = (ROOT / "deploy/README.md").read_text()
+    update = guide.split("## Runtime and server updates")[1].split("\n## ")[0]
+    for step in [
+        "uv sync --locked --no-dev",
+        "orcheo-worker@.service",
+        "systemctl daemon-reload",
+        "apt-get install -y libatomic1",
+        "playwright install-deps chromium",
+        "orcheo browser install",
+    ]:
+        assert step in update
+
+
 @contextmanager
 def answering(data, on_request=lambda: None):
     """A stand-in API on a free loopback port that answers every request with

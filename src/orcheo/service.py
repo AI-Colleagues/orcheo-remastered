@@ -250,13 +250,20 @@ class Service:
         catalog = Catalog()
         for row in stored:
             manifest = row["manifest"]
+            # The bundled server's own manifest stands, whatever an earlier
+            # release let a package register as; `doctor` reports that.
+            if manifest["package"] == bundled.NAME and (
+                (bundled.NAME, manifest["version"]) in catalog.manifests
+            ):
+                continue
             catalog.register(manifest)
             catalog.recommended.setdefault(manifest["package"], manifest["version"])
         for row in conn.execute(
             "SELECT package,version FROM recommendations WHERE workspace_id=%s",
             (self.workspace,),
         ):
-            catalog.recommended[row["package"]] = row["version"]
+            if row["package"] != bundled.NAME:
+                catalog.recommended[row["package"]] = row["version"]
         if remote:
             self.remotes.catalog(conn, catalog)
         return catalog
@@ -1537,6 +1544,10 @@ class Service:
                 if current.get(id, {}).get("removed"):
                     # A file can't bring a removed connection back.
                     raise conflict("CONNECTION_REMOVED", connection=id)
+                # The bundled server's alias: only a connection that already
+                # had it keeps it.
+                if alias == bundled.NAME and aliases.get(alias) != id:
+                    raise conflict("ALIAS_IN_USE", alias=alias)
                 if remote:
                     if id not in current and not re.fullmatch(new_id_form, id):
                         raise Diagnostic("INVALID_NEW_CONNECTION_ID")
@@ -1614,9 +1625,7 @@ class Service:
                 )
                 if old and is_remote(old):
                     raise conflict("REMOTE_CONNECTION_IN_CONSOLE", connection=id)
-                # A new connection can't take the bundled server's names.
-                if old is None and alias == bundled.NAME:
-                    raise conflict("ALIAS_IN_USE", alias=alias)
+                # Nor can a new connection take its package's name.
                 if old is None and item["package"] == bundled.NAME:
                     raise conflict("PACKAGE_NAME_IN_USE", package=item["package"])
                 # A remote connection's alias and package belong to it alone,

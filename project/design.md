@@ -1187,7 +1187,8 @@ Run on the service host as the service account with the workspace's
 environment file loaded, it checks what the API and worker need before they
 start: Linux with systemd and cgroup v2, a bubblewrap sandbox that this user
 can create when any local server profile is configured or the bundled browser
-is installed, that the browser starts in it, the profile file when
+is installed, that the browser starts in it, that no registered package hides
+behind its name, the profile file when
 one is named or a local connection is enabled, the configuration,
 that the credential key decrypts every stored sign-in, the production
 server's settings, PostgreSQL 17 or later with UTF8 encoding,
@@ -1439,39 +1440,72 @@ no profile, connections file, curation or build approval: the server and its
 dependencies are part of the installation, so the runtime identifier covers
 them and `orcheo runtime check` verifies them with everything else. The worker
 starts it as a stdio server for a run that calls it, and it starts Chromium on
-the first call. Its connection can't be removed, renamed or disabled. A
-connection that already had the name `browser` keeps it, and no new connection
-or package can take it.
+the first call. Its connection can't be removed, renamed or disabled.
+
+The name `browser` is reserved: no new connection or package can take it, and
+no other connection can be given it as an alias. A connection that already had
+the alias keeps it, and the built-in one then has none. A package `browser`
+that an earlier release registered is never recommended, and one at the bundled
+server's version is ignored, which `orcheo doctor` reports with
+`PACKAGE_NAME_IN_USE`. `orcheo runtime check` blocks the revisions that use a
+connection to either.
 
 | Node | Arguments | Result for each page |
 | --- | --- | --- |
 | `read_pages` | `urls`, 1 to 20; optional `wait_for` selector | `title`, visible `text`, `links`, `meta`, `jsonld` and `truncated` |
-| `run_script` | `urls`; a literal `script`, a function run in each page; optional `arg` and `wait_for` | `value`, what the script returned |
+| `run_script` | `urls`; a literal `script`, one JavaScript expression, normally a function, run in each page; optional `arg` and `wait_for` | `value`, what it returned, as `JSON.stringify` writes it |
 
 The tools are general on purpose: what a site needs is in the recipe, as the
 script, not in the server. Both are reads. Each result also carries `url`,
 `ok`, `error`, `detail`, `status` and `final_url`. A page that fails is data,
 not a failed call, so one bad address doesn't end a run: `error` is
 `invalid_url`, `blocked_address`, `navigation_failed`, `http_<status>`,
-`timeout`, `selector_not_found`, `script_failed`, `result_too_large` or
-`deadline`. A call loads three pages at once, gives each 60 seconds and
-returns what it has after 100. A page's result is capped at 500 kB and a
-call's at 1.5 MB, so long pages can't all come back from one call.
+`timeout`, `selector_not_found`, `script_failed`, `page_too_large`,
+`result_too_large` or `deadline`. A script that returns `NaN` or an infinite
+number fails with `script_failed`. In any text, half of a surrogate pair,
+which UTF-8 can't carry, becomes U+FFFD. A call loads three pages at once,
+gives each 60 seconds and returns what it has after 100.
 
-Pages are untrusted, and so are the addresses a recipe passes in.
+A page's result is capped at 500 kB and a call's at 1.5 MB, so long pages
+can't all come back from one call. A result over the page's cap stays in the
+page. The caps bound what a page hands back, not the memory it can make
+Chromium use, which only the worker's memory limit bounds.
+
+Pages are untrusted, and so are the addresses a recipe passes in. What a page
+may send is enforced below its JavaScript, so that a page or a script can't
+step around it.
 
 - Each page gets a fresh anonymous context: no cookies, cache or sign-in
   carries between pages or runs.
-- Only `GET`, `HEAD` and `OPTIONS` requests leave the browser. WebSockets,
-  downloads, service workers, shared workers and deferred fetches are off,
-  and images, media and fonts aren't loaded. A site that loads its content
-  with `POST` shows only what it renders without one.
+- Only `GET`, `HEAD` and `OPTIONS` requests leave the browser. The server
+  checks every request at Chromium's browser target, which sees those of
+  pages, frames and workers, including what a page sends while it closes. A
+  speculation rules prefetch alone passes it by, and only ever uses `GET`.
+  Images, media and fonts aren't loaded. A site that loads its content with
+  `POST` shows only what it renders without one.
+- No WebSocket opens, from a page or from a worker. Each document and worker
+  gets a content security policy that allows none, and the proxy relays a
+  tunnel only if it starts with TLS that offers HTTP/2, which a WebSocket's
+  own connection never does. A WebSocket carried over an HTTP/2 connection
+  that is already open can't be seen by the proxy, so there the policy alone
+  prevents it. Chromium passes the server by for a speculation rules
+  prefetch, so a document that one would show is asked for again before any of
+  its scripts run. Web bundles and signed exchanges, whose documents bring
+  their own headers, are refused.
+- Downloads, service workers, shared workers, deferred fetches, QUIC and
+  WebRTC's direct UDP are off.
 - All traffic goes through a proxy inside the server. It resolves each name
-  itself, connects only to a public address on port 80 or 443, and so also
-  holds redirects and a page's own requests to those addresses.
-- A script runs in the page's own JavaScript world, where the page can see
-  `arg` and can forge what the script reads. Treat both tools' results as
-  untrusted data.
+  itself, connects only to a public address on port 80 or 443, trying a
+  name's addresses in turn, and so also holds redirects and a page's own
+  requests to those addresses. It refuses a plain HTTP request other than
+  those three itself. An address that can't be reached is
+  `navigation_failed`.
+- The server holds each document whole while it adds the policy, so one over
+  10 MB fails with `page_too_large`.
+- `read_pages` reads the page from a JavaScript world of its own, which shares
+  the page's content and none of its code. A script runs in the page's own
+  world, where the page can see `arg` and can forge what the script reads.
+  Treat both tools' results as untrusted data.
 
 A read can still carry data out: a recipe can put an earlier step's result
 into an address, which the site receives, without any write approval. Review
@@ -2274,7 +2308,7 @@ that introduces it.
 | `INVALID_PACKAGE_MANIFEST` | A package manifest isn't valid, or registers a remote package. |
 | `IMMUTABLE_PACKAGE` | Another manifest already has that package name and version. |
 | `INVALID_PACKAGE_NAME` | A package name isn't valid. |
-| `PACKAGE_NAME_IN_USE` | Another package or remote connection has that name. |
+| `PACKAGE_NAME_IN_USE` | Another package or remote connection has that name, or it is the bundled browser server's. |
 | `INVALID_ALIAS` | A connection alias isn't valid. |
 | `ALIAS_IN_USE` | Another connection has that alias. |
 | `CONNECTION_UNAVAILABLE` | No connection has that ID or alias, or it is disabled. |

@@ -950,7 +950,7 @@ def paused_check(tmp_path, monkeypatch, meanwhile):
 def test_firings_and_deliveries_leave_a_compatibility_check_standing(
     tmp_path, monkeypatch
 ):
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime
 
     recorded = []
 
@@ -971,15 +971,13 @@ def test_firings_and_deliveries_leave_a_compatibility_check_standing(
                 "webhook": {"scheme": "bearer"},
             },
         )
-        service.triggers.create(
+        scheduled = service.triggers.create(
             TOKEN,
             {**base, "inputs": INPUTS, "schedule": {"cron": "* * * * *"}},
         )
-        recorded.extend(
-            service.triggers.fire_due(
-                datetime.now(timezone.utc) + timedelta(seconds=61)
-            )
-        )
+        # When it is due. Later than the grace would record it as missed.
+        due = datetime.fromisoformat(scheduled["schedule"]["next"])
+        recorded.extend(service.triggers.fire_due(due))
         recorded.append(
             service.triggers.deliver(
                 hook["id"], {"Authorization": f"Bearer {hook['secret']}"}, b"{}"

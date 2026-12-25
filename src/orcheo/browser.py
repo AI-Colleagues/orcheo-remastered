@@ -62,6 +62,8 @@ INTERIM = re.compile(rb"HTTP/\d\.\d +1", re.IGNORECASE)
 PORTS = {80, 443}
 SKIPPED = {"Image", "Media", "Font"}
 NAT64 = ipaddress.ip_network("64:ff9b::/96")
+# Azure's address for its platform services inside each VM, in public space.
+AZURE_PLATFORM = ipaddress.ip_address("168.63.129.16")
 # What a document or a worker may connect to. It names no ws: or wss: source,
 # so none of them opens a WebSocket, over HTTP/1.1 or HTTP/2.
 POLICY = "connect-src http: https: data: blob:"
@@ -198,7 +200,7 @@ def is_public(address):
         if ip in NAT64:
             embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
         ip = embedded or ip
-    return ip.is_global and not ip.is_multicast
+    return ip.is_global and not ip.is_multicast and ip != AZURE_PLATFORM
 
 
 async def pipe(source, sink):

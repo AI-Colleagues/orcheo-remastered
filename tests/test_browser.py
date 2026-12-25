@@ -383,6 +383,11 @@ def test_public_addresses(address):
         # Python calls these global: only the address they carry says no.
         "::ffff:100.64.0.1",
         "::ffff:224.0.0.1",
+        # Azure's platform address, which is in public space.
+        "168.63.129.16",
+        "::ffff:168.63.129.16",
+        "2002:a83f:8110::",
+        "64:ff9b::a83f:8110",
     ],
 )
 def test_private_addresses(address):

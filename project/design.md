@@ -1554,9 +1554,10 @@ step around it.
 - All traffic goes through a proxy inside the server. It resolves each name
   itself, connects only to a public address on port 80 or 443, trying a
   name's addresses in turn, and so also holds redirects and a page's own
-  requests to those addresses. It refuses a plain HTTP request other than
-  those three itself. An address that can't be reached is
-  `navigation_failed`.
+  requests to those addresses. `168.63.129.16`, where Azure serves its
+  platform to the machines it runs, is in public space and refused all the
+  same. It refuses a plain HTTP request other than those three itself. An
+  address that can't be reached is `navigation_failed`.
 - The server holds each document whole while it adds the policy, so one over
   10 MB fails with `page_too_large`.
 - `read_pages` reads the page from a JavaScript world of its own, which shares

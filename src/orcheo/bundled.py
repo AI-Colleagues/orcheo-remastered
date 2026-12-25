@@ -1,8 +1,9 @@
 """The server that ships with Orcheo.
 
 Every workspace has it, with no profile, connections file or build approval:
-its code and dependencies are part of the runtime that `orcheo runtime check`
-verifies. The worker starts it only for a run that calls it.
+its code and dependencies are part of the runtime. Its Chromium and their
+system libraries are installed apart from them, so `orcheo runtime check`
+starts it too. The worker starts it only for a run that calls it.
 """
 
 from __future__ import annotations
@@ -25,6 +26,8 @@ CONNECTION_ID = "builtin_browser"
 TIMEOUT = 120
 # The server's `--probe` exit status for Chromium without its own sandbox.
 UNSANDBOXED = 3
+# The longest a probe may take.
+PROBE_SECONDS = 60
 
 
 def is_builtin(record):
@@ -126,3 +129,20 @@ def launch(*, synthetic=False, environment=None):
         raise Diagnostic("LINUX_SANDBOX_REQUIRED", exit_code=3)
     # It needs the network. Its own proxy keeps it to public addresses.
     return sandbox(mounts(configured), network=True) + ["--"] + command, env
+
+
+def probe(*, synthetic=False, environment=None, run=subprocess.run):
+    """Start Chromium as a run would, for `doctor` and the runtime check.
+    Returns None, or the diagnostic code of what is wrong. The tools still work
+    with BROWSER_SANDBOX_UNAVAILABLE."""
+    try:
+        command, env = launch(synthetic=synthetic, environment=environment)
+        status = run(
+            command + ["--probe"], env=env, capture_output=True, timeout=PROBE_SECONDS
+        ).returncode
+    except Diagnostic as exc:
+        return exc.data["code"]
+    except (OSError, subprocess.TimeoutExpired):
+        return "BROWSER_START_FAILED"
+    codes = {0: None, UNSANDBOXED: "BROWSER_SANDBOX_UNAVAILABLE"}
+    return codes.get(status, "BROWSER_START_FAILED")

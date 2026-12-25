@@ -142,6 +142,8 @@ def runtime_check(
         fixture_results = {}
         blocked = []
         affected = set()
+        # What stops the bundled server's Chromium from starting.
+        browser = None
         for id, binding in selected.items():
             if binding.get("kind") in ("remote", "builtin") or binding.get("removed"):
                 # A provider runs it, the runtime holds it, or nothing runs
@@ -207,6 +209,15 @@ def runtime_check(
                     break
                 builds[binding["id"]] = service.build_identity(binding)
                 if bundled.is_builtin(binding):
+                    # It has no build to test, but its Chromium is installed
+                    # apart from the runtime, so it is started once.
+                    key = service.browser_key()
+                    keys.append(key)
+                    if key not in contract_results:
+                        problem = bundled.probe(synthetic=synthetic)
+                        if problem != "BROWSER_SANDBOX_UNAVAILABLE":
+                            browser = problem
+                        contract_results[key] = browser is None
                     continue
                 key = service.contract_key(binding, step)
                 keys.append(key)
@@ -272,5 +283,6 @@ def runtime_check(
             "checkedRevisions": sorted(affected),
             # With only remote connections there is nothing to test.
             "contractTestsPassed": all(contract_results.values()),
+            "browser": browser,
             "approved": approved if candidate_build else None,
         }

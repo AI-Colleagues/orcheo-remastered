@@ -398,3 +398,27 @@ def test_saving_access_does_not_restore_what_was_taken_away(tmp_path):
         """,
     )
     assert result == {"refused": True, "sent": [], "stillOpen": 0}
+
+
+def test_a_check_says_why_the_browser_did_not_start(tmp_path):
+    result = run_page(
+        tmp_path,
+        """
+        api.grants = async () => ({ grants: [], signIn: { email: false, domains: [] } });
+        api.audit = async () => ({ events: [], next: null });
+        api.agents = async () => ({ agents: [] });
+        api.runtimeCheck = async () => ({
+          runtime: "0".repeat(64),
+          blocked: ["rev_1"],
+          checkedRevisions: ["rev_1"],
+          contractTestsPassed: false,
+          browser: "BROWSER_NOT_INSTALLED",
+        });
+        dom.mount(await import("./console/page-workspace.js"), { paused: true });
+        await dom.settle();
+        await dom.press("Run compatibility check");
+        report({ shown: dom.text() });
+        """,
+    )
+    assert "The browser isn't installed" in result["shown"]
+    assert "BROWSER_NOT_INSTALLED" in result["shown"]

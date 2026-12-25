@@ -1,5 +1,5 @@
 import { api, isSession, setToken } from "./api.js";
-import { AUDIT_ACTIONS, PERMISSIONS } from "./messages.js";
+import { AUDIT_ACTIONS, PERMISSIONS, describe } from "./messages.js";
 import {
   badge,
   button,
@@ -461,7 +461,7 @@ export function mount(root, ctx) {
     });
     return card({
       title: "Compatibility check",
-      subtitle: "Reruns raw contract tests and every revision's stored fixtures against the active runtime and server builds, then records the evidence that runs require.",
+      subtitle: "Reruns raw contract tests and every revision's stored fixtures against the active runtime and server builds, starts the bundled browser where a revision uses it, then records the evidence that runs require.",
       body: [
         status.paused
           ? h(
@@ -534,6 +534,7 @@ function checkSummary(result) {
     kv([
       ["Runtime", idValue(result.runtime, { length: 16 })],
       ["Contract tests", result.contractTestsPassed ? badge("passed", "success") : badge("failed", "danger")],
+      result.browser ? ["Browser", h("span", null, `${describe(result.browser).title}. ${describe(result.browser).hint ?? ""} `, h("code", null, result.browser))] : null,
       ["Checked", plural(result.checkedRevisions.length, "revision")],
       ["Blocked", result.blocked.length ? result.blocked.map((revision) => chip(revision)) : h("span", { class: "muted" }, "None")],
     ]),

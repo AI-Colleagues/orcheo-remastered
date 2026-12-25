@@ -1732,11 +1732,9 @@ def test_a_package_that_had_the_name_is_ignored(tmp_path):
             forget(conn)
 
 
-@database
-@chromium
-def test_publish_and_run(tmp_path):
-    """A recipe reaches it with no profile, connections file or approval. The
-    address is private, so the run needs no network."""
+def published_reading(tmp_path):
+    """A published recipe that reads one address. The address is private, so
+    a run of it needs no network."""
     source = """
 from orcheo import END, START, Input, StateGraph, state, tool
 
@@ -1773,16 +1771,59 @@ workflow = graph.compile(name="release-notes", output={"pages": state.read.pages
         "expectOutputs": {"pages": [page]},
     }
     assert compile_locked(source, "recipe.py", lock)
-    published = publish(
-        service, source, lock=lock, data={"blocked.json": fixture}
-    )
-    compatibility(service)
+    published = publish(service, source, lock=lock, data={"blocked.json": fixture})
+    return service, published["revision"], address, page
+
+
+def run_reading(service, revision, address):
     key = service.epoch(TOKEN)["epoch"] + ":" + new_id()
-    revision = published["revision"]
     run = service.submit(
         TOKEN, "release-notes", revision, {"site": address}, [], None, key
     )
     work(service)
-    finished = service.get_run(TOKEN, run["id"])
+    return service.get_run(TOKEN, run["id"])
+
+
+@database
+@chromium
+def test_publish_and_run(tmp_path):
+    """A recipe reaches it with no profile, connections file or approval."""
+    service, revision, address, page = published_reading(tmp_path)
+    compatibility(service)
+    finished = run_reading(service, revision, address)
     assert finished["state"] == "succeeded", finished
     assert finished["outputs"] == {"pages": [page]}
+
+
+def check_runtime(service):
+    def pause(paused):
+        service.storage.pause(
+            lambda conn: service.authorize(conn, TOKEN, "administer"), paused
+        )
+
+    pause(True)
+    try:
+        return runtime_check(service, TOKEN, synthetic=True)
+    finally:
+        pause(False)
+
+
+@database
+@chromium
+def test_the_runtime_check_starts_the_browser(tmp_path, monkeypatch):
+    service, revision, address, _ = published_reading(tmp_path)
+    # A new publication needs no check to run.
+    assert run_reading(service, revision, address)["state"] == "succeeded"
+    with monkeypatch.context() as absent:
+        absent.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "no-chromium"))
+        result = check_runtime(service)
+    assert result["contractTestsPassed"] is False
+    assert result["blocked"] == result["checkedRevisions"] == [revision]
+    assert result["browser"] == "BROWSER_NOT_INSTALLED"
+    # No run starts on a check that found it couldn't.
+    with pytest.raises(Diagnostic, match="CONTRACT_EVIDENCE_REQUIRED"):
+        run_reading(service, revision, address)
+    result = check_runtime(service)
+    assert result["browser"] is None and result["contractTestsPassed"] is True
+    assert result["blocked"] == []
+    assert run_reading(service, revision, address)["state"] == "succeeded"

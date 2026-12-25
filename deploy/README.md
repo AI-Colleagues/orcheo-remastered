@@ -633,12 +633,16 @@ rereads instead of skipping events.
 
 Every workspace has a `browser` connection that reads public web pages. It
 ships with Orcheo, so it has no profile, connections file or approval: the
-worker starts it for a run that calls it, and `orcheo runtime check` covers it.
-Run `orcheo browser install` once, and again after an upgrade that changes the
-Playwright version. Until then its tools fail with `BROWSER_NOT_INSTALLED` and
-`orcheo doctor` warns. To keep Chromium somewhere else, set
-`PLAYWRIGHT_BROWSERS_PATH` both for that command and in the workspace's
-environment file.
+worker starts it for a run that calls it. Run `orcheo browser install` once,
+and again after an upgrade that changes the Playwright version. Until then its
+tools fail with `BROWSER_NOT_INSTALLED` and `orcheo doctor` warns. To keep
+Chromium somewhere else, set `PLAYWRIGHT_BROWSERS_PATH` both for that command
+and in the workspace's environment file.
+
+Where a revision calls the browser, `orcheo runtime check` starts Chromium in
+the API's process. If it doesn't start, the check blocks those revisions,
+names the problem under `browser`, and they can't run until a check passes.
+A revision published since needs no check to run.
 
 The name `browser` is now Orcheo's. A connection of yours that already has the
 alias keeps it, and recipes can't call the bundled server while it does. To
@@ -664,7 +668,8 @@ so keep a password on PostgreSQL over TCP and on anything else that listens on
 loopback. Chromium adds its own sandbox around each page where the host allows
 it; `orcheo doctor` reports `BROWSER_SANDBOX_UNAVAILABLE` where it doesn't, as
 on an Ubuntu host whose AppArmor rules restrict user namespaces. The worker
-unit allows 2 GB and 512 tasks for the browser.
+unit allows 2 GB and 512 tasks for the browser, and the API unit 1.5 GB and
+512 tasks, for the runtime check.
 
 ## Remote MCP servers
 
@@ -892,9 +897,10 @@ Run local `orcheo` commands as in [Installation](#installation).
 
    - **The systemd units.** Copy [orcheo-api@.service](orcheo-api@.service) and
      [orcheo-worker@.service](orcheo-worker@.service) over the installed ones,
-     keeping any changes of your own, then run `systemctl daemon-reload`. An
-     old worker unit keeps its old memory and task limits, which can be too low
-     for the [browser server](#the-browser-server).
+     keeping any changes of your own, then run `systemctl daemon-reload`. Old
+     units keep their old memory and task limits, which can be too low for the
+     [browser server](#the-browser-server): the worker runs it, and the API
+     starts it for `orcheo runtime check`.
    - **The browser server.** Run these as in [Installation](#installation),
      step 2. A host that has never run it needs all three:
 

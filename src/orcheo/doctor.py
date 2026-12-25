@@ -124,16 +124,10 @@ def check_browser(report, env, run=subprocess.run):
         )
     if os.uname().sysname != "Linux" or report.failed("sandbox"):
         return report.skip("browser", "needs the sandbox")
-    command, variables = bundled.launch(environment=env)
-    try:
-        status = run(
-            command + ["--probe"], env=variables, capture_output=True, timeout=60
-        ).returncode
-    except (OSError, subprocess.TimeoutExpired):
-        status = 1
-    if status == 0:
+    problem = bundled.probe(environment=env, run=run)
+    if problem is None:
         return report.add("browser", "pass")
-    if status == bundled.UNSANDBOXED:
+    if problem == "BROWSER_SANDBOX_UNAVAILABLE":
         return report.add(
             "browser",
             "warn",

@@ -428,6 +428,11 @@ def test_the_bundled_browser_is_started_in_its_sandbox(monkeypatch):
 
         def run(command, **options):
             started.append(command)
+            # Nothing of the host's environment goes with it.
+            assert set(options["env"]) == {
+                "LANG", "PATH", "HOME", "PLAYWRIGHT_BROWSERS_PATH"
+            }
+            assert options["env"]["HOME"] == "/tmp" and options["timeout"] == 60
             if status is None:
                 raise subprocess.TimeoutExpired(command, 60)
             return SimpleNamespace(returncode=status)

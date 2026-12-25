@@ -898,12 +898,20 @@ class Service:
             }
         )
 
+    def browser_key(self):
+        """Names the evidence that the bundled server's Chromium starts."""
+        return digest({"runtime": self.runtime, "builtin": bundled.NAME})
+
     def evidence(self, conn, kind, key):
+        return bool(self.recorded(conn, kind, key))
+
+    def recorded(self, conn, kind, key):
+        """Whether the last check passed, or None if none was made."""
         row = conn.execute(
             "SELECT record FROM evidence WHERE workspace_id=%s AND kind=%s AND id=%s",
             (self.workspace, kind, key),
         ).fetchone()
-        return bool(row and row["record"]["passed"])
+        return row and bool(row["record"]["passed"])
 
     def set_evidence(self, conn, kind, key, passed):
         conn.execute(
@@ -921,9 +929,16 @@ class Service:
             raise conflict("FIXTURE_EVIDENCE_REQUIRED")
         for step in record["lock"]["plan"]["steps"].values():
             binding = self.check_pin(conn, step)
-            if is_remote(binding) or bundled.is_builtin(binding):
-                # A remote tool is checked live before every call. The bundled
-                # server is part of the runtime.
+            if is_remote(binding):
+                # A remote tool is checked live before every call.
+                continue
+            if bundled.is_builtin(binding):
+                # It is part of the runtime and needs no check to run. A check
+                # that found it couldn't start stops its revisions.
+                if self.recorded(conn, "contract", self.browser_key()) is False:
+                    raise conflict(
+                        "CONTRACT_EVIDENCE_REQUIRED", connection=bundled.NAME
+                    )
                 continue
             if not self.evidence(conn, "contract", self.contract_key(binding, step)):
                 raise conflict("CONTRACT_EVIDENCE_REQUIRED")

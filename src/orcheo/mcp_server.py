@@ -1013,9 +1013,10 @@ def resume_execution(server, args, cancelled):
     "Check compatibility",
     "administer",
     "Rerun raw contract tests and every revision's stored fixtures against "
-    "the active runtime and server builds, record the evidence that runs "
-    "require and report blocked revisions. Needs execution paused and the "
-    "worker service stopped on the host.",
+    "the active runtime and server builds, start the bundled browser where a "
+    "revision uses it, record the evidence that runs require and report "
+    "blocked revisions. Needs execution paused and the worker service stopped "
+    "on the host.",
     hints=changes(destructive=False, idempotent=True),
 )
 def check_runtime(server, args, cancelled):

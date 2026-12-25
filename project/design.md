@@ -1116,7 +1116,7 @@ operation.
 | Manage remote connections | Console Connections page | Add a remote connection, sign in or sign in again, replace its access token, refresh its tool list, disable tools, rename its alias, or disable or disconnect it, as [signing in to remote servers](#signing-in-to-remote-servers) describes. Each change that issues a policy version or blocks revisions shows the same impact list and requires confirming it, as the dry run does. Refreshing the tool list changes no pin. `connections apply` can also declare remote connections without credentials, which then need a sign-in in the console: an entry with `kind = "remote"`, a new connection ID, an unused alias and package name, `url`, `auth` (`oauth`, or `token` for a static token), `enabled` and optionally `disabledTools`. Applying it contacts no server, so the connection lists no tools until someone signs in or enters its token there. An entry that matches an existing remote connection changes nothing, and any other entry for one is refused with `REMOTE_CONNECTION_IN_CONSOLE`. |
 | Remove a connection | Console Connections page | Take a remote or local connection out of the workspace for good, as [removing a connection](#removing-a-connection) describes. It is always allowed: the console first lists the published revisions that will never run again and the triggers on them, and the request must accept that impact. |
 | Approve a server build | `orcheo servers approve <profile> --build <digest>` | The digest must be the one the profiles the API read when it started produce, or the approval is refused with `SERVER_BUILD_MISMATCH`, or with `SERVER_PROFILE_MISSING` for a profile it lacks. Requires passing package contract tests with the active runtime against the candidate build and, for a profile that verifies once per process, a recorded fixed-list finding for that build. Rerun affected revisions' stored fixtures and report any that would be blocked before activation. |
-| Check a runtime | `orcheo runtime check` | Run from a candidate installation. Reruns stored fixtures and package contract tests with its runtime and the selected server builds, records passing evidence for that combination and lists the revisions that would be blocked. |
+| Check a runtime | `orcheo runtime check` | Run from a candidate installation. Reruns stored fixtures and package contract tests with its runtime and the selected server builds, starts the [bundled browser server](#the-bundled-browser-server) where a revision uses it, records passing evidence for that combination and lists the revisions that would be blocked. |
 | Pause or resume execution | `orcheo workspace pause`, `orcheo workspace resume` | Pause closes dispatch under the send lock and remains set across restarts. The worker keeps running while paused, without claiming runs or recovering interrupted ones, and resumes claiming when execution resumes, so neither operation needs a restart. Unverified history still stops the worker. Resuming requires the database's history head to match the external state exactly, with no pending transaction. |
 | Acknowledge a loss | `orcheo workspace acknowledge-loss --reason <text>` | Allowed only while paused with incomplete history, as [backup and restore](#backup-and-restore) describes. Pauses every trigger, because a sender may redeliver a webhook whose run the restore lost, and the new epoch would give it a new request key. |
 
@@ -1438,9 +1438,19 @@ Reading web pages is common enough that Orcheo ships the server for it. Every
 workspace has a `browser` connection, with the ID `builtin_browser`, that needs
 no profile, connections file, curation or build approval: the server and its
 dependencies are part of the installation, so the runtime identifier covers
-them and `orcheo runtime check` verifies them with everything else. The worker
-starts it as a stdio server for a run that calls it, and it starts Chromium on
-the first call. Its connection can't be removed, renamed or disabled.
+them. The worker starts it as a stdio server for a run that calls it, and it
+starts Chromium on the first call. Its connection can't be removed, renamed or
+disabled.
+
+Chromium and its system libraries are installed apart from the runtime, so
+`orcheo runtime check` starts it when a revision it checks uses the
+connection, as `orcheo doctor` does but without loading a page. If Chromium
+doesn't start, the check blocks those revisions, sets `browser` in its reply
+to the diagnostic code and records the failure, and their runs are refused
+with `CONTRACT_EVIDENCE_REQUIRED` until a check passes. A revision that no
+check has covered runs without one, and fails with `BROWSER_NOT_INSTALLED` if
+there is no Chromium. The check runs in the API's process, so the API's unit
+allows for a browser.
 
 The name `browser` is reserved: no new connection or package can take it, and
 no other connection can be given it as an alias. A connection that already had
@@ -2431,7 +2441,7 @@ that introduces it.
 | `WRITE_APPROVAL_REQUIRED` | The approval is missing or doesn't name this exact revision. |
 | `WRITE_SET_NOT_AUTHORIZED` | The listed write steps aren't exactly the revision's. |
 | `FIXTURE_EVIDENCE_REQUIRED` | No fixtures have passed on the active runtime and server builds. |
-| `CONTRACT_EVIDENCE_REQUIRED` | No contract check has passed for a step's tool on the active runtime and server build. |
+| `CONTRACT_EVIDENCE_REQUIRED` | No contract check has passed for a step's tool on the active runtime and server build, or the last one couldn't start the bundled browser. |
 | `RUN_NOT_FOUND` | The workspace has no such run. |
 | `RUN_CANCELLED` | The run was cancelled or is no longer running. |
 | `RUN_DEADLINE` | The run ran out of time, or its worker is stopping. |

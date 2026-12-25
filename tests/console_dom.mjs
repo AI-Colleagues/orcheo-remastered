@@ -110,7 +110,11 @@ class Element extends Node {
     for (const listener of this.listeners[type] ?? []) listener(event);
   }
   click() {
-    if (!this.disabled) this.dispatch("click");
+    if (this.disabled) return;
+    this.dispatch("click");
+    let form = this.tagName === "BUTTON" && this.type === "submit" ? this.parent : null;
+    while (form && form.tagName !== "FORM") form = form.parent;
+    form?.dispatch("submit");
   }
   focus() {}
   select() {}

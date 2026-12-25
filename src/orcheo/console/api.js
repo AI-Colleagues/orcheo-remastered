@@ -9,7 +9,7 @@
 const TOKEN_KEY = "orcheo.console.token";
 const SESSION_KEY = "orcheo.console.session";
 // Inputs of runs submitted from this tab, so "Run again" can offer them.
-const INPUTS_KEY = "orcheo.console.runInputs";
+const INPUTS_KEY = "orcheo.console.runInputTexts";
 const REMEMBERED_RUNS = 20;
 // Renew a session token this long before it expires.
 const RENEW_MARGIN = 60_000;
@@ -25,6 +25,29 @@ export class ApiError extends Error {
     this.details = details;
     this.exitCode = exitCode;
   }
+}
+
+// JSON as someone typed it or the service wrote it, which a request body carries
+// unchanged: JavaScript would write 1.0 back as 1, and to the service that is a
+// different value.
+export class Exact {
+  constructor(text) {
+    this.text = text.trim();
+  }
+  // For everything but a request body.
+  toJSON() {
+    return JSON.parse(this.text);
+  }
+}
+
+export function encode(body) {
+  const kept = [];
+  // Stands in for each exact text while the rest is written.
+  const mark = randomHex(16);
+  const text = JSON.stringify(body, function (key, value) {
+    return this[key] instanceof Exact ? `${mark}:${kept.push(this[key].text) - 1}` : value;
+  });
+  return text.replace(new RegExp(`"${mark}:(\\d+)"`, "g"), (_, index) => kept[index]);
 }
 
 function storage() {
@@ -147,10 +170,12 @@ function rememberedInputs() {
 
 // The API never returns a run's inputs, so the console keeps the inputs of
 // runs submitted from this tab, alongside its token, until sign-out.
+// Each input is kept as the JSON text it was sent as.
 export function rememberInputs(runId, inputs) {
   try {
     const entries = rememberedInputs().filter((entry) => entry.run !== runId);
-    entries.unshift({ run: runId, inputs });
+    const texts = Object.fromEntries(Object.entries(inputs).map(([name, value]) => [name, encode(value)]));
+    entries.unshift({ run: runId, inputs: texts });
     storage()?.setItem(INPUTS_KEY, JSON.stringify(entries.slice(0, REMEMBERED_RUNS)));
   } catch {
     // Storage may be full or unavailable; the inputs just aren't offered later.
@@ -218,7 +243,7 @@ async function send(method, path, options = {}) {
       response = await fetch(new URL(path.replace(/^\//, ""), API_ROOT), {
         method,
         headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
+        body: body === undefined ? undefined : encode(body),
         cache: "no-store",
         credentials: "omit",
         redirect: "error",
@@ -327,6 +352,9 @@ export const api = {
   submit: (payload, options) => request("POST", "/runs", { ...options, body: payload }),
   cancel: (id, options) => request("POST", `/runs/${segment(id)}/cancel`, { ...options, body: {} }),
   triggers: (options) => request("GET", "/triggers", options),
+  // With its fixed inputs and conditions as text too, for the forms that send
+  // them back.
+  trigger: (id, options) => request("GET", `/triggers/${segment(id)}?text=1`, options),
   createTrigger: (payload, options) => request("POST", "/triggers", { ...options, body: payload }),
   updateTrigger: (id, patch, options) => request("PATCH", `/triggers/${segment(id)}`, { ...options, body: patch }),
   deleteTrigger: (id, options) => request("DELETE", `/triggers/${segment(id)}`, options),

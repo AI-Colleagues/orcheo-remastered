@@ -288,3 +288,58 @@ def test_later_edits_are_offered_under_the_published_recipe(tmp_path):
         """,
     )
     assert result == {"offeredAsNew": False, "shown": "# first, continued\n"}
+
+
+def test_exact_json_is_sent_as_it_was_written(tmp_path):
+    result = run_page(
+        tmp_path,
+        """
+        const { encode, Exact } = await import("./console/api.js");
+        const body = { a: new Exact(' {"/x": 1.0, "y": "1.0"} '), b: [new Exact("2.50e1"), "z"] };
+        report({ sent: encode(body), elsewhere: JSON.stringify(body) });
+        """,
+    )
+    assert result == {
+        "sent": '{"a":{"/x": 1.0, "y": "1.0"},"b":[2.50e1,"z"]}',
+        "elsewhere": '{"a":{"/x":1,"y":"1.0"},"b":[25,"z"]}',
+    }
+
+
+def test_run_inputs_are_sent_as_typed_and_offered_again(tmp_path):
+    result = run_page(
+        tmp_path,
+        """
+        const { encode } = await import("./console/api.js");
+        const properties = { ratio: { type: "number" }, options: { type: "object" } };
+        const plan = { inputs: { properties }, route: [], steps: {}, output: {} };
+        const sent = [];
+        api.preview = async (recipe, revision, inputs) => {
+          if (inputs) sent.push(encode(inputs));
+          return { plan, calls: [], writeSet: [], approval: null, readiness: { executable: true } };
+        };
+        api.epoch = async () => ({ epoch: "epoch" });
+        api.submit = async (body) => {
+          sent.push(encode(body.inputs));
+          return { id: "run_1" };
+        };
+        const launch = await import("./console/page-launch.js");
+        const open = async (query) => {
+          const leave = dom.mount(launch, { params: { recipe: "notes", revision: "rev_1" }, query });
+          await dom.settle();
+          return leave;
+        };
+        const leave = await open({});
+        dom.type(dom.labelled("ratio"), "2.0");
+        dom.type(dom.labelled("options"), '{"version": 1.0}');
+        await dom.press("Review run");
+        const shown = dom.one((node) => node.className === "json", "inputs preview").textContent;
+        await dom.press("Submit run");
+        leave();
+        await open({ from: "run_1" });
+        report({ sent, shown, again: [dom.labelled("ratio").value, dom.labelled("options").value] });
+        """,
+    )
+    exact = '{"ratio":2.0,"options":{"version": 1.0}}'
+    assert result["sent"] == [exact, exact]
+    assert "2.0" in result["shown"] and "1.0" in result["shown"]
+    assert result["again"] == ["2.0", '{"version": 1.0}']

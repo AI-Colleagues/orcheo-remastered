@@ -65,6 +65,11 @@ def query_params(query, allowed):
     return {key: value[0] for key, value in values.items()}
 
 
+def editable(value):
+    """A value as the JSON text that a person edits."""
+    return json.dumps(value, indent=2, ensure_ascii=False)
+
+
 def count(value, default):
     if value is None:
         return default
@@ -355,7 +360,7 @@ def _revision(call):
         # would turn 1.0 into 1, which is a different argument.
         result["lockText"] = canonical(result["lock"]).decode()
         result["fixtureTexts"] = {
-            name: json.dumps(value, indent=2, ensure_ascii=False)
+            name: editable(value)
             for name, value in result.get("fixtures", {}).items()
         }
     return result
@@ -506,7 +511,15 @@ def _create_trigger(call):
 
 @API("GET", "/triggers/{trigger}")
 def _trigger(call):
-    return call.service.triggers.get(call.token, call["trigger"])
+    query = query_params(call.query, {"text"})
+    result = call.service.triggers.get(call.token, call["trigger"])
+    if query.get("text"):
+        # As for a revision: a form that sends these back must keep 1.0 as 1.0.
+        result["inputsText"] = editable(result["inputs"])
+        if "webhook" in result:
+            conditions = result["webhook"].get("conditions", {})
+            result["webhook"]["conditionsText"] = editable(conditions)
+    return result
 
 
 @API("PATCH", "/triggers/{trigger}")

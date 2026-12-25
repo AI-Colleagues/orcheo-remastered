@@ -4,7 +4,7 @@
 // A webhook's secret is shown once, here, when it is created or rotated. The
 // API stores only its encryption and never returns it again.
 
-import { api, hookUrl } from "./api.js";
+import { api, Exact, hookUrl } from "./api.js";
 import {
   badge,
   button,
@@ -106,6 +106,18 @@ export function mount(root, ctx) {
       toast("Trigger changed", "success");
       load();
     };
+    // A form that changes a trigger is filled from what it holds now, not from
+    // when the list was read.
+    const form = async (trigger, card, done) => {
+      const settle = details.show(loading());
+      details.element.scrollIntoView({ block: "nearest" });
+      try {
+        const current = await api.trigger(trigger.id, { signal: ctx.signal });
+        if (ctx.alive()) settle(card(ctx, current, close, done));
+      } catch (error) {
+        if (ctx.alive()) settle(errorCallout(error, { retry: () => form(trigger, card, done) }));
+      }
+    };
     const columns = [
       {
         label: "Trigger",
@@ -147,8 +159,8 @@ export function mount(root, ctx) {
                   t.state === "active"
                     ? button("Pause", { size: "sm", iconName: "pause", onClick: () => change(t, { paused: true }, "Paused") })
                     : button("Resume", { size: "sm", iconName: "play", onClick: () => resume(t) }),
-                  button("Edit", { size: "sm", onClick: () => open(editCard(ctx, t, close, saved)) }),
-                  button("Re-point", { size: "sm", iconName: "commit", onClick: () => open(repointCard(ctx, t, close, moved)) }),
+                  button("Edit", { size: "sm", onClick: () => form(t, editCard, saved) }),
+                  button("Re-point", { size: "sm", iconName: "commit", onClick: () => form(t, repointCard, moved) }),
                   t.kind === "webhook" ? button("Rotate secret", { size: "sm", iconName: "key", onClick: () => rotate(t) }) : null,
                   button("Delete", { size: "sm", kind: "danger", onClick: () => remove(t) }),
                 ]
@@ -254,15 +266,18 @@ function field(label, control, hint) {
   return h("div", { class: "field" }, h("label", { class: "label", for: id }, label), control, hint ? h("p", { class: "hint" }, hint) : null);
 }
 
+// What was typed, checked here and sent as typed.
 function parseObject(text, name) {
-  const value = text.trim() ? parseExact(text) : {};
+  if (!text.trim()) return {};
+  const value = parseExact(text);
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${name} must be a JSON object`);
-  return value;
+  return new Exact(text);
 }
 
-const jsonArea = (rows, value) => {
+// `text` is the service's own, where it has been asked for, which keeps 1.0.
+const jsonArea = (rows, value, text) => {
   const area = h("textarea", { class: "input mono", rows, spellcheck: "false" });
-  area.value = JSON.stringify(value ?? {}, null, 2);
+  area.value = text ?? JSON.stringify(value ?? {}, null, 2);
   return area;
 };
 
@@ -274,8 +289,8 @@ function fieldSet(nodes, controls, value) {
   return { nodes, controls, value, patch: () => (snapshot() === initial ? {} : value()) };
 }
 
-function inputsFields(current) {
-  const inputs = jsonArea(4, current);
+function inputsFields(current, text) {
+  const inputs = jsonArea(4, current, text);
   return fieldSet(
     field("Fixed inputs", inputs, "A JSON object. A schedule needs every input; a webhook takes the rest from each delivery."),
     [inputs],
@@ -301,7 +316,7 @@ function webhookFields(current) {
   const deliveryHeader = h("input", { class: "input mono", value: current.deliveryHeader ?? "" });
   const queueLimit = h("input", { class: "input mono", type: "number", min: "1", value: current.queueLimit ?? "" });
   const pointers = jsonArea(3, current.inputs);
-  const conditions = jsonArea(3, current.conditions);
+  const conditions = jsonArea(3, current.conditions, current.conditionsText);
   const hmacFields = h("div", { hidden: scheme.value !== "hmac" }, field("Signature header", signatureHeader), field("Signature prefix", signaturePrefix));
   scheme.addEventListener("change", () => {
     hmacFields.hidden = scheme.value !== "hmac";
@@ -334,7 +349,7 @@ function webhookFields(current) {
 
 // Changes a trigger's fixed inputs, schedule or webhook mapping.
 function editCard(ctx, trigger, close, saved) {
-  const inputs = inputsFields(trigger.inputs);
+  const inputs = inputsFields(trigger.inputs, trigger.inputsText);
   const when = trigger.kind === "schedule" ? scheduleFields(trigger.schedule) : webhookFields(trigger.webhook);
   const feedback = h("div", { "aria-live": "polite" });
   const save = button("Save", { kind: "primary" });
@@ -438,7 +453,7 @@ function approvalReview(ctx, preview, label, send) {
 // with different inputs needs.
 function repointCard(ctx, trigger, close, moved) {
   const revision = h("select", { class: "select", disabled: true });
-  const inputs = inputsFields(trigger.inputs);
+  const inputs = inputsFields(trigger.inputs, trigger.inputsText);
   const mapping = trigger.kind === "webhook" ? webhookFields(trigger.webhook) : null;
   const listing = h("div", { "aria-live": "polite" });
   const review = h("div", { "aria-live": "polite" });
@@ -461,7 +476,7 @@ function repointCard(ctx, trigger, close, moved) {
     let fixed;
     try {
       patch = { ...inputs.patch(), ...mapping?.patch() };
-      fixed = patch.inputs ?? trigger.inputs;
+      fixed = patch.inputs ?? new Exact(trigger.inputsText);
     } catch (error) {
       replace(review, callout("danger", error.message));
       return;
@@ -551,7 +566,8 @@ function deliveryCard(ctx, trigger, close) {
   preview.addEventListener("click", async () => {
     let delivery;
     try {
-      delivery = parseExact(sample.value);
+      parseExact(sample.value);
+      delivery = new Exact(sample.value);
     } catch (error) {
       replace(result, callout("danger", error instanceof SyntaxError ? "Enter the delivery as JSON." : error.message));
       return;

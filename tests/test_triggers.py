@@ -21,6 +21,7 @@ from orcheo.core import Diagnostic, new_id
 from orcheo.service import MCPToken
 from orcheo.worker import Worker
 from orcheo.triggers import Cron, evaluate, resolve_pointer
+from console_page import needs_node, run_page
 from test_service import (
     INPUTS,
     RECIPE,
@@ -1097,3 +1098,89 @@ def test_a_trigger_pauses_when_its_connection_is_removed(tmp_path):
     assert (firing["outcome"], firing["code"]) == ("refused", "CONNECTION_REMOVED")
     paused = service.triggers.get(TOKEN, trigger["id"])
     assert (paused["state"], paused["pausedReason"]) == ("paused", "CONNECTION_REMOVED")
+
+
+# The Triggers page, with its requests going to the server under test.
+TRIGGERS_PAGE = """
+const real = globalThis.fetch;
+const root = new URL("./", import.meta.url).pathname;
+globalThis.fetch = (url, init) => real(server + "/" + url.pathname.slice(root.length) + url.search, init);
+setToken(token);
+dom.mount(await import("./console/page-triggers.js"));
+const wait = () => dom.settle(500);
+const press = async (label) => {
+  await dom.press(label);
+  await wait();
+};
+const enter = (label, value) => dom.type(dom.labelled(label), value);
+const authorize = () => {
+  const box = dom.one((node) => node.type === "checkbox", "authorization");
+  box.checked = true;
+  box.dispatch("change");
+};
+await wait();
+"""
+
+
+def triggers_page(tmp_path, server, scenario, **values):
+    return run_page(
+        tmp_path,
+        TRIGGERS_PAGE + scenario,
+        server=f"http://127.0.0.1:{server.server_port}",
+        token=TOKEN,
+        **values,
+    )
+
+
+@needs_node
+@needs_database
+def test_the_console_keeps_the_numbers_of_a_webhook(hooks, tmp_path):
+    service, published, reviewed, server = hooks
+    conditions = {"/version": 1.0, "/draft": False}
+    trigger = webhook(
+        service, published, reviewed, {**GITHUB, "conditions": conditions}
+    )
+    delivery = {**RELEASE, "version": 1.0, "draft": False}
+    status, data = deliver(server, trigger["id"], delivery, trigger["secret"], "n-1")
+    assert (status, data["outcome"]) == (202, "started")
+
+    result = triggers_page(
+        tmp_path,
+        server,
+        """
+        await press("Edit");
+        const shown = dom.labelled("Conditions").value;
+        enter("Queue limit", "3");
+        await press("Save");
+
+        await press("Preview delivery");
+        enter("Sample delivery", sample);
+        await press("Preview");
+        const matches = dom.text().includes("This delivery would start a run");
+
+        await press("New trigger");
+        enter("Recipe", recipe);
+        await wait();
+        enter("Kind", "webhook");
+        enter("Fixed inputs", '{"owner": "acme"}');
+        enter("Conditions", '{"/version": 2.0}');
+        await press("Review approval");
+        authorize();
+        await press("Create webhook");
+        report({ shown, matches });
+        """,
+        sample=json.dumps(delivery),
+        recipe=RECIPE,
+    )
+    assert '"/version": 1.0' in result["shown"] and result["matches"]
+    changed = service.triggers.get(TOKEN, trigger["id"])["webhook"]
+    assert changed["queueLimit"] == 3
+    # 1.0 sent back as 1 would no longer match a delivery that carries 1.0.
+    assert type(changed["conditions"]["/version"]) is float
+    status, data = deliver(server, trigger["id"], delivery, trigger["secret"], "n-2")
+    assert (status, data["outcome"]) == (202, "started")
+    [created] = [
+        item for item in service.triggers.list(TOKEN)["triggers"]
+        if item["id"] != trigger["id"]
+    ]
+    assert type(created["webhook"]["conditions"]["/version"]) is float

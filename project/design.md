@@ -1444,11 +1444,19 @@ the first call. Its connection can't be removed, renamed or disabled.
 
 The name `browser` is reserved: no new connection or package can take it, and
 no other connection can be given it as an alias. A connection that already had
-the alias keeps it, and the built-in one then has none. A package `browser`
-that an earlier release registered is never recommended, and one at the bundled
-server's version is ignored, which `orcheo doctor` reports with
-`PACKAGE_NAME_IN_USE`. `orcheo runtime check` blocks the revisions that use a
-connection to either.
+the alias keeps it, and the built-in one has none until that connection is
+renamed, if it is remote, or removed. The built-in connection resolves against
+the bundled manifest. A package `browser` that an earlier release registered is
+never recommended, and one at the bundled server's version is ignored, which
+`orcheo doctor` reports with `PACKAGE_NAME_IN_USE`. `orcheo runtime check`
+blocks the revisions that use a connection to either.
+
+An earlier release also let a remote connection take the package `browser`.
+Its listing is recommended only while the connection has the alias too. Under
+another alias, a step that names it is still pinned to its own listing, but the
+catalog offers the bundled tools for that package, so `nodes search`,
+`nodes show` and offline validation don't find its own. Removing it and adding
+it again gives it a package name of its own.
 
 | Node | Arguments | Result for each page |
 | --- | --- | --- |

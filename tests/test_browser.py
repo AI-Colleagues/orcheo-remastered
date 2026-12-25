@@ -1547,6 +1547,121 @@ def test_a_connection_that_already_had_the_alias_keeps_it(tmp_path):
     service.connections_apply(TOKEN, [{**connections[0], "alias": "browser"}], False)
     listed = {item["alias"]: item for item in service.connections(TOKEN)}
     assert listed["browser"]["id"] == connections[0]["id"]
+    # Removing it gives the name back.
+    service.remotes.remove(TOKEN, connections[0]["id"])
+    listed = {item["alias"]: item for item in service.connections(TOKEN)}
+    assert listed["browser"]["id"] == bundled.CONNECTION_ID
+
+
+# One step that calls `tool` with `arguments`, taking a value from the run.
+ONE_STEP = """
+from orcheo import END, START, Input, StateGraph, state, tool
+
+read = tool({tool})
+
+graph = StateGraph(inputs={{"value": Input(str, min_length=1)}})
+graph.add_node("read", read({arguments}))
+graph.add_edge(START, "read")
+graph.add_edge("read", END)
+
+workflow = graph.compile(name="release-notes", output={{"found": state.read}})
+"""
+
+
+@database
+def test_renaming_a_remote_connection_frees_the_name(tmp_path, monkeypatch):
+    """An earlier release let a remote connection take both the package and the
+    alias `browser`."""
+    from remote_server import RemoteServer
+    from test_remote import TOKEN as ADMIN, work as run_once, workspace
+
+    service = workspace(tmp_path)
+    ours = ONE_STEP.format(
+        tool='"browser.read_pages"', arguments="urls=[state.value]"
+    )
+    theirs = ONE_STEP.format(tool='"browser.get_issue"', arguments="key=state.value")
+    renamed = theirs.replace('"browser.get_issue"', '"browser.get_issue", connection="web"')
+
+    def resolve(source, base="new", **options):
+        return service.resolve(ADMIN, "release-notes", source, base, **options)["lock"]
+
+    def connection_of(source):
+        return resolve(source)["plan"]["steps"]["read"]["pin"]["connectionId"]
+
+    def offered():
+        with service.storage.transaction() as (conn, _, _):
+            catalog = service.catalog(conn)
+        return [item["tool"] for item in catalog.search("browser")]
+
+    with RemoteServer() as server:
+        with monkeypatch.context() as earlier:
+            earlier.setattr(service.remotes, "check_names", lambda *args: None)
+            added = service.remotes.add(ADMIN, server.url, "browser", "browser")
+        # While it has the alias, `browser` means this connection.
+        assert connection_of(theirs) == added["id"]
+        assert "browser.get_issue" in offered()
+        assert "browser.read_pages" not in offered()
+
+        change = {"alias": "web"}
+        impact = service.remotes.update(ADMIN, added["id"], {**change, "dryRun": True})
+        service.remotes.update(
+            ADMIN, added["id"], {**change, "acceptImpact": impact["impactDigest"]}
+        )
+        assert connection_of(ours) == bundled.CONNECTION_ID
+        assert offered() == ["browser.read_pages", "browser.run_script"]
+
+        # The renamed connection's own tools still resolve, publish and run
+        # under its new alias.
+        lock = resolve(renamed)
+        assert lock["plan"]["steps"]["read"]["pin"]["connectionId"] == added["id"]
+        issue = {"key": "ENG-1", "title": "Fix it"}
+        fixture = {
+            "inputs": {"value": "ENG-1"},
+            "steps": {
+                "read": {
+                    "expectTarget": {
+                        "tool": "browser.get_issue",
+                        "connection": "web",
+                        "connectionId": added["id"],
+                    },
+                    "expectArgs": {"key": "ENG-1"},
+                    "returns": issue,
+                }
+            },
+            "expectCalls": ["read"],
+            "expectOutputs": {"found": issue},
+        }
+        digest = compile_locked(renamed, "recipe.py", lock).digest
+        published = service.publish(
+            ADMIN,
+            "release-notes",
+            renamed,
+            "new",
+            lock,
+            digest,
+            {"issue.json": fixture},
+            digest,
+        )
+        revision = published["revision"]
+        resolve(renamed, revision, refresh_policies=True)
+        key = service.epoch(ADMIN)["epoch"] + ":" + new_id()
+        run = service.submit(
+            ADMIN, "release-notes", revision, {"value": "ENG-1"}, [], None, key
+        )
+        run_once(service)
+        assert service.get_run(ADMIN, run["id"])["state"] == "succeeded"
+
+        # With no listing of its own, its tools are not taken for ours.
+        with service.storage.transaction(write=True) as (conn, _, _):
+            conn.execute(
+                "DELETE FROM remote_snapshots WHERE workspace_id=%s",
+                (service.workspace,),
+            )
+            catalog = service.catalog(conn)
+            with pytest.raises(Diagnostic, match="UNKNOWN_TOOL"):
+                service.pin_for(
+                    conn, catalog, {"tool": "browser.read_pages", "connection": "web"}
+                )
 
 
 @database

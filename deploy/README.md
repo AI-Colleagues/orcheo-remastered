@@ -641,10 +641,15 @@ Playwright version. Until then its tools fail with `BROWSER_NOT_INSTALLED` and
 environment file.
 
 The name `browser` is now Orcheo's. A connection of yours that already has the
-alias keeps it, and recipes can't call the bundled server while it does;
-renaming a remote one in the console frees the name. Register a package
-`browser` of yours under another name: where its version is the bundled one's
-it is ignored, and `orcheo doctor` warns with `PACKAGE_NAME_IN_USE`.
+alias keeps it, and recipes can't call the bundled server while it does. To
+free the name, rename a remote connection in the console, or remove a local
+one. Recipes then reach a renamed connection by naming its new alias with
+`connection=`. If its package is `browser` too, `orcheo nodes search` and
+offline validation list Orcheo's tools under that package and not the
+connection's own; remove it and add it again to give it another package name.
+Register a package `browser` of yours under another name: where its version is
+the bundled one's it is ignored, and `orcheo doctor` warns with
+`PACKAGE_NAME_IN_USE`.
 
 Recipes call `browser.read_pages` for a page's title, text, links, meta tags
 and JSON-LD, and `browser.run_script` to run a literal script in each page and

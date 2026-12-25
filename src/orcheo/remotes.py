@@ -511,10 +511,18 @@ class Remotes:
     def catalog(self, conn, catalog):
         """Add every snapshot to a catalog, recommending each connection's
         latest listing. A removed connection's listings stay resolvable,
-        since old locks name them, but are never recommended."""
+        since old locks name them, but are never recommended. An earlier
+        release let a connection take the package `browser`: its listing is
+        recommended only while the connection also has that alias, since
+        otherwise the alias is the bundled server's."""
+        holder = conn.execute(
+            "SELECT connection_id FROM aliases WHERE workspace_id=%s AND alias=%s",
+            (self.workspace, bundled.NAME),
+        ).fetchone()
         for row in conn.execute(
             """
-            SELECT s.record->'manifest' AS manifest, c.record->'removed' AS removed
+            SELECT s.connection_id, s.record->'manifest' AS manifest,
+                c.record->'removed' AS removed
             FROM remote_snapshots s JOIN connections c
                 ON c.workspace_id=s.workspace_id AND c.id=s.connection_id
             WHERE s.workspace_id=%s ORDER BY s.listed
@@ -523,8 +531,12 @@ class Remotes:
         ):
             generated = row["manifest"]
             catalog.register(generated)
-            if not row["removed"]:
-                catalog.recommended[generated["package"]] = generated["version"]
+            if row["removed"] or (
+                generated["package"] == bundled.NAME
+                and (not holder or holder["connection_id"] != row["connection_id"])
+            ):
+                continue
+            catalog.recommended[generated["package"]] = generated["version"]
         return catalog
 
     def observe(self, connection_ids):

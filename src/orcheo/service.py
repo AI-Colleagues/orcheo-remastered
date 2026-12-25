@@ -520,7 +520,7 @@ class Service:
             raise conflict("CONNECTION_UNAVAILABLE", connection=alias)
         binding = self.connection(conn, connection_id)
         if is_remote(binding):
-            return self.remote_pin(catalog, selector, alias, binding)
+            return self.remote_pin(conn, catalog, selector, alias, binding)
         manifest, contract = catalog.resolve(selector["tool"], selector.get("version"))
         if (
             binding["package"] != package
@@ -547,8 +547,7 @@ class Service:
             "contractFingerprint": fingerprint,
         }
 
-    @staticmethod
-    def remote_pin(catalog, selector, alias, binding):
+    def remote_pin(self, conn, catalog, selector, alias, binding):
         """Pin a remote tool to the connection's latest listing. A remote
         tool has no package version: the step pins its fingerprint."""
         package = selector["tool"].partition(".")[0]
@@ -558,8 +557,11 @@ class Service:
             raise conflict("TOOL_NOT_PERMITTED", tool=selector["tool"])
         if not binding["enabled"]:
             raise conflict("CONNECTION_UNAVAILABLE", connection=alias)
-        version = catalog.recommended.get(package)
-        manifest, contract = catalog.resolve(selector["tool"], version)
+        # The connection's own listing, which the catalog needn't recommend.
+        latest = self.remotes.latest(conn, binding["id"])
+        if not latest:
+            raise Diagnostic("UNKNOWN_TOOL", tool=selector["tool"], packageVersion=None)
+        manifest, contract = catalog.resolve(selector["tool"], latest["version"])
         return {
             "version": manifest["version"],
             "manifestDigest": digest(manifest),
@@ -671,13 +673,10 @@ class Service:
                             raise conflict("CONNECTION_REMOVED", connectionId=connection["id"])
                         pin["policyVersion"] = connection["policyVersion"]
                         if is_remote(connection):
-                            listed = catalog.manifests.get(
-                                (connection["package"], catalog.recommended.get(connection["package"]))
-                            )
-                            current = (
-                                (listed or {}).get("tools", {}).get(selector["tool"].partition(".")[2])
-                                or {}
-                            ).get("upstreamFingerprint")
+                            latest = self.remotes.latest(conn, connection["id"])
+                            listed = latest["manifest"]["tools"] if latest else {}
+                            name = selector["tool"].partition(".")[2]
+                            current = listed.get(name, {}).get("upstreamFingerprint")
                         else:
                             current = connection["contracts"].get(selector["tool"])
                         if current != pin["contractFingerprint"]:

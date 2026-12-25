@@ -283,7 +283,8 @@ REF_ALONE = (Draft3Validator, Draft4Validator, Draft6Validator, Draft7Validator)
 def same(first, second):
     """Whether two parts of a schema say the same, which `==` would answer
     wrongly because Python has 1 == True."""
-    return canonical(first) == canonical(second)
+    # `==` stops at the first difference, and serializing reads everything.
+    return first == second and canonical(first) == canonical(second)
 
 
 def both(first, second):
@@ -321,6 +322,8 @@ def beside(target, siblings):
     for group in GROUPS:
         ours = {key: siblings[key] for key in group if key in siblings}
         theirs = {key: target[key] for key in group if key in target}
+        if not ours:
+            continue
         if not theirs or same(ours, theirs):
             merged.update(ours)
         elif (

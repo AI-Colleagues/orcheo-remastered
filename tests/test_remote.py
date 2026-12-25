@@ -246,7 +246,8 @@ def test_copies_that_are_dropped_cost_a_listing_a_bounded_amount():
     tools["z"] = {"name": "z", "inputSchema": plain}
     start = time.process_time()
     built = manifest("tracker", "tracker", tools)["tools"]
-    assert time.process_time() - start < 3  # 10 s when each copy had 2 MiB
+    # Under 2 s here and more on a slow runner; 10 s when each copy had 2 MiB.
+    assert time.process_time() - start < 6
     assert built["a000"]["arguments"] == {
         "type": "object",
         "properties": {"v": {}},

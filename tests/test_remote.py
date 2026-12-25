@@ -767,6 +767,18 @@ BESIDE_A_REF = {
         ),
         [([1], True), ([-1], False), (["a"], False)],
     ),
+    "lets-through-beside-closed": (
+        referring(
+            {"additionalProperties": True},
+            properties={"x": TEXT},
+            additionalProperties=False,
+        ),
+        [({"x": "a"}, True), ({"k": "a"}, False)],
+    ),
+    "items-beside-a-tuple": (
+        referring({"prefixItems": [NUMBER], "items": True}, items=TEXT),
+        [([1], False), (["a", "b"], False)],
+    ),
     "if-beside-then": (
         referring({"then": False}, **{"if": {"type": "string"}}),
         [("a", True)],
@@ -835,6 +847,29 @@ def test_a_referred_type_stays_where_the_compiler_reads_it():
     arguments = arguments["tools"]["f"]["arguments"]
     assert arguments["properties"] == {"k": TEXT, "x": TEXT}
     assert arguments["required"] == ["k"]
+
+
+@pytest.mark.parametrize("anything", [True, {}])
+def test_a_keyword_that_lets_anything_through_hides_no_declaration(anything):
+    """The compiler reads what stands at the top, so `true` on one side must
+    not send what the other declares under `allOf`."""
+    open_object = {**held(k=TEXT), "additionalProperties": anything}
+    for schema in (
+        referring(open_object, properties={"x": NUMBER}),
+        referring(held(k=TEXT), properties={"x": NUMBER}, additionalProperties=anything),
+    ):
+        found = inline_refs(schema)["properties"]["v"]
+        assert found["properties"] == {"k": TEXT, "x": NUMBER}
+        assert found["additionalProperties"] == anything
+    array = {"type": "array"}
+    for schema in (
+        referring({**array, "items": anything}, items=NUMBER),
+        referring({**array, "items": NUMBER}, items=anything),
+    ):
+        assert inline_refs(schema)["properties"]["v"]["items"] == NUMBER
+    both = referring({**array, "items": held(k=TEXT)}, items=held(x=NUMBER))
+    found = inline_refs(both)["properties"]["v"]["items"]
+    assert found["properties"] == {"k": TEXT, "x": NUMBER}
 
 
 def test_an_argument_named_beside_a_ref_is_kept_where_the_ref_hides_it():

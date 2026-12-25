@@ -269,6 +269,8 @@ GROUPS = (
     ("contains", "minContains", "maxContains"),
 )
 GROUPED = frozenset(key for group in GROUPS for key in group)
+# Keywords of those that let anything through when they are `true` or `{}`.
+OPEN = frozenset(("additionalProperties", "items", "additionalItems"))
 UNEVALUATED = frozenset(("unevaluatedProperties", "unevaluatedItems"))
 # Keywords that evaluate properties or items, which the two above pass over.
 EVALUATING = (
@@ -285,6 +287,10 @@ def same(first, second):
     wrongly because Python has 1 == True."""
     # `==` stops at the first difference, and serializing reads everything.
     return first == second and canonical(first) == canonical(second)
+
+
+def lets_through(keyword, value):
+    return keyword in OPEN and (value is True or value == {})
 
 
 def both(first, second):
@@ -324,15 +330,28 @@ def beside(target, siblings):
         theirs = {key: target[key] for key in group if key in target}
         if not ours:
             continue
-        if not theirs or same(ours, theirs):
+        if all(map(lets_through, theirs, theirs.values())) or same(ours, theirs):
+            # The target has nothing here that ours could change.
             merged.update(ours)
-        elif (
-            "properties" in group
-            and "additionalProperties" not in ours.keys() | theirs.keys()
-            and all(isinstance(v, dict) for v in (*ours.values(), *theirs.values()))
+        elif all(map(lets_through, ours, ours.values())):
+            merged.update({**ours, **theirs})
+        elif ours.keys() == theirs.keys() == {"items"} and not any(
+            isinstance(side["items"], list) for side in (ours, theirs)
         ):
-            # Without it, each name and pattern applies on its own.
+            # With no tuple beside them, both apply to every item.
+            merged["items"] = both(theirs["items"], ours["items"])
+        elif "properties" in group and all(
+            lets_through(key, value)
+            or (key != "additionalProperties" and isinstance(value, dict))
+            for side in (ours, theirs)
+            for key, value in side.items()
+        ):
+            # With nothing said of the other properties, each name and pattern
+            # applies on its own.
             for key, declarations in ours.items():
+                if key == "additionalProperties":
+                    merged.setdefault(key, declarations)
+                    continue
                 found = dict(merged.get(key, {}))
                 for name, declaration in declarations.items():
                     found[name] = (

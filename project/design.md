@@ -1822,7 +1822,8 @@ every revision.
   republished. Activate the tested runtime and builds while execution is
   paused and the old worker group has stopped.
 - Submission and claiming both require passing fixture and contract
-  evidence for the active runtime and builds. Publication remains an
+  evidence for the active runtime and builds, with the two exceptions for
+  remote and bundled servers below. Publication remains an
   offline fixture check in the service and records the revision's first
   fixture evidence for the tested combination. It can reuse passing
   package contract evidence already recorded for that combination. A
@@ -1851,6 +1852,9 @@ every revision.
   a workspace with only remote connections, the check reports that the
   contract tests passed; a server build is still approved only after at
   least one passed.
+- The [bundled browser server](#the-bundled-browser-server) has no build
+  either. A check starts it instead of testing one, and its steps need
+  fixture evidence alone unless a check found that it doesn't start.
 - Before resuming after an upgrade, `orcheo doctor` reports a connection
   whose installed server artifacts differ from its approved build as
   `SERVER_BUILD_MISMATCH`, and lists the recipe heads still missing

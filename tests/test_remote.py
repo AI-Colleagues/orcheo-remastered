@@ -7,6 +7,7 @@ import copy
 import ipaddress
 import json
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -16,6 +17,7 @@ import time
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -29,6 +31,7 @@ from orcheo import remote, schemas
 from orcheo.catalog import Catalog
 from orcheo.compiler import approval, compile_locked, compile_source
 from orcheo.core import Diagnostic, new_id
+from orcheo.mcp_server import HINTS
 from orcheo.remote import (
     HTTPSession,
     check_provider_url,
@@ -2485,6 +2488,15 @@ def test_connections_apply_never_takes_a_remote_alias_or_package(tmp_path):
             service.connections_apply(TOKEN, [same_package], dry_run)
     [connection] = service.connections(TOKEN)
     assert (connection["id"], connection["alias"]) == (added["id"], "tracker")
+
+
+def test_sign_in_messages_cover_a_connection_never_signed_in():
+    """`connections apply` declares a remote connection without a sign-in, of
+    which nothing has expired or been refused."""
+    messages = Path(remote.__file__).with_name("console") / "messages.js"
+    [shown] = re.findall(r"^  SIGN_IN_REQUIRED: .*$", messages.read_text(), re.M)
+    for text in (HINTS["SIGN_IN_REQUIRED"], shown):
+        assert "sign-in or access token is missing, expired or was refused" in text
 
 
 @needs_database

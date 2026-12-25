@@ -84,7 +84,7 @@ const MESSAGES = {
   SIGN_IN_FAILED: ["Sign-in failed", "The provider didn't issue tokens for the returned code. Start the sign-in again."],
   SIGN_IN_ISSUER_MISMATCH: ["The sign-in came back from the wrong provider", "The answer didn't name the authorization server that was asked. Start again."],
   SIGN_IN_NOT_OFFERED: ["This server offers no sign-in", "It doesn't publish OAuth metadata Orcheo can use. For a connection that uses an access token, replace the token instead."],
-  SIGN_IN_REQUIRED: ["Sign-in required", "The connection's sign-in or access token expired or was refused. On the Connections page, sign in again or replace the token; the revision needs no change."],
+  SIGN_IN_REQUIRED: ["Sign-in required", "The connection's sign-in or access token is missing, expired or was refused. On the Connections page, sign in again or replace the token; the revision needs no change."],
   SIGN_IN_STATE_MISMATCH: ["This sign-in belongs to another session", "Finish it in the browser tab that started it, or start it again here."],
   TOKEN_NOT_OFFERED: ["This connection uses no access token", "Only a connection added with an access token can have it replaced."],
   TOKEN_REQUIRED: ["The server needs an access token", "It requires authorization but publishes no sign-in metadata. Add it with an access token."],

@@ -168,7 +168,7 @@ HINTS = {
     "TOOL_CONTRACT_CHANGED": "The remote server changed this tool's schema or read-only hint since the revision pinned it, so the step wasn't sent. Resolve with refresh_steps naming the step, update the recipe if its arguments changed, review the new plan and publish.",
     "SCHEMA_CHECK_LIMIT": "Checking a value didn't finish within its limits. For an input, simplify its pattern in the recipe. For an argument or a result, the schema is the remote server's: use another tool, or ask an administrator about the server.",
     "SERVICE_BUSY": "Too many schema checks or connections are in progress. Try again in a few seconds.",
-    "SIGN_IN_REQUIRED": "The remote connection's sign-in or access token expired or was refused. An administrator must sign in again, or replace the token, on the console's Connections page; the revision needs no change.",
+    "SIGN_IN_REQUIRED": "The remote connection's sign-in or access token is missing, expired or was refused. An administrator must sign in again, or replace the token, on the console's Connections page; the revision needs no change.",
     "MCP_UNAUTHORIZED": "The remote server answered 401. An administrator must check the connection on the console's Connections page. A write that was already sent may have happened: check the provider before retrying.",
     "STREAM_LIMIT": "Too many requests are already waiting. Call again without wait_seconds, or once another wait has ended.",
     "PROVIDER_UNAVAILABLE": "The remote connection's sign-in provider couldn't be reached or was temporarily unavailable, so the step wasn't sent. The sign-in is kept: run again later; the revision needs no change.",

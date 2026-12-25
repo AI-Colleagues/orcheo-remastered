@@ -229,15 +229,19 @@ class Linger:
 
 
 class GuardedProtocol(H11Protocol):
-    """Uvicorn's HTTP/1.1 protocol with a deadline for request headers and a
-    cap on connections. Connections already admitted keep being served when
-    the cap is reached; later ones are answered 503 and closed."""
+    """Uvicorn's HTTP/1.1 protocol with a deadline for request headers, one
+    for a client to take more of a reply and a cap on connections.
+    Connections already admitted keep being served when the cap is reached;
+    later ones are answered 503 and closed."""
 
     limits = Limits()
 
     def connection_made(self, transport):
         super().connection_made(transport)
-        self.header_timer = None
+        self.header_timer = self.reply_timer = None
+        # Pause the writer as soon as the socket takes no more, so that a
+        # reply the client never reads is timed however small it is.
+        transport.set_write_buffer_limits(0)
         if len(self.connections) > self.limits.connections:
             self.app = over_capacity
         self.await_headers()
@@ -272,8 +276,37 @@ class GuardedProtocol(H11Protocol):
         if self.conn.their_state is h11.IDLE and not self.transport.is_closing():
             self.transport.close()
 
+    def pause_writing(self):
+        super().pause_writing()
+        self.await_reader()
+
+    def resume_writing(self):
+        self.stop_reply_timer()
+        super().resume_writing()
+
+    def await_reader(self):
+        unsent = self.transport.get_write_buffer_size()
+        self.reply_timer = self.loop.call_later(
+            self.limits.read_seconds, self.reader_overdue, unsent
+        )
+
+    def stop_reply_timer(self):
+        if self.reply_timer is not None:
+            self.reply_timer.cancel()
+            self.reply_timer = None
+
+    def reader_overdue(self, unsent):
+        self.reply_timer = None
+        if self.transport.get_write_buffer_size() < unsent:
+            # The client is reading, if slowly.
+            self.await_reader()
+        else:
+            # Closing would wait for the client to read what is left.
+            self.transport.abort()
+
     def connection_lost(self, exc):
         self.stop_header_timer()
+        self.stop_reply_timer()
         super().connection_lost(exc)
 
 

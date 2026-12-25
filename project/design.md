@@ -1971,6 +1971,7 @@ start when a setting isn't a positive whole number.
 | --- | --- | --- | --- |
 | Request body | API; the proxy rejects anything larger first | `ORCHEO_MAX_BODY_BYTES` | 2 MiB, twice that at `/mcp` |
 | Reading headers and body | Proxy and API | `ORCHEO_READ_TIMEOUT` | 30 seconds |
+| A client taking none of a reply, after which the connection closes | API | `ORCHEO_READ_TIMEOUT` | 30 seconds |
 | Idle keep-alive connections | Uvicorn | `ORCHEO_KEEPALIVE_TIMEOUT` | 5 seconds |
 | Concurrent connections, beyond which the API answers `503` | Uvicorn | `ORCHEO_MAX_CONNECTIONS` | 200 |
 | Open event streams | API, per actor and in total | `ORCHEO_MAX_STREAMS_PER_ACTOR`, `ORCHEO_MAX_STREAMS` | 5 and 100 |
@@ -1983,7 +1984,11 @@ doesn't wait for its request's body, such as that one or a refused method,
 goes out at once. The API then discards the rest of the body for up to
 `ORCHEO_KEEPALIVE_TIMEOUT`, so that a client still sending can read the
 reply, and closes the connection if the body hasn't all arrived: a body that
-nothing reads never holds a connection.
+nothing reads never holds a connection. Nor does a reply that nobody reads.
+While a client's socket takes no more, the API looks every
+`ORCHEO_READ_TIMEOUT` whether it has taken anything since, and drops the
+connection if it hasn't, so a slow client that keeps reading gets all of its
+reply.
 
 **Costly checks.** A remote server writes its tools' schemas and a recipe's
 author writes input patterns, and either can be small and take hours or

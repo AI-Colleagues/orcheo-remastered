@@ -253,6 +253,91 @@ def test_idle_keep_alive_connections_close(limited):
     assert closed(connection, 3)
 
 
+class LargeReplies(StubService):
+    def __init__(self, size):
+        self.size = size
+
+    def workspace_status(self, token):
+        return {**super().workspace_status(token), "blob": "x" * self.size}
+
+
+@pytest.fixture
+def buffered():
+    """A server whose accepted sockets hold little, so that what a client
+    hasn't read stays with the server."""
+    servers = []
+
+    def make(service, **values):
+        instance, thread = start(service, Limits(**values))
+        servers.append((instance, thread))
+        instance.socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        return instance
+
+    yield make
+    for instance, thread in servers:
+        instance.shutdown()
+        instance.server_close()
+        thread.join(timeout=5)
+
+
+def unread(port):
+    """A client that has room for little of a reply until it reads."""
+    connection = socket.socket()
+    connection.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    connection.settimeout(5)
+    connection.connect(("127.0.0.1", port))
+    return connection
+
+
+def released(instance, within):
+    """Whether the server drops every connection within `within` seconds."""
+    deadline = time.monotonic() + within
+    while time.monotonic() < deadline:
+        if not instance.uvicorn.server_state.connections:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+@pytest.mark.parametrize("size, requests", [(40_000, 50), (4_000_000, 1)])
+def test_a_client_that_never_reads_its_replies_is_cut_off(buffered, size, requests):
+    instance = buffered(LargeReplies(size), read_seconds=1, keepalive_seconds=1)
+    connection = unread(instance.server_port)
+    connection.sendall(request_bytes("/workspace", TOKEN) * requests)
+    time.sleep(0.2)
+    assert instance.uvicorn.server_state.connections
+    assert released(instance, 4)
+    connection.close()
+
+
+def test_a_reply_too_small_to_pause_asyncio_by_default_is_timed_too(buffered):
+    """What a socket can't take may be less than asyncio buffers before it
+    pauses a writer, and closing an idle connection would wait for that. So
+    the writer pauses as soon as anything is left."""
+    instance = buffered(StubService())
+    connection = raw(instance.server_port)
+    connection.sendall(request_bytes("/workspace", TOKEN))
+    assert status_of(read_reply(connection)) == 200
+    [protocol] = instance.uvicorn.server_state.connections
+    assert protocol.transport.get_write_buffer_limits() == (0, 0)
+    connection.close()
+
+
+def test_a_client_that_reads_slowly_is_not_cut_off(buffered):
+    instance = buffered(LargeReplies(2_000_000), read_seconds=1)
+    connection = unread(instance.server_port)
+    connection.sendall(request_bytes("/workspace", TOKEN, keep_alive=False))
+    started = time.monotonic()
+    reply = b""
+    while chunk := connection.recv(16384):
+        reply += chunk
+        time.sleep(0.02)
+    connection.close()
+    # Longer than a client may take none of it.
+    assert time.monotonic() - started > 2
+    assert len(reply) > 2_000_000 and reply.endswith(b"}")
+
+
 def test_connections_beyond_the_limit_get_503(limited):
     port = limited(connections=3, read_seconds=30)
     admitted = [raw(port) for _ in range(3)]

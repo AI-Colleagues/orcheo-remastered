@@ -167,4 +167,5 @@ credentials and reviewed repository permissions during deployment.
 Milestones M0 through M4 are accepted. The recorded evidence closes the
 M4 verification gate. On 2026-12-21 the owner added remote servers, schedules
 and webhooks, agent notifications and public access to the MVP, so the release gate now closes
-in M6. Nothing has been merged to `main` or deployed.
+in M6. The MVP's code, through M5, was merged to `main` on 2026-12-25, ahead
+of that gate. It has not been deployed.

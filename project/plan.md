@@ -9,8 +9,9 @@ remote MCP server, run a recipe that uses it on a schedule or webhook
 without anyone watching and have an agent notified of the outcome, all from a browser and an agent session through the public
 HTTPS address of their own server. Use the [release notes example](design.md#a-complete-recipe)
 and the [remote recipe](design.md#a-recipe-that-uses-a-remote-server) as
-the acceptance cases. Nothing is merged to `main` or deployed until the
-MVP release gate in M6 closes.
+the acceptance cases. The MVP's code, through M5, was merged to `main` on
+2026-12-25, ahead of the MVP release gate in M6. The production installation
+is not put to use until that gate closes.
 
 ## Sequence
 
@@ -471,8 +472,8 @@ The supervised takeover test must pass with real tool processes.
 the [verification evidence](acceptance.md), including the approved
 public-release gateway for GitHub provider integration. The release itself
 moved to [M6](#m6--release-the-mvp) when remote servers, notifications and
-public access joined the MVP on 2026-12-21. Nothing was merged to `main` or
-deployed. The acceptance criteria require
+public access joined the MVP on 2026-12-21. Nothing had been merged to
+`main` or deployed by then. The acceptance criteria require
 a clean installation and block release on any unintended call, credential
 leak, cross-workspace access or automatic replay of a write with an unknown
 outcome.
@@ -731,13 +732,20 @@ run's test CA.*
 - [ ] Record the evidence in the [acceptance report](acceptance.md) and
       link it to R01–R21.
 
-**The MVP release gate closes** when the owner accepts that evidence.
-Only then is the work merged to `main` and the production installation put
-to use. The gate blocks on any unintended call, a leaked credential or
-sign-in token, cross-workspace access, automatic replay of a write with an
-unknown outcome, a write by a tool classified as a write without its
-approval, a trigger that fires after it should have paused, or any route
-outside the public list that answers without a token.
+2026-12-25: installation on the production host has started; see the
+[M6 evidence](evidence/m6/README.md). The owner deferred the work that needs a
+second disk for the execution state volume, which includes the restore checks.
+Until it is attached, `orcheo doctor` passes with
+`STATE_VOLUME_NOT_INDEPENDENT` and the gate cannot close.
+
+**The MVP release gate closes** when the owner accepts that evidence. Only
+then is the production installation put to use. The code through M5 is already
+on `main`, merged on 2026-12-25 before this gate. The gate blocks on any
+unintended call, a leaked credential or sign-in token, cross-workspace access,
+automatic replay of a write with an unknown outcome, a write by a tool
+classified as a write without its approval, a trigger that fires after it
+should have paused, or any route outside the public list that answers without
+a token.
 
 ## M7 · Extend the graph language
 

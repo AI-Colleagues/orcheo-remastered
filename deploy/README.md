@@ -20,7 +20,8 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
    `createdb -E UTF8 -T template0 -O orcheo orcheo`. Orcheo refuses any other
    encoding, such as SQL_ASCII, with `DATABASE_ENCODING_UNSUPPORTED`.
    PostgreSQL must have durable commits enabled, with `fsync` and
-   `full_page_writes` on.
+   `full_page_writes` on. For a database you don't run on this host, read
+   [Hosted databases](#hosted-databases) before going on.
 4. **Mount the state volume.** Mount the external execution state volume
    independently of the database and the system disk, preserve it across
    restarts and exclude it from database backups and host snapshots. Give the
@@ -111,6 +112,43 @@ for its `orcheo-api@acme` and `orcheo-worker@acme` units and its
 
 Where this guide names `default.env` or a `@default` unit, use that workspace's.
 
+### Hosted databases
+
+Orcheo needs a session-level connection: the worker and the scheduler hold
+advisory locks and listen for notifications, which a transaction-mode
+connection pooler can't keep. Give `ORCHEO_DSN` the provider's direct or
+session-mode address with TLS, such as
+`postgresql://orcheo@db.example.com:5432/orcheo?sslmode=verify-full&sslrootcert=/etc/orcheo/database-ca.crt`,
+where `sslrootcert` names the provider's CA certificate (for a publicly trusted
+one, the host's `/etc/ssl/certs/ca-certificates.crt`), and put the password in
+`PGPASSWORD` in the environment file rather than in the address.
+
+> **Warning: a hosted database may expose Orcheo's tables.** Some providers
+> serve the `public` schema, where Orcheo creates its tables, through a web
+> API, and give that API's roles full access to every new table there. Anyone
+> with the project's public API key could then read Orcheo's tables or add an
+> operator grant. Orcheo doesn't yet revoke those privileges or check for them.
+
+Use a database with no such API, or turn the API off. If you can't, then
+before `orcheo init`, connected as the login in `ORCHEO_DSN`, stop new tables
+from being granted to the API's roles, named here `api_role`:
+
+```sql
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM api_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM api_role;
+```
+
+After `orcheo init`, and after every `orcheo migrate`, check as the same login
+that this lists nothing:
+
+```sql
+SELECT table_name, grantee, privilege_type FROM information_schema.table_privileges
+WHERE table_schema = 'public' AND grantee IN ('api_role', 'PUBLIC');
+```
+
+If it lists anything, revoke it with `REVOKE ALL ON ALL TABLES IN SCHEMA public
+FROM api_role` and the same for `SEQUENCES`, then check again.
+
 ### Worker supervision
 
 The production worker requires a systemd cgroup. The dedicated external
@@ -186,6 +224,13 @@ server {
 }
 ```
 
+> **Warning: don't let a CDN cache Orcheo.** A CDN or tunnel service in front
+> of the API may tell browsers to keep the console's scripts for hours, although
+> Orcheo sends them with `Cache-Control: no-cache`. After an upgrade a browser
+> then runs old scripts, or old and new together. Set a rule there that bypasses
+> its cache for Orcheo's hostname. A browser that loaded the scripts before the
+> rule keeps them until they expire, unless its cache is cleared.
+
 Then set, in the workspace's environment file, and restart the API:
 
 ```sh
@@ -244,6 +289,12 @@ and apply grants through the operator credential.
 orcheo grants apply editor --permission read --permission publish --token-env EDITOR_TOKEN
 orcheo grants apply runner --permission read --permission execute --token-env RUNNER_TOKEN
 ```
+
+Orcheo accepts any non-empty token you set, and grants don't expire. On a
+public address a weak token can be guessed and a leaked one works until it is
+replaced, so set only long random ones, such as from
+`python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`, and remove
+those no longer used.
 
 Revocation uses the same command with the permissions that remain, or
 `--no-permissions`. Whatever a command leaves out keeps its value, so
@@ -793,6 +844,9 @@ Run local `orcheo` commands as in [Installation](#installation).
    orcheo migrate --json    # after a new Orcheo build
    systemctl restart orcheo-api@default
    ```
+
+   On a [hosted database](#hosted-databases) with a web API, check its roles'
+   privileges again after migrating.
 
 5. **Check compatibility.** Run the compatibility check with the active
    profiles. To approve a compatible patched server build, hash its artifacts

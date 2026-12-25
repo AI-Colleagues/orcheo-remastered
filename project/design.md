@@ -1491,7 +1491,9 @@ not a failed call, so one bad address doesn't end a run: `error` is
 `result_too_large` or `deadline`. A script that returns `NaN` or an infinite
 number fails with `script_failed`. In any text, half of a surrogate pair,
 which UTF-8 can't carry, becomes U+FFFD. A call loads three pages at once,
-gives each 60 seconds and returns what it has after 100.
+gives each 60 seconds and returns what it has after 100. Those 100 include
+starting Chromium, which gets 30: a start that takes longer fails the call
+with `MCP_TOOL_ERROR`.
 
 A result is about the document that was read, which needn't be the first
 answer: a page can move itself on, with a script, a `meta` or header refresh

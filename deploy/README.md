@@ -683,7 +683,8 @@ loopback. Chromium adds its own sandbox around each page where the host allows
 it; `orcheo doctor` reports `BROWSER_SANDBOX_UNAVAILABLE` where it doesn't, as
 on an Ubuntu host whose AppArmor rules restrict user namespaces. It goes
 without only when Chromium itself says the host refuses the sandbox. Any other
-failure to start fails that call, and `orcheo doctor` reports
+failure to start, or a start that takes over 30 seconds, fails that call, and
+`orcheo doctor` reports
 `BROWSER_START_FAILED`, as it also does where the service account can't read
 Chromium's directory: check the system libraries, then access to the
 installation and to `PLAYWRIGHT_BROWSERS_PATH`. The worker

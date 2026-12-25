@@ -39,6 +39,8 @@ from .mcp import PROTOCOL
 # Orcheo waits 120 seconds for a reply, so a call settles what it has first.
 CALL_SECONDS = 100
 PAGE_SECONDS = 60
+# The longest Chromium may take to start. A call's time includes it.
+START_SECONDS = 30
 CONNECT_SECONDS = 15
 # The longest the browser may take to say what it wants of the proxy.
 OPENING_SECONDS = 30
@@ -815,8 +817,12 @@ class Browser:
         self.sandboxed = False
 
     async def start(self):
+        """Start Chromium, unless it is running, within START_SECONDS."""
         if self.browser and self.browser.is_connected():
             return
+        await asyncio.wait_for(self.open(), START_SECONDS)
+
+    async def open(self):
         from playwright.async_api import Error, async_playwright
 
         await self.gate.start()
@@ -842,6 +848,9 @@ class Browser:
                 "bypass": "<-loopback>",
             },
             args=FLAGS,
+            # Giving up on the wait in start() doesn't reach the process: this
+            # has Playwright end one that hangs as it starts.
+            timeout=START_SECONDS * 1000,
         )
         try:
             # A sandbox can also fail only when a page's process starts.
@@ -1049,6 +1058,8 @@ class Browser:
                 pass
 
     async def call(self, tool, arguments):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + CALL_SECONDS
         await self.start()
         urls = arguments["urls"]
         slots = asyncio.Semaphore(CONCURRENCY)
@@ -1063,7 +1074,7 @@ class Browser:
                     return empty_page(tool, url, "timeout")
 
         tasks = [asyncio.create_task(one(url)) for url in urls]
-        done, pending = await asyncio.wait(tasks, timeout=CALL_SECONDS)
+        done, pending = await asyncio.wait(tasks, timeout=deadline - loop.time())
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)

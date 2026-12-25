@@ -1980,6 +1980,10 @@ def test_launch_keeps_off_what_the_limits_cannot_hold():
     # Chromium's own sandbox, unless it can't be had.
     assert launched["chromium_sandbox"] is True and server.sandboxed is True
     assert raised is None
+    # Playwright's own limit is longer than Orcheo waits for a call.
+    assert launched["timeout"] == browser.START_SECONDS * 1000
+    assert browser.START_SECONDS < bundled.PROBE_SECONDS
+    assert browser.CALL_SECONDS < bundled.TIMEOUT
 
 
 # What Chromium, and Playwright for it, say of a host that refuses the sandbox.
@@ -2046,6 +2050,65 @@ def test_nothing_is_opened_unless_the_filter_is_in_place(fails_at):
     server, launched, [made], raised = start_with(RuntimeError("no"), fails_at=fails_at)
     assert str(raised) == "no"
     assert made.closed and server.browser is None and server.filter is None
+
+
+@pytest.mark.parametrize("hangs_at", ["launch", "new_page"])
+def test_a_browser_that_does_not_start_in_time_fails_its_call(monkeypatch, hangs_at):
+    monkeypatch.setattr(browser, "START_SECONDS", 0.2)
+    closed = []
+
+    async def step(name):
+        if name == hangs_at:
+            await asyncio.sleep(30)
+
+    class Chromium:
+        async def new_page(self):
+            await step("new_page")
+
+        async def close(self):
+            closed.append(True)
+
+    class Playwright:
+        class chromium:
+            @staticmethod
+            async def launch(**options):
+                await step("launch")
+                return Chromium()
+
+    async def go():
+        server = browser.Browser(browser.Gate())
+        server.playwright = Playwright()
+        started = time.monotonic()
+        arguments = {"urls": ["https://events.example/"]}
+        with pytest.raises(asyncio.TimeoutError):
+            await server.call("read_pages", arguments)
+        server.gate.server.close()
+        return server, time.monotonic() - started
+
+    server, took = asyncio.run(go())
+    assert took < 5 and server.browser is None
+    # One that launched isn't left running.
+    assert closed == ([True] if hangs_at == "new_page" else [])
+
+
+def test_the_time_chromium_takes_to_start_is_part_of_the_calls(monkeypatch):
+    monkeypatch.setattr(browser, "CALL_SECONDS", 2.5)
+
+    async def visit(tool, url, arguments):
+        await asyncio.sleep(30)
+
+    server = stubbed(visit)
+
+    async def start():
+        await asyncio.sleep(2)
+
+    server.start = start
+    started = time.monotonic()
+    result = asyncio.run(
+        server.call("read_pages", {"urls": ["https://events.example/"]})
+    )
+    assert [page["error"] for page in result["pages"]] == ["deadline"]
+    assert time.monotonic() - started < 3.5
 
 
 def stubbed(visit):

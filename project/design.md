@@ -1446,10 +1446,12 @@ Chromium and its system libraries are installed apart from the runtime, so
 `orcheo runtime check` starts it when a revision it checks uses the
 connection, as `orcheo doctor` does but without loading a page. If Chromium
 doesn't start, the check blocks those revisions, sets `browser` in its reply
-to the diagnostic code and records the failure, and their runs are refused
-with `CONTRACT_EVIDENCE_REQUIRED` until a check passes. Approving a server
-build doesn't depend on it. A revision that no check has covered runs without
-one, and fails with `BROWSER_NOT_INSTALLED` if there is no Chromium. The check runs in the API's process, so the API's unit
+to the diagnostic code and records the failure. Until a check passes, every run
+of a revision that calls the browser is refused with
+`CONTRACT_EVIDENCE_REQUIRED`, of one published since too. Approving a server
+build doesn't depend on it. Where no check has recorded a result for this
+runtime, a run starts without one, and fails with `BROWSER_NOT_INSTALLED` if
+there is no Chromium. The check runs in the API's process, so the API's unit
 allows for a browser.
 
 The name `browser` is reserved: no new connection or package can take it, and

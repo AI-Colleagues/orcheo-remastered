@@ -640,9 +640,10 @@ Chromium somewhere else, set `PLAYWRIGHT_BROWSERS_PATH` both for that command
 and in the workspace's environment file.
 
 Where a revision calls the browser, `orcheo runtime check` starts Chromium in
-the API's process. If it doesn't start, the check blocks those revisions,
-names the problem under `browser`, and they can't run until a check passes.
-A revision published since needs no check to run.
+the API's process. If it doesn't start, the check blocks those revisions and
+names the problem under `browser`. Until a check passes, no revision that
+calls the browser can run, one published since included. Fix the problem, then
+run the check again.
 
 The name `browser` is now Orcheo's. A connection of yours that already has the
 alias keeps it, and recipes can't call the bundled server while it does. To
@@ -682,7 +683,8 @@ on an Ubuntu host whose AppArmor rules restrict user namespaces. The worker
 unit allows 2 GB and 512 tasks for the browser, and the API unit 1.5 GB and
 512 tasks, for the runtime check. A page that needs more memory than the worker
 has should fail alone: the unit sets `OOMPolicy=continue`, so that the kernel
-ending one of the browser's processes doesn't stop the worker.
+ending one of the browser's processes doesn't stop the worker. That hasn't been
+tried on a Linux host.
 
 ## Remote MCP servers
 

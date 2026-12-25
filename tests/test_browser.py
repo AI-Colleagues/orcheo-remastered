@@ -2061,7 +2061,10 @@ def test_the_runtime_check_starts_the_browser(tmp_path, monkeypatch):
     # No run starts on a check that found it couldn't.
     with pytest.raises(Diagnostic, match="CONTRACT_EVIDENCE_REQUIRED"):
         run_reading(service, revision, address)
+    later = publish_reading(service, revision)[0]
+    with pytest.raises(Diagnostic, match="CONTRACT_EVIDENCE_REQUIRED"):
+        run_reading(service, later, address)
     result = check_runtime(service)
     assert result["browser"] is None and result["contractTestsPassed"] is True
     assert result["blocked"] == []
-    assert run_reading(service, revision, address)["state"] == "succeeded"
+    assert run_reading(service, later, address)["state"] == "succeeded"

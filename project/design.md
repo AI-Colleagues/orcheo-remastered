@@ -1463,6 +1463,9 @@ never recommended, and one at the bundled server's version is ignored, which
 `orcheo doctor` reports with `PACKAGE_NAME_IN_USE`. Its other versions resolve
 when a recipe names one, so revisions that pinned them keep running after a
 passing `orcheo runtime check`, which blocks those that pinned the ignored one.
+A connection to such a package has its contract tests run only for the
+revisions that pin it, so `orcheo servers approve` approves no build for it
+before there is one.
 Contracts are frozen for no package version of the built-in connection, so
 what an earlier release froze for such a package doesn't stop the bundled
 tools from being published.

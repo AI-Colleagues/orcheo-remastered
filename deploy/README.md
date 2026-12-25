@@ -733,9 +733,10 @@ most one run, so a sender's retries are safe.
 A trigger pauses itself, and records a `trigger.paused` event, when one of
 its runs fails or ends with an unknown outcome, when its revision can no
 longer run, when its owner loses execute access and when a loss is
-acknowledged. While a trigger is paused, the runs it has queued wait, and the
-worker goes on with other runs. Read the run that paused it before resuming
-with `orcheo triggers update <trigger> --resume`: a run with an unknown
+acknowledged. A run queued under a former owner who has since lost execute
+access fails with `ACCESS_REVOKED` without pausing it. While a trigger is
+paused, the runs it has queued wait, and the worker goes on with other runs.
+Read the run that paused it before resuming with `orcheo triggers update <trigger> --resume`: a run with an unknown
 outcome may have written, and the queued runs start once the trigger resumes,
 so first cancel with `orcheo runs cancel <run>` those that shouldn't.
 Deleting a trigger cancels its queued runs. Point a trigger at a fixed revision with

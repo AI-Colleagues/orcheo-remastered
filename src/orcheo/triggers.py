@@ -362,7 +362,8 @@ def load(conn, workspace, trigger_id, lock=False):
 def pause_for_run(conn, workspace, run):
     """Called when a run reaches a final state. A triggered run that fails
     pauses its trigger, and one that ends unknown always does, so a write
-    whose outcome is unknown isn't repeated. A cancelled run doesn't."""
+    whose outcome is unknown isn't repeated. A cancelled run doesn't, and
+    nor does a former owner's run that fails for that owner's lost access."""
     trigger_id = run.get("trigger")
     if not trigger_id or run["state"] not in ("failed", "unknown"):
         return
@@ -372,6 +373,14 @@ def pause_for_run(conn, workspace, run):
     if run["state"] == "failed" and run["revision"] != trigger["revision"]:
         return
     code = run_finished(run, "")["code"] or "RUN_FAILED"
+    # A run queued before the trigger changed hands acts as its former owner,
+    # whose lost access says nothing about what the trigger runs now.
+    if (
+        run["state"] == "failed"
+        and code == "ACCESS_REVOKED"
+        and run["actor"] != trigger["owner"]
+    ):
+        return
     pause(conn, workspace, trigger, code, run=run["id"])
 
 

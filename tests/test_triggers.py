@@ -658,6 +658,57 @@ def test_queued_runs_of_a_paused_trigger_wait_for_it(tmp_path):
 
 
 @needs_database
+def test_a_former_owners_queued_runs_do_not_pause_a_taken_over_trigger(tmp_path):
+    service, published, reviewed = setup(tmp_path)
+    leaver = "leaver-token-for-tests-000000"
+    service.change_grant(TOKEN, "leaver", ["read", "execute"], leaver)
+    trigger = webhook(
+        service,
+        published,
+        reviewed,
+        config={"scheme": "bearer", "inputs": {"repo": "/repo"}},
+        token=leaver,
+    )
+
+    def delivered(number):
+        status, firing = service.triggers.deliver(
+            trigger["id"],
+            {"Authorization": f"Bearer {trigger['secret']}"},
+            json.dumps({"repo": "widget", "delivery": number}).encode(),
+        )
+        assert status == 202
+        return firing["run"]
+
+    def outcome(run):
+        run = service.get_run(TOKEN, run)
+        codes = [d["code"] for d in run["diagnostics"]]
+        return run["state"], codes[-1] if codes else None
+
+    first, *held = [delivered(number) for number in range(3)]
+    service.change_grant(TOKEN, "leaver", ["read"])
+    assert claimed(service)
+    # While the trigger is still the leaver's, their failed run pauses it.
+    assert outcome(first) == ("failed", "ACCESS_REVOKED")
+    paused = service.triggers.get(TOKEN, trigger["id"])
+    assert paused["pausedReason"] == "ACCESS_REVOKED"
+
+    service.triggers.update(
+        TOKEN,
+        trigger["id"],
+        {"revision": published["revision"], "approval": reviewed},
+    )
+    after = delivered(3)
+    while claimed(service):
+        pass
+    # What the leaver queued still fails, but no longer says anything about
+    # the trigger, whose runs now act as its new owner.
+    assert [outcome(run) for run in held] == [("failed", "ACCESS_REVOKED")] * 2
+    assert outcome(after) == ("succeeded", None)
+    taken = service.triggers.get(TOKEN, trigger["id"])
+    assert (taken["owner"], taken["state"]) == ("operator", "active")
+
+
+@needs_database
 def test_deleting_a_trigger_cancels_its_queued_runs(tmp_path):
     service, published, reviewed = setup(tmp_path)
     trigger, [first, second] = queued_deliveries(service, published, reviewed, 2)

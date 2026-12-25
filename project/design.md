@@ -1475,7 +1475,8 @@ failure.
   another.
 - **Pause.** A trigger pauses itself, and the transaction records a
   `trigger.paused` event with the reason, when one of its runs of its
-  current revision fails, when any of its runs ends `unknown`, when a firing
+  current revision fails, other than a former owner's that fails with
+  `ACCESS_REVOKED`, when any of its runs ends `unknown`, when a firing
   finds its revision not executable, when its owner lacks execute access,
   when its next due time can't be worked out, such as for a time zone the
   host no longer has (`INVALID_SCHEDULE`), which leaves other schedules
@@ -1490,7 +1491,9 @@ failure.
   count toward the trigger's unfinished runs and start once it is resumed or
   pointed at another revision, each with the revision and approval it was
   accepted with, so whoever resumes it cancels first those that shouldn't
-  run. A run already running finishes. Deleting a trigger cancels its queued
+  run. Each also keeps the owner it was accepted from, so a former owner's
+  who has since lost execute access fails with `ACCESS_REVOKED` without
+  pausing the trigger again. A run already running finishes. Deleting a trigger cancels its queued
   runs with `TRIGGER_DELETED` and keeps its other runs.
 - **Secrets.** Orcheo generates a webhook secret, encrypts it with the
   credential key and shows it once in the console when a person creates

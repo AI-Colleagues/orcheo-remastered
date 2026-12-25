@@ -1117,7 +1117,11 @@ blocked revisions, the triggers on them and an impact digest, and applies with
   snapshots and every revision and run that names it stay readable;
 - frees its alias and package name for a new connection;
 - deletes its tokens and pending sign-ins, revoking a sign-in at the provider
-  when it supports that;
+  when it supports that. The record changes first and the sign-in is deleted
+  after, so a process that stops in between leaves the sign-in stored. Removing
+  the connection again then revokes and deletes it, and `orcheo doctor` warns
+  until it has. No start-up task does this: Orcheo contacts a provider only when
+  asked to;
 - fails every later use of a pinned step with `CONNECTION_REMOVED`, before
   anything is sent: queued runs, running runs at their next step, new runs,
   resolving from a revision that carries the pin and trigger firings, which

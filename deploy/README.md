@@ -701,6 +701,16 @@ resolve it with `refresh_steps` against another connection and publish.
 connection. For a connection that a connections file declares, delete its
 entry too, or the next `orcheo connections apply` is refused.
 
+If Orcheo stops in the middle of a removal, the connection is gone from the
+console but its sign-in may still be stored and not revoked. `orcheo doctor`
+then warns `CONNECTION_REMOVED` with the connection's ID. Finish the removal
+with an administrator's token:
+
+```sh
+curl -X POST -d '{}' -H "Authorization: Bearer $ORCHEO_TOKEN" \
+  http://127.0.0.1:8745/connections/<id>/remove
+```
+
 Adding, signing in, listing again, changing, disconnecting and removing are
 recorded in the audit log. `orcheo doctor` checks that `ORCHEO_CREDENTIAL_KEY` reads
 every stored sign-in, without contacting the servers.

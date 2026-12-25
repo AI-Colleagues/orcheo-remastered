@@ -824,6 +824,15 @@ def check_connections(report, env, profiles, conn, workspace):
     for row in rows:
         record = row["record"]
         if record.get("removed"):
+            if record["id"] in statuses:
+                report.add(
+                    f"connection {record['id']}",
+                    "warn",
+                    "CONNECTION_REMOVED",
+                    "Its removal stopped before its sign-in was revoked and "
+                    "deleted. Finish it: POST /connections/<id>/remove with an "
+                    "administrator's token.",
+                )
             continue
         name = f"connection {row['alias'] or record.get('alias') or record['id']}"
         if not record.get("enabled"):

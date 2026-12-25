@@ -809,6 +809,11 @@ rules forbid nested user namespaces was only simulated, with bubblewrap's
 it is removed, the suite passes, and both tools read public sites over HTTPS.
 The test of a WebSocket over HTTP/2 needs `node`.
 
+2026-12-25, after a further review: the guards on Chromium's sandbox and on the
+server's environment had had no test, whatever the line above says, and now
+have one. Each of the review's fixes has a test that fails without it, and the
+suite passes on macOS with `--synthetic`.
+
 Deferred by the owner on 2026-12-25: whatever else the crawler workflows need
 is settled when they migrate.
 

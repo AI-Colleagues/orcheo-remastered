@@ -15,6 +15,7 @@ import threading
 import time
 import tracemalloc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -26,7 +27,7 @@ from psycopg.types.json import Jsonb
 
 from orcheo import browser, bundled, doctor
 from orcheo.compatibility import runtime_check
-from orcheo.compiler import compile_locked
+from orcheo.compiler import compile_locked, compile_source
 from orcheo.core import Diagnostic, new_id
 from orcheo.mcp import StdioSession, fingerprint
 from test_service import TOKEN, compatibility, environment, publish, work
@@ -309,6 +310,27 @@ def test_manifest_matches_the_server():
         "browser.read_pages",
         "browser.run_script",
     ]
+
+
+@pytest.mark.parametrize(
+    "script", ["script=state.code", '**{"script": state.code}']
+)
+def test_a_script_is_never_taken_from_state(script):
+    """A script is reviewed with the recipe; only `arg` comes from a run."""
+    source = f"""
+from orcheo import END, START, Input, StateGraph, state, tool
+
+run = tool("browser.run_script")
+
+graph = StateGraph(inputs={{"code": Input(str, min_length=1)}})
+graph.add_node("go", run(urls=["https://events.example/"], {script}))
+graph.add_edge(START, "go")
+graph.add_edge("go", END)
+
+workflow = graph.compile(name="x", output={{"pages": state.go.pages}})
+"""
+    with pytest.raises(Diagnostic, match="LITERAL_ARGUMENT_REQUIRED"):
+        compile_source(source)
 
 
 @pytest.mark.parametrize(
@@ -622,6 +644,7 @@ def test_launch_needs_chromium(monkeypatch, tmp_path):
 
 def test_launch_is_sandboxed_with_the_network(monkeypatch):
     monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    monkeypatch.setenv("ORCHEO_PAYLOAD_KEY", "secret")
     monkeypatch.setattr(bundled, "installed", lambda env=None: True)
     monkeypatch.setattr(os, "uname", lambda: SimpleNamespace(sysname="Linux"))
     command, env = bundled.launch()
@@ -636,8 +659,30 @@ def test_launch_is_sandboxed_with_the_network(monkeypatch):
     # Everything is read only, and the application is visible.
     assert "--bind" not in command
     assert sys.prefix in command
-    assert env["PLAYWRIGHT_BROWSERS_PATH"] == "0"
-    assert browser.ALLOW not in env
+    # Nothing else of the host is shown: not its settings, keys or state.
+    shown = {command[i + 1] for i, part in enumerate(command) if part == "--ro-bind"}
+    assert shown <= {
+        "/usr",
+        "/lib",
+        "/lib64",
+        "/etc/ssl/certs",
+        "/etc/resolv.conf",
+        "/etc/hosts",
+        "/etc/nsswitch.conf",
+        "/etc/fonts",
+        sys.prefix,
+        sys.base_prefix,
+        str(Path(sys.executable).resolve().parents[1]),
+        str(Path(bundled.__file__).parent),
+    }
+    # The worker's own environment holds its keys and database. None of it
+    # reaches the processes that open pages.
+    assert env == {
+        "LANG": "C.UTF-8",
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/tmp",
+        "PLAYWRIGHT_BROWSERS_PATH": "0",
+    }
 
 
 @chromium
@@ -1055,10 +1100,12 @@ def test_downloads_are_refused(inside, sites):
     assert saved == [None]
 
 
-def test_launch_keeps_off_what_the_limits_cannot_hold():
-    """Some of these change nothing a test can see while the proxy is in
-    place, so they are checked as the arguments Chromium gets."""
-    launched = {}
+def start_with(refuses_sandbox=False):
+    """Start a server over a stand-in for Playwright. Returns the server and
+    the options of each attempt to launch Chromium."""
+    from playwright.async_api import Error
+
+    launched = []
 
     class Session:
         def on(self, *args):
@@ -1082,15 +1129,25 @@ def test_launch_keeps_off_what_the_limits_cannot_hold():
         class chromium:
             @staticmethod
             async def launch(**options):
-                launched.update(options)
+                launched.append(options)
+                if refuses_sandbox and options["chromium_sandbox"]:
+                    raise Error("No usable sandbox")
                 return Chromium()
 
     async def go():
         server = browser.Browser(browser.Gate())
         server.playwright = Playwright()
-        await server.launch(True)
+        await server.start()
+        server.gate.server.close()
+        return server
 
-    asyncio.run(go())
+    return asyncio.run(go()), launched
+
+
+def test_launch_keeps_off_what_the_limits_cannot_hold():
+    """Some of these change nothing a test can see while the proxy is in
+    place, so they are checked as the arguments Chromium gets."""
+    server, [launched] = start_with()
     assert set(launched["args"]) == {
         "--disable-shared-workers",
         "--disable-blink-features=FetchLaterAPI",
@@ -1098,6 +1155,14 @@ def test_launch_keeps_off_what_the_limits_cannot_hold():
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     }
     assert launched["proxy"]["bypass"] == "<-loopback>"
+    # Chromium's own sandbox, unless it can't be had.
+    assert launched["chromium_sandbox"] is True and server.sandboxed is True
+
+
+def test_chromium_goes_without_its_sandbox_only_when_refused():
+    server, launched = start_with(refuses_sandbox=True)
+    assert [options["chromium_sandbox"] for options in launched] == [True, False]
+    assert server.sandboxed is False
 
 
 def stubbed(visit):

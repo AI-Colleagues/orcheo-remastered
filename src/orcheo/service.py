@@ -1745,6 +1745,12 @@ class Service:
                     "INSERT INTO connections VALUES (%s,%s,%s) ON CONFLICT(workspace_id,id) DO UPDATE SET record=excluded.record",
                     (self.workspace, id, Jsonb(record)),
                 )
+                # A local rename releases the old alias, including a legacy
+                # browser alias that otherwise shadows the bundled server.
+                conn.execute(
+                    "DELETE FROM aliases WHERE workspace_id=%s AND connection_id=%s AND alias<>%s",
+                    (self.workspace, id, alias),
+                )
                 conn.execute(
                     "INSERT INTO aliases VALUES (%s,%s,%s) ON CONFLICT(workspace_id,alias) DO UPDATE SET connection_id=excluded.connection_id",
                     (self.workspace, alias, id),

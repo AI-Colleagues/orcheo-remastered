@@ -1120,7 +1120,7 @@ def tool_list(package):
             "description": contract["summary"],
             "inputSchema": contract["arguments"],
             "outputSchema": contract["result"],
-            "annotations": {"readOnlyHint": True},
+            "annotations": {"readOnlyHint": contract["effect"] == "read"},
         }
         for name, contract in package["tools"].items()
     ]

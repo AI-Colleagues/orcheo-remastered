@@ -1456,8 +1456,10 @@ allows for a browser.
 
 The name `browser` is reserved: no new connection or package can take it, and
 no other connection can be given it as an alias. A connection that already had
-the alias keeps it, and the built-in one has none until that connection is
-renamed, if it is remote, or removed. The built-in connection resolves against
+the alias keeps it until renamed or removed. Renaming a local connection with
+`connections apply` releases its previous alias in the same transaction. The
+built-in one gets the alias back when the legacy connection releases it. The
+built-in connection resolves against
 the bundled manifest. A package `browser` that an earlier release registered is
 never recommended, and one at the bundled server's version is ignored, which
 `orcheo doctor` reports with `PACKAGE_NAME_IN_USE`. Its other versions resolve

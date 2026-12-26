@@ -412,6 +412,10 @@ orcheo runtime check --json
 orcheo workspace resume --json
 ```
 
+Changing a local connection's alias in the file releases its previous alias.
+Published revisions keep their connection IDs. If a legacy local connection
+held `browser`, renaming it restores the bundled server under that alias.
+
 Run `orcheo doctor` once more. Every check should pass. Then start the
 worker.
 

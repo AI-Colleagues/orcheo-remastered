@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from psycopg.types.json import Jsonb
 
-from orcheo import browser, bundled, doctor, worker
+from orcheo import browser, bundled, doctor, remote, worker
 from orcheo import compatibility as compatibility_module
 from orcheo import service as service_module
 from orcheo.catalog import Catalog
@@ -331,6 +331,15 @@ def test_manifest_matches_the_server():
         "browser.read_pages",
         "browser.run_script",
     ]
+
+
+def test_exported_browser_tools_require_write_approval_when_imported_remotely():
+    listed = browser.tool_list(browser.manifest())
+    imported = remote.manifest("external", "external", {t["name"]: t for t in listed})
+    assert set(imported["tools"]) == {"read_pages", "run_script"}
+    for tool in listed:
+        assert tool["annotations"]["readOnlyHint"] is False
+        assert imported["tools"][tool["name"]]["effect"] == "write"
 
 
 @pytest.mark.parametrize(
@@ -2689,6 +2698,30 @@ def test_a_connection_that_already_had_the_alias_keeps_it(tmp_path):
     assert listed["browser"]["id"] == bundled.CONNECTION_ID
 
 
+@database
+def test_renaming_a_legacy_local_browser_alias_restores_the_builtin(tmp_path):
+    service, connections, _ = environment(tmp_path)
+    local = connections[0]
+    with service.storage.transaction(write=True) as (conn, _, _):
+        conn.execute(
+            "UPDATE aliases SET alias='browser' WHERE workspace_id=%s AND connection_id=%s",
+            (service.workspace, local["id"]),
+        )
+    renamed = {**local, "alias": "renamed"}
+    service.connections_apply(TOKEN, [renamed], True)
+    with service.storage.transaction() as (conn, _, _):
+        assert service.aliases(conn)["browser"] == local["id"]
+    service.connections_apply(TOKEN, [renamed], False)
+    listed = service.connections(TOKEN)
+    assert [(item["alias"], item["id"]) for item in listed if item["alias"] == "browser"] == [
+        ("browser", bundled.CONNECTION_ID)
+    ]
+    assert [item["id"] for item in listed if item["alias"] == "renamed"] == [local["id"]]
+    source = ONE_STEP.format(tool='"browser.read_pages"', arguments="urls=[state.value]")
+    lock = service.resolve(TOKEN, "release-notes", source, "new")["lock"]
+    assert lock["plan"]["steps"]["read"]["pin"]["connectionId"] == bundled.CONNECTION_ID
+
+
 # One step that calls `tool` with `arguments`, taking a value from the run.
 ONE_STEP = """
 from orcheo import END, START, Input, StateGraph, state, tool
@@ -2845,7 +2878,7 @@ def test_a_package_that_had_the_name_is_ignored(tmp_path):
             item["check"]
             for item in report.checks
             if item.get("code") == "PACKAGE_NAME_IN_USE"
-        ] == ["package browser 1.0.0"]
+        ] == [f"package browser {bundled.VERSION}"]
 
         # A connection to it, as one of the older release's would be. The
         # runtime check still finishes, and blocks what uses the connection.
@@ -3334,7 +3367,8 @@ def test_a_failed_browser_check_does_not_outlive_its_runtime(tmp_path, monkeypat
     def start(revision):
         key = service.epoch(TOKEN)["epoch"] + ":" + new_id()
         inputs = {"site": address}
-        service.submit(TOKEN, "release-notes", revision, inputs, [], None, key)
+        preview = service.preview_revision(TOKEN, "release-notes", revision)
+        service.submit(TOKEN, "release-notes", revision, inputs, ["read"], preview["approval"], key)
 
     with pytest.raises(Diagnostic, match="CONTRACT_EVIDENCE_REQUIRED"):
         start(revision)

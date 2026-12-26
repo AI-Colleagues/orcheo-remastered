@@ -866,6 +866,13 @@ class Service:
                 if manifest.get("kind") == "remote":
                     # Already kept in this workspace's remote snapshots.
                     continue
+                if (
+                    manifest["package"] == bundled.NAME
+                    and manifest["version"] in bundled.RESERVED_VERSIONS
+                ):
+                    # The runtime ships this manifest. Persisting it as a
+                    # registered package makes an upgrade look like a collision.
+                    continue
                 conn.execute(
                     "INSERT INTO packages VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
                     (manifest["package"], manifest["version"], Jsonb(manifest)),

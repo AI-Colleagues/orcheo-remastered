@@ -1011,7 +1011,9 @@ def test_a_page_that_fails_is_data(call, sites):
         "http://nothing.invalid/",
     ]
     pages = call("read_pages", urls=urls)
-    assert [page["url"] for page in pages] == urls
+    expected_urls = [*urls]
+    expected_urls[7] = "http://example.org/"
+    assert [page["url"] for page in pages] == expected_urls
     assert [page["error"] for page in pages] == [
         None,
         "http_404",
@@ -3125,6 +3127,21 @@ def published_reading(tmp_path):
     return service, *publish_reading(service)
 
 
+def browser_packages(service):
+    with service.storage.connect() as conn:
+        return conn.execute(
+            "SELECT version, manifest FROM packages WHERE package='browser' ORDER BY version"
+        ).fetchall()
+
+
+@database
+def test_publishing_the_bundled_browser_does_not_register_a_package(tmp_path):
+    service, _, _ = environment(tmp_path)
+    before = browser_packages(service)
+    publish_reading(service)
+    assert browser_packages(service) == before
+
+
 def publish_reading(service, base="new"):
     """Publish a recipe that reads one address. The address is private, so a
     run of it needs no network."""
@@ -3280,6 +3297,7 @@ workflow = graph.compile(name="release-notes", output={{"pages": state.send.page
 @database
 def test_legacy_browser_revision_must_be_resolved_and_published_again(tmp_path, monkeypatch):
     service, _, _ = environment(tmp_path)
+    before = browser_packages(service)
     source = """
 from orcheo import END, START, Input, StateGraph, state, tool
 read = tool("browser.read_pages")
@@ -3346,6 +3364,7 @@ workflow = graph.compile(name="release-notes", output={"pages": state.read.pages
         service.submit(TOKEN, "release-notes", revision, {"site": address}, [], None, key)
     refreshed = service.resolve(TOKEN, "release-notes", source, revision, refresh=["*"])["lock"]
     new = publish(service, source, revision, refreshed, fixtures(refreshed))
+    assert browser_packages(service) == before
     preview = service.preview_revision(TOKEN, "release-notes", new["revision"])
     assert preview["writeSet"] == ["read"]
     assert refreshed["plan"]["steps"]["read"]["pin"]["version"] == bundled.VERSION

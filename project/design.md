@@ -1470,7 +1470,9 @@ revisions that pin it, so `orcheo servers approve` approves no build for it
 before there is one.
 Contracts are frozen for no package version of the built-in connection, so
 what an earlier release froze for such a package doesn't stop the bundled
-tools from being published.
+tools from being published. Publishing also leaves the bundled manifest in the
+runtime. It does not insert it into the shared table of registered packages,
+where a later runtime could mistake it for a conflicting registration.
 
 An earlier release also let a remote connection take the package `browser`.
 Its listing is recommended only while the connection has the alias too. Under

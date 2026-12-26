@@ -11,6 +11,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import psycopg
 import pytest
 from cryptography.fernet import Fernet
 from jsonschema import Draft202012Validator
@@ -548,6 +549,32 @@ def test_runtime_evidence_required_and_rechecked_at_claim(tmp_path):
     assert service.get_run(TOKEN, ready["id"])["state"] == "succeeded"
 
 
+def test_session_settings_survive_a_pooler_that_drops_startup_options(
+    tmp_path, monkeypatch
+):
+    service, _, _ = environment(tmp_path)
+    real = psycopg.connect
+
+    def pooled(dsn, **options):
+        # What a session has when the pooler passes none of Orcheo's on.
+        options["options"] = (
+            "-c synchronous_commit=off -c statement_timeout=120000 -c lock_timeout=0"
+        )
+        return real(dsn, **options)
+
+    monkeypatch.setattr(psycopg, "connect", pooled)
+    with service.storage.connect() as conn:
+        assert conn.isolation_level == psycopg.IsolationLevel.REPEATABLE_READ
+        conn.execute("SELECT 1")
+        conn.rollback()
+        settings = conn.execute(
+            "SELECT current_setting('synchronous_commit') AS commit, "
+            "current_setting('statement_timeout') AS statement, "
+            "current_setting('lock_timeout') AS lock"
+        ).fetchone()
+    assert settings == {"commit": "on", "statement": "15s", "lock": "15s"}
+
+
 def test_pending_head_requires_exact_transaction_identity(tmp_path):
     service, _, _ = environment(tmp_path)
     with service.storage.lock(), service.storage.connect() as conn:
@@ -643,11 +670,17 @@ def test_cancel_waits_for_dispatch_send_boundary(tmp_path, monkeypatch):
     assert (exports / "attempts").read_text().splitlines() == ["write"]
 
 
-def test_http_cli_end_to_end(tmp_path):
+def test_http_end_to_end(tmp_path, monkeypatch):
+    """Publish and run over HTTP, as the Linux checks do; review offline and
+    administer with the CLI."""
     import json
     import subprocess
     from threading import Thread
     from orcheo.api import create_server
+    from orcheo.cli import api
+
+    monkeypatch.syspath_prepend(ROOT / "project/checks")
+    import service_calls
 
     service, _, exports = environment(tmp_path)
     compatibility(service)
@@ -655,15 +688,16 @@ def test_http_cli_end_to_end(tmp_path):
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
     env = {
-        **os.environ,
         "ORCHEO_URL": f"http://127.0.0.1:{server.server_port}",
         "ORCHEO_TOKEN": TOKEN,
     }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
 
     def cli(*args):
         process = subprocess.run(
             [sys.executable, "-m", "orcheo.cli", *map(str, args), "--json"],
-            env=env,
+            env={**os.environ, **env},
             capture_output=True,
         )
         response = json.loads(process.stdout)
@@ -674,83 +708,60 @@ def test_http_cli_end_to_end(tmp_path):
         recipe = tmp_path / "recipe.py"
         recipe.write_text(SOURCE)
         candidate = tmp_path / "candidate.lock.json"
-        resolved = cli(
-            "recipes", "resolve", recipe, "--base", "new", "--lock-out", candidate
-        )
+        resolved = service_calls.resolve(RECIPE, recipe, "new", candidate)
         expected = fixtures(read_json(candidate))
         fixture_dir = tmp_path / "fixtures"
         fixture_dir.mkdir()
         for filename, fixture in expected.items():
             (fixture_dir / filename).write_text(json.dumps(fixture))
-        published = cli(
-            "publish",
+        published = service_calls.publish(
             recipe,
-            "--base",
             "new",
-            "--lock",
-            candidate,
-            "--accept-pin-changes",
-            resolved["planDigest"],
-            "--fixture",
             fixture_dir,
+            lock_file=candidate,
+            accepted=resolved["planDigest"],
         )
+        reference = f"release-notes@{published['revision']}"
+        stored = api("GET", f"/recipes/{RECIPE}/revisions/{published['revision']}")
         review = tmp_path / "review.py"
-        cli("recipes", "get", f"release-notes@{published['revision']}", "--out", review)
+        review.write_text(stored["source"])
+        (tmp_path / "review.lock.json").write_text(json.dumps(stored["lock"]))
         inputs = tmp_path / "inputs.json"
         inputs.write_text(json.dumps(INPUTS))
         plan = cli("preview", review, "--input", inputs)
         # The server previews the stored revision and hands back the same
-        # approval as an offline review of its exported copy.
-        approval_file = tmp_path / "approval.json"
-        served = cli(
-            "recipes",
-            "preview",
-            f"release-notes@{published['revision']}",
-            "--input",
-            inputs,
-            "--approval-out",
-            approval_file,
+        # approval as an offline review of its source and lock.
+        served = api(
+            "POST",
+            f"/recipes/{RECIPE}/revisions/{published['revision']}/preview",
+            {"inputs": INPUTS},
         )
-        assert served["approval"] == plan["approval"] == read_json(approval_file)
+        assert served["approval"] == plan["approval"]
         assert served["writeSet"] == ["save"] and served["readiness"] == {
             "executable": True
         }
         assert [call["args"] for call in served["calls"]] == [
             call["args"] for call in plan["calls"]
         ]
-        key = cli("runs", "new-key")["key"]
-        args = [
-            "run",
-            f"release-notes@{published['revision']}",
-            "--input",
-            inputs,
-            "--allow-write",
-            "save",
-            "--approval-file",
-            approval_file,
-            "--key",
-            key,
-        ]
-        queued = cli(*args)
-        # The same approval as JSON text is the same request.
-        inline = [
-            *args[: args.index("--approval-file")],
-            "--approval",
-            json.dumps(plan["approval"]),
-            *args[args.index("--key") :],
-        ]
-        assert cli(*inline)["id"] == queued["id"]
+        key = service_calls.new_key()
+        queued = service_calls.submit(
+            reference, inputs, key, approval=served["approval"]
+        )
+        # The approval from the offline review is the same request.
+        inline = service_calls.submit(reference, inputs, key, approval=plan["approval"])
+        assert inline["id"] == queued["id"]
         work(service)
-        result = cli(*args, "--wait")
+        result = service_calls.submit(
+            reference, inputs, key, approval=served["approval"], wait=10
+        )
         assert result["id"] == queued["id"] and result["state"] == "succeeded"
-        fetched = cli("runs", "get", result["id"])
+        fetched = service_calls.get_run(result["id"])
         assert fetched["outputs"] == {"tag": "v2.1.0"}
         assert [step["sent"] for step in fetched["steps"]] == [True, True]
-        listed = cli("runs", "list", "--recipe", RECIPE, "--state", "succeeded")
+        listed = api("GET", f"/runs?recipe={RECIPE}&state=succeeded")
         assert [item["id"] for item in listed["runs"]] == [result["id"]]
-        assert cli("runs", "list", "--state", "failed")["runs"] == []
-        recipes = cli("recipes", "list")
-        assert [(item["recipe"], item["head"]) for item in recipes] == [
+        assert api("GET", "/runs?state=failed")["runs"] == []
+        assert [(item["recipe"], item["head"]) for item in api("GET", "/recipes")] == [
             (RECIPE, published["revision"])
         ]
         grants = cli("grants", "list")["grants"]
@@ -939,7 +950,7 @@ def paused_check(tmp_path, monkeypatch, meanwhile):
 def test_firings_and_deliveries_leave_a_compatibility_check_standing(
     tmp_path, monkeypatch
 ):
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime
 
     recorded = []
 
@@ -960,15 +971,13 @@ def test_firings_and_deliveries_leave_a_compatibility_check_standing(
                 "webhook": {"scheme": "bearer"},
             },
         )
-        service.triggers.create(
+        scheduled = service.triggers.create(
             TOKEN,
             {**base, "inputs": INPUTS, "schedule": {"cron": "* * * * *"}},
         )
-        recorded.extend(
-            service.triggers.fire_due(
-                datetime.now(timezone.utc) + timedelta(seconds=61)
-            )
-        )
+        # When it is due. Later than the grace would record it as missed.
+        due = datetime.fromisoformat(scheduled["schedule"]["next"])
+        recorded.extend(service.triggers.fire_due(due))
         recorded.append(
             service.triggers.deliver(
                 hook["id"], {"Authorization": f"Bearer {hook['secret']}"}, b"{}"
@@ -1164,8 +1173,8 @@ def test_access_revocation_between_read_and_writer(tmp_path, monkeypatch):
     service, _, exports = environment(tmp_path)
     published = publish(service)
     compatibility(service)
-    service.change_grant(TOKEN, "runner", ["read", "execute"], "test-runner-credential")
-    runner = "test-runner-credential"
+    service.change_grant(TOKEN, "runner", ["read", "execute"], "test-runner-credential-test-secret")
+    runner = "test-runner-credential-test-secret"
     key = service.epoch(runner)["epoch"] + ":" + new_id()
     reviewed = approval(
         service.workspace, RECIPE, published["revision"], published["planDigest"]
@@ -1321,7 +1330,7 @@ def test_console_inspection_operations(tmp_path):
 
 def test_grants_and_audit_are_visible_only_to_administrators(tmp_path):
     service, _, _ = environment(tmp_path)
-    viewer_token = "viewer-token-for-isolated-tests"
+    viewer_token = "viewer-token-for-isolated-tests-test-secret"
     service.change_grant(TOKEN, "viewer", ["read"], viewer_token, "viewer@example.test")
     service.change_grant(
         TOKEN, "mailer", ["execute", "read"], None, "Mail@Example.test"
@@ -1387,15 +1396,15 @@ def test_a_state_file_that_cannot_be_read_is_left_as_it_is(tmp_path, monkeypatch
 def test_a_grant_change_keeps_what_it_leaves_out(tmp_path):
     service, _, _ = environment(tmp_path)
     service.change_grant(
-        TOKEN, "runner", ["read", "execute"], "runner-token-for-grant-tests"
+        TOKEN, "runner", ["read", "execute"], "runner-token-for-grant-tests-test-secret"
     )
-    replacement = "replacement-token-for-grant-tests"
+    replacement = "replacement-token-for-grant-tests-test-secret"
     changed = service.change_grant(TOKEN, "runner", None, replacement)
     assert changed["permissions"] == ["read", "execute"]
     assert service.epoch(replacement)["epoch"]
     assert service.change_grant(TOKEN, "runner", [])["permissions"] == []
     # A new actor given no permissions has none.
-    added = service.change_grant(TOKEN, "new", None, "new-token-for-grant-tests")
+    added = service.change_grant(TOKEN, "new", None, "new-token-for-grant-tests-test-secret")
     assert added["permissions"] == []
 
 
@@ -1406,10 +1415,10 @@ def test_the_last_administrator_with_a_token_keeps_administer(tmp_path):
     for permissions in ([], ["read"]):
         with pytest.raises(Diagnostic, match="LAST_ADMINISTRATOR"):
             service.change_grant(TOKEN, "operator", permissions)
-    rotated = "rotated-operator-token-for-tests"
+    rotated = "rotated-operator-token-for-tests-test-secret"
     changed = service.change_grant(TOKEN, "operator", None, rotated)
     assert changed["permissions"] == ["read", "publish", "execute", "administer"]
-    second = "second-administrator-token-for-tests"
+    second = "second-administrator-token-for-tests-test-secret"
     service.change_grant(rotated, "second", ["administer"], second)
     changed = service.change_grant(second, "operator", ["read"])
     assert changed["permissions"] == ["read"]
@@ -1418,7 +1427,7 @@ def test_the_last_administrator_with_a_token_keeps_administer(tmp_path):
 def test_a_caller_is_refused_before_their_request_costs_work(tmp_path, monkeypatch):
     service, *_ = environment(tmp_path)
     lock = service.resolve(TOKEN, RECIPE, SOURCE, "new")["lock"]
-    service.change_grant(TOKEN, "viewer", ["read"], "viewer-token-for-tests")
+    service.change_grant(TOKEN, "viewer", ["read"], "viewer-token-for-tests-test-secret")
     worked = []
 
     def work(*args, **kwargs):
@@ -1445,7 +1454,7 @@ def test_a_caller_is_refused_before_their_request_costs_work(tmp_path, monkeypat
             }
         },
     }
-    for token in ("not-a-token", "viewer-token-for-tests"):
+    for token in ("not-a-token", "viewer-token-for-tests-test-secret"):
         for operation in (
             lambda: service.register_package(token, manifest),
             lambda: service.resolve(token, RECIPE, SOURCE, "new"),
@@ -1456,3 +1465,31 @@ def test_a_caller_is_refused_before_their_request_costs_work(tmp_path, monkeypat
             with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
                 operation()
     assert not worked
+
+
+def test_a_removed_local_connection_stays_out_of_checks_and_the_file(tmp_path):
+    service, connections, _ = environment(tmp_path)
+    published = publish(service)
+    compatibility(service)
+    source = connections[0]
+    preview = service.remotes.remove(TOKEN, source["id"], dry_run=True)
+    assert [item["revision"] for item in preview["blocked"]] == [published["revision"]]
+    service.remotes.remove(TOKEN, source["id"], accept=preview["impactDigest"])
+    assert [item["alias"] for item in service.connections(TOKEN)] == ["browser", "docs"]
+
+    # A file that still lists it can't bring it back; one without it applies.
+    with pytest.raises(Diagnostic, match="CONNECTION_REMOVED"):
+        service.connections_apply(TOKEN, connections, True)
+    service.connections_apply(TOKEN, connections[1:], False)
+
+    # A runtime check neither tests it nor reports its revisions.
+    admin = lambda conn: service.authorize(conn, TOKEN, "administer")
+    service.storage.pause(admin, True)
+    result = runtime_check(service, TOKEN, synthetic=True)
+    service.storage.pause(admin, False)
+    assert result["contractTestsPassed"]
+    assert published["revision"] not in result["blocked"]
+    with service.storage.transaction() as (conn, _, _):
+        record = service.revision(conn, RECIPE, published["revision"])
+        with pytest.raises(Diagnostic, match="CONNECTION_REMOVED"):
+            service.executable(conn, record)

@@ -27,6 +27,9 @@ uv run --locked python project/checks/langgraph_semantics.py
 uv run --locked pytest -q
 ```
 
+Tests that start Chromium are skipped until
+`uv run --locked orcheo browser install` has run.
+
 Without a database, the database tests are skipped. To run them, point
 `ORCHEO_TEST_DSN` at a disposable PostgreSQL 17 database. Each test
 creates its own workspace there and leaves it behind.
@@ -52,6 +55,7 @@ CI has no linter. A quick check for undefined names and syntax errors is
 | CLI | `src/orcheo/cli.py` (`orcheo` entry point) |
 | Service, storage and history | `src/orcheo/service.py`, `storage.py`, `core.py` |
 | Worker and tool calls | `src/orcheo/worker.py`, `runtime.py`, `mcp.py` (stdio), `remote.py` (Streamable HTTP) |
+| Bundled browser server | `src/orcheo/browser.py` (the server), `bundled.py` (connection, launch, install), `manifests/browser.json` |
 | Remote connections and sign-in | `src/orcheo/remotes.py` |
 | Triggers and events | `src/orcheo/triggers.py`, `events.py` |
 | HTTP API and production server | `src/orcheo/api.py` (routes), `web.py` (Starlette/Uvicorn, console, public routes), `auth.py` |

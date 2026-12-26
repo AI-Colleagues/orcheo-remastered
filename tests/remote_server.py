@@ -151,6 +151,9 @@ class RemoteServer:
         self.refresh_counter = 0
         self.refresh_delay = 0
         self.metadata_document = False
+        # A client registered by hand, as (id, secret), at a provider that
+        # offers no way to register.
+        self.hand_registered = None
         self.redirect = None
         self.on_call = None
         self.fail_refresh = False
@@ -214,6 +217,8 @@ class RemoteServer:
 
     def secrets_seen(self):
         values = set(self.access) | set(self.refresh) | {self.static_token}
+        if self.hand_registered:
+            values.add(self.hand_registered[1])
         return {value for value in values if value}
 
     # OAuth
@@ -328,7 +333,9 @@ class RemoteServer:
                         "response_types_supported": ["code"],
                         "grant_types_supported": ["authorization_code", "refresh_token"],
                     }
-                    if outer.metadata_document:
+                    if outer.hand_registered:
+                        pass
+                    elif outer.metadata_document:
                         metadata["client_id_metadata_document_supported"] = True
                     else:
                         metadata["registration_endpoint"] = outer.base + "/as/register"
@@ -336,7 +343,12 @@ class RemoteServer:
                 if path == "/as/authorize":
                     query = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
                     client = query.get("client_id")
-                    if client not in outer.clients and not client.startswith("http"):
+                    registered = outer.hand_registered and client == outer.hand_registered[0]
+                    if (
+                        not registered
+                        and client not in outer.clients
+                        and not client.startswith("http")
+                    ):
                         return self.reply(400, {"error": "invalid_client"})
                     if (
                         query.get("response_type") != "code"
@@ -628,6 +640,10 @@ class RemoteServer:
                 if path != "/as/token":
                     return self.reply(404, {"error": "not_found"})
                 grant = form.get("grant_type")
+                if outer.hand_registered and (
+                    (form.get("client_id"), form.get("client_secret")) != outer.hand_registered
+                ):
+                    return self.reply(401, {"error": "invalid_client"})
                 if grant == "authorization_code":
                     request = outer.codes.pop(form.get("code"), None)
                     if (

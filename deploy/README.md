@@ -15,12 +15,22 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
 2. **Install Orcheo.** Place a clean copy of this project in `/opt/orcheo`,
    install the pinned dependencies with `uv sync --locked --no-dev` and give
    the service account read access to the installation and MCP artifacts.
+   Then fetch the [browser server](#the-browser-server)'s Chromium, as the
+   user that ran `uv sync`, after its system libraries (Ubuntu or Debian).
+   The first library is needed to run Playwright itself:
+
+   ```sh
+   sudo apt-get install -y libatomic1
+   sudo /opt/orcheo/.venv/bin/python -I -m playwright install-deps chromium
+   /opt/orcheo/.venv/bin/orcheo browser install
+   ```
 3. **Create the database.** Create a standalone database and login for
    Orcheo with UTF8 encoding, for example
    `createdb -E UTF8 -T template0 -O orcheo orcheo`. Orcheo refuses any other
    encoding, such as SQL_ASCII, with `DATABASE_ENCODING_UNSUPPORTED`.
    PostgreSQL must have durable commits enabled, with `fsync` and
-   `full_page_writes` on.
+   `full_page_writes` on. For a database you don't run on this host, read
+   [Hosted databases](#hosted-databases) before going on.
 4. **Mount the state volume.** Mount the external execution state volume
    independently of the database and the system disk, preserve it across
    restarts and exclude it from database backups and host snapshots. Give the
@@ -44,17 +54,20 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
    account needs either. Fill it in, quoting a value that has spaces or
    shell characters, since `sh` reads it too; single quotes take a value
    exactly as written. Create the payload key once with
-   `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`
+   `/opt/orcheo/.venv/bin/python -I -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`
    and back it up independently: a restored workspace needs the same key.
-   Generate a high-entropy operator token. Credentials belong in the
-   service's environment or credential store.
+   Generate a high-entropy operator token, for example with
+   `/opt/orcheo/.venv/bin/python -I -c 'import secrets; print(secrets.token_urlsafe(32))'`.
+   New grant tokens must be 32 to 1024 characters without whitespace.
+   Credentials belong in the service's environment or credential store.
 7. **Place the profile template.** Copy
    [profiles.example.toml](profiles.example.toml) to the path in
    `ORCHEO_PROFILES`. Its reviewed values are completed during
    [server curation](#curate-server-builds). A host that uses only
    [remote servers](#remote-mcp-servers) needs no profile file: remove the
    `ORCHEO_PROFILES` line from its environment file, and `orcheo doctor`
-   skips the sandbox and profile checks.
+   skips the profile checks, and the sandbox check too unless the browser is
+   installed.
 8. **Initialize the workspace,** once:
 
    ```sh
@@ -84,7 +97,8 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
     ```
 
 `orcheo doctor` checks the platform, systemd, cgroup v2, a trial bubblewrap
-sandbox as the service account when a local server profile is configured, the
+sandbox as the service account when a local server profile is configured or
+the browser is installed, whether the browser starts in that sandbox, the
 configuration, PostgreSQL's version, encoding and durability settings, the
 schema and workspace, history against the state volume and that volume's
 independence, whether the payload key matches stored data, the server profiles
@@ -110,6 +124,46 @@ for its `orcheo-api@acme` and `orcheo-worker@acme` units and its
   or the workspace's own hostname behind the proxy.
 
 Where this guide names `default.env` or a `@default` unit, use that workspace's.
+
+### Hosted databases
+
+Orcheo needs a session-level connection: the worker and the scheduler hold
+advisory locks and listen for notifications, which a transaction-mode
+connection pooler can't keep. Give `ORCHEO_DSN` the provider's direct or
+session-mode address with TLS, such as
+`postgresql://orcheo@db.example.com:5432/orcheo?sslmode=verify-full&sslrootcert=/etc/orcheo/database-ca.crt`,
+where `sslrootcert` names the provider's CA certificate (for a publicly trusted
+one, the host's `/etc/ssl/certs/ca-certificates.crt`), and put the password in
+`PGPASSWORD` in the environment file rather than in the address.
+
+> **Warning: a hosted database may expose Orcheo's tables.** Some providers
+> serve the `public` schema, where Orcheo creates its tables, through a web
+> API, and give that API's roles full access to every new table there. Anyone
+> with the project's public API key could then read Orcheo's tables or add an
+> operator grant. Orcheo revokes privileges on its tables from PUBLIC and the
+> roles `anon`, `authenticated` and `service_role` when present during
+> `init` and `migrate`. Doctor checks those roles for effective access.
+
+Use a database with no such API, or turn the API off where possible. Run
+migrations as the table owner. If your provider uses other web API role names,
+before `orcheo init`, connected as the login in `ORCHEO_DSN`, stop new tables
+from being granted to the API's roles, named here `api_role`:
+
+```sql
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM api_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM api_role;
+```
+
+For those additional roles, after `orcheo init` and every `orcheo migrate`, check as the same login
+that this lists nothing:
+
+```sql
+SELECT table_name, grantee, privilege_type FROM information_schema.table_privileges
+WHERE table_schema = 'public' AND grantee IN ('api_role', 'PUBLIC');
+```
+
+If it lists anything, revoke it with `REVOKE ALL ON ALL TABLES IN SCHEMA public
+FROM api_role` and the same for `SEQUENCES`, then check again.
 
 ### Worker supervision
 
@@ -186,6 +240,18 @@ server {
 }
 ```
 
+> **Warning: don't let a CDN cache Orcheo.** A CDN or tunnel service in front
+> of the API may tell browsers to keep the console's scripts for hours, although
+> Orcheo sends them with `Cache-Control: no-cache`. After an upgrade a browser
+> then runs old scripts, or old and new together. Set a rule there that bypasses
+> its cache for Orcheo's hostname. A browser that loaded the scripts before the
+> rule keeps them until they expire, unless its cache is cleared.
+
+Keep the bypass rule for the Orcheo hostname across upgrades. Console
+responses use `no-cache` and an ETag for revalidation. A CDN rule can
+override those headers, so verify the headers at the public address after
+changing the CDN configuration.
+
 Then set, in the workspace's environment file, and restart the API:
 
 ```sh
@@ -245,12 +311,28 @@ orcheo grants apply editor --permission read --permission publish --token-env ED
 orcheo grants apply runner --permission read --permission execute --token-env RUNNER_TOKEN
 ```
 
+New grant tokens must be 32 to 1024 characters without whitespace. Generate
+them randomly with `python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))'`.
+Existing tokens remain valid until replaced or removed. Grants and their
+tokens do not expire automatically. Rotate tokens regularly and remove unused
+ones. Email and OAuth sessions expire separately.
+
 Revocation uses the same command with the permissions that remain, or
 `--no-permissions`. Whatever a command leaves out keeps its value, so
 `orcheo grants apply editor --token-env EDITOR_TOKEN` replaces only the token.
 A variable that is unset or empty is an error (`CREDENTIAL_REQUIRED`), and the
 last administrator with a token keeps `administer` (`LAST_ADMINISTRATOR`).
-Review who has access with `orcheo grants list --json`, which shows each
+Administrators also add and change users on the console's Workspace page, and
+create, replace and remove their access tokens there. **Add user** takes an
+email address, **Create an access token**, or both; a script's or agent's
+account needs no email address. Orcheo makes the token and shows it once. It
+doesn't expire, so remove it when its job ends. Replacing or removing one there
+stops it at once and disconnects the agents approved with it; email sign-ins
+stay. Removing the last administrator token is refused
+(`LAST_ADMINISTRATOR`). Setting a token with `orcheo grants apply` ends every
+session and agent connection of that actor.
+
+Review who has access there or with `orcheo grants list --json`, which shows each
 actor's permissions, email address and whether it has a token, never the
 token itself. Administrative actions, including grant and connection
 changes, package registration, pauses, compatibility checks and loss
@@ -340,6 +422,10 @@ orcheo runtime check --json
 orcheo workspace resume --json
 ```
 
+Changing a local connection's alias in the file releases its previous alias.
+Published revisions keep their connection IDs. If a legacy local connection
+held `browser`, renaming it restores the bundled server under that alias.
+
 Run `orcheo doctor` once more. Every check should pass. Then start the
 worker.
 
@@ -349,88 +435,54 @@ systemctl enable --now orcheo-worker@default
 
 Review any blocked revisions and provide `--accept-impact <impact-digest>`
 when an applied connection change blocks existing revisions. To change only
-policies in a recipe, resolve its candidate with `--refresh-policies`. An agent can export reviewed public package metadata
+policies in a recipe, choose **New revision** on its console page and take each
+connection's current policy. An agent can export reviewed public package metadata
 with `orcheo packages snapshot --out catalog.json` and set `ORCHEO_CATALOG`
 to that snapshot for local search and compilation.
 
 ## Review and publish the release recipe
 
-Copy the [example recipe](../project/examples/release.py) and its
-[fixtures](../project/examples/fixtures) into a working directory. Retain the
-example fixture inputs as synthetic data.
+People publish and run recipes in the [web console](#web-console), and agents
+with the [MCP tools](#ai-agents); the CLI only checks recipes offline. Copy the
+[example recipe](../project/examples/release.py) and its
+[fixtures](../project/examples/fixtures) to the computer you use the console
+from. Retain the example fixture inputs as synthetic data.
 
-```sh
-orcheo recipes resolve release.py --base new --lock-out release.candidate.lock.json --json
-orcheo preview release.py --lock release.candidate.lock.json --json
-```
+1. Signed in with publish access, open **Recipes** and choose **New recipe**.
+   Open `release.py`, choose **Check recipe**, review the plan and the pins it
+   resolved, and accept them.
+2. Copy the reviewed source and docs connection IDs from your connection review
+   into the corresponding `expectTarget.connectionId` fields of the fixtures.
+   Each fixture must reflect independently reviewed targets. Keep the four
+   missing/null/blank body fixtures to prove the write never starts in those
+   cases.
+3. Open the fixtures on the page and choose **Publish revision**. Publication
+   runs every fixture against the plan without calling a server, then stores
+   the source, lock, fixture contents and an immutable revision ID.
+4. Open the revision and choose to run it. Enter the approved owner and
+   repository, review each call's resolved arguments, authorize the write
+   steps and submit. The run page shows each step and the named outputs.
 
-Copy the reviewed source and docs connection IDs from your connection review
-into the corresponding `expectTarget.connectionId` fields of the fixtures.
-Each fixture must reflect independently reviewed targets. Keep the four
-missing/null/blank body fixtures to prove the write never starts in those cases.
-
-```sh
-orcheo test release.py --lock release.candidate.lock.json --fixture fixtures --json
-orcheo publish release.py --base new --lock release.candidate.lock.json \
-  --accept-pin-changes "$reviewed_plan_digest" --fixture fixtures --json
-```
-
-Set `reviewed_plan_digest` to the candidate digest after review. Publication
-stores the source, lock, passing fixture contents and immutable revision ID.
-Retrieve that exact revision and prepare an input JSON file containing the
-approved owner and repository.
-
-```sh
-orcheo recipes history release-notes --json
-orcheo recipes get "release-notes@$revision" --out review.py --json
-orcheo test review.py --fixture review.fixtures --json
-orcheo preview review.py --input input.json --json
-orcheo runs new-key --json
-orcheo run "release-notes@$revision" --input input.json --allow-write save \
-  --approval "$approval" --key "$request_key" --wait --json
-orcheo runs get "$run_id" --json
-```
-
-Use the published revision ID, serialized approval object from its exact
-preview, full request key and returned run ID. Save the original complete
-request key before sending a request. Retries reuse it with the original
-payload across clients. A deliberate new submission uses a newly generated
-key. The approved write set and revision-specific approval are checked in
-addition to the actor's access.
-
-Once a revision is reviewed, later runs, such as one step of a manual
-deployment, need no local copy. Preview the stored revision on the server,
-which also writes its approval, then submit with that file:
-
-```sh
-orcheo recipes preview "release-notes@$revision" --input input.json \
-  --approval-out approval.json --json
-orcheo runs new-key --json
-orcheo run "release-notes@$revision" --input input.json --allow-write save \
-  --approval-file approval.json --key "$request_key" --wait --json
-```
-
-The preview lists each call with its resolved arguments and the write set
-to pass to `--allow-write`. It exits with code `3` and the blocking
-diagnostic when the revision can't run now, for example before
-`orcheo runtime check` after an upgrade, so a deployment script stops before
-submitting. The approval names the revision, not its inputs, so keep
-`approval.json` with the deployment and reuse it for every run of that
-revision. Generate a new request key for each deliberate run. With `--wait`,
-`orcheo run` exits `0` when the run succeeded, `4` when it failed or was
-cancelled, `5` when its outcome is unknown and `6` when the wait timed out.
-A release without notes ends `failed` before the write is sent, so it
-changes nothing but still exits `4`.
+A release without notes ends `failed` before the write is sent, so it changes
+nothing. A revision that can't run now, for example before
+`orcheo runtime check` after an upgrade, is refused with the blocking
+diagnostic. For a deployment script that should start a run, create a
+[webhook](#schedules-and-webhooks) that verifies a bearer secret and have the
+script post to it.
 
 Compare the exported bytes and reported tag with the known release. Treat the
 export as untrusted Markdown. In particular, avoid running embedded script
 content in an MDX or other executable documentation build.
 
-To edit the destination, update only the `path` argument and the corresponding
-successful fixture expectation, rerun preview and fixtures, then publish
-with `--base "$revision" --lock review.lock.json`. Argument-only changes
-preserve the existing pins. Approve the new revision separately. Older
-revisions retain their original source, route, targets and destination.
+To edit the destination, choose **New revision from this one**, update only the
+`path` argument and the corresponding successful fixture expectation, check
+the recipe and publish. Argument-only changes preserve the existing pins.
+Approve the new revision separately. Older revisions retain their original
+source, route, targets and destination.
+
+To check a published revision offline, download its source, lock and fixtures
+from its console page, keep the lock beside the source, and run `orcheo
+validate`, `preview` or `test` on it.
 
 ## Web console
 
@@ -454,8 +506,8 @@ session storage until you sign out or close the tab, and sends it only to the
 API. A duplicate of a tab signed in by email asks you to sign in again, so
 that each tab has its own session. The console shows only the controls the
 token's permissions allow, and the API enforces the same permissions.
-Administrators also see every grant and the audit log on the Workspace page.
-Give people who only inspect recipes and runs a read-only grant.
+Administrators also add and change users and read the audit log on the
+Workspace page. Give people who only inspect recipes and runs a read-only grant.
 
 ```sh
 orcheo grants apply viewer --permission read --token-env VIEWER_TOKEN
@@ -467,24 +519,41 @@ resumes. The console's compatibility check is `orcheo runtime check` and has the
 same requirements: execution paused and the worker service stopped, because the
 check takes the host's execution slot. Stop it with
 `systemctl stop orcheo-worker@<workspace>` and start it again after resuming.
-Publishing, connection and grant changes, server approval and loss
-acknowledgment stay in the CLI. A browser can't hold whole numbers beyond
-±9007199254740991 exactly, so the console refuses them; pass such inputs
-with the CLI.
+Connections files, package registration, server approval, loss acknowledgment
+and setting an actor's token to a chosen value stay in the CLI. A browser can't
+hold whole numbers beyond ±9007199254740991 exactly, so the console refuses
+them; an agent or the HTTP API can send such inputs.
+
+The publish page keeps what you haven't published until the tab is closed or
+reloaded. If someone else publishes meanwhile, your draft stays on the revision
+it was written against until you choose to build on the new one. **Discard
+draft** starts again from the head. A form for a trigger, a connection's tools
+or a user's access saves nothing if someone changed those settings after you
+opened it; open it again and repeat your change.
 
 ## Sign-in by email
 
 People can sign in to the console, and approve agents, with a one-time code
-sent to the email address on their grant. Add an address to a grant, with or
+sent to the email address on their grant. To limit this to your organization's
+addresses, set `ORCHEO_EMAIL_DOMAINS`, a comma-separated list such as
+`example.com`; subdomains must be listed themselves. If this list, a
+`ORCHEO_SMTP_*` setting or `ORCHEO_PUBLIC_URL` can't be read, `orcheo serve`
+stops with `SERVICE_CONFIGURATION_REQUIRED` naming the setting, and
+`orcheo doctor` reports it. Add an address to a grant, with or
 without a token:
 
 ```sh
-orcheo grants apply ada --permission read --permission execute --email ada@example.com
+orcheo grants apply ada --permission read --permission publish --permission execute --permission administer --email ada@example.com
 ```
 
+Once an administrator can sign in, they add everyone else on the Workspace
+page.
+
 Set the `ORCHEO_SMTP_*` variables and `ORCHEO_PUBLIC_URL` in the workspace's
-environment file (see `workspace.env.example`) and restart the API. Without
-`ORCHEO_SMTP_HOST`, the console offers only token sign-in. For local
+environment file (see `workspace.env.example`) and restart the API. With
+`ORCHEO_SMTP_HOST` set, the console offers only email sign-in, so give each
+person's grant an address first. Grant tokens still work for the CLI,
+`orcheo mcp` and the API. Without it, the console offers only token sign-in. For local
 development only, `ORCHEO_AUTH_LOG_CODES=1` writes codes to the API's
 standard error instead of sending them.
 
@@ -508,7 +577,8 @@ reach the API without the proxy.
 
 Signing in starts a session: an access token valid for 15 minutes, renewed by
 the console with a refresh token that changes on every use. A session ends
-after 12 hours, when you sign out, when the grant's email or token changes, or
+after 12 hours, when you sign out, when the grant's email or token changes (a
+token changed on the Workspace page ends only what the old token approved), or
 when history is recovered from a backup. It always acts with the grant's
 current permissions. The database stores only digests of codes and tokens.
 
@@ -573,6 +643,78 @@ follow `GET /events/stream`, a server-sent event stream that resumes from
 `EVENT_CURSOR_STALE` and the first cursor of the new history, so a client
 rereads instead of skipping events.
 
+## The browser server
+
+Every workspace has a `browser` connection that reads public web pages. It
+ships with Orcheo, so it has no profile, connections file or approval: the
+worker starts it for a run that calls it. Run `orcheo browser install` once,
+and again after an upgrade that changes the Playwright version. Until then its
+tools fail with `BROWSER_NOT_INSTALLED` and `orcheo doctor` warns. To keep
+Chromium somewhere else, set `PLAYWRIGHT_BROWSERS_PATH` both for that command
+and in the workspace's environment file.
+
+Where a revision calls the browser, `orcheo runtime check` starts Chromium in
+the API's process. If it doesn't start, the check blocks those revisions and
+names the problem under `browser`. Until a check passes, no revision that
+calls the browser can run, one published since included. Fix the problem, then
+run the check again.
+
+The name `browser` is now Orcheo's. A connection of yours that already has the
+alias keeps it, and recipes can't call the bundled server while it does. To
+free the name, rename a remote connection in the console, or remove a local
+one. Recipes then reach a renamed connection by naming its new alias with
+`connection=`. If its package is `browser` too, `orcheo nodes search` and
+offline validation list Orcheo's tools under that package and not the
+connection's own; remove it and add it again to give it another package name.
+
+Recipes reach a package `browser` of yours only by naming its version, and
+revisions that pinned one keep running after `orcheo runtime check`. Where its
+version is the bundled one's, `1.0.0`, it is ignored: the check blocks the
+revisions that pinned it, and `orcheo doctor` warns with `PACKAGE_NAME_IN_USE`.
+Register it under another name, add a connection to it and publish those
+recipes again.
+
+Recipes call `browser.read_pages` for a page's title, text, links, meta tags
+and JSON-LD, and `browser.run_script` to run a literal script in each page and
+return what it returns. `orcheo nodes show browser.run_script --json` gives the
+arguments. A page too long for its 500 kB result is cut by `read_pages`, which
+sets `truncated`. The [design](../project/design.md#the-bundled-browser-server)
+lists what the browser refuses: anything but `GET`, `HEAD` and `OPTIONS`,
+private, site-local and reserved addresses and Azure's platform address, ports
+other than 80 and 443, WebSockets and downloads.
+
+Use URLs without embedded credentials. Addresses with userinfo are rejected,
+and returned URLs have userinfo removed.
+
+Both tools require write approval for the exact revision. An address built
+from run state reaches that site, and a script given `arg` can send it to any
+public host, as can the page it runs in. Review the addresses, scripts and
+data sources before approving the write set in the revision preview. Existing
+revisions using the earlier built-in browser policy are blocked. Resolve the
+browser steps with a pin refresh, update any explicit version to 1.1.0, and
+publish the newly reviewed revision with passing fixtures. Update triggers to
+the new revision and its approval as well. An administrator can't disable or
+remove the `browser` connection; where Chromium was never installed, its runs
+fail.
+
+It opens pages nobody has reviewed. The server is confined by bubblewrap with
+read-only system, Python and application files, but shares the host's network,
+so keep a password on PostgreSQL over TCP and on anything else that listens on
+loopback. Chromium adds its own sandbox around each page where the host allows
+it; `orcheo doctor` reports `BROWSER_SANDBOX_UNAVAILABLE` where it doesn't, as
+on an Ubuntu host whose AppArmor rules restrict user namespaces. It goes
+without only when Chromium itself says the host refuses the sandbox. Any other
+failure to start, or a start that takes over 30 seconds, fails that call, and
+`orcheo doctor` reports
+`BROWSER_START_FAILED`, as it also does where the service account can't read
+Chromium's directory: check the system libraries, then access to the
+installation and to `PLAYWRIGHT_BROWSERS_PATH`. The worker
+unit allows 2 GB and 512 tasks for the browser, and the API unit 1.5 GB and
+512 tasks, for the runtime check. A page that needs more memory than the worker
+has should fail alone: the unit sets `OOMPolicy=continue`, so that the kernel
+ending one of the browser's processes doesn't stop the worker. That hasn't been
+tried on a Linux host.
+
 ## Remote MCP servers
 
 Recipes can call the tools of remote MCP servers, such as Linear, Gmail or
@@ -596,11 +738,32 @@ To add a server, choose **Add remote server**, enter its URL and choose
   console tab that started the sign-in finishes it. Orcheo identifies itself
   with the client metadata document it serves at
   `https://orcheo.example.com/oauth/client-metadata.json`, or registers
-  dynamically when the provider doesn't accept metadata documents. A
-  provider that accepts only clients registered by hand isn't supported yet.
+  dynamically when the provider doesn't accept metadata documents. Of the
+  providers that accept only clients registered by hand, GitHub is
+  supported, as below.
 - **Access token.** A server that requires authorization but publishes no
   OAuth metadata takes a token, which is encrypted and sent only to it.
 - **None.** The server is listed at once.
+
+GitHub's server, `https://api.githubcopilot.com`, needs a GitHub App that you
+register. Without one, its sign-in fails with
+`CLIENT_REGISTRATION_UNSUPPORTED`.
+
+1. In your account's or organization's developer settings, create a GitHub
+   App. Set its callback URL to
+   `https://orcheo.example.com/connections/oauth/callback`, turn the webhook
+   off, and give it only the repository permissions your recipes need:
+   read-only **Contents** is enough to read releases. Keep user tokens
+   expiring, which is the default.
+2. Install the app on the repositories Orcheo may reach.
+3. Generate a client secret, set `ORCHEO_GITHUB_CLIENT_ID` and
+   `ORCHEO_GITHUB_CLIENT_SECRET` in the environment file, and restart the API
+   and worker.
+
+Then add the server, or sign in to a connection declared with
+`auth = "oauth"`. A connection keeps the way it signs in: one declared with
+`auth = "token"` stays so, and switching means adding another under a new
+package name.
 
 Name the server's package, which recipes call as `package.tool`, and its
 alias. Every tool the server lists is available; uncheck any you don't want
@@ -684,51 +847,57 @@ and deletes them; signing in again or replacing the token, then choosing
 **Enable**, reconnects it.
 Disabling a tool, disabling the connection or disconnecting it blocks the
 published revisions that use it, and asks you to accept that first.
-Adding, signing in, listing again, changing and disconnecting are recorded
-in the audit log. `orcheo doctor` checks that `ORCHEO_CREDENTIAL_KEY` reads
+
+**Remove** takes a connection out of the workspace for good, whether it's
+remote or local. It is always allowed and can't be undone. First it lists the
+published revisions that will never run again and the triggers on them, which
+pause when they next fire. It then deletes the connection's sign-in or token,
+after revoking a sign-in at the provider, and frees its alias and package
+name. Past runs and revisions stay readable. To run an affected recipe again,
+resolve it with `refresh_steps` against another connection and publish.
+`orcheo doctor` warns while a recipe's head revision still uses a removed
+connection. For a connection that a connections file declares, delete its
+entry too, or the next `orcheo connections apply` is refused.
+
+If Orcheo stops in the middle of a removal, the connection is gone from the
+console but its sign-in may still be stored and not revoked. `orcheo doctor`
+then warns `CONNECTION_REMOVED` with the connection's ID. Finish the removal
+with an administrator's token:
+
+```sh
+curl -X POST -d '{}' -H "Authorization: Bearer $ORCHEO_TOKEN" \
+  http://127.0.0.1:8745/connections/<id>/remove
+```
+
+Adding, signing in, listing again, changing, disconnecting and removing are
+recorded in the audit log. `orcheo doctor` checks that `ORCHEO_CREDENTIAL_KEY` reads
 every stored sign-in, without contacting the servers.
 
 ## Schedules and webhooks
 
 A trigger runs one published revision on a cron schedule or on each verified
 webhook delivery, acting as the person who created it. It stores that
-revision's write approval, so creating one needs execute access and the
-approval from `orcheo recipes preview --approval-out`; publishing a new
-revision never moves it.
-
-```sh
-orcheo triggers create release-notes@<revision> --input inputs.json \
-  --approval-file approval.json --schedule "0 9 * * mon-fri" --timezone Europe/Amsterdam
-```
+revision's write approval, so creating one needs execute access; publishing a
+new revision never moves it. Create schedules and webhooks with **New
+trigger** on the console's Triggers page: choose the revision, its fixed
+inputs and the schedule or webhook settings, review the write steps and
+authorize them.
 
 When the day of month and day of week are both restricted, a schedule fires
 on either. A field that starts with `*`, such as `*/2`, isn't restricted, so
 `0 9 */2 * mon` fires only on Mondays with odd dates.
 
 A webhook verifies each delivery with an HMAC-SHA256 signature of the body,
-as GitHub sends, or with the secret as a bearer token. Create webhooks in
-the console's Triggers page, which generates the secret and shows it once
-with the payload URL, `https://orcheo.example.com/hooks/<trigger>`. The CLI
-reads a secret you generated from an environment variable instead:
+as GitHub sends, or with the secret as a bearer token. The console generates
+the secret and shows it once, with the payload URL
+`https://orcheo.example.com/hooks/<trigger>`.
 
-```sh
-cat > webhook.json <<'JSON'
-{"scheme": "hmac", "signatureHeader": "X-Hub-Signature-256",
- "signaturePrefix": "sha256=", "deliveryHeader": "X-GitHub-Delivery",
- "inputs": {"repo": "/repository/name"}, "conditions": {"/action": "published"}}
-JSON
-orcheo triggers create release-notes@<revision> --input owner.json \
-  --approval-file approval.json --webhook webhook.json --secret-env HOOK_SECRET
-orcheo triggers map <trigger> --delivery sample.json
-```
-
-`inputs` takes recipe inputs from JSON pointers into each delivery, merged
-with the fixed inputs; take destinations and other consequential values from
+A webhook takes recipe inputs from JSON pointers into each delivery, merged
+with its fixed inputs; take destinations and other consequential values from
 fixed inputs, since anyone who can make the sender emit a delivery chooses
-the mapped values. `conditions` select which deliveries run. `map`, or
-**Preview delivery** on the console's Triggers page, shows what a sample
-delivery would produce without starting a run. Each delivery ID starts at
-most one run, so a sender's retries are safe.
+the mapped values. Conditions select which deliveries run. **Preview
+delivery** shows what a sample delivery would produce without starting a run.
+Each delivery ID starts at most one run, so a sender's retries are safe.
 
 A trigger pauses itself, and records a `trigger.paused` event, when one of
 its runs fails or ends with an unknown outcome, when its revision can no
@@ -736,19 +905,17 @@ longer run, when its owner loses execute access and when a loss is
 acknowledged. A run queued under a former owner who has since lost execute
 access fails with `ACCESS_REVOKED` without pausing it. While a trigger is
 paused, the runs it has queued wait, and the worker goes on with other runs.
-Read the run that paused it before resuming with `orcheo triggers update <trigger> --resume`: a run with an unknown
+Read the run that paused it before choosing **Resume**: a run with an unknown
 outcome may have written, and the queued runs start once the trigger resumes,
-so first cancel with `orcheo runs cancel <run>` those that shouldn't.
-Deleting a trigger cancels its queued runs. Point a trigger at a fixed revision with
-`--revision <revision> --approval-file approval.json`, which also resumes
-it, or with **Re-point** in the console, which reviews that revision's write
-steps and keeps the trigger's fixed inputs and settings.
-`orcheo triggers firings <trigger>` lists what each firing did; firing
-records are kept for 30 days. Whoever creates a trigger, re-points it,
-changes its inputs, schedule or webhook mapping or rotates its secret
-becomes its owner, and its firings run as them. Agents can create schedules
-and pause, resume, re-point and delete any trigger, but never see a webhook
-secret.
+so first cancel, on their run pages, those that shouldn't. Deleting a trigger
+cancels its queued runs. **Edit** changes a trigger's fixed inputs, schedule
+or webhook mapping. **Re-point** moves it to another revision with that
+revision's write approval, can change those settings with it, and resumes it.
+**Firings** lists what each firing did; firing records are kept for 30 days.
+Whoever creates a trigger, re-points it, changes its inputs, schedule or
+webhook mapping or rotates its secret becomes its owner, and its firings run
+as them. Agents can create schedules and pause, resume, re-point and delete
+any trigger, but never see a webhook secret.
 
 ## Runtime and server updates
 
@@ -770,8 +937,24 @@ Run local `orcheo` commands as in [Installation](#installation).
    ```
 
 3. **Install the candidate.** For a new Orcheo build, update `/opt/orcheo` and
-   run `uv sync --locked --no-dev`. For a patched server build, install its
-   reviewed artifacts and profile.
+   run `uv sync --locked --no-dev`. Then update what that leaves as it was:
+
+   - **The systemd units.** Copy [orcheo-api@.service](orcheo-api@.service) and
+     [orcheo-worker@.service](orcheo-worker@.service) over the installed ones,
+     keeping any changes of your own, then run `systemctl daemon-reload`. Old
+     units keep their old memory and task limits, which can be too low for the
+     [browser server](#the-browser-server): the worker runs it, and the API
+     starts it for `orcheo runtime check`.
+   - **The browser server.** Run these as in [Installation](#installation),
+     step 2. A host that has never run it needs all three:
+
+     ```sh
+     sudo apt-get install -y libatomic1
+     sudo /opt/orcheo/.venv/bin/python -I -m playwright install-deps chromium
+     /opt/orcheo/.venv/bin/orcheo browser install
+     ```
+
+   For a patched server build, install its reviewed artifacts and profile.
 4. **Restart the API** after a new Orcheo build, migrating first, and after
    any change to the profile file, which it reads only when it starts.
    Execution stays paused. Skip this step only for a server build that leaves
@@ -781,6 +964,9 @@ Run local `orcheo` commands as in [Installation](#installation).
    orcheo migrate --json    # after a new Orcheo build
    systemctl restart orcheo-api@default
    ```
+
+   On a [hosted database](#hosted-databases) with a web API, check its roles'
+   privileges again after migrating.
 
 5. **Check compatibility.** Run the compatibility check with the active
    profiles. To approve a compatible patched server build, hash its artifacts
@@ -796,7 +982,8 @@ Run local `orcheo` commands as in [Installation](#installation).
    `SERVER_BUILD_MISMATCH` or `SERVER_PROFILE_MISSING`: restart the API as in
    step 4.
 
-6. **Check the host** with `orcheo doctor --json`. No check should fail, and
+6. **Check the host** with `orcheo doctor --json`. No check should fail,
+   `browser` should pass rather than warn unless you don't use it, and
    `recipes` should list no blocked head that you mean to run.
 7. **Resume and start the worker.**
 
@@ -889,9 +1076,9 @@ host snapshots. Keep the payload key's backup apart from both.
    ```
 
 8. **Reconcile.** Review current connection policies and access grants.
-   Inspect the destination of every run whose outcome is `unknown`, which
-   `orcheo runs list --state unknown --json` lists, and reconcile possible
-   external writes by hand.
+   Inspect the destination of every run whose outcome is `unknown`, which the
+   console's Runs page lists under that state, and reconcile possible external
+   writes by hand.
 9. **Resume and start the worker.**
 
    ```sh

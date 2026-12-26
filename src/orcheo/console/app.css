@@ -1,56 +1,58 @@
-/* Orcheo console. Plain CSS, light and dark themes, no external resources. */
+/* Orcheo console. Plain CSS, light and dark themes, no external resources.
+   Colours follow the Orcheo mark: orange, parchment cream and warm neutrals.
+   Orange takes dark text, because white on it is hard to read. */
 
 :root {
   color-scheme: light dark;
   --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
 
-  --bg: #f5f6f8;
+  --bg: #f7f5ef;
   --surface: #ffffff;
-  --surface-2: #f1f3f6;
-  --surface-3: #e8ebf0;
-  --border: #e1e4ea;
-  --border-strong: #cdd2da;
-  --text: #1a1e24;
-  --text-muted: #5b6471;
-  --text-faint: #8b94a1;
-  --link: #4338ca;
-  --accent: #4f46e5;
-  --accent-hover: #4338ca;
-  --accent-soft: #eef0ff;
-  --accent-text: #3730a3;
-  --on-accent: #ffffff;
-  --focus: #6366f1;
+  --surface-2: #f4f1e8;
+  --surface-3: #ede9df;
+  --border: #e6e1d4;
+  --border-strong: #d2cbba;
+  --text: #1a1916;
+  --text-muted: #57534a;
+  --text-faint: #857e70;
+  --link: #b4470e;
+  --accent: #f87825;
+  --accent-hover: #e5631a;
+  --accent-soft: #fef0e2;
+  --accent-text: #963c10;
+  --on-accent: #1a1916;
+  --focus: #e5631a;
 
-  --success: #15803d;
-  --success-soft: #e7f6ec;
-  --success-border: #b6e2c4;
-  --warning: #b45309;
-  --warning-soft: #fdf4e4;
-  --warning-border: #f2d29b;
-  --danger: #c42b2b;
-  --danger-soft: #fdeded;
-  --danger-border: #f4c2c2;
-  --info: #1d5fd8;
-  --info-soft: #eaf1fe;
-  --info-border: #bfd3fa;
-  --neutral-soft: #eef0f3;
-  --neutral-border: #d9dde3;
+  --success: #246642;
+  --success-soft: #e2f0e8;
+  --success-border: #b9dcc8;
+  --warning: #8a6100;
+  --warning-soft: #faeed0;
+  --warning-border: #eacd85;
+  --danger: #ad3119;
+  --danger-soft: #fbe2db;
+  --danger-border: #f2bcae;
+  --info: #305878;
+  --info-soft: #e2ecf3;
+  --info-border: #bdd3e2;
+  --neutral-soft: #ede9df;
+  --neutral-border: #dcd6c8;
 
-  --code-bg: #f6f7f9;
-  --inline-code-bg: #eef0f4;
-  --tok-kw: #8b2fc9;
-  --tok-str: #0f7a3d;
-  --tok-com: #7a8392;
-  --tok-num: #b35309;
-  --tok-name: #1d5fd8;
-  --tok-fn: #0b7285;
+  --code-bg: #faf9ec;
+  --inline-code-bg: #f1eee3;
+  --tok-kw: #a3440d;
+  --tok-str: #246642;
+  --tok-com: #7d766a;
+  --tok-num: #8a6100;
+  --tok-name: #305878;
+  --tok-fn: #0f6b72;
 
-  --shadow-sm: 0 1px 2px rgb(16 24 40 / 5%);
-  --shadow-md: 0 4px 12px rgb(16 24 40 / 8%), 0 1px 3px rgb(16 24 40 / 6%);
-  --shadow-lg: 0 20px 48px rgb(16 24 40 / 18%), 0 4px 12px rgb(16 24 40 / 8%);
-  --toast-bg: #1f242c;
-  --toast-text: #f3f5f8;
+  --shadow-sm: 0 1px 2px rgb(41 33 18 / 6%);
+  --shadow-md: 0 4px 12px rgb(41 33 18 / 9%), 0 1px 3px rgb(41 33 18 / 6%);
+  --shadow-lg: 0 20px 48px rgb(41 33 18 / 18%), 0 4px 12px rgb(41 33 18 / 8%);
+  --toast-bg: #292722;
+  --toast-text: #f7f5ef;
 
   --radius: 10px;
   --radius-sm: 7px;
@@ -59,52 +61,52 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0e1014;
-    --surface: #15181e;
-    --surface-2: #1b1f27;
-    --surface-3: #242a33;
-    --border: #272c35;
-    --border-strong: #363d49;
-    --text: #e5e8ed;
-    --text-muted: #a1a9b6;
-    --text-faint: #6d7684;
-    --link: #a5a8ff;
-    --accent: #7c79ff;
-    --accent-hover: #918eff;
-    --accent-soft: #1f2147;
-    --accent-text: #c3c4ff;
-    --on-accent: #0e1014;
-    --focus: #8b88ff;
+    --bg: #0e0e0c;
+    --surface: #1a1916;
+    --surface-2: #211f1b;
+    --surface-3: #292722;
+    --border: #322f28;
+    --border-strong: #48443a;
+    --text: #ede9df;
+    --text-muted: #b4ad9d;
+    --text-faint: #7f786a;
+    --link: #f9a862;
+    --accent: #f87825;
+    --accent-hover: #f88e3d;
+    --accent-soft: #3a220f;
+    --accent-text: #fbc79b;
+    --on-accent: #0e0e0c;
+    --focus: #f88e3d;
 
-    --success: #4ade80;
-    --success-soft: #11291b;
-    --success-border: #1f5134;
-    --warning: #fbbf24;
-    --warning-soft: #2c220c;
-    --warning-border: #5c4614;
-    --danger: #f87171;
-    --danger-soft: #331517;
-    --danger-border: #642a2d;
-    --info: #60a5fa;
-    --info-soft: #12233b;
-    --info-border: #24456f;
-    --neutral-soft: #1f242c;
-    --neutral-border: #333a45;
+    --success: #6fcf97;
+    --success-soft: #12291c;
+    --success-border: #23503a;
+    --warning: #f0c14b;
+    --warning-soft: #2e2509;
+    --warning-border: #5c4a12;
+    --danger: #f47a63;
+    --danger-soft: #38170f;
+    --danger-border: #6b2b1d;
+    --info: #8fbfe0;
+    --info-soft: #142534;
+    --info-border: #27455f;
+    --neutral-soft: #262420;
+    --neutral-border: #3d3a33;
 
-    --code-bg: #111419;
-    --inline-code-bg: #20252e;
-    --tok-kw: #d19bff;
-    --tok-str: #7ee2a8;
-    --tok-com: #7b8494;
-    --tok-num: #f8b26a;
-    --tok-name: #7cb7ff;
-    --tok-fn: #66d9e8;
+    --code-bg: #141310;
+    --inline-code-bg: #262420;
+    --tok-kw: #f9a862;
+    --tok-str: #8fd6a8;
+    --tok-com: #857e70;
+    --tok-num: #e8c26a;
+    --tok-name: #8fbfe0;
+    --tok-fn: #7fd0c8;
 
     --shadow-sm: 0 1px 2px rgb(0 0 0 / 30%);
     --shadow-md: 0 4px 14px rgb(0 0 0 / 35%);
     --shadow-lg: 0 20px 48px rgb(0 0 0 / 55%);
-    --toast-bg: #e9ecf1;
-    --toast-text: #15181e;
+    --toast-bg: #ede9df;
+    --toast-text: #1a1916;
   }
 }
 
@@ -290,8 +292,8 @@ a.brand:hover {
   text-decoration: none;
 }
 
-.brand .icon {
-  color: var(--accent);
+.brand-mark {
+  flex: none;
 }
 
 .brand-tag {
@@ -1124,28 +1126,28 @@ a.plain-link:hover .pill {
 }
 
 .toast-success .icon {
-  color: #4ade80;
+  color: #6fcf97;
 }
 
 .toast-warning .icon {
-  color: #fbbf24;
+  color: #f0c14b;
 }
 
 .toast-danger .icon {
-  color: #f87171;
+  color: #f47a63;
 }
 
 @media (prefers-color-scheme: dark) {
   .toast-success .icon {
-    color: #15803d;
+    color: #246642;
   }
 
   .toast-warning .icon {
-    color: #b45309;
+    color: #8a6100;
   }
 
   .toast-danger .icon {
-    color: #c42b2b;
+    color: #ad3119;
   }
 }
 
@@ -1165,7 +1167,7 @@ a.plain-link:hover .pill {
 }
 
 .dialog::backdrop {
-  background: rgb(10 12 16 / 50%);
+  background: rgb(14 14 12 / 55%);
 }
 
 .dialog-title {
@@ -1352,6 +1354,66 @@ textarea.input {
 
 .input-form {
   max-width: 720px;
+}
+
+/* Recipe and fixture text needs the width. */
+.input-form-wide {
+  max-width: none;
+}
+
+textarea.input.code-editor {
+  white-space: pre;
+  overflow: auto;
+  tab-size: 4;
+}
+
+.input-form-wide > * + * {
+  margin-top: 14px;
+}
+
+.fixture-editor + .fixture-editor {
+  margin-top: 18px;
+}
+
+.fixture-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.fixture-bar .input {
+  max-width: 320px;
+}
+
+.card-body > .section-title {
+  margin: 20px 0 8px;
+}
+
+.grant-form {
+  margin-top: 18px;
+}
+
+.grant-form > * + * {
+  margin-top: 14px;
+}
+
+.permission-set {
+  margin: 14px 0 0;
+  padding: 0;
+  border: 0;
+}
+
+.permission-set .checkbox-line {
+  margin-top: 8px;
+}
+
+.checkbox-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+  cursor: pointer;
 }
 
 .field + .field {

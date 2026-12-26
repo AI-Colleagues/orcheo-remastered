@@ -3,7 +3,7 @@
 
 import { api } from "./api.js";
 import { PERMISSIONS } from "./messages.js";
-import { callout, errorCallout, h, icon, loading, replace, spinner, uid } from "./ui.js";
+import { brandMark, callout, errorCallout, h, loading, replace, spinner, uid } from "./ui.js";
 
 export function mount(root, ctx) {
   ctx.setTitle("Connect an agent");
@@ -16,7 +16,7 @@ export function mount(root, ctx) {
       h(
         "div",
         { class: "signin-card consent-card" },
-        h("div", { class: "brand brand-large" }, icon("logo", { size: 30 }), h("span", null, "Orcheo")),
+        h("div", { class: "brand brand-large" }, brandMark(30), h("span", null, "Orcheo")),
         h("h1", { class: "signin-title", tabindex: "-1" }, "Connect an agent"),
         body,
       ),

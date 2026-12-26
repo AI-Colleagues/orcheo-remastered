@@ -28,6 +28,7 @@ import psycopg
 from cryptography.fernet import Fernet, InvalidToken
 from psycopg.types.json import Jsonb
 
+from . import bundled
 from .core import Diagnostic, canonical, conflict, digest, new_id, parse_json
 from .remote import (
     DEFAULT_TIMEOUT,
@@ -70,6 +71,31 @@ USABLE_SECONDS = 10
 ALIAS = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 CALLBACK_PATH = "/connections/oauth/callback"
 METADATA_PATH = "/oauth/client-metadata.json"
+# GitHub offers no way for a client to register itself, so an operator
+# registers a GitHub App and sets its client in the environment.
+GITHUB_SERVER = "https://api.githubcopilot.com"
+GITHUB_ISSUER = "https://github.com/login/oauth"
+
+
+def configured_clients(environ):
+    """The OAuth clients an operator registered by hand. Each is used only for
+    the server and the authorization server it names."""
+    client_id = environ.get("ORCHEO_GITHUB_CLIENT_ID")
+    secret = environ.get("ORCHEO_GITHUB_CLIENT_SECRET")
+    if not client_id and not secret:
+        return ()
+    if not (client_id and secret):
+        raise ValueError(
+            "Set both ORCHEO_GITHUB_CLIENT_ID and ORCHEO_GITHUB_CLIENT_SECRET"
+        )
+    return (
+        {
+            "server": GITHUB_SERVER,
+            "issuer": GITHUB_ISSUER,
+            "id": client_id,
+            "secret": secret,
+        },
+    )
 SAFE_ERROR = re.compile(r"[a-z_]{1,40}")
 # What a `connections apply` entry for a remote connection holds, besides an
 # optional disabledTools. It never holds a credential.
@@ -210,7 +236,8 @@ class Credentials:
 
 
 class Remotes:
-    def __init__(self, service, key=None, public_url=None, clock=time.time):
+    def __init__(self, service, key=None, public_url=None, clock=time.time, clients=()):
+        self.clients = tuple(clients)
         self.service = service
         self.storage = service.storage
         self.workspace = service.workspace
@@ -309,12 +336,32 @@ class Remotes:
             and expires - self.clock() >= USABLE_SECONDS
         )
 
-    @staticmethod
-    def client_auth(client, form):
+    def configured_client(self, url, issuer):
+        """The client registered by hand for this server, if any. Both have to
+        match, so that no other server can borrow it."""
+        parts = urlsplit(url)
+        origin = f"{parts.scheme}://{parts.netloc}".lower()
+        for client in self.clients:
+            if (client["server"], client["issuer"]) == (origin, issuer):
+                return client
+        return None
+
+    def client_auth(self, client, form):
         """Add the client's authentication to a token request."""
         headers = {}
         form["client_id"] = client["id"]
         secret = client.get("secret")
+        if client.get("kind") == "configured":
+            # Its secret is never stored: read it from the settings.
+            secret = next(
+                (c["secret"] for c in self.clients if c["id"] == client["id"]), None
+            )
+            if secret is None:
+                raise Diagnostic(
+                    "SERVICE_CONFIGURATION_REQUIRED",
+                    exit_code=1,
+                    setting="ORCHEO_GITHUB_CLIENT_ID",
+                )
         if secret and client.get("auth") == "client_secret_basic":
             pair = f"{client['id']}:{secret}".encode()
             headers["Authorization"] = "Basic " + base64.b64encode(pair).decode()
@@ -463,13 +510,32 @@ class Remotes:
 
     def catalog(self, conn, catalog):
         """Add every snapshot to a catalog, recommending each connection's
-        latest listing."""
+        latest listing. A removed connection's listings stay resolvable,
+        since old locks name them, but are never recommended. An earlier
+        release let a connection take the package `browser`: its listing is
+        recommended only while the connection also has that alias, since
+        otherwise the alias is the bundled server's."""
+        holder = conn.execute(
+            "SELECT connection_id FROM aliases WHERE workspace_id=%s AND alias=%s",
+            (self.workspace, bundled.NAME),
+        ).fetchone()
         for row in conn.execute(
-            "SELECT record->'manifest' AS manifest FROM remote_snapshots WHERE workspace_id=%s ORDER BY listed",
+            """
+            SELECT s.connection_id, s.record->'manifest' AS manifest,
+                c.record->'removed' AS removed
+            FROM remote_snapshots s JOIN connections c
+                ON c.workspace_id=s.workspace_id AND c.id=s.connection_id
+            WHERE s.workspace_id=%s ORDER BY s.listed
+            """,
             (self.workspace,),
         ):
             generated = row["manifest"]
             catalog.register(generated)
+            if row["removed"] or (
+                generated["package"] == bundled.NAME
+                and (not holder or holder["connection_id"] != row["connection_id"])
+            ):
+                continue
             catalog.recommended[generated["package"]] = generated["version"]
         return catalog
 
@@ -536,6 +602,8 @@ class Remotes:
 
     def remote(self, conn, connection_id):
         record = self.service.connection(conn, connection_id)
+        if record.get("removed"):
+            raise conflict("CONNECTION_REMOVED", connection=connection_id)
         if not is_remote(record):
             raise conflict("REMOTE_CONNECTION_REQUIRED")
         return record
@@ -548,6 +616,7 @@ class Remotes:
             for row in conn.execute(
                 "SELECT record FROM connections WHERE workspace_id=%s", (self.workspace,)
             )
+            if not row["record"].get("removed")
         }
         return names
 
@@ -950,8 +1019,18 @@ class Remotes:
         metadata = self.authorization_server(issuer, record["url"])
         if "S256" not in (metadata.get("code_challenge_methods_supported") or []):
             raise Diagnostic("PKCE_UNSUPPORTED")
-        previous = self.existing(connection_id)
-        client = self.register(metadata, previous and previous.get("client"), record["url"])
+        configured = self.configured_client(record["url"], issuer)
+        if configured:
+            client = {
+                "id": configured["id"],
+                "auth": "client_secret_post",
+                "kind": "configured",
+            }
+        else:
+            previous = self.existing(connection_id)
+            client = self.register(
+                metadata, previous and previous.get("client"), record["url"]
+            )
         verifier = secrets.token_urlsafe(48)
         state = secrets.token_urlsafe(32)
         scopes = challenge.get("scope") or " ".join(
@@ -966,6 +1045,9 @@ class Remotes:
             "state": state,
             "resource": record["url"],
         }
+        if configured:
+            # A GitHub App's permissions are set on the app, not by scopes.
+            scopes = ""
         if scopes:
             params["scope"] = scopes
         pending = {
@@ -1076,8 +1158,14 @@ class Remotes:
         # client when one token is revoked, which would void the new ones.
         self.store_credentials(connection_id, value)
         with self.storage.transaction() as (conn, _, _):
-            record = self.remote(conn, connection_id)
-            alias = self.alias(conn, connection_id)
+            removed = self.service.connection(conn, connection_id).get("removed")
+            if not removed:
+                record = self.remote(conn, connection_id)
+                alias = self.alias(conn, connection_id)
+        if removed:
+            # Removed while the provider answered.
+            self.forget_sign_in(connection_id)
+            raise conflict("CONNECTION_REMOVED", connection=connection_id)
         listing = None
         snapshot = None
         try:
@@ -1111,6 +1199,8 @@ class Remotes:
         snapshot = self.listing(record, alias, StaticAuth(static))
         with self.storage.transaction(write=True) as (conn, _, _):
             actor = self.service.authorize(conn, token, "administer")
+            # It may have been removed while the server was listed.
+            self.remote(conn, connection_id)
             self.save_snapshot(conn, snapshot)
             self.write_credentials(conn, connection_id, sealed)
             self.storage.audit(
@@ -1133,8 +1223,8 @@ class Remotes:
             if not value.get(kind):
                 continue
             form = {"token": value[kind], "token_type_hint": f"{kind}_token"}
-            headers = self.client_auth(value["client"], form)
             try:
+                headers = self.client_auth(value["client"], form)
                 status, _ = fetch(
                     "POST",
                     endpoint,
@@ -1316,8 +1406,18 @@ class Remotes:
                 (Jsonb(updated), self.workspace, connection_id),
             )
             self.storage.audit(conn, actor, "remote-disconnect", connection=connection_id)
+        revoked = bool(self.forget_sign_in(connection_id))
+        with self.storage.transaction() as (conn, _, _):
+            return {**result, "revoked": revoked, "connection": self.view(conn, updated)}
+
+    def forget_sign_in(self, connection_id):
+        """Delete a connection's tokens and pending sign-ins, revoking an
+        OAuth sign-in at its provider first. Returns whether the provider
+        confirmed that, or None when there was nothing to revoke."""
         value = self.existing(connection_id)
-        revoked = bool(value and value.get("kind") == "oauth" and self.revoke(value))
+        revoked = None
+        if value and value.get("kind") == "oauth":
+            revoked = self.revoke(value)
         with self.db() as conn:
             conn.execute(
                 "DELETE FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
@@ -1327,5 +1427,82 @@ class Remotes:
                 "DELETE FROM remote_sign_ins WHERE workspace_id=%s AND connection_id=%s",
                 (self.workspace, connection_id),
             )
-        with self.storage.transaction() as (conn, _, _):
-            return {**result, "revoked": revoked, "connection": self.view(conn, updated)}
+        return revoked
+
+    def holds_sign_in(self, conn, connection_id):
+        return conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM remote_credentials WHERE workspace_id=%(w)s AND connection_id=%(c)s) "
+            "OR EXISTS(SELECT 1 FROM remote_sign_ins WHERE workspace_id=%(w)s AND connection_id=%(c)s) AS held",
+            {"w": self.workspace, "c": connection_id},
+        ).fetchone()["held"]
+
+    def triggers_on(self, conn, blocked):
+        """The triggers that run one of these revisions."""
+        revisions = {(item["recipe"], item["revision"]) for item in blocked}
+        rows = conn.execute(
+            "SELECT record FROM triggers WHERE workspace_id=%s ORDER BY created, id",
+            (self.workspace,),
+        ).fetchall()
+        return [
+            {key: row["record"][key] for key in ("id", "recipe", "revision", "kind", "state")}
+            for row in rows
+            if (row["record"]["recipe"], row["record"]["revision"]) in revisions
+        ]
+
+    def remove(self, token, connection_id, dry_run=False, accept=None):
+        """Take a connection, remote or local, out of the workspace for good:
+        free its alias and package name and delete its sign-in. Its record
+        stays, so revisions and runs that name it can still be read, but no
+        revision pinned to it runs again. The record is changed first, so
+        removing again finishes a removal that stopped before the sign-in
+        was deleted."""
+        self.person(token)
+        if not isinstance(dry_run, bool):
+            raise Diagnostic("INVALID_REQUEST")
+        with self.storage.transaction(write=not dry_run) as (conn, _, _):
+            actor = self.service.authorize(conn, token, "administer")
+            record = self.service.connection(conn, connection_id)
+            if bundled.is_builtin(record):
+                raise conflict("BUILTIN_CONNECTION", connection=connection_id)
+            removed = record.get("removed")
+            if removed and not self.holds_sign_in(conn, connection_id):
+                raise conflict("CONNECTION_REMOVED", connection=connection_id)
+            alias = self.alias(conn, connection_id)
+            # What a removal blocks was accepted when the record changed.
+            blocked = [] if removed else self.pinned(conn, connection_id)
+            triggers = self.triggers_on(conn, blocked)
+            impact = digest(
+                {
+                    "connection": record,
+                    "remove": True,
+                    "blocked": blocked,
+                    "triggers": triggers,
+                }
+            )
+            result = {"blocked": blocked, "triggers": triggers, "impactDigest": impact}
+            if dry_run:
+                return result
+            if blocked and accept != impact:
+                raise conflict("IMPACT_ACCEPTANCE_REQUIRED", **result)
+            # Changes nothing but the audit log when the removal was stored.
+            conn.execute(
+                "UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
+                (
+                    Jsonb({**record, "enabled": False, "removed": True}),
+                    self.workspace,
+                    connection_id,
+                ),
+            )
+            conn.execute(
+                "DELETE FROM aliases WHERE workspace_id=%s AND connection_id=%s",
+                (self.workspace, connection_id),
+            )
+            self.storage.audit(
+                conn,
+                actor,
+                "connection-remove",
+                connection=connection_id,
+                alias=alias,
+                package=record["package"],
+            )
+        return {**result, "removed": True, "revoked": self.forget_sign_in(connection_id)}

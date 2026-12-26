@@ -1,6 +1,6 @@
 # Orcheo delivery plan
 
-**Status** M0–M4 verified on 2026-12-18 · M5 exit run passed on 2026-12-21 · M6 completes the MVP · M7–M8 planned · [Acceptance report](acceptance.md) · [Product requirements](requirements.md) · [Technical design](design.md)
+**Status** M0–M4 verified on 2026-12-18 · M5 exit run passed on 2026-12-21 · M6 accepted on 2026-12-26 · M7–M8 planned · [Acceptance report](acceptance.md) · [Product requirements](requirements.md) · [Technical design](design.md)
 
 The first release is complete when an agent can author, edit and test a
 two-server workflow offline and an operator can safely run the reviewed
@@ -9,8 +9,9 @@ remote MCP server, run a recipe that uses it on a schedule or webhook
 without anyone watching and have an agent notified of the outcome, all from a browser and an agent session through the public
 HTTPS address of their own server. Use the [release notes example](design.md#a-complete-recipe)
 and the [remote recipe](design.md#a-recipe-that-uses-a-remote-server) as
-the acceptance cases. Nothing is merged to `main` or deployed until the
-MVP release gate in M6 closes.
+the acceptance cases. The MVP's code, through M5, was merged to `main` on
+2026-12-25, ahead of the MVP release gate in M6. The production installation
+is not put to use until that gate closes.
 
 ## Sequence
 
@@ -471,8 +472,8 @@ The supervised takeover test must pass with real tool processes.
 the [verification evidence](acceptance.md), including the approved
 public-release gateway for GitHub provider integration. The release itself
 moved to [M6](#m6--release-the-mvp) when remote servers, notifications and
-public access joined the MVP on 2026-12-21. Nothing was merged to `main` or
-deployed. The acceptance criteria require
+public access joined the MVP on 2026-12-21. Nothing had been merged to
+`main` or deployed by then. The acceptance criteria require
 a clean installation and block release on any unintended call, credential
 leak, cross-workspace access or automatic replay of a write with an unknown
 outcome.
@@ -709,35 +710,178 @@ run's test CA.*
 
 ## M6 · Release the MVP
 
-- [ ] Install on the production Linux host behind the TLS reverse proxy at
-      its public hostname, following the operator guide. `orcheo doctor`
-      passes.
-- [ ] Repeat the M4 installation, upgrade, worker takeover and restore
-      checks on that host, adding a remote call in flight during takeover,
-      which must end `unknown`, and a restore after a sign-in's refresh
-      token has rotated, which must ask for a new sign-in.
-- [ ] Connect Linear's hosted MCP server to a test workspace with OAuth
-      from the console, and one other remote server with a static token.
-      Publish the remote recipe against Linear and create a webhook
-      trigger for it with its approval. Register the trigger's URL and
-      secret as a release webhook on a test GitHub repository, publish a
-      release, and verify exactly one run, exactly one issue, and an event
-      that reaches a subscribed agent.
-- [ ] Run a schedule trigger every 15 minutes for 24 hours across a
-      service restart. Verify one run per due time and no run made up for
-      the restart.
-- [ ] Run the authoring, editing and remote maintenance exercises through
-      the public `/mcp` endpoint with an OAuth-connected agent.
-- [ ] Record the evidence in the [acceptance report](acceptance.md) and
-      link it to R01–R21.
+- [x] [ORCH-106](evidence/m6/interface-test.md) — Review the console and MCP
+      through a representative workflow.
+- [x] [ORCH-107](evidence/m6/operator-experience.md) — Deploy the MVP and record
+      the operator experience, including blockers and suggested improvements.
 
-**The MVP release gate closes** when the owner accepts that evidence.
-Only then is the work merged to `main` and the production installation put
-to use. The gate blocks on any unintended call, a leaked credential or
-sign-in token, cross-workspace access, automatic replay of a write with an
-unknown outcome, a write by a tool classified as a write without its
-approval, a trigger that fires after it should have paused, or any route
-outside the public list that answers without a token.
+- [x] Install on the production Linux host at its public hostname.
+      The API and worker are active. `orcheo doctor` passes with
+      `STATE_VOLUME_NOT_INDEPENDENT`. Ingress uses a tunnel. See the
+      [host verification](evidence/m6/verification-2026-12-26.md).
+- [x] Follow the installation and upgrade procedure on the production host.
+      The initial upgrade had no published revision to check.
+- [x] Verify worker takeover on the host in an isolated workspace. A
+      synthetic remote write in flight ended `unknown` after takeover,
+      and the server received one call.
+- [x] Run the installed runtime's compatibility check on the production
+      workspace. Six revisions were checked and none were blocked.
+- [x] Repeat the M4 candidate-upgrade and regression checks in an
+      isolated host workspace. A synthetic adapter refactor and patched
+      server build passed. Fixture and raw-contract regressions blocked
+      affected revisions, and the unaffected revision ran. See the
+      [drill evidence](evidence/m6/verification-2026-12-26.md#candidate-upgrade-drill).
+- [ ] Verify a restore after a sign-in's refresh token has rotated. It must
+      ask for a new sign-in. Skipped at the owner's request on 2026-12-26.
+- [x] Connect Linear's hosted MCP server to a test workspace with OAuth
+      from the console.
+- ~~Connect another remote server with a static token.~~ **Skipped** at the
+      owner's request on 2026-12-26. OAuth connections were verified.
+- [x] Publish the remote recipe against Linear and create a webhook
+      trigger with its approval. Register the trigger on a test GitHub
+      repository, publish a release, and verify one run, one issue and
+      an event received by a subscribed agent. Two test releases passed.
+- [x] Start the 15-minute schedule and restart the idle worker after
+      its first firing. Six distinct due times succeeded through 15:00 UTC
+      on 2026-12-26.
+- [x] Complete the schedule check with the observed firings and worker
+      restart. The owner waived the full 24-hour window on 2026-12-26.
+      The test trigger was paused after the check.
+- [x] Run the authoring, editing and remote maintenance exercises through
+      the public `/mcp` endpoint with an OAuth-connected agent. The public
+      event subscription also received a resource update.
+- [x] Record the evidence collected so far in the [acceptance report](acceptance.md)
+      and link it to R01–R21.
+- [x] Update the acceptance report with the evidence and recorded waivers.
+- [x] Obtain the owner's acceptance of the M6 release gate. Accepted on
+      2026-12-26. The Ubuntu host used for verification is production.
+
+2026-12-26: the GitHub release webhook and live agent notification passed.
+The installed runtime compatibility check passed after a brief pause and
+worker restart. The isolated candidate-upgrade drill also passed with
+synthetic candidates. The owner skipped the static-token connection. See the
+[host verification](evidence/m6/verification-2026-12-26.md).
+
+2026-12-26: restore verification was explicitly skipped at the owner's
+request. The owner accepted the release gate with this waiver. The isolated
+systemd takeover drill with a synthetic remote write passed. See the
+[host verification](evidence/m6/verification-2026-12-26.md).
+
+2026-12-26: the owner waived the independent execution-state volume
+requirement for this production installation and accepted the M6 release gate.
+The host has one disk. `orcheo doctor` still reports
+`STATE_VOLUME_NOT_INDEPENDENT`. A disk or host loss can therefore destroy
+the execution state along with the system disk. See the
+[M6 evidence](evidence/m6/README.md).
+
+The installation findings below use the numbering in the
+[operator findings](evidence/m6/operator-experience.md#findings).
+
+- [x] 1: follow the guide's new hosted-database steps on an empty hosted
+      database. An isolated database passed and was removed on 2026-12-26.
+- [x] 9: revoke web API privileges on Orcheo tables during migration and
+      check them in `orcheo doctor`. Verified against disposable PostgreSQL.
+- [x] 13: require 32 characters for new manually supplied tokens. Grants and
+      grant tokens remain valid until changed or removed. Sessions expire.
+- [x] 14: keep the CDN cache bypass for the Orcheo hostname. Console responses
+      use revalidation headers. Verify public headers after CDN changes.
+
+2026-12-25: the owner limited the CLI to host setup and administration, the
+MCP server and offline checks, so that people who never reach the host aren't
+limited. The `run`, `runs`, `triggers`, `publish` and `recipes` commands are
+removed. The console gained publishing, adding and changing users, editing
+triggers and downloading a revision's source, lock and fixtures. The Linux
+check scripts in `project/checks` now publish and run over the HTTP API. They
+haven't been run since that change, so the repeat of the M4 checks above is
+also their first run.
+
+**The MVP release gate closes** when the owner accepts that evidence. Only
+then is the production installation put to use. The owner accepted the gate
+on 2026-12-26 with the waivers above. The code through M5 is already
+on `main`, merged on 2026-12-25 before this gate. The gate blocks on any
+unintended call, a leaked credential or sign-in token, cross-workspace access,
+automatic replay of a write with an unknown outcome, a write by a tool
+classified as a write without its approval, a trigger that fires after it
+should have paused, or any route outside the public list that answers without
+a token.
+
+- [x] Deploy the database permission protection from PR 3 to production on
+      2026-12-26. Migration, runtime compatibility and doctor passed. Both
+      services are active and execution resumed. See the
+      [host verification](evidence/m6/verification-2026-12-26.md).
+
+## Bundled browser server
+
+Added on 2026-12-25 for self-hosted crawling, outside the M6 gate.
+
+- [x] Ship a `browser` server with `read_pages` and `run_script`, built into
+      every workspace and started when a run calls it. Its tests and the suite
+      pass on macOS with `--synthetic`, and both tools read live event sites.
+- [x] Verify it on Linux under bubblewrap, in the worker's cgroup: Chromium
+      starts, the worker unit's memory and task limits hold, and a run cleans
+      up. Turn on Chromium's own sandbox where the host allows it.
+
+2026-12-25, on an Ubuntu 24.04 arm64 OrbStack machine installed by the
+operator guide: the browser tests pass through bubblewrap, a published recipe
+read 23 live pages in the systemd worker, peaking at 1,060 MB and 147 tasks,
+and nothing but the worker was left after that run or after a cancelled one.
+Chromium's own sandbox was on. That kernel has no AppArmor, so a host whose
+rules forbid nested user namespaces was only simulated, with bubblewrap's
+`--disable-userns`: there Chromium falls back to running without it.
+
+- [ ] On the production host, run `orcheo doctor` and see whether it reports
+      `BROWSER_SANDBOX_UNAVAILABLE`.
+- [ ] On Linux, see that a refused sandbox is recognized where the host is
+      what refuses it: under bubblewrap's `--disable-userns`, and on a host
+      whose AppArmor rules forbid nested user namespaces (added 2026-12-25).
+      `orcheo doctor` should report `BROWSER_SANDBOX_UNAVAILABLE` there;
+      `BROWSER_START_FAILED` would mean it wasn't recognized.
+- [x] Hold the browser's limits below page JavaScript, after review showed
+      that a page could send a `POST` as it closed and open a WebSocket from a
+      worker. A failing page no longer fails its call, a result too large stays
+      in the page, a proxy failure isn't taken for the site's answer, the name
+      `browser` is reserved, and the upgrade steps install what the browser
+      needs.
+- [ ] Repeat the 2026-12-25 Linux check with these changes: the request filter,
+      the worker's peak memory and process count, and cleanup.
+- [ ] On Linux, have a page pass the worker's memory limit and see that the
+      worker keeps running (`OOMPolicy=continue`, added 2026-12-25) and the
+      page fails alone. Run `orcheo runtime check` in the API unit, too: it
+      starts Chromium there, under limits no host has tried.
+- [ ] On Linux, time Chromium's first start under bubblewrap after a boot
+      against the 30 seconds it gets (added 2026-12-26).
+
+2026-12-25, on macOS with `--synthetic`: each limit has a test that fails when
+it is removed, the suite passes, and both tools read public sites over HTTPS.
+The test of a WebSocket over HTTP/2 needs `node`.
+
+2026-12-25, after a further review: the guards on Chromium's sandbox and on the
+server's environment had had no test, whatever the line above says, and now
+have one. Each of the review's fixes has a test that fails without it, and the
+suite passes on macOS with `--synthetic`.
+
+2026-12-25, after a review of the pull request: a page that moved itself on to
+an address that failed was reported as read, and any failure to start Chromium
+turned its sandbox off. Both are fixed. Removing limits and guards one at a
+time then found more than forty that no test held, so the two notes above
+claimed too much. Each of those now has a test, as do the ones the review
+named. That doesn't show none is left. All of this was run on macOS with
+`--synthetic`.
+
+2026-12-26, after the pull request's second review: `read_pages` cuts a long
+page to fit where it had dropped it whole, Chromium gets 30 seconds to start,
+which count in the call's time, and Azure's platform address is refused. The
+requirements now except `run_script` from the ban on arbitrary scripts and
+state the built-in server's evidence rule. Each code fix has a test that fails
+without it, and the suite passes on macOS with `--synthetic`.
+
+Deferred by the owner on 2026-12-25: whatever else the crawler workflows need
+is settled when they migrate.
+
+2026-12-26: Both browser tools now require revision-specific write approval
+because URLs and script arguments can send run data to public hosts. Legacy
+built-in read pins are blocked and must be republished. The separate question
+of allowing administrators to disable the built-in connection remains open.
 
 ## M7 · Extend the graph language
 

@@ -1,6 +1,6 @@
 # MVP implementation and release verification
 
-**Status** M0–M4 verification accepted on 2026-12-18. The [M5 exit run](#m5-exit-run) passed locally on 2026-12-21, awaiting the owner's acceptance. The MVP is not yet released: the release on the production host ([M6](plan.md#m6--release-the-mvp)) remains. This report records the M0–M5 evidence; M6 adds the release evidence.
+**Status** M0–M4 verification accepted on 2026-12-18. The [M5 exit run](#m5-exit-run) passed locally on 2026-12-21. The owner accepted the [M6 release gate](plan.md#m6--release-the-mvp) on 2026-12-26 with the recorded waivers.
 
 The final package was installed from its wheel on a disposable Ubuntu 24.04
 arm64 machine. Verification used Python 3.12.3, the locked LangGraph 1.2.15
@@ -167,4 +167,54 @@ credentials and reviewed repository permissions during deployment.
 Milestones M0 through M4 are accepted. The recorded evidence closes the
 M4 verification gate. On 2026-12-21 the owner added remote servers, schedules
 and webhooks, agent notifications and public access to the MVP, so the release gate now closes
-in M6. Nothing has been merged to `main` or deployed.
+in M6. The MVP's code, through M5, was merged to `main` on 2026-12-25, ahead
+of that gate. It has not been deployed.
+
+## M6 review evidence
+
+The [console and MCP review](evidence/m6/interface-test.md) (ORCH-106)
+records the supported workflow and the public OAuth exercise. The
+[operator review](evidence/m6/operator-experience.md) (ORCH-107) records the
+production deployment, health checks, and classified findings. These reviews
+are complete. The owner accepted the [M6 release gate](plan.md#m6--release-the-mvp)
+on 2026-12-26 and confirmed that the Ubuntu host used for verification is
+the production machine.
+
+[M6 host verification, 2026-12-26](evidence/m6/verification-2026-12-26.md)
+adds partial evidence for R10, R13, R18, R19, R20 and R21. Public ingress
+passed. The owner accepted the observed schedule firings and worker restart
+and waived the full 24-hour window. Restore verification was skipped at the
+owner's request.
+
+Public OAuth MCP authoring, editing, maintenance and resource subscription
+passed on 2026-12-26. A signed synthetic webhook also passed over public HTTPS.
+The real GitHub release delivery also passed, including a live MCP event
+notification. The owner skipped the static-token connection. See the
+[host verification](evidence/m6/verification-2026-12-26.md).
+
+## M6 requirements traceability
+
+The [requirements](requirements.md) and [host verification](evidence/m6/verification-2026-12-26.md)
+record the scope and limits of each check. The R01–R12 results above cover the
+core service. The [M5 exit run](#m5-exit-run) and its
+[scenario](evidence/m5-exit/README.md) cover remote connections and triggers.
+
+| Requirement | M6 evidence and remaining work |
+| --- | --- |
+| R13 | Linear and GitHub OAuth connections worked. The owner skipped the separate static-token connection. |
+| R14–R15 | The M5 scenario verified remote contracts, changed-tool rejection and repair. The real GitHub release run also succeeded. |
+| R16 | Console OAuth sign-ins worked. The owner skipped the restore after refresh-token rotation. |
+| R17 | The installed runtime check passed for six revisions. The [isolated candidate drill](evidence/m6/verification-2026-12-26.md#candidate-upgrade-drill) passed with synthetic adapter and server candidates, including regression blocking and recovery. |
+| R18 | A public OAuth MCP subscription and a live subscriber received resource updates for completed runs. |
+| R19 | Public HTTPS, authentication boundaries and ingress checks passed on the host. |
+| R20–R21 | Approved GitHub release deliveries produced one run and one issue per release. The observed schedule firings and worker restart passed. The owner waived the full 24-hour window. |
+
+The hosted-database guide and permission protection passed on an isolated
+empty hosted database. The database-only patch was deployed to production on
+2026-12-26. The token and CDN policies are recorded in the design and operator
+guide. The token policy changes in PR 3 have not been deployed to production.
+The local PostgreSQL 17 suite passed with 696 tests and 74 skips on macOS.
+The owner accepted M6 on 2026-12-26 and waived the independent-volume
+requirement for this production installation. The single-disk
+`STATE_VOLUME_NOT_INDEPENDENT` warning remains. Restore and static-token
+verification were skipped, and the full 24-hour schedule window was waived.

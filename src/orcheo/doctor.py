@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, build_opener
 
-from . import __version__
+from . import __version__, bundled
 from .core import Diagnostic, parse_json
 
 BWRAP = "/usr/bin/bwrap"
@@ -70,6 +70,11 @@ class Report:
     def skip(self, check, reason):
         return self.add(check, "skip", reason=reason)
 
+    def failed(self, check):
+        return any(
+            item["check"] == check and item["status"] == "fail" for item in self.checks
+        )
+
     def result(self):
         counts = {status: 0 for status in ("pass", "warn", "fail", "skip")}
         diagnostics = []
@@ -104,6 +109,58 @@ def check_user(report):
             uid=0,
         )
     return report.add("user", "pass", uid=os.geteuid())
+
+
+def browser_installed(env):
+    """Whether the bundled server's Chromium is there, or None where this user
+    can't tell."""
+    try:
+        return bundled.installed(env)
+    except OSError:
+        return None
+
+
+def check_browser(report, env, run=subprocess.run):
+    """Start the bundled browser server's Chromium in its sandbox. Every result
+    is at most a warning: a workspace may call only other servers."""
+    installed = browser_installed(env)
+    if installed is None:
+        return report.add(
+            "browser",
+            "warn",
+            "BROWSER_START_FAILED",
+            "This user can't read the directory that Chromium belongs in. Give "
+            "it access to the installation, or to PLAYWRIGHT_BROWSERS_PATH.",
+        )
+    if not installed:
+        return report.add(
+            "browser",
+            "warn",
+            "BROWSER_NOT_INSTALLED",
+            "Run orcheo browser install as the user who installed Orcheo. The "
+            "browser tools fail until then.",
+        )
+    if os.uname().sysname != "Linux" or report.failed("sandbox"):
+        return report.skip("browser", "needs the sandbox")
+    problem = bundled.probe(environment=env, run=run)
+    if problem is None:
+        return report.add("browser", "pass")
+    if problem == "BROWSER_SANDBOX_UNAVAILABLE":
+        return report.add(
+            "browser",
+            "warn",
+            "BROWSER_SANDBOX_UNAVAILABLE",
+            "Chromium runs without its own sandbox, confined by bubblewrap "
+            "alone. Its own needs user namespaces inside bubblewrap's, which "
+            "Ubuntu's AppArmor rules can forbid.",
+        )
+    return report.add(
+        "browser",
+        "warn",
+        "BROWSER_START_FAILED",
+        "Chromium doesn't start in the sandbox. Install its system libraries "
+        "as the operator guide describes.",
+    )
 
 
 def check_platform(report, root, local=True):
@@ -145,7 +202,7 @@ def check_platform(report, root, local=True):
     if local:
         check_sandbox(report, root)
     else:
-        report.skip("sandbox", "no local server profile")
+        report.skip("sandbox", "no local server to run")
     return True
 
 
@@ -258,18 +315,21 @@ def check_configuration(report, env):
 
 def check_public_access(report, env):
     """Report the address agents and browsers use and the request limits in
-    force, as the API reads them from the environment."""
-    from .auth import public_origin
+    force, as the API reads them from the environment, and whether it can read
+    its email sign-in settings."""
+    from .auth import email_domains, mailer_from_env, public_origin
     from .web import Limits
 
     try:
         limits = Limits.from_env(env).report()
+        email_domains(env.get("ORCHEO_EMAIL_DOMAINS"))
+        mailer_from_env(env)
     except Diagnostic as exc:
         return report.add(
             "public access",
             "fail",
             "SERVICE_CONFIGURATION_REQUIRED",
-            f"{exc.data['setting']} must be a positive whole number.",
+            f"{exc.data['setting']}: {exc.data['hint']}",
             invalid=[exc.data["setting"]],
         )
     port = env.get("ORCHEO_PORT", "8745")
@@ -467,6 +527,20 @@ def check_database(report, env, storage):
             conn.close()
             return None
         report.add("schema", "pass", version=max(versions))
+        from .storage import exposed_tables
+
+        exposed = exposed_tables(conn)
+        if exposed:
+            report.add(
+                "database permissions",
+                "fail",
+                "DATABASE_TABLES_EXPOSED",
+                "Run orcheo migrate as the table owner. Remove any inherited "
+                "web API privileges that remain, then run doctor again.",
+                tables=exposed,
+            )
+        else:
+            report.add("database permissions", "pass")
         row = conn.execute(
             "SELECT head FROM workspaces WHERE workspace_id=%s", (storage.workspace,)
         ).fetchone()
@@ -810,8 +884,24 @@ def check_credential_key(report, env, conn, workspace):
 def check_connections(report, env, profiles, conn, workspace):
     """Each enabled connection's approved build is the installed one and its
     credential is set: otherwise a run is accepted and then fails."""
+    from .catalog import Catalog
     from .mcp import build_digest
 
+    packaged = Catalog().manifests
+    for row in conn.execute(
+        "SELECT version, manifest FROM packages WHERE package=%s ORDER BY version",
+        (bundled.NAME,),
+    ).fetchall():
+        current = packaged.get((bundled.NAME, row["version"]))
+        if row["version"] in bundled.RESERVED_VERSIONS and row["manifest"] != current:
+            report.add(
+                f"package {bundled.NAME} {row['version']}",
+                "warn",
+                "PACKAGE_NAME_IN_USE",
+                "This registered package is ignored: the bundled browser server "
+                "has its name and version. Register it under another name, add "
+                "a connection to it and publish its recipes again.",
+            )
     rows = conn.execute(
         "SELECT a.alias, c.record FROM connections c LEFT JOIN aliases a "
         "ON a.workspace_id=c.workspace_id AND a.connection_id=c.id "
@@ -823,6 +913,17 @@ def check_connections(report, env, profiles, conn, workspace):
     local = []
     for row in rows:
         record = row["record"]
+        if record.get("removed"):
+            if record["id"] in statuses:
+                report.add(
+                    f"connection {record['id']}",
+                    "warn",
+                    "CONNECTION_REMOVED",
+                    "Its removal stopped before its sign-in was revoked and "
+                    "deleted. Finish it: POST /connections/<id>/remove with an "
+                    "administrator's token.",
+                )
+            continue
         name = f"connection {row['alias'] or record.get('alias') or record['id']}"
         if not record.get("enabled"):
             report.skip(name, "disabled")
@@ -931,7 +1032,8 @@ def check_recipes(report, service, conn):
             "These head revisions can't run yet. After installing a new Orcheo "
             "build or server build, *_EVIDENCE_REQUIRED clears once you pause "
             "execution, stop the worker and run orcheo runtime check. A "
-            "PIN_CONFLICT needs a revision republished with refreshed pins.",
+            "PIN_CONFLICT needs a revision republished with refreshed pins, and "
+            "so does CONNECTION_REMOVED.",
             blocked=blocked,
             ready=len(rows) - len(blocked),
         )
@@ -997,8 +1099,12 @@ def diagnose(env=None, *, root=Path("/")):
     report = Report()
     check_user(report)
     profiles = load_profiles(report, env)
-    # A profile file that can't be read may configure local servers.
-    linux = check_platform(report, root, local=profiles != {})
+    # A profile file that can't be read may configure local servers, and the
+    # bundled browser needs the sandbox too.
+    linux = check_platform(
+        report, root, local=profiles != {} or browser_installed(env) is not False
+    )
+    check_browser(report, env)
     configured = check_configuration(report, env)
     key_valid = configured and check_payload_key(report, env)
     check_public_access(report, env)

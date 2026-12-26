@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import psycopg
+from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -146,6 +147,69 @@ CREATE TABLE IF NOT EXISTS oauth_requests (
 """
 
 
+# What every session needs. A statement sets it, because a connection pooler may
+# silently drop the same settings sent as startup options.
+SESSION_SETTINGS = (
+    "SELECT set_config('synchronous_commit', 'on', false), "
+    "set_config('statement_timeout', '15000', false), "
+    "set_config('lock_timeout', '15000', false), "
+    "set_config('client_encoding', 'UTF8', false)"
+)
+
+# Tables created by the schemas above and by the component schemas. Restrict
+# privilege changes to Orcheo's tables in the active schema.
+TABLES = (
+    "schema_migrations", "workspaces", "grants", "connections", "aliases",
+    "recipes", "revisions", "runs", "evidence", "audit", "recommendations",
+    "package_contracts", "packages", "auth_challenges", "auth_sessions",
+    "auth_used_refresh_tokens", "oauth_clients", "oauth_requests", "events",
+    "triggers", "firings", "remote_snapshots", "remote_credentials",
+    "remote_sign_ins",
+)
+# Roles used by hosted PostgreSQL web APIs such as Supabase.
+WEB_API_ROLES = ("anon", "authenticated", "service_role")
+
+
+def protect_tables(conn):
+    """Remove web API access from Orcheo tables after every migration."""
+    schema = conn.execute("SELECT current_schema() AS name").fetchone()["name"]
+    roles = [
+        row["name"] for row in conn.execute(
+            "SELECT rolname AS name FROM pg_roles WHERE rolname = ANY(%s)",
+            (list(WEB_API_ROLES),),
+        )
+    ]
+    grantees = sql.SQL(", ").join([sql.SQL("PUBLIC"), *(sql.Identifier(r) for r in roles)])
+    tables = sql.SQL(", ").join(sql.Identifier(schema, table) for table in TABLES)
+    conn.execute(
+        sql.SQL("REVOKE ALL PRIVILEGES ON TABLE {} FROM {}").format(tables, grantees)
+    )
+
+
+def exposed_tables(conn):
+    """Report effective access by known web roles and explicit PUBLIC grants."""
+    return conn.execute(
+        """
+        SELECT c.relname AS table_name, 'PUBLIC' AS role_name
+        FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname=current_schema() AND c.relname=ANY(%s)
+          AND EXISTS (
+            SELECT 1 FROM aclexplode(c.relacl) a WHERE a.grantee=0
+          )
+        UNION ALL
+        SELECT c.relname, r.rolname
+        FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        CROSS JOIN pg_roles r
+        WHERE n.nspname=current_schema() AND c.relname=ANY(%s)
+          AND r.rolname=ANY(%s)
+          AND has_table_privilege(r.oid, c.oid,
+              'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+        ORDER BY 1, 2
+        """,
+        (list(TABLES), list(TABLES), list(WEB_API_ROLES)),
+    ).fetchall()
+
+
 class Storage:
     def __init__(self, dsn, workspace, state_dir):
         self.dsn = dsn
@@ -160,12 +224,7 @@ class Storage:
         self.lock_path = self.directory / f"{workspace}.lock"
 
     def connect(self):
-        conn = psycopg.connect(
-            self.dsn,
-            row_factory=dict_row,
-            connect_timeout=5,
-            options="-c synchronous_commit=on -c statement_timeout=15000 -c lock_timeout=15000 -c client_encoding=UTF8",
-        )
+        conn = psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=5)
         # Text from a database that isn't UTF-8, such as SQL_ASCII, arrives
         # undecoded and would fail far from its cause. The server reports its
         # encoding when the session starts, so this check costs no round trip.
@@ -179,6 +238,10 @@ class Storage:
                 found=encoding,
                 hint="Create the Orcheo database with UTF8 encoding, for example createdb -E UTF8 -T template0.",
             )
+        # Outside a transaction, so that no later rollback undoes them.
+        conn.autocommit = True
+        conn.execute(SESSION_SETTINGS)
+        conn.autocommit = False
         conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
         return conn
 
@@ -264,6 +327,7 @@ class Storage:
             conn.execute(EVENTS_SCHEMA)
             conn.execute(TRIGGERS_SCHEMA)
             conn.execute(REMOTES_SCHEMA)
+            protect_tables(conn)
             conn.execute(
                 "INSERT INTO schema_migrations(version) VALUES (1), (2), (3), (4), (5), (6) ON CONFLICT DO NOTHING"
             )

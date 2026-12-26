@@ -16,8 +16,8 @@ KillMode=mixed
 TimeoutStopSec=15
 UMask=0077
 NoNewPrivileges=yes
-MemoryMax=768M
-TasksMax=128
+MemoryMax=1536M
+TasksMax=512
 
 [Install]
 WantedBy=multi-user.target

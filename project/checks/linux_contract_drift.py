@@ -8,6 +8,9 @@ import subprocess
 import time
 from pathlib import Path
 
+from orcheo.core import Diagnostic
+from service_calls import new_key, submit
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -76,20 +79,18 @@ def main():
         assert not candidate["approved"] and not candidate["contractTestsPassed"]
         assert set(state["revisions"]) <= set(candidate["blocked"])
         cli("workspace", "resume")
-        key = cli("runs", "new-key")["data"]["key"]
-        result = cli(
-            "run",
-            f"release-notes@{state['revisions'][1]}",
-            "--input",
-            state["inputs"],
-            "--key",
-            key,
-            "--allow-write",
-            "save",
-            "--approval",
-            json.dumps(state["approvals"][1]),
-            code=3,
-        )
+        try:
+            submit(
+                f"release-notes@{state['revisions'][1]}",
+                state["inputs"],
+                new_key(),
+                approval=state["approvals"][1],
+            )
+        except Diagnostic as exc:
+            assert exc.exit_code == 3, exc.data
+            refused = [exc.data]
+        else:
+            raise AssertionError("A run started against a drifted contract")
         cli("workspace", "pause")
         service("stop")
     finally:
@@ -104,7 +105,7 @@ def main():
                 "candidateFingerprint": fingerprint,
                 "candidateBuild": discovered["build"],
                 "approvalRejected": candidate,
-                "submissionRejected": result["diagnostics"],
+                "submissionRejected": refused,
                 "restoredApprovedBuild": restored,
             },
             indent=2,

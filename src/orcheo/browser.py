@@ -155,8 +155,15 @@ READ_PAGE = r"""
   const links = [];
   const seen = new Set();
   for (const anchor of document.querySelectorAll('a[href]')) {
-    const url = anchor.href;
+    let url = anchor.href;
     if (typeof url !== 'string' || !/^https?:/.test(url) || seen.has(url)) continue;
+    // Remove userinfo before cutting, so a long username can't be cut in half.
+    let address;
+    try { address = new URL(url); } catch { continue; }
+    address.username = '';
+    address.password = '';
+    url = address.href;
+    if (seen.has(url)) continue;
     if (links.length >= 300) { truncated = true; break; }
     seen.add(url);
     links.push({url: cut(url, 2000), text: clean(anchor.innerText, 200)});
@@ -679,12 +686,36 @@ def endpoint(url):
     return parts.hostname, parts.port or (443 if parts.scheme == "https" else 80)
 
 
+def public_url(url):
+    """Remove authority userinfo even from malformed URLs returned on errors."""
+    if url is None:
+        return None
+    url = url.lstrip("".join(chr(n) for n in range(33)))
+    authority = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*://|//)([^/?#]*)", url)
+    if authority:
+        host = authority[2].rsplit("@", 1)[-1]
+        return authority[1] + host + url[authority.end():]
+    # An unrecognized address with an @ may contain userinfo.
+    return "" if "@" in url else url
+
+
+def public_detail(detail):
+    """Playwright errors can include the address of a failed navigation."""
+    if detail is None:
+        return None
+    return re.sub(
+        r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/?#\s]*",
+        lambda match: public_url(match[0]),
+        detail,
+    )
+
+
 def empty_page(tool, url, error=None, detail=None):
     page = {
-        "url": url,
+        "url": public_url(url),
         "ok": error is None,
         "error": error,
-        "detail": detail,
+        "detail": public_detail(detail),
         "status": None,
         "final_url": None,
     }
@@ -718,7 +749,7 @@ def read_fields(found):
         "title": str(found.get("title") or ""),
         "text": str(found.get("text") or ""),
         "links": [
-            {"url": str(item.get("url")), "text": str(item.get("text") or "")}
+            {"url": public_url(str(item.get("url"))), "text": str(item.get("text") or "")}
             for item in found.get("links") or []
             if isinstance(item, dict)
         ],
@@ -918,7 +949,7 @@ class Browser:
             host, _ = endpoint(url)  # Raises for a port that isn't a number.
         except ValueError:
             return empty_page(tool, url, "invalid_url")
-        if parts.scheme not in ("http", "https") or not host or parts.username:
+        if parts.scheme not in ("http", "https") or not host or "@" in parts.netloc:
             return empty_page(tool, url, "invalid_url")
         try:
             await self.gate.resolve(*endpoint(url))
@@ -935,7 +966,7 @@ class Browser:
 
         def answered(status, address):
             page["status"] = status
-            page["final_url"] = address and address[:URL_CHARS]
+            page["final_url"] = address and public_url(address)[:URL_CHARS]
 
         def fail(error, detail=None):
             return {

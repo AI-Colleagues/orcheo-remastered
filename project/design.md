@@ -1499,6 +1499,11 @@ gives each 60 seconds and returns what it has after 100. Those 100 include
 starting Chromium, which gets 30: a start that takes longer fails the call
 with `MCP_TOOL_ERROR`.
 
+Input URLs with userinfo, including an empty username, are rejected as
+`invalid_url`. Userinfo is removed from returned URLs, including failed
+addresses, final addresses and extracted links. Navigation error details also
+remove userinfo from URLs.
+
 A result is about the document that was read, which needn't be the first
 answer: a page can move itself on, with a script, a `meta` or header refresh
 or a form. The address asked for has to answer with a status under 400. The

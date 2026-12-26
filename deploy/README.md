@@ -673,6 +673,9 @@ lists what the browser refuses: anything but `GET`, `HEAD` and `OPTIONS`,
 private, site-local and reserved addresses and Azure's platform address, ports
 other than 80 and 443, WebSockets and downloads.
 
+Use URLs without embedded credentials. Addresses with userinfo are rejected,
+and returned URLs have userinfo removed.
+
 Both tools require write approval for the exact revision. An address built
 from run state reaches that site, and a script given `arg` can send it to any
 public host, as can the page it runs in. Review the addresses, scripts and

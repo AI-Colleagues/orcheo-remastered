@@ -2277,6 +2277,39 @@ def test_a_page_whose_reading_raises_is_still_a_page():
     json.dumps(pages, allow_nan=False)
 
 
+@pytest.mark.parametrize("userinfo", ["user:password", ":password", "user", ""])
+@pytest.mark.parametrize("tool", ["read_pages", "run_script"])
+def test_url_userinfo_is_rejected_and_never_returned(userinfo, tool):
+    class NoResolution:
+        async def resolve(self, *args):
+            pytest.fail("A URL with userinfo must not be resolved")
+
+    url = f"https://{userinfo}@example.org:443/path?q=1"
+    server = browser.Browser(NoResolution())
+    page = asyncio.run(server.visit(tool, url, {}))
+    assert page["error"] == "invalid_url"
+    assert page["url"] == "https://example.org:443/path?q=1"
+    assert browser.empty_page(tool, url, "timeout")["url"] == page["url"]
+    assert browser.public_detail(f"Navigation failed at {url}") == (
+        "Navigation failed at https://example.org:443/path?q=1"
+    )
+    fields = browser.read_fields({"links": [{"url": url, "text": "link"}]})
+    assert fields["links"][0]["url"] == page["url"]
+
+
+@pytest.mark.parametrize("failure", [OSError(), browser.Refused()])
+def test_resolution_errors_do_not_echo_url_credentials(failure):
+    class FailedResolution:
+        async def resolve(self, *args):
+            raise failure
+
+    server = browser.Browser(FailedResolution())
+    page = asyncio.run(server.visit("read_pages", "https://example.org/path", {}))
+    assert page["error"] in ("navigation_failed", "blocked_address")
+    assert browser.public_url("https://user:password@[broken") == "https://[broken"
+    assert browser.public_url("https://:password@[broken") == "https://[broken"
+
+
 @chromium
 def test_a_result_is_measured_in_bytes(call, sites):
     """The page holds it to a length, which may be far fewer."""

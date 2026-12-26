@@ -771,6 +771,79 @@ classified as a write without its approval, a trigger that fires after it
 should have paused, or any route outside the public list that answers without
 a token.
 
+## Bundled browser server
+
+Added on 2026-12-25 for self-hosted crawling, outside the M6 gate.
+
+- [x] Ship a `browser` server with `read_pages` and `run_script`, built into
+      every workspace and started when a run calls it. Its tests and the suite
+      pass on macOS with `--synthetic`, and both tools read live event sites.
+- [x] Verify it on Linux under bubblewrap, in the worker's cgroup: Chromium
+      starts, the worker unit's memory and task limits hold, and a run cleans
+      up. Turn on Chromium's own sandbox where the host allows it.
+
+2026-12-25, on an Ubuntu 24.04 arm64 OrbStack machine installed by the
+operator guide: the browser tests pass through bubblewrap, a published recipe
+read 23 live pages in the systemd worker, peaking at 1,060 MB and 147 tasks,
+and nothing but the worker was left after that run or after a cancelled one.
+Chromium's own sandbox was on. That kernel has no AppArmor, so a host whose
+rules forbid nested user namespaces was only simulated, with bubblewrap's
+`--disable-userns`: there Chromium falls back to running without it.
+
+- [ ] On the production host, run `orcheo doctor` and see whether it reports
+      `BROWSER_SANDBOX_UNAVAILABLE`.
+- [ ] On Linux, see that a refused sandbox is recognized where the host is
+      what refuses it: under bubblewrap's `--disable-userns`, and on a host
+      whose AppArmor rules forbid nested user namespaces (added 2026-12-25).
+      `orcheo doctor` should report `BROWSER_SANDBOX_UNAVAILABLE` there;
+      `BROWSER_START_FAILED` would mean it wasn't recognized.
+- [x] Hold the browser's limits below page JavaScript, after review showed
+      that a page could send a `POST` as it closed and open a WebSocket from a
+      worker. A failing page no longer fails its call, a result too large stays
+      in the page, a proxy failure isn't taken for the site's answer, the name
+      `browser` is reserved, and the upgrade steps install what the browser
+      needs.
+- [ ] Repeat the 2026-12-25 Linux check with these changes: the request filter,
+      the worker's peak memory and process count, and cleanup.
+- [ ] On Linux, have a page pass the worker's memory limit and see that the
+      worker keeps running (`OOMPolicy=continue`, added 2026-12-25) and the
+      page fails alone. Run `orcheo runtime check` in the API unit, too: it
+      starts Chromium there, under limits no host has tried.
+- [ ] On Linux, time Chromium's first start under bubblewrap after a boot
+      against the 30 seconds it gets (added 2026-12-26).
+
+2026-12-25, on macOS with `--synthetic`: each limit has a test that fails when
+it is removed, the suite passes, and both tools read public sites over HTTPS.
+The test of a WebSocket over HTTP/2 needs `node`.
+
+2026-12-25, after a further review: the guards on Chromium's sandbox and on the
+server's environment had had no test, whatever the line above says, and now
+have one. Each of the review's fixes has a test that fails without it, and the
+suite passes on macOS with `--synthetic`.
+
+2026-12-25, after a review of the pull request: a page that moved itself on to
+an address that failed was reported as read, and any failure to start Chromium
+turned its sandbox off. Both are fixed. Removing limits and guards one at a
+time then found more than forty that no test held, so the two notes above
+claimed too much. Each of those now has a test, as do the ones the review
+named. That doesn't show none is left. All of this was run on macOS with
+`--synthetic`.
+
+2026-12-26, after the pull request's second review: `read_pages` cuts a long
+page to fit where it had dropped it whole, Chromium gets 30 seconds to start,
+which count in the call's time, and Azure's platform address is refused. The
+requirements now except `run_script` from the ban on arbitrary scripts and
+state the built-in server's evidence rule. Each code fix has a test that fails
+without it, and the suite passes on macOS with `--synthetic`.
+
+Deferred by the owner on 2026-12-25: whatever else the crawler workflows need
+is settled when they migrate.
+
+2026-12-26: Both browser tools now require revision-specific write approval
+because URLs and script arguments can send run data to public hosts. Legacy
+built-in read pins are blocked and must be republished. The separate question
+of allowing administrators to disable the built-in connection remains open.
+
 ## M7 · Extend the graph language
 
 Use the [PR triage recipe](examples/pr_triage.py) as a second acceptance

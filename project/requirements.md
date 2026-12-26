@@ -81,7 +81,7 @@ on the host.
 | Capability | MVP | Later |
 | --- | --- | --- |
 | Authoring | Single-file Python dialect of the LangGraph Graph API, AST compiler, CLI, MCP server and offline tests | Editor integrations |
-| Integrations | Curated GitHub and Filesystem packages run on the host, and any remote MCP server reached over HTTPS with OAuth or a token, using the tools and read-only hints that server publishes | Reviewed restrictions for popular remote servers, moving a remote connection or its alias to another server, and local servers added without curation |
+| Integrations | Curated GitHub and Filesystem packages and the bundled browser server, which reads public web pages, run on the host, and any remote MCP server reached over HTTPS with OAuth or a token, using the tools and read-only hints that server publishes | Reviewed restrictions for popular remote servers, moving a remote connection or its alias to another server, and local servers added without curation |
 | Execution | Manual, scheduled and webhook-triggered runs of sequential graphs of MCP calls | Branches, parallel joins, bounded iteration, custom nodes in `micropython-wasm`, and other trigger sources |
 | Operations | Revision history, run inspection and cancellation through the web console and MCP server, and notifications of run outcomes to agents | Notifications to people by email or chat, and richer recovery tools |
 | Hosting | One private workspace on a Linux host, served over public HTTPS behind a TLS reverse proxy with Orcheo's own sign-in | Shared SaaS with identity, tenant isolation and quotas |
@@ -105,9 +105,16 @@ accepted this risk on 2026-12-21. Agents keep recipes working as providers
 change their tools: a changed tool stops the run before the call, Orcheo
 notifies the agent, and the agent publishes a corrected revision.
 
+Both bundled browser tools require write approval because URLs and script
+arguments can send run data to public hosts. Earlier browser read revisions
+must be resolved and published again under the write policy before running.
+
 A drag-and-drop editor is outside the product scope. The MVP also excludes
 arbitrary scripts, self-installing servers, an open package marketplace,
-recurring billing and autonomous tool selection during a run.
+recurring billing and autonomous tool selection during a run. The one
+exception to arbitrary scripts is `browser.run_script`, which runs the
+literal JavaScript that a recipe gives as its `script` in each web page the
+step opens, inside the bundled browser server.
 
 ## MVP acceptance criteria
 
@@ -126,7 +133,7 @@ recurring billing and autonomous tool selection during a run.
 | --- | --- | --- |
 | R05 | Make errors repairable without guessing or parsing prose. | A misspelled argument produces a stable code, step ID, source location, expected name and a correction. Uncertain output paths are identified for runtime checking. |
 | R06 | Compile, preview and test offline without executing recipe source on the host. | With the network disabled and no credentials, an agent can inspect the route and possible writes and assert exact calls using fixtures, including zero write attempts on expected failures. Changing only the tool or connection fails the original fixture, including a changed connection ID under the same alias when testing with a lock. An unexpected call fails the test even if it produces an error. Missing fixtures and unsupported syntax fail closed. No imports run, servers start or live calls occur. |
-| R07 | Publish an immutable, reviewable revision. | Two changes based on the same revision cannot silently overwrite one another. A run can still select an earlier revision while its pins remain valid. Each package version remains immutable. After a catalog update or connection alias retarget, the fetched revision previews its pinned plan. An argument-only edit preserves its step-specific pins or reports a conflict, including when two steps using the same selector have different pins after a targeted refresh. A new recipe and any changed package version, binding or policy version require explicit acceptance of the reviewed plan digest. A change to the policy version alone invalidates the previously accepted plan digest. Publication requires every fixture to pass and stores each with the inputs it ran on. At least one fixture expects the run to succeed, and those fixtures together reach every write step. Runtime and server-build upgrades rerun stored fixtures and contract tests without changing any revision's pins. A revision runs only with passing fixture and contract evidence for the active runtime and server builds, including after a disabled connection is re-enabled. A remote server has no build to test, so steps that use one need fixture evidence alone. |
+| R07 | Publish an immutable, reviewable revision. | Two changes based on the same revision cannot silently overwrite one another. A run can still select an earlier revision while its pins remain valid. Each package version remains immutable. After a catalog update or connection alias retarget, the fetched revision previews its pinned plan. An argument-only edit preserves its step-specific pins or reports a conflict, including when two steps using the same selector have different pins after a targeted refresh. A new recipe and any changed package version, binding or policy version require explicit acceptance of the reviewed plan digest. A change to the policy version alone invalidates the previously accepted plan digest. Publication requires every fixture to pass and stores each with the inputs it ran on. At least one fixture expects the run to succeed, and those fixtures together reach every write step. Runtime and server-build upgrades rerun stored fixtures and contract tests without changing any revision's pins. A revision runs only with passing fixture and contract evidence for the active runtime and server builds, including after a disabled connection is re-enabled. A remote server has no build to test, so steps that use one need fixture evidence alone. Steps on the bundled browser server need fixture evidence alone too, except that once a runtime check finds that its Chromium doesn't start, revisions that call it don't run until a check on that runtime starts it. |
 
 ### Operate a workflow
 

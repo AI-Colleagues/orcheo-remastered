@@ -147,6 +147,9 @@ HINTS = {
     "PIN_RESOLUTION_REQUIRED": "A step's tool selector changed, so its pins must be resolved. Call resolve_recipe and use the lock it returns.",
     "UNKNOWN_REFRESH_STEP": "refresh_steps names a step that the base revision's lock doesn't have. Name steps from that lock, as get_revision lists them, or pass [\"*\"] to refresh every pin. A new step is resolved without being named.",
     "INVALID_FIXTURE_NAME": "Name each fixture with letters, digits, dots, hyphens and underscores only, ending in .json, such as success.json.",
+    "BROWSER_NOT_INSTALLED": "Ask the operator to run orcheo browser install on the service host, then run again.",
+    "BROWSER_START_FAILED": "Chromium can't be started on the service host. Ask the operator to run orcheo doctor there and fix what it says of the browser, then run again.",
+    "BUILTIN_CONNECTION": "The browser connection ships with Orcheo and can't be removed or renamed.",
     "CONNECTION_REMOVED": "A connection this revision uses was removed, for good. Resolve again with refresh_steps against a current connection from list_connections, then review and publish a new revision.",
     "PIN_CONFLICT": "A connection this revision uses changed or was disabled. Resolve with refresh_policies or refreshed pins, then review and publish a new revision.",
     "LOCK_BASE_MISMATCH": "The lock doesn't belong to this recipe and base. Use the lock from get_revision for the base revision, or resolve against the base.",
@@ -159,7 +162,7 @@ HINTS = {
     "REQUEST_EPOCH_LOST": "The workspace's history epoch changed. Create a new key with new_request_key.",
     "REQUEST_KEY_CONFLICT": "This key was used for a different request. Use a new key for a new request; reuse a key only to retry the identical one.",
     "FIXTURE_EVIDENCE_REQUIRED": "The revision lacks passing evidence for the active runtime and server builds. An administrator must run check_runtime while execution is paused.",
-    "CONTRACT_EVIDENCE_REQUIRED": "The revision lacks passing evidence for the active runtime and server builds. An administrator must run check_runtime while execution is paused.",
+    "CONTRACT_EVIDENCE_REQUIRED": "The revision lacks passing evidence for the active runtime and server builds. An administrator must run check_runtime while execution is paused. Where the revision calls the browser, the last check may have been unable to start it: check_runtime then names why under browser, and orcheo doctor on the service host says more. An operator fixes that there before the check can pass.",
     "WORKSPACE_PAUSE_REQUIRED": "Pause execution first with pause_execution.",
     "EVENT_CURSOR_STALE": "The workspace was restored since this cursor was issued. Call list_events with the cursor in this diagnostic, and reread any run you were following.",
     "INVALID_EVENT_CURSOR": "Pass a cursor exactly as list_events returned it, or omit it for the most recent events.",
@@ -1011,9 +1014,10 @@ def resume_execution(server, args, cancelled):
     "Check compatibility",
     "administer",
     "Rerun raw contract tests and every revision's stored fixtures against "
-    "the active runtime and server builds, record the evidence that runs "
-    "require and report blocked revisions. Needs execution paused and the "
-    "worker service stopped on the host.",
+    "the active runtime and server builds, start the bundled browser where a "
+    "revision uses it, record the evidence that runs require and report "
+    "blocked revisions. Needs execution paused and the worker service stopped "
+    "on the host.",
     hints=changes(destructive=False, idempotent=True),
 )
 def check_runtime(server, args, cancelled):

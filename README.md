@@ -49,6 +49,11 @@ loopback and accepts a bearer token tied to a grant. Offline authoring needs
 neither the API nor a database. On the service host, `orcheo doctor --json`
 checks the prerequisites before starting or after upgrading the services.
 
+Every workspace includes a `browser` server for reading public web pages. Run
+`uv run orcheo browser install` once to download the Chromium it drives.
+Both browser tools require revision-specific write approval because requests
+can carry run data to public hosts.
+
 ## Web console
 
 The API serves an operations console at <http://127.0.0.1:8745/ui/>. Sign in

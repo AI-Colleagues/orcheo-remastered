@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
+from . import bundled
 from .core import Diagnostic, canonical, conflict, digest
 from .mcp import StdioSession, build_digest, launch
 from .runtime import check_arguments, check_result, test_fixtures
@@ -127,13 +128,41 @@ def runtime_check(
             else binding
             for id, binding in bindings.items()
         }
+        selected[bundled.CONNECTION_ID] = bundled.connection()
+        # Connections to a package that an earlier release let take the
+        # bundled server's name. Its tools resolve only by version, so each
+        # is tested for the revisions that pin it.
+        hidden = {
+            id
+            for id, binding in bindings.items()
+            if binding["package"] == bundled.NAME
+            and binding.get("kind") not in ("remote", "builtin")
+        }
+
+        def ignored(step):
+            """Whether a step pinned what the catalog now ignores: such a
+            package at the bundled server's version."""
+            pin = step["pin"]
+            if pin["connectionId"] not in hidden:
+                return False
+            try:
+                manifest, _ = catalog.resolve(step["tool"], pin["version"])
+            except Diagnostic:
+                return True
+            return digest(manifest) != pin["manifestDigest"]
+
         contract_results = {}
         fixture_results = {}
         blocked = []
         affected = set()
+        # What stops the bundled server's Chromium from starting.
+        browser = None
         for id, binding in selected.items():
-            if binding.get("kind") == "remote" or binding.get("removed"):
-                # A provider runs it, or nothing does: no build to test.
+            if binding.get("kind") in ("remote", "builtin") or binding.get("removed"):
+                # A provider runs it, the runtime holds it, or nothing runs
+                # it: no build to test.
+                continue
+            if id in hidden:
                 continue
             if profile_name and binding["profile"] != profile_name:
                 continue
@@ -165,6 +194,9 @@ def runtime_check(
             ):
                 continue
             affected.add(record["revision"])
+            if any(map(ignored, steps.values())):
+                blocked.append(record["revision"])
+                continue
             valid = True
             keys = []
             builds = {}
@@ -189,6 +221,17 @@ def runtime_check(
                     valid = False
                     break
                 builds[binding["id"]] = service.build_identity(binding)
+                if bundled.is_builtin(binding):
+                    # It has no build to test, but its Chromium is installed
+                    # apart from the runtime, so it is started once.
+                    key = service.browser_key()
+                    keys.append(key)
+                    if key not in contract_results:
+                        problem = bundled.probe(synthetic=synthetic)
+                        if problem != "BROWSER_SANDBOX_UNAVAILABLE":
+                            browser = problem
+                        contract_results[key] = browser is None
+                    continue
                 key = service.contract_key(binding, step)
                 keys.append(key)
                 if key not in contract_results:
@@ -225,11 +268,14 @@ def runtime_check(
                 service.set_evidence(conn, "contract", key, passed)
             for key, passed in fixture_results.items():
                 service.set_evidence(conn, "fixture", key, passed)
-            approved = (
-                candidate_build is not None
-                and bool(contract_results)
-                and all(contract_results.values())
-            )
+            # A build is approved on its own tests, whether or not the bundled
+            # server's browser starts.
+            tested = [
+                passed
+                for key, passed in contract_results.items()
+                if key != service.browser_key()
+            ]
+            approved = candidate_build is not None and bool(tested) and all(tested)
             if approved:
                 from psycopg.types.json import Jsonb
 
@@ -253,5 +299,6 @@ def runtime_check(
             "checkedRevisions": sorted(affected),
             # With only remote connections there is nothing to test.
             "contractTestsPassed": all(contract_results.values()),
+            "browser": browser,
             "approved": approved if candidate_build else None,
         }

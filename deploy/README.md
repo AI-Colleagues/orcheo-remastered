@@ -15,6 +15,15 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
 2. **Install Orcheo.** Place a clean copy of this project in `/opt/orcheo`,
    install the pinned dependencies with `uv sync --locked --no-dev` and give
    the service account read access to the installation and MCP artifacts.
+   Then fetch the [browser server](#the-browser-server)'s Chromium, as the
+   user that ran `uv sync`, after its system libraries (Ubuntu or Debian).
+   The first library is needed to run Playwright itself:
+
+   ```sh
+   sudo apt-get install -y libatomic1
+   sudo /opt/orcheo/.venv/bin/python -I -m playwright install-deps chromium
+   /opt/orcheo/.venv/bin/orcheo browser install
+   ```
 3. **Create the database.** Create a standalone database and login for
    Orcheo with UTF8 encoding, for example
    `createdb -E UTF8 -T template0 -O orcheo orcheo`. Orcheo refuses any other
@@ -45,7 +54,7 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
    account needs either. Fill it in, quoting a value that has spaces or
    shell characters, since `sh` reads it too; single quotes take a value
    exactly as written. Create the payload key once with
-   `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`
+   `/opt/orcheo/.venv/bin/python -I -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`
    and back it up independently: a restored workspace needs the same key.
    Generate a high-entropy operator token. Credentials belong in the
    service's environment or credential store.
@@ -55,7 +64,8 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
    [server curation](#curate-server-builds). A host that uses only
    [remote servers](#remote-mcp-servers) needs no profile file: remove the
    `ORCHEO_PROFILES` line from its environment file, and `orcheo doctor`
-   skips the sandbox and profile checks.
+   skips the profile checks, and the sandbox check too unless the browser is
+   installed.
 8. **Initialize the workspace,** once:
 
    ```sh
@@ -85,7 +95,8 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
     ```
 
 `orcheo doctor` checks the platform, systemd, cgroup v2, a trial bubblewrap
-sandbox as the service account when a local server profile is configured, the
+sandbox as the service account when a local server profile is configured or
+the browser is installed, whether the browser starts in that sandbox, the
 configuration, PostgreSQL's version, encoding and durability settings, the
 schema and workspace, history against the state volume and that volume's
 independence, whether the payload key matches stored data, the server profiles
@@ -293,7 +304,7 @@ orcheo grants apply runner --permission read --permission execute --token-env RU
 Orcheo accepts any non-empty token you set, and grants don't expire. On a
 public address a weak token can be guessed and a leaked one works until it is
 replaced, so set only long random ones, such as from
-`python3 -c 'import secrets; print(secrets.token_urlsafe(32))'`, and remove
+`python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))'`, and remove
 those no longer used.
 
 Revocation uses the same command with the permissions that remain, or
@@ -400,6 +411,10 @@ orcheo workspace pause --json
 orcheo runtime check --json
 orcheo workspace resume --json
 ```
+
+Changing a local connection's alias in the file releases its previous alias.
+Published revisions keep their connection IDs. If a legacy local connection
+held `browser`, renaming it restores the bundled server under that alias.
 
 Run `orcheo doctor` once more. Every check should pass. Then start the
 worker.
@@ -617,6 +632,78 @@ follow `GET /events/stream`, a server-sent event stream that resumes from
 `Last-Event-ID`. After a restore, a cursor from before it fails with
 `EVENT_CURSOR_STALE` and the first cursor of the new history, so a client
 rereads instead of skipping events.
+
+## The browser server
+
+Every workspace has a `browser` connection that reads public web pages. It
+ships with Orcheo, so it has no profile, connections file or approval: the
+worker starts it for a run that calls it. Run `orcheo browser install` once,
+and again after an upgrade that changes the Playwright version. Until then its
+tools fail with `BROWSER_NOT_INSTALLED` and `orcheo doctor` warns. To keep
+Chromium somewhere else, set `PLAYWRIGHT_BROWSERS_PATH` both for that command
+and in the workspace's environment file.
+
+Where a revision calls the browser, `orcheo runtime check` starts Chromium in
+the API's process. If it doesn't start, the check blocks those revisions and
+names the problem under `browser`. Until a check passes, no revision that
+calls the browser can run, one published since included. Fix the problem, then
+run the check again.
+
+The name `browser` is now Orcheo's. A connection of yours that already has the
+alias keeps it, and recipes can't call the bundled server while it does. To
+free the name, rename a remote connection in the console, or remove a local
+one. Recipes then reach a renamed connection by naming its new alias with
+`connection=`. If its package is `browser` too, `orcheo nodes search` and
+offline validation list Orcheo's tools under that package and not the
+connection's own; remove it and add it again to give it another package name.
+
+Recipes reach a package `browser` of yours only by naming its version, and
+revisions that pinned one keep running after `orcheo runtime check`. Where its
+version is the bundled one's, `1.0.0`, it is ignored: the check blocks the
+revisions that pinned it, and `orcheo doctor` warns with `PACKAGE_NAME_IN_USE`.
+Register it under another name, add a connection to it and publish those
+recipes again.
+
+Recipes call `browser.read_pages` for a page's title, text, links, meta tags
+and JSON-LD, and `browser.run_script` to run a literal script in each page and
+return what it returns. `orcheo nodes show browser.run_script --json` gives the
+arguments. A page too long for its 500 kB result is cut by `read_pages`, which
+sets `truncated`. The [design](../project/design.md#the-bundled-browser-server)
+lists what the browser refuses: anything but `GET`, `HEAD` and `OPTIONS`,
+private, site-local and reserved addresses and Azure's platform address, ports
+other than 80 and 443, WebSockets and downloads.
+
+Use URLs without embedded credentials. Addresses with userinfo are rejected,
+and returned URLs have userinfo removed.
+
+Both tools require write approval for the exact revision. An address built
+from run state reaches that site, and a script given `arg` can send it to any
+public host, as can the page it runs in. Review the addresses, scripts and
+data sources before approving the write set in the revision preview. Existing
+revisions using the earlier built-in browser policy are blocked. Resolve the
+browser steps with a pin refresh, update any explicit version to 1.1.0, and
+publish the newly reviewed revision with passing fixtures. Update triggers to
+the new revision and its approval as well. An administrator can't disable or
+remove the `browser` connection; where Chromium was never installed, its runs
+fail.
+
+It opens pages nobody has reviewed. The server is confined by bubblewrap with
+read-only system, Python and application files, but shares the host's network,
+so keep a password on PostgreSQL over TCP and on anything else that listens on
+loopback. Chromium adds its own sandbox around each page where the host allows
+it; `orcheo doctor` reports `BROWSER_SANDBOX_UNAVAILABLE` where it doesn't, as
+on an Ubuntu host whose AppArmor rules restrict user namespaces. It goes
+without only when Chromium itself says the host refuses the sandbox. Any other
+failure to start, or a start that takes over 30 seconds, fails that call, and
+`orcheo doctor` reports
+`BROWSER_START_FAILED`, as it also does where the service account can't read
+Chromium's directory: check the system libraries, then access to the
+installation and to `PLAYWRIGHT_BROWSERS_PATH`. The worker
+unit allows 2 GB and 512 tasks for the browser, and the API unit 1.5 GB and
+512 tasks, for the runtime check. A page that needs more memory than the worker
+has should fail alone: the unit sets `OOMPolicy=continue`, so that the kernel
+ending one of the browser's processes doesn't stop the worker. That hasn't been
+tried on a Linux host.
 
 ## Remote MCP servers
 
@@ -840,8 +927,24 @@ Run local `orcheo` commands as in [Installation](#installation).
    ```
 
 3. **Install the candidate.** For a new Orcheo build, update `/opt/orcheo` and
-   run `uv sync --locked --no-dev`. For a patched server build, install its
-   reviewed artifacts and profile.
+   run `uv sync --locked --no-dev`. Then update what that leaves as it was:
+
+   - **The systemd units.** Copy [orcheo-api@.service](orcheo-api@.service) and
+     [orcheo-worker@.service](orcheo-worker@.service) over the installed ones,
+     keeping any changes of your own, then run `systemctl daemon-reload`. Old
+     units keep their old memory and task limits, which can be too low for the
+     [browser server](#the-browser-server): the worker runs it, and the API
+     starts it for `orcheo runtime check`.
+   - **The browser server.** Run these as in [Installation](#installation),
+     step 2. A host that has never run it needs all three:
+
+     ```sh
+     sudo apt-get install -y libatomic1
+     sudo /opt/orcheo/.venv/bin/python -I -m playwright install-deps chromium
+     /opt/orcheo/.venv/bin/orcheo browser install
+     ```
+
+   For a patched server build, install its reviewed artifacts and profile.
 4. **Restart the API** after a new Orcheo build, migrating first, and after
    any change to the profile file, which it reads only when it starts.
    Execution stays paused. Skip this step only for a server build that leaves
@@ -869,7 +972,8 @@ Run local `orcheo` commands as in [Installation](#installation).
    `SERVER_BUILD_MISMATCH` or `SERVER_PROFILE_MISSING`: restart the API as in
    step 4.
 
-6. **Check the host** with `orcheo doctor --json`. No check should fail, and
+6. **Check the host** with `orcheo doctor --json`. No check should fail,
+   `browser` should pass rather than warn unless you don't use it, and
    `recipes` should list no blocked head that you mean to run.
 7. **Resume and start the worker.**
 

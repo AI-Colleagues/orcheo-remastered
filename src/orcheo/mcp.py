@@ -91,6 +91,38 @@ def build_digest(profile):
     return digest(records)
 
 
+def sandbox(read_only_paths, *, network=False):
+    """The bubblewrap command that confines a server, before its "--"."""
+    command = [
+        "/usr/bin/bwrap",
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--chdir",
+        "/tmp",
+    ]
+    if network:
+        command.append("--share-net")
+    for path in read_only_paths:
+        if not Path(path).is_absolute() or path in (
+            "/",
+            "/home",
+            "/root",
+            "/exports",
+            "/run",
+            "/var",
+        ):
+            raise Diagnostic("INVALID_SANDBOX_MOUNT", exit_code=3)
+        command += ["--ro-bind", path, path]
+    return command
+
+
 def launch(profile, binding, *, testing=False, synthetic=False):
     if build_digest(profile) != binding["build"]:
         raise Diagnostic("SERVER_BUILD_MISMATCH", exit_code=3)
@@ -128,33 +160,9 @@ def launch(profile, binding, *, testing=False, synthetic=False):
         return command, env
     if os.uname().sysname != "Linux" or profile.get("synthetic"):
         raise Diagnostic("LINUX_SANDBOX_REQUIRED", exit_code=3)
-    sandbox = [
-        "/usr/bin/bwrap",
-        "--unshare-all",
-        "--die-with-parent",
-        "--new-session",
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
-        "--tmpfs",
-        "/tmp",
-        "--chdir",
-        "/tmp",
-    ]
-    if binding["package"] == "github":
-        sandbox.append("--share-net")
-    for path in profile.get("readOnlyPaths", []):
-        if not Path(path).is_absolute() or path in (
-            "/",
-            "/home",
-            "/root",
-            "/exports",
-            "/run",
-            "/var",
-        ):
-            raise Diagnostic("INVALID_SANDBOX_MOUNT", exit_code=3)
-        sandbox += ["--ro-bind", path, path]
+    confined = sandbox(
+        profile.get("readOnlyPaths", []), network=binding["package"] == "github"
+    )
     if binding["package"] == "filesystem":
         mount = profile.get("testExportDirectory" if testing else "exportDirectory")
         if not mount or not Path(mount).is_absolute() or not Path(mount).is_dir():
@@ -164,8 +172,8 @@ def launch(profile, binding, *, testing=False, synthetic=False):
             live = Path(profile.get("exportDirectory", "/")).resolve()
             if test == live or live in test.parents or test in live.parents:
                 raise Diagnostic("DISPOSABLE_VOLUME_REQUIRED", exit_code=3)
-        sandbox += ["--bind", mount, "/exports"]
-    return sandbox + ["--"] + command, env
+        confined += ["--bind", mount, "/exports"]
+    return confined + ["--"] + command, env
 
 
 class StdioSession:

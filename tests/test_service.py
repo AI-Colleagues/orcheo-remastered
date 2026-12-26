@@ -950,7 +950,7 @@ def paused_check(tmp_path, monkeypatch, meanwhile):
 def test_firings_and_deliveries_leave_a_compatibility_check_standing(
     tmp_path, monkeypatch
 ):
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime
 
     recorded = []
 
@@ -971,15 +971,13 @@ def test_firings_and_deliveries_leave_a_compatibility_check_standing(
                 "webhook": {"scheme": "bearer"},
             },
         )
-        service.triggers.create(
+        scheduled = service.triggers.create(
             TOKEN,
             {**base, "inputs": INPUTS, "schedule": {"cron": "* * * * *"}},
         )
-        recorded.extend(
-            service.triggers.fire_due(
-                datetime.now(timezone.utc) + timedelta(seconds=61)
-            )
-        )
+        # When it is due. Later than the grace would record it as missed.
+        due = datetime.fromisoformat(scheduled["schedule"]["next"])
+        recorded.extend(service.triggers.fire_due(due))
         recorded.append(
             service.triggers.deliver(
                 hook["id"], {"Authorization": f"Bearer {hook['secret']}"}, b"{}"
@@ -1477,7 +1475,7 @@ def test_a_removed_local_connection_stays_out_of_checks_and_the_file(tmp_path):
     preview = service.remotes.remove(TOKEN, source["id"], dry_run=True)
     assert [item["revision"] for item in preview["blocked"]] == [published["revision"]]
     service.remotes.remove(TOKEN, source["id"], accept=preview["impactDigest"])
-    assert [item["alias"] for item in service.connections(TOKEN)] == ["docs"]
+    assert [item["alias"] for item in service.connections(TOKEN)] == ["browser", "docs"]
 
     # A file that still lists it can't bring it back; one without it applies.
     with pytest.raises(Diagnostic, match="CONNECTION_REMOVED"):

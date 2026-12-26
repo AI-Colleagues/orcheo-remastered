@@ -192,7 +192,7 @@ export function type(control, value) {
 export const text = () => body.textContent;
 
 // Mounts a page as the router does. The returned function leaves it.
-export function mount(page, { params = {}, query = {}, permissions = ["read", "publish", "execute", "administer"] } = {}) {
+export function mount(page, { params = {}, query = {}, permissions = ["read", "publish", "execute", "administer"], paused = false } = {}) {
   const controller = new AbortController();
   const root = document.createElement("div");
   document.body.replaceChildren(root);
@@ -200,7 +200,7 @@ export function mount(page, { params = {}, query = {}, permissions = ["read", "p
     params,
     query: new URLSearchParams(query),
     signal: controller.signal,
-    status: { workspace: "default", actor: "operator", permissions, verified: true, paused: false },
+    status: { workspace: "default", actor: "operator", permissions, verified: true, paused },
     can: (permission) => permissions.includes(permission),
     alive: () => !controller.signal.aborted,
     onCleanup() {},

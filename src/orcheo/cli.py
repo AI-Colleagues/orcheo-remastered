@@ -239,6 +239,15 @@ AI agents can use the same authoring and operating steps as MCP tools:
         "loaded. It changes nothing, so it is safe beside running services. "
         "Exit code 1 means at least one check failed."
     )
+    browser = sub(commands, "browser", "The bundled browser server").add_subparsers(
+        dest="operation", required=True
+    )
+    sub(
+        browser,
+        "install",
+        "Download the headless Chromium that the browser tools drive. Run it "
+        "after installing or upgrading Orcheo, as the installing user.",
+    )
     bootstrap = sub(commands, "init", "Initialize a new empty workspace")
     bootstrap.add_argument("--actor", default="operator")
     server = sub(commands, "serve", "Start the private API")
@@ -605,6 +614,10 @@ def command(args):
 
         profiles = load_config(os.environ["ORCHEO_PROFILES"])["profiles"]
         return {"build": build_digest(profiles[args.profile])}, [], 0
+    if name == "browser":
+        from .bundled import install
+
+        return install(), [], 0
     if name == "doctor":
         from .doctor import diagnose
 

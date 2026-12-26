@@ -871,6 +871,7 @@ flowchart LR
     N --> O[micropython-wasm]
     H --> I[MCP client]
     I -->|Sandboxed stdio| J[GitHub server]
+    I -->|Sandboxed stdio| Y[Bundled browser server]
     I -->|Sandboxed stdio| K[Filesystem server]
     I -->|Streamable HTTP over HTTPS| S[Remote servers such as Linear]
 ```
@@ -1115,7 +1116,7 @@ operation.
 | Manage remote connections | Console Connections page | Add a remote connection, sign in or sign in again, replace its access token, refresh its tool list, disable tools, rename its alias, or disable or disconnect it, as [signing in to remote servers](#signing-in-to-remote-servers) describes. Each change that issues a policy version or blocks revisions shows the same impact list and requires confirming it, as the dry run does. Refreshing the tool list changes no pin. `connections apply` can also declare remote connections without credentials, which then need a sign-in in the console: an entry with `kind = "remote"`, a new connection ID, an unused alias and package name, `url`, `auth` (`oauth`, or `token` for a static token), `enabled` and optionally `disabledTools`. Applying it contacts no server, so the connection lists no tools until someone signs in or enters its token there. An entry that matches an existing remote connection changes nothing, and any other entry for one is refused with `REMOTE_CONNECTION_IN_CONSOLE`. |
 | Remove a connection | Console Connections page | Take a remote or local connection out of the workspace for good, as [removing a connection](#removing-a-connection) describes. It is always allowed: the console first lists the published revisions that will never run again and the triggers on them, and the request must accept that impact. |
 | Approve a server build | `orcheo servers approve <profile> --build <digest>` | The digest must be the one the profiles the API read when it started produce, or the approval is refused with `SERVER_BUILD_MISMATCH`, or with `SERVER_PROFILE_MISSING` for a profile it lacks. Requires passing package contract tests with the active runtime against the candidate build and, for a profile that verifies once per process, a recorded fixed-list finding for that build. Rerun affected revisions' stored fixtures and report any that would be blocked before activation. |
-| Check a runtime | `orcheo runtime check` | Run from a candidate installation. Reruns stored fixtures and package contract tests with its runtime and the selected server builds, records passing evidence for that combination and lists the revisions that would be blocked. |
+| Check a runtime | `orcheo runtime check` | Run from a candidate installation. Reruns stored fixtures and package contract tests with its runtime and the selected server builds, starts the [bundled browser server](#the-bundled-browser-server) where a revision uses it, records passing evidence for that combination and lists the revisions that would be blocked. |
 | Pause or resume execution | `orcheo workspace pause`, `orcheo workspace resume` | Pause closes dispatch under the send lock and remains set across restarts. The worker keeps running while paused, without claiming runs or recovering interrupted ones, and resumes claiming when execution resumes, so neither operation needs a restart. Unverified history still stops the worker. Resuming requires the database's history head to match the external state exactly, with no pending transaction. |
 | Acknowledge a loss | `orcheo workspace acknowledge-loss --reason <text>` | Allowed only while paused with incomplete history, as [backup and restore](#backup-and-restore) describes. Pauses every trigger, because a sender may redeliver a webhook whose run the restore lost, and the new epoch would give it a new request key. |
 
@@ -1185,7 +1186,9 @@ The console shows both on its Workspace page.
 Run on the service host as the service account with the workspace's
 environment file loaded, it checks what the API and worker need before they
 start: Linux with systemd and cgroup v2, a bubblewrap sandbox that this user
-can create when any local server profile is configured, the profile file when
+can create when any local server profile is configured or the bundled browser
+is installed, that the browser starts in it, that no registered package hides
+behind its name, the profile file when
 one is named or a local connection is enabled, the configuration,
 that the credential key decrypts every stored sign-in, the production
 server's settings, PostgreSQL 17 or later with UTF8 encoding,
@@ -1429,6 +1432,183 @@ the API needs it to list tools and to sign in. Tool results can hold
 private data, such as email bodies, and are stored and expired like any
 other run payload.
 
+### The bundled browser server
+
+Reading web pages is common enough that Orcheo ships the server for it. Every
+workspace has a `browser` connection, with the ID `builtin_browser`, that needs
+no profile, connections file, curation or build approval: the server and its
+dependencies are part of the installation, so the runtime identifier covers
+them. The worker starts it as a stdio server for a run that calls it, and it
+starts Chromium on the first call. Its connection can't be removed, renamed or
+disabled.
+
+Chromium and its system libraries are installed apart from the runtime, so
+`orcheo runtime check` starts it when a revision it checks uses the
+connection, as `orcheo doctor` does but without loading a page. If Chromium
+doesn't start, the check blocks those revisions, sets `browser` in its reply
+to the diagnostic code and records the failure. Until a check passes, every run
+of a revision that calls the browser is refused with
+`CONTRACT_EVIDENCE_REQUIRED`, of one published since too. Approving a server
+build doesn't depend on it. Where no check has recorded a result for this
+runtime, a run starts without one, and fails with `BROWSER_NOT_INSTALLED` if
+there is no Chromium. The check runs in the API's process, so the API's unit
+allows for a browser.
+
+The name `browser` is reserved: no new connection or package can take it, and
+no other connection can be given it as an alias. A connection that already had
+the alias keeps it until renamed or removed. Renaming a local connection with
+`connections apply` releases its previous alias in the same transaction. The
+built-in one gets the alias back when the legacy connection releases it. The
+built-in connection resolves against
+the bundled manifest. A package `browser` that an earlier release registered is
+never recommended, and one at the bundled server's version is ignored, which
+`orcheo doctor` reports with `PACKAGE_NAME_IN_USE`. Its other versions resolve
+when a recipe names one, so revisions that pinned them keep running after a
+passing `orcheo runtime check`, which blocks those that pinned the ignored one.
+A connection to such a package has its contract tests run only for the
+revisions that pin it, so `orcheo servers approve` approves no build for it
+before there is one.
+Contracts are frozen for no package version of the built-in connection, so
+what an earlier release froze for such a package doesn't stop the bundled
+tools from being published. Publishing also leaves the bundled manifest in the
+runtime. It does not insert it into the shared table of registered packages,
+where a later runtime could mistake it for a conflicting registration.
+
+An earlier release also let a remote connection take the package `browser`.
+Its listing is recommended only while the connection has the alias too. Under
+another alias, a step that names it is still pinned to its own listing, but the
+catalog offers the bundled tools for that package, so `nodes search`,
+`nodes show` and offline validation don't find its own. Removing it and adding
+it again gives it a package name of its own.
+
+| Node | Arguments | Result for each page |
+| --- | --- | --- |
+| `read_pages` | `urls`, 1 to 20; optional `wait_for` selector | `title`, visible `text`, `links`, `meta`, `jsonld` and `truncated` |
+| `run_script` | `urls`; a literal `script`, one JavaScript expression, normally a function, run in each page; optional `arg` and `wait_for` | `value`, what it returned, as `JSON.stringify` writes it |
+
+The tools are general on purpose: what a site needs is in the recipe, as the
+script, not in the server. Both are classified as writes because URLs and
+script arguments can carry private run data to public hosts. Each result also
+carries `url`,
+`ok`, `error`, `detail`, `status` and `final_url`. A page that fails is data,
+not a failed call, so one bad address doesn't end a run: `error` is
+`invalid_url`, `blocked_address`, `navigation_failed`, `http_<status>`,
+`timeout`, `selector_not_found`, `script_failed`, `page_too_large`,
+`result_too_large` or `deadline`. A script that returns `NaN` or an infinite
+number fails with `script_failed`. In any text, half of a surrogate pair,
+which UTF-8 can't carry, becomes U+FFFD. A call loads three pages at once,
+gives each 60 seconds and returns what it has after 100. Those 100 include
+starting Chromium, which gets 30: a start that takes longer fails the call
+with `MCP_TOOL_ERROR`.
+
+Input URLs with userinfo, including an empty username, are rejected as
+`invalid_url`. Userinfo is removed from returned URLs, including failed
+addresses, final addresses and extracted links. Navigation error details also
+remove userinfo from URLs.
+
+A result is about the document that was read, which needn't be the first
+answer: a page can move itself on, with a script, a `meta` or header refresh
+or a form. The address asked for has to answer with a status under 400. The
+server then follows the tab's main frame. It waits up to 5 seconds for the
+network to go quiet, then for a `wait_for` selector, then for a navigation
+that is under way, up to 10 seconds, after which the page is `timeout`. If the
+page has moved meanwhile, the waits start over for where it is now. The server
+reads in a JavaScript context that belongs to one document, so nothing from
+another can be read in its place, and judges that document: `status` and
+`final_url` are its own. A status of 400 or more is `http_<status>`. An
+address that couldn't be reached or was refused is `navigation_failed`,
+`blocked_address` or `page_too_large`, and a form that posts is one of these,
+since no `POST` leaves the browser. A document that no site sent, such as
+`about:blank` or a `blob:` one, is `navigation_failed`. If the page moves
+while it is being read, `read_pages` judges and reads where it went.
+`run_script` never runs a script twice, so there the page fails, with the
+destination's error if it has one and else `script_failed`. A page still
+moving after five rounds of this is `navigation_failed`.
+
+Two things are read as content and not judged. A page is read once its
+network goes quiet, so one that moves itself after a delay is read before it
+moves, unless `wait_for` names something that only the destination has. And
+what a page's own script does to one document, from rewriting it to changing
+its address without loading another, is that page's content, an application's
+own "not found" view included.
+
+A page's result is capped at 500 kB and a call's at 1.5 MB, so long pages
+can't all come back from one call. A script's value over the page's cap stays
+in the page, and the page is `result_too_large`: the script can return less.
+`read_pages` has no argument that asks for less, so what it reads is cut to
+fit instead. Links go first, then `jsonld`, then `text` and last `meta`, each
+keeping as much of its start as fits, and `truncated` is true. The caps bound
+what a page hands back, not the memory it can make Chromium use, which only
+the worker's memory limit bounds. At that limit the kernel ends one of the
+unit's processes. The unit sets `OOMPolicy=continue`, so that systemd doesn't
+then stop the whole worker, and a page whose process ends fails alone while
+the others are still read. The unit's part hasn't been tried on Linux.
+
+Pages are untrusted, and so are the addresses a recipe passes in. What a page
+may send is enforced below its JavaScript, so that a page or a script can't
+step around it.
+
+- Each page gets a fresh anonymous context: no cookies, cache or sign-in
+  carries between pages or runs.
+- Only `GET`, `HEAD` and `OPTIONS` requests leave the browser. The server
+  checks every request at Chromium's browser target, which sees those of
+  pages, frames and workers, including what a page sends while it closes. A
+  speculation rules prefetch alone passes it by, and only ever uses `GET`.
+  Images, media and fonts aren't loaded. A site that loads its content with
+  `POST` shows only what it renders without one.
+- No WebSocket opens, from a page or from a worker. Each document and worker
+  gets a content security policy that allows none, and the proxy relays a
+  tunnel only if it starts with TLS that offers HTTP/2, which a WebSocket's
+  own connection never does. A WebSocket carried over an HTTP/2 connection
+  that is already open can't be seen by the proxy, so there the policy alone
+  prevents it. Chromium passes the server by for a speculation rules
+  prefetch, so a document that one would show is asked for again before any of
+  its scripts run. Web bundles and signed exchanges, whose documents bring
+  their own headers, are refused.
+- Downloads, service workers, shared workers, deferred fetches, QUIC and
+  WebRTC's direct UDP are off.
+- All traffic goes through a proxy inside the server. It resolves each name
+  itself, connects only to a public address on port 80 or 443, trying a
+  name's addresses in turn, and so also holds redirects and a page's own
+  requests to those addresses. `168.63.129.16`, where Azure serves its
+  platform to the machines it runs, is in public space and refused all the
+  same. The proxy also refuses site-local and reserved addresses. For IPv4
+  mapped, NAT64, 6to4 and Teredo addresses, it checks the embedded IPv4
+  destination. It refuses a plain HTTP request other than those three itself.
+  An address that can't be reached is `navigation_failed`.
+- The server holds each document whole while it adds the policy, so one over
+  10 MB fails with `page_too_large`.
+- `read_pages` reads the page from a JavaScript world of its own, which shares
+  the page's content and none of its code. A script runs in the page's own
+  world, where the page can see `arg` and can forge what the script reads.
+  Treat both tools' results as untrusted data.
+
+Both tools require the revision's write approval before a run is accepted.
+A recipe can put an earlier step's result into an address, which the site
+receives. A script given `arg` can send it in a `GET` to any public host,
+whatever `urls` says, and so can a hostile page that the script runs in.
+Review the addresses, scripts and data sources before approving the write set.
+The browser manifest at 1.1.0 and policy version 2 enforce this classification.
+Revisions pinned to the earlier built-in policy are blocked. Resolve the
+browser steps with a pin refresh, update any explicit version to 1.1.0, and
+publish a newly reviewed revision with passing fixtures. Policy refresh alone
+cannot authorize a legacy read plan. An administrator can't disable or remove
+the built-in connection:
+where Chromium was never installed, its runs fail.
+
+Chromium is the headless build that the installed Playwright version drives,
+downloaded by `orcheo browser install` into the application's environment.
+Unlike other local servers, this one shares the host's network, so a page that
+exploits the browser can reach the host's loopback services. Chromium's own
+sandbox is on where the host lets it make user namespaces inside bubblewrap's,
+and off where Chromium says at startup that the host refuses it, as Ubuntu's
+AppArmor rules can; there bubblewrap alone confines the server. No other
+failure turns it off: after a timeout or a process that died, the call fails
+with `MCP_TOOL_ERROR` and the next one tries with the sandbox again. So a host
+that refused it without saying so would have no browser, which `orcheo doctor`
+and the runtime check report as `BROWSER_START_FAILED`. `orcheo doctor` starts
+Chromium in the sandbox and reports which of these it is.
+
 ### First package contracts
 
 Enforce the bundled contract before invoking either a fixture or a live tool.
@@ -1660,7 +1840,8 @@ every revision.
   republished. Activate the tested runtime and builds while execution is
   paused and the old worker group has stopped.
 - Submission and claiming both require passing fixture and contract
-  evidence for the active runtime and builds. Publication remains an
+  evidence for the active runtime and builds, with the two exceptions for
+  remote and bundled servers below. Publication remains an
   offline fixture check in the service and records the revision's first
   fixture evidence for the tested combination. It can reuse passing
   package contract evidence already recorded for that combination. A
@@ -1689,6 +1870,9 @@ every revision.
   a workspace with only remote connections, the check reports that the
   contract tests passed; a server build is still approved only after at
   least one passed.
+- The [bundled browser server](#the-bundled-browser-server) has no build
+  either. A check starts it instead of testing one, and its steps need
+  fixture evidence alone unless a check found that it doesn't start.
 - Before resuming after an upgrade, `orcheo doctor` reports a connection
   whose installed server artifacts differ from its approved build as
   `SERVER_BUILD_MISMATCH`, and lists the recipe heads still missing
@@ -2217,7 +2401,7 @@ that introduces it.
 | `INVALID_PACKAGE_MANIFEST` | A package manifest isn't valid, or registers a remote package. |
 | `IMMUTABLE_PACKAGE` | Another manifest already has that package name and version. |
 | `INVALID_PACKAGE_NAME` | A package name isn't valid. |
-| `PACKAGE_NAME_IN_USE` | Another package or remote connection has that name. |
+| `PACKAGE_NAME_IN_USE` | Another package or remote connection has that name, or it is the bundled browser server's. |
 | `INVALID_ALIAS` | A connection alias isn't valid. |
 | `ALIAS_IN_USE` | Another connection has that alias. |
 | `CONNECTION_UNAVAILABLE` | No connection has that ID or alias, or it is disabled. |
@@ -2235,12 +2419,17 @@ that introduces it.
 | `DESTINATION_DENIED` | The connection's policy doesn't allow the file type. |
 | `REMOTE_CONNECTION_IN_CONSOLE` | `connections apply` can't change a remote connection. |
 | `REMOTE_CONNECTION_REQUIRED` | The operation applies only to a remote connection. |
+| `BUILTIN_CONNECTION` | The bundled browser connection can't be removed. |
 
 ### Local servers
 
 | Code | Meaning |
 | --- | --- |
 | `SERVER_PROFILE_UNAVAILABLE` | The worker has no profile for the connection's server. |
+| `BROWSER_NOT_INSTALLED` | The bundled browser server has no Chromium to drive. |
+| `BROWSER_INSTALL_FAILED` | `orcheo browser install` couldn't download Chromium. |
+| `BROWSER_START_FAILED` | Chromium doesn't start in the sandbox, or this user can't read the directory it belongs in. |
+| `BROWSER_SANDBOX_UNAVAILABLE` | Chromium starts only without its own sandbox. |
 | `INVALID_SERVER_PROFILE` | A server profile's command isn't valid. |
 | `INVALID_SANDBOX_MOUNT` | A profile asks to mount a path the sandbox doesn't allow. |
 | `BUILD_ARTIFACTS_REQUIRED` | A profile lists no server files. |
@@ -2327,7 +2516,7 @@ that introduces it.
 | `WRITE_APPROVAL_REQUIRED` | The approval is missing or doesn't name this exact revision. |
 | `WRITE_SET_NOT_AUTHORIZED` | The listed write steps aren't exactly the revision's. |
 | `FIXTURE_EVIDENCE_REQUIRED` | No fixtures have passed on the active runtime and server builds. |
-| `CONTRACT_EVIDENCE_REQUIRED` | No contract check has passed for a step's tool on the active runtime and server build. |
+| `CONTRACT_EVIDENCE_REQUIRED` | No contract check has passed for a step's tool on the active runtime and server build, or the last one couldn't start the bundled browser. |
 | `RUN_NOT_FOUND` | The workspace has no such run. |
 | `RUN_CANCELLED` | The run was cancelled or is no longer running. |
 | `RUN_DEADLINE` | The run ran out of time, or its worker is stopping. |

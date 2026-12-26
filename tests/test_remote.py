@@ -1555,6 +1555,15 @@ def hosts_elsewhere(monkeypatch, answers):
 # With a database
 
 
+def own_connections(service, token=None):
+    """The workspace's own connections, without the bundled one."""
+    return [
+        item
+        for item in service.connections(token or TOKEN)
+        if item.get("kind") != "builtin"
+    ]
+
+
 def workspace(tmp_path, *, public_url="http://127.0.0.1:9"):
     storage = Storage(
         os.environ["ORCHEO_TEST_DSN"], "test_" + new_id(), tmp_path / "external"
@@ -1855,7 +1864,7 @@ def test_a_change_to_a_tool_the_run_does_not_use_blocks_nothing(tmp_path):
         published, _ = publish(service)
         server.change("search", annotations={"readOnlyHint": False})
         server.remove("notes")
-        refreshed = service.remotes.refresh(TOKEN, service.connections(TOKEN)[0]["id"])
+        refreshed = service.remotes.refresh(TOKEN, own_connections(service)[0]["id"])
         assert refreshed["changes"] == {"added": [], "removed": ["notes"], "changed": ["search"]}
         assert refreshed["affected"] == []
         run = submit(service, published)
@@ -1863,7 +1872,7 @@ def test_a_change_to_a_tool_the_run_does_not_use_blocks_nothing(tmp_path):
         assert service.get_run(TOKEN, run["id"])["state"] == "succeeded"
         # A changed used tool shows up as affected, and refreshing pins nothing.
         server.change("get_issue", annotations={})
-        refreshed = service.remotes.refresh(TOKEN, service.connections(TOKEN)[0]["id"])
+        refreshed = service.remotes.refresh(TOKEN, own_connections(service)[0]["id"])
         assert [item["step"] for item in refreshed["affected"]] == ["fetch"]
         run = submit(service, published)
         work(service)
@@ -2359,7 +2368,7 @@ def test_a_refused_refresh_needs_sign_in_before_anything_is_sent(tmp_path):
         assert steps(result)["fetch"]["diagnostic"]["code"] == "SIGN_IN_REQUIRED"
         assert steps(result)["fetch"]["sent"] is False
         assert server.calls == []
-        [connection] = service.connections(TOKEN)
+        [connection] = own_connections(service)
         assert connection["signIn"] == "required"
         finished = [e for e in service.list_events(TOKEN)["events"] if e["type"] == "run.finished"]
         assert finished[-1]["code"] == "SIGN_IN_REQUIRED"
@@ -2411,7 +2420,7 @@ def test_an_early_refresh_waits_out_an_outage_while_the_token_works(tmp_path):
         assert steps(result)["fetch"]["diagnostic"]["code"] == "PROVIDER_UNAVAILABLE"
         assert steps(result)["fetch"]["sent"] is False
         assert len(server.calls) == calls
-        [connection] = service.connections(TOKEN)
+        [connection] = own_connections(service)
         assert connection["signIn"] == "active"
 
 
@@ -2437,7 +2446,7 @@ def test_a_token_with_no_refresh_token_is_used_until_it_runs_out(tmp_path):
         # Due for an early refresh that can't happen, with time left.
         expire_in(45)
         assert outcome()["state"] == "succeeded"
-        assert service.connections(TOKEN)[0]["signIn"] == "active"
+        assert own_connections(service)[0]["signIn"] == "active"
 
         # Too close to expiry to send with: now it needs a sign-in.
         calls = len(server.calls)
@@ -2446,7 +2455,7 @@ def test_a_token_with_no_refresh_token_is_used_until_it_runs_out(tmp_path):
         assert steps(result)["fetch"]["diagnostic"]["code"] == "SIGN_IN_REQUIRED"
         assert steps(result)["fetch"]["sent"] is False
         assert len(server.calls) == calls
-        assert service.connections(TOKEN)[0]["signIn"] == "required"
+        assert own_connections(service)[0]["signIn"] == "required"
         assert server.refresh_counter == 0
 
 
@@ -2537,7 +2546,7 @@ def test_a_provider_outage_keeps_the_sign_in(tmp_path, status):
         assert steps(result)["fetch"]["diagnostic"]["code"] == "PROVIDER_UNAVAILABLE"
         assert steps(result)["fetch"]["sent"] is False
         assert server.calls == []
-        [connection] = service.connections(TOKEN)
+        [connection] = own_connections(service)
         assert connection["signIn"] == "active"
 
         # Once the provider recovers, the same sign-in works.
@@ -2597,7 +2606,7 @@ def test_connections_apply_never_takes_a_remote_alias_or_package(tmp_path):
             service.connections_apply(TOKEN, [local], dry_run)
         with pytest.raises(Diagnostic, match="PACKAGE_NAME_IN_USE"):
             service.connections_apply(TOKEN, [same_package], dry_run)
-    [connection] = service.connections(TOKEN)
+    [connection] = own_connections(service)
     assert (connection["id"], connection["alias"]) == (added["id"], "tracker")
 
 
@@ -2681,7 +2690,7 @@ def test_a_static_token_without_a_credential_key_stores_nothing(tmp_path):
     with RemoteServer(auth="token") as server:
         with pytest.raises(Diagnostic, match="CREDENTIAL_KEY_REQUIRED"):
             service.remotes.add(TOKEN, server.url, "tracker", "tracker", server.static_token)
-        assert service.connections(TOKEN) == []
+        assert own_connections(service) == []
         assert server.requests == []
         # With the key set, the same connection can be added.
         service.remotes.cipher = key
@@ -2703,7 +2712,7 @@ def test_a_listing_that_refers_outside_itself_stores_and_fetches_nothing(tmp_pat
         refer_outside()
         with pytest.raises(Diagnostic, match="MCP_INVALID_TOOL_LIST"):
             service.remotes.add(TOKEN, server.url, "tracker", "tracker")
-        assert service.connections(TOKEN) == []
+        assert own_connections(service) == []
 
         server.tools["get_issue"] = original
         service.remotes.add(TOKEN, server.url, "tracker", "tracker")
@@ -2743,7 +2752,7 @@ def test_a_replaced_token_brings_published_revisions_back(tmp_path):
         # A token the server refuses replaces nothing.
         with pytest.raises(Diagnostic, match="SIGN_IN_REQUIRED"):
             replace(TOKEN, added["id"], "not-the-token-either")
-        assert service.connections(TOKEN)[0]["signIn"] == "required"
+        assert own_connections(service)[0]["signIn"] == "required"
 
         connection = replace(TOKEN, added["id"], server.static_token)["connection"]
         assert connection["signIn"] == "active"
@@ -2915,7 +2924,8 @@ def test_the_console_signs_in_through_the_api_and_agents_see_remote_tools(tmp_pa
             status, _, removed = call(port, "POST", remove, {})
             assert status == 200 and removed["removed"] is True
             status, _, listed = call(port, "GET", "/connections")
-            assert status == 200 and listed == []
+            assert status == 200
+            assert [item["kind"] for item in listed] == ["builtin"]
             scan(service, server, probed, added, started, finished, tools, refreshed, updated, gone, removed)
     finally:
         instance.shutdown()
@@ -3137,7 +3147,7 @@ def test_removing_a_connection_is_always_possible_after_accepting_its_impact(tmp
         result = service.remotes.remove(TOKEN, added["id"], accept=preview["impactDigest"])
         assert result["removed"] is True and result["revoked"] is True
         assert tokens <= set(server.revoked)
-        assert service.connections(TOKEN) == []
+        assert own_connections(service) == []
         with service.remotes.db() as conn:
             for table in ("remote_credentials", "remote_sign_ins", "aliases"):
                 assert conn.execute(
@@ -3194,7 +3204,7 @@ def test_an_unused_connection_is_removed_without_acceptance(tmp_path):
         result = service.remotes.remove(TOKEN, added["id"])
         # It never signed in, so there was nothing to revoke.
         assert result["removed"] is True and result["revoked"] is None
-        assert service.connections(TOKEN) == []
+        assert own_connections(service) == []
         replaced = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
         assert replaced["id"] != added["id"]
 
@@ -3236,7 +3246,7 @@ def test_removing_again_finishes_a_removal_that_stopped(tmp_path, monkeypatch):
             patch.setattr(service.remotes, "forget_sign_in", stop)
             with pytest.raises(Stopped):
                 service.remotes.remove(TOKEN, added["id"])
-        assert service.connections(TOKEN) == []
+        assert own_connections(service) == []
         assert not server.revoked
 
         def held():

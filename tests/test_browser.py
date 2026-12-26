@@ -354,7 +354,14 @@ workflow = graph.compile(name="x", output={{"pages": state.go.pages}})
 
 @pytest.mark.parametrize(
     "address",
-    ["93.184.216.34", "2606:4700::6810:84e5", "::ffff:93.184.216.34"],
+    [
+        "93.184.216.34",
+        "2606:4700::6810:84e5",
+        "::ffff:93.184.216.34",
+        "64:ff9b::5db8:d822",  # NAT64
+        "2002:5db8:d822::",  # 6to4
+        "2001:0:4136:e378:8000:63bf:a247:27dd",  # Teredo
+    ],
 )
 def test_public_addresses(address):
     assert browser.is_public(address)
@@ -374,6 +381,9 @@ def test_public_addresses(address):
         "::1",
         "::",
         "fe80::1%en0",
+        "fec0::1",  # Deprecated site-local range, classified as global by Python.
+        "feff:ffff::1",
+        "4000::1",  # Reserved IPv6 space.
         "fd00::1",
         "::ffff:127.0.0.1",
         "::ffff:10.0.0.1",
@@ -469,6 +479,8 @@ def test_the_gate_checks_every_address_a_name_has(monkeypatch):
     ]
     for answers, port in [
         (["93.184.216.34", "10.0.0.1"], 443),
+        (["93.184.216.34", "fec0::1"], 443),
+        (["4000::1"], 443),
         ([], 443),
         (["93.184.216.34"], 8080),
         (["93.184.216.34"], 22),

@@ -666,8 +666,8 @@ return what it returns. `orcheo nodes show browser.run_script --json` gives the
 arguments. A page too long for its 500 kB result is cut by `read_pages`, which
 sets `truncated`. The [design](../project/design.md#the-bundled-browser-server)
 lists what the browser refuses: anything but `GET`, `HEAD` and `OPTIONS`,
-private addresses and Azure's platform address, ports other than 80 and 443,
-WebSockets and downloads.
+private, site-local and reserved addresses and Azure's platform address, ports
+other than 80 and 443, WebSockets and downloads.
 
 Both tools are reads, so no approval stands between a recipe and what they
 send. An address built from run state reaches that site, and a script given

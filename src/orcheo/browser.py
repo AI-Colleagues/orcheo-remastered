@@ -199,6 +199,9 @@ class Unreadable(Exception):
 def is_public(address):
     ip = ipaddress.ip_address(address.split("%")[0])
     if ip.version == 6:
+        # Python considers the deprecated site-local range global.
+        if ip.is_site_local:
+            return False
         # An IPv6 address can carry the IPv4 address that traffic reaches.
         embedded = ip.ipv4_mapped or ip.sixtofour
         if ip.teredo:
@@ -206,7 +209,12 @@ def is_public(address):
         if ip in NAT64:
             embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
         ip = embedded or ip
-    return ip.is_global and not ip.is_multicast and ip != AZURE_PLATFORM
+    return (
+        ip.is_global
+        and not ip.is_reserved
+        and not ip.is_multicast
+        and ip != AZURE_PLATFORM
+    )
 
 
 async def pipe(source, sink):

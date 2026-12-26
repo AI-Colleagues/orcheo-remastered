@@ -1561,8 +1561,10 @@ step around it.
   name's addresses in turn, and so also holds redirects and a page's own
   requests to those addresses. `168.63.129.16`, where Azure serves its
   platform to the machines it runs, is in public space and refused all the
-  same. It refuses a plain HTTP request other than those three itself. An
-  address that can't be reached is `navigation_failed`.
+  same. The proxy also refuses site-local and reserved addresses. For IPv4
+  mapped, NAT64, 6to4 and Teredo addresses, it checks the embedded IPv4
+  destination. It refuses a plain HTTP request other than those three itself.
+  An address that can't be reached is `navigation_failed`.
 - The server holds each document whole while it adds the policy, so one over
   10 MB fails with `page_too_large`.
 - `read_pages` reads the page from a JavaScript world of its own, which shares

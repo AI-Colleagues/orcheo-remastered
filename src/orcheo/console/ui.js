@@ -4,6 +4,7 @@
 // The console never assigns HTML strings, and the page's content security
 // policy forbids inline scripts and styles.
 
+import { Exact } from "./api.js";
 import { describe } from "./messages.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -57,7 +58,6 @@ export function uid(prefix = "id") {
 const circle = (cx, cy, r) => `M${cx - r} ${cy}a${r} ${r} 0 1 0 ${2 * r} 0a${r} ${r} 0 1 0 ${-2 * r} 0`;
 
 const ICONS = {
-  logo: [circle(6, 6, 2.5), circle(18, 12, 2.5), circle(6, 18, 2.5), "M8.3 7.2 15.7 10.8M8.3 16.8l7.4-3.6M6 8.5v7"],
   overview: ["M4 4h6v7H4zM14 4h6v4h-6zM14 12h6v8h-6zM4 15h6v5H4z"],
   recipes: ["M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z", "M14 3v5h5M9 13h6M9 17h4"],
   runs: [circle(12, 12, 9), "M10 8.5v7l6-3.5z"],
@@ -85,6 +85,11 @@ const ICONS = {
   chevron: ["M9 6l6 6-6 6"],
   minus: ["M6 12h12"],
 };
+
+// The Orcheo mark, beside its name.
+export function brandMark(size) {
+  return h("img", { class: "brand-mark", src: "favicon.svg", width: size, height: size, alt: "" });
+}
 
 export function icon(name, { size = 16, label } = {}) {
   const svg = document.createElementNS(SVG_NS, "svg");
@@ -163,7 +168,7 @@ export function durationBetween(start, end) {
 
 // The service keeps whole numbers of any size; a browser rounds those beyond
 // ±2⁵³, so they're refused instead of being sent changed.
-export const roundedNumber = (text) => new Error(`The console would round ${text}. Use the CLI to send it exactly.`);
+export const roundedNumber = (text) => new Error(`The console would round ${text}. An agent or the API can send it exactly.`);
 
 // JSON.parse for what someone typed, refusing a whole number it would round.
 export function parseExact(text) {
@@ -276,6 +281,23 @@ export function copyButton(text, label = "Copy") {
     setTimeout(() => replace(button, icon("copy", { size: 14 })), 1500);
   });
   return button;
+}
+
+// A button that saves text as a file. `load` returns the text once clicked.
+export function downloadButton(name, load, label = "Download") {
+  const element = button(label, { size: "sm", title: `Download ${name}` });
+  element.addEventListener("click", async () => {
+    element.disabled = true;
+    try {
+      const url = URL.createObjectURL(new Blob([await load()], { type: "text/plain" }));
+      h("a", { href: url, download: name }).click();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    } catch (error) {
+      toast(`Couldn't download ${name}: ${error.message}`, "danger");
+    }
+    element.disabled = false;
+  });
+  return element;
 }
 
 // An identifier shown abbreviated, with its full value in a tooltip and a copy button.
@@ -572,6 +594,8 @@ export function jsonView(value, { label = "JSON value" } = {}) {
 
 function renderJson(parent, value, depth) {
   const indent = "  ".repeat(depth);
+  // Shown as it will be sent.
+  if (value instanceof Exact) return parent.append(h("span", { class: typeof value.toJSON() === "number" ? "j-num" : null }, value.text));
   if (Array.isArray(value)) {
     if (!value.length) return parent.append("[]");
     parent.append("[\n");

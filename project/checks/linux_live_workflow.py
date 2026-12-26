@@ -15,6 +15,10 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from orcheo.core import Diagnostic
+from service_calls import get_run, new_key, publish, resolve
+from service_calls import submit as submit_run
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -105,7 +109,7 @@ def main():
     fixtures = args.workdir / "fixtures"
     shutil.copytree(ROOT / "project/examples/fixtures", fixtures)
     lock = args.workdir / "candidate.lock.json"
-    candidate = cli("recipes", "resolve", recipe, "--base", "new", "--lock-out", lock)
+    candidate = resolve("release-notes", recipe, "new", lock)
     ids = {binding["alias"]: binding["id"] for binding in bindings}
     for path in fixtures.glob("*.json"):
         fixture = json.loads(path.read_text())
@@ -114,17 +118,8 @@ def main():
             target["connectionId"] = ids[target["connection"]]
         path.write_text(json.dumps(fixture))
     cli("test", recipe, "--lock", lock, "--fixture", fixtures)
-    published = cli(
-        "publish",
-        recipe,
-        "--base",
-        "new",
-        "--lock",
-        lock,
-        "--accept-pin-changes",
-        candidate["planDigest"],
-        "--fixture",
-        fixtures,
+    published = publish(
+        recipe, "new", fixtures, lock_file=lock, accepted=candidate["planDigest"]
     )
     first_id = published["revision"]
     first = cli("preview", recipe)["approval"]
@@ -135,34 +130,28 @@ def main():
         json.dumps({"owner": "github", "repo": "orcheo-empty-notes-probe"})
     )
 
-    def submit(
-        revision, approval, *, input_file=inputs, wait=True, code=0, approved=True
-    ):
-        key = cli("runs", "new-key")["key"]
-        command = [
-            "run",
+    def submit(revision, approval, *, input_file=inputs, wait=True):
+        return submit_run(
             f"release-notes@{revision}",
-            "--input",
             input_file,
-            "--key",
-            key,
-            "--allow-write",
-            "save",
-        ]
-        if approved:
-            command += ["--approval", json.dumps(approval)]
-        if wait:
-            command += ["--wait", "--timeout", "45"]
-        return cli(*command, code=code)
+            new_key(),
+            approval=approval,
+            wait=45 if wait else None,
+        )
 
-    submit(first_id, first, code=3, approved=False)
+    try:
+        submit(first_id, None)
+    except Diagnostic as exc:
+        assert exc.exit_code == 3, exc.data
+    else:
+        raise AssertionError("A write ran without approval")
     systemctl("start")
     first_run = submit(first_id, first)
     assert first_run["state"] == "succeeded" and first_run["outputs"] == {"tag": tag}
     assert (args.exports / "latest.md").read_bytes() == body
-    no_notes = submit(first_id, first, input_file=empty, code=4)
+    no_notes = submit(first_id, first, input_file=empty)
     assert no_notes["state"] == "failed"
-    no_notes_steps = cli("runs", "get", no_notes["id"])["steps"]
+    no_notes_steps = get_run(no_notes["id"])["steps"]
     assert all(
         step["state"] != "succeeded"
         for step in no_notes_steps
@@ -178,7 +167,7 @@ def main():
     fixture["steps"]["save"]["expectArgs"]["path"] = "/exports/release.md"
     success.write_text(json.dumps(fixture))
     cli("test", recipe, "--fixture", fixtures)
-    second = cli("publish", recipe, "--base", first_id, "--fixture", fixtures)
+    second = publish(recipe, first_id, fixtures)
     second_id = second["revision"]
     second_approval = cli("preview", recipe)["approval"]
     second_run = submit(second_id, second_approval)
@@ -203,7 +192,7 @@ def main():
     import time
 
     for _ in range(50):
-        denied = cli("runs", "get", queued["id"])
+        denied = get_run(queued["id"])
         if denied["state"] not in ("queued", "running"):
             break
         time.sleep(0.1)
@@ -237,9 +226,9 @@ def main():
         "bodySha256": hashlib.sha256(body).hexdigest(),
         "revisions": [first_id, second_id],
         "runs": {
-            "initial": cli("runs", "get", first_run["id"]),
-            "noNotes": cli("runs", "get", no_notes["id"]),
-            "edited": cli("runs", "get", second_run["id"]),
+            "initial": get_run(first_run["id"]),
+            "noNotes": get_run(no_notes["id"]),
+            "edited": get_run(second_run["id"]),
             "revoked": denied,
         },
         "unapprovedWriteDenied": True,

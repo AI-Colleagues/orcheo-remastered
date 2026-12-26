@@ -147,6 +147,10 @@ HINTS = {
     "PIN_RESOLUTION_REQUIRED": "A step's tool selector changed, so its pins must be resolved. Call resolve_recipe and use the lock it returns.",
     "UNKNOWN_REFRESH_STEP": "refresh_steps names a step that the base revision's lock doesn't have. Name steps from that lock, as get_revision lists them, or pass [\"*\"] to refresh every pin. A new step is resolved without being named.",
     "INVALID_FIXTURE_NAME": "Name each fixture with letters, digits, dots, hyphens and underscores only, ending in .json, such as success.json.",
+    "BROWSER_NOT_INSTALLED": "Ask the operator to run orcheo browser install on the service host, then run again.",
+    "BROWSER_START_FAILED": "Chromium can't be started on the service host. Ask the operator to run orcheo doctor there and fix what it says of the browser, then run again.",
+    "BUILTIN_CONNECTION": "The browser connection ships with Orcheo and can't be removed or renamed.",
+    "CONNECTION_REMOVED": "A connection this revision uses was removed, for good. Resolve again with refresh_steps against a current connection from list_connections, then review and publish a new revision.",
     "PIN_CONFLICT": "A connection this revision uses changed or was disabled. Resolve with refresh_policies or refreshed pins, then review and publish a new revision.",
     "LOCK_BASE_MISMATCH": "The lock doesn't belong to this recipe and base. Use the lock from get_revision for the base revision, or resolve against the base.",
     "LOCK_NOT_ISSUED_BY_SERVICE": "Pass a lock exactly as resolve_recipe, get_revision or publish_recipe returned it.",
@@ -158,12 +162,12 @@ HINTS = {
     "REQUEST_EPOCH_LOST": "The workspace's history epoch changed. Create a new key with new_request_key.",
     "REQUEST_KEY_CONFLICT": "This key was used for a different request. Use a new key for a new request; reuse a key only to retry the identical one.",
     "FIXTURE_EVIDENCE_REQUIRED": "The revision lacks passing evidence for the active runtime and server builds. An administrator must run check_runtime while execution is paused.",
-    "CONTRACT_EVIDENCE_REQUIRED": "The revision lacks passing evidence for the active runtime and server builds. An administrator must run check_runtime while execution is paused.",
+    "CONTRACT_EVIDENCE_REQUIRED": "The revision lacks passing evidence for the active runtime and server builds. An administrator must run check_runtime while execution is paused. Where the revision calls the browser, the last check may have been unable to start it: check_runtime then names why under browser, and orcheo doctor on the service host says more. An operator fixes that there before the check can pass.",
     "WORKSPACE_PAUSE_REQUIRED": "Pause execution first with pause_execution.",
     "EVENT_CURSOR_STALE": "The workspace was restored since this cursor was issued. Call list_events with the cursor in this diagnostic, and reread any run you were following.",
     "INVALID_EVENT_CURSOR": "Pass a cursor exactly as list_events returned it, or omit it for the most recent events.",
     "TRIGGER_NOT_FOUND": "Call list_triggers for the workspace's trigger IDs.",
-    "WEBHOOK_REQUIRES_CONSOLE": "Webhooks and their secrets are managed in the console or with the CLI. Agents can create schedules and pause, resume, re-point or delete any trigger.",
+    "WEBHOOK_REQUIRES_CONSOLE": "Webhooks and their secrets are managed in the console. Agents can create schedules and pause, resume, re-point or delete any trigger.",
     "INVALID_SCHEDULE": "Use a five-field cron expression and an IANA timezone, as reason explains.",
     "TOOL_CONTRACT_CHANGED": "The remote server changed this tool's schema or read-only hint since the revision pinned it, so the step wasn't sent. Resolve with refresh_steps naming the step, update the recipe if its arguments changed, review the new plan and publish.",
     "SCHEMA_CHECK_LIMIT": "Checking a value didn't finish within its limits. For an input, simplify its pattern in the recipe. For an argument or a result, the schema is the remote server's: use another tool, or ask an administrator about the server.",
@@ -315,7 +319,7 @@ SOURCE = {
     "description": "The complete recipe file as Python source text. It is parsed, never executed.",
 }
 LOCK = {
-    "description": "A lock handle (lock_...) from resolve_recipe, get_revision or publish_recipe, or a complete lock object such as a .lock.json file written by the CLI.",
+    "description": "A lock handle (lock_...) from resolve_recipe, get_revision or publish_recipe, or a complete lock object such as a .lock.json file downloaded from the console.",
     "anyOf": [
         {"type": "string", "pattern": "^lock_[0-9a-f]{16}$"},
         {"type": "object"},
@@ -1010,9 +1014,10 @@ def resume_execution(server, args, cancelled):
     "Check compatibility",
     "administer",
     "Rerun raw contract tests and every revision's stored fixtures against "
-    "the active runtime and server builds, record the evidence that runs "
-    "require and report blocked revisions. Needs execution paused and the "
-    "worker service stopped on the host.",
+    "the active runtime and server builds, start the bundled browser where a "
+    "revision uses it, record the evidence that runs require and report "
+    "blocked revisions. Needs execution paused and the worker service stopped "
+    "on the host.",
     hints=changes(destructive=False, idempotent=True),
 )
 def check_runtime(server, args, cancelled):

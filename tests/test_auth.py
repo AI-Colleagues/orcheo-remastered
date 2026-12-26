@@ -12,6 +12,7 @@ import re
 import secrets
 import socketserver
 import ssl
+import sys
 import threading
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -34,6 +35,7 @@ from orcheo.auth import (
     RateLimiter,
     RateLimited,
     SmtpMailer,
+    email_domains,
     form_fields,
     normalize_email,
     pkce_matches,
@@ -424,6 +426,80 @@ def sign_in(client, mailbox, email, count):
     )
 
 
+def test_email_domain_list():
+    assert email_domains(None) == frozenset()
+    assert email_domains(" Example.ORG, @example.com ,") == {"example.org", "example.com"}
+    # A separator other than a comma would otherwise admit neither domain.
+    for wrong in ("example org", "example.com; example.org"):
+        with pytest.raises(Diagnostic, match="SERVICE_CONFIGURATION_REQUIRED") as refused:
+            email_domains(wrong)
+        assert refused.value.data["setting"] == "ORCHEO_EMAIL_DOMAINS"
+
+
+@pytest.mark.parametrize(
+    "settings,named",
+    [
+        ({"ORCHEO_EMAIL_DOMAINS": "example.com; example.org"}, "ORCHEO_EMAIL_DOMAINS"),
+        ({"ORCHEO_PUBLIC_URL": "http://orcheo.example.com"}, "ORCHEO_PUBLIC_URL"),
+        ({"ORCHEO_SMTP_HOST": "mail"}, "ORCHEO_SMTP_FROM"),
+        (
+            {"ORCHEO_SMTP_HOST": "mail", "ORCHEO_SMTP_FROM": "o@example.com", "ORCHEO_SMTP_PORT": "smtp"},
+            "ORCHEO_SMTP_PORT",
+        ),
+        (
+            {"ORCHEO_SMTP_HOST": "mail", "ORCHEO_SMTP_FROM": "o@example.com", "ORCHEO_SMTP_TLS": "tls"},
+            "ORCHEO_SMTP_TLS",
+        ),
+    ],
+)
+def test_serve_names_the_setting_it_cannot_use(monkeypatch, capsys, settings, named):
+    from orcheo import cli
+
+    monkeypatch.setattr(cli, "local_service", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["orcheo", "serve"])
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    assert cli.main() == 1
+    [diagnostic] = json.loads(capsys.readouterr().out)["diagnostics"]
+    assert diagnostic["code"] == "SERVICE_CONFIGURATION_REQUIRED"
+    assert diagnostic["setting"] == named and diagnostic["hint"]
+
+
+@needs_db
+def test_email_sign_in_is_limited_to_the_allowed_domains(api):
+    service, client, mailbox, token, auth = api
+    service.change_grant(token, "ada", ["read"], email="ada@example.com")
+    service.change_grant(token, "bob", ["read"], email="bob@sub.example.com")
+    service.change_grant(token, "cy", ["read"], email="cy@other.org")
+    auth.domains = frozenset({"example.com"})
+
+    # Another domain, or a subdomain, gets the same answer and no email.
+    for address in ("cy@other.org", "bob@sub.example.com"):
+        started = client.call("POST", "/auth/email/start", {"email": address})
+        assert set(started) == {"challenge", "expiresIn"}
+    session = sign_in(client, mailbox, "ada@example.com", 1)
+    assert len(mailbox.messages) == 1
+    session = client.call(
+        "POST", "/auth/refresh", {"refreshToken": session["refreshToken"]}
+    )
+
+    # A code requested before the domain was withdrawn no longer works, and
+    # neither does a session.
+    started = client.call("POST", "/auth/email/start", {"email": "ada@example.com"})
+    code = mailbox.code("ada@example.com", 2)
+    auth.domains = frozenset({"other.org"})
+    status, envelope, _ = client.raw(
+        "POST",
+        "/auth/email/verify",
+        {"challenge": started["challenge"], "code": code},
+    )
+    assert envelope["diagnostics"][0]["code"] == "INVALID_CODE"
+    status, envelope, _ = client.raw(
+        "POST", "/auth/refresh", {"refreshToken": session["refreshToken"]}
+    )
+    assert envelope["diagnostics"][0]["code"] == "ACCESS_DENIED"
+
+
 @needs_db
 def test_email_sign_in_sessions(api):
     service, client, mailbox, token, _ = api
@@ -593,26 +669,26 @@ def test_migrating_keeps_sessions_and_the_token_they_last_rotated_from(api):
     [
         ({"email": "new@example.com"}, {"email": "ada@example.com"}),
         (
-            {"credential": "ada-second-grant-token"},
-            {"credential": "ada-first-grant-token"},
+            {"credential": "ada-second-grant-token-test-secret"},
+            {"credential": "ada-first-grant-token-test-secret"},
         ),
     ],
 )
 def test_changing_a_grant_email_or_token_ends_its_sessions(api, change, back):
     service, client, mailbox, token, _ = api
     service.change_grant(
-        token, "ada", ["read"], "ada-first-grant-token", "ada@example.com"
+        token, "ada", ["read"], "ada-first-grant-token-test-secret", "ada@example.com"
     )
     session = sign_in(client, mailbox, "ada@example.com", 1)
     agents = []
     # Approved by the person signed in by email, and with the grant token.
-    for approver in (session["accessToken"], "ada-first-grant-token"):
+    for approver in (session["accessToken"], "ada-first-grant-token-test-secret"):
         exchange = approve_agent(client, approver, "read")
         status, tokens, _ = client.raw("POST", "/oauth/token", exchange, form=True)
         assert status == 200, tokens
         agents.append((exchange["client_id"], tokens))
     # Approved, but the code not exchanged yet.
-    pending = approve_agent(client, "ada-first-grant-token", "read")
+    pending = approve_agent(client, "ada-first-grant-token-test-secret", "read")
 
     # A change that leaves the email and token alone ends nothing.
     service.change_grant(token, "ada", ["read", "execute"])
@@ -669,6 +745,92 @@ def test_a_session_renewing_during_a_grant_change_does_not_fail_it(api, monkeypa
     service.change_grant(token, "ada", ["read"], email="ada@example.com")
     with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
         client.call("GET", "/workspace", token=access)
+
+
+@needs_db
+def test_an_administrator_creates_and_removes_access_tokens(api):
+    _, client, _, token, _ = api
+
+    def grant(actor, caller=token, **body):
+        return client.call("POST", "/grants", {"actor": actor, **body}, token=caller)
+
+    def refused(value):
+        with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+            client.call("GET", "/workspace", token=value)
+
+    # A script's account needs no email: the server makes its token.
+    first = grant("robot", permissions=["read"], tokenAction="issue")["token"]
+    assert client.call("GET", "/workspace", token=first)["actor"] == "robot"
+    listed = client.call("GET", "/grants", token=token)["grants"]
+    assert {g["actor"]: (g["email"], g["token"]) for g in listed}["robot"] == (
+        None,
+        True,
+    )
+
+    second = grant("robot", tokenAction="issue")["token"]
+    refused(first)
+    assert client.call("GET", "/workspace", token=second)["permissions"] == ["read"]
+
+    assert "token" not in grant("robot", tokenAction="remove")
+    refused(second)
+    # The account stays without a way to sign in, and can still be changed.
+    assert grant("robot", permissions=["read", "execute"])["email"] is None
+    with pytest.raises(Diagnostic, match="CREDENTIAL_REQUIRED"):
+        grant("nobody", permissions=["read"])
+    for bad in ({"tokenAction": "rotate"}, {"tokenAction": "issue", "credential": "x"}):
+        with pytest.raises(Diagnostic, match="INVALID_REQUEST"):
+            grant("robot", **bad)
+
+    events = client.call("GET", "/audit?action=grant", token=token)["events"]
+    assert [e["details"].get("token") for e in events] == [
+        None,
+        "removed",
+        "issued",
+        "issued",
+    ]
+    assert first not in str(events) and second not in str(events)
+
+    # The last administrator's token can be replaced, but not removed.
+    with pytest.raises(Diagnostic, match="LAST_ADMINISTRATOR"):
+        grant("operator", tokenAction="remove")
+    replaced = grant("operator", tokenAction="issue")["token"]
+    refused(token)
+    assert client.call("GET", "/workspace", token=replaced)["actor"] == "operator"
+
+
+@needs_db
+def test_a_new_token_ends_only_what_used_the_old_one(api):
+    service, client, mailbox, token, _ = api
+    service.change_grant(token, "ada", ["read"], email="ada@example.com")
+    session = sign_in(client, mailbox, "ada@example.com", 1)
+
+    def change(action):
+        body = {"actor": "ada", "tokenAction": action}
+        return client.call("POST", "/grants", body, token=token).get("token")
+
+    def signed_in():
+        status = client.call("GET", "/workspace", token=session["accessToken"])
+        return status["actor"] == "ada"
+
+    def agent(approver):
+        exchange = approve_agent(client, approver, "read")
+        status, tokens, _ = client.raw("POST", "/oauth/token", exchange, form=True)
+        assert status == 200, tokens
+        return tokens["access_token"]
+
+    # A first token invalidates nothing.
+    current = change("issue")
+    assert signed_in()
+    for action in ("issue", "remove"):
+        by_token = agent(current)
+        by_email = agent(session["accessToken"])
+        pending = approve_agent(client, current, "read")
+        current = change(action)
+        assert client.mcp(by_token, "tools/list")[0] == 401
+        assert client.mcp(by_email, "tools/list")[0] == 200
+        status, problem, _ = client.raw("POST", "/oauth/token", pending, form=True)
+        assert status == 400 and problem["error"] == "invalid_grant"
+        assert signed_in()
 
 
 @needs_db
@@ -1170,3 +1332,90 @@ def test_a_presented_redirect_uri_must_pass_the_same_checks(api):
         ),
     )
     assert status == 400 and body["error"] == "invalid_request"
+
+
+@needs_db
+def test_publishing_with_the_lock_and_fixtures_as_text_keeps_their_numbers(api):
+    from test_service import RECIPE, SOURCE, fixtures
+
+    _, client, _, token, _ = api
+    source = SOURCE.replace(
+        '"repo": Input(str, min_length=1),',
+        '"repo": Input(str, min_length=1),\n    "weight": Input(float, minimum=1.0),',
+    )
+    assert source != SOURCE
+    body = {"source": source, "base": "new", "lockText": True}
+    # A caller that hasn't read the recipe's name leaves it to the server.
+    candidate = client.call("POST", "/recipes/resolve", body, token)
+    lock = candidate["lock"]
+    assert lock["recipe"] == RECIPE and json.loads(candidate["lockText"]) == lock
+    texts = {}
+    for name, fixture in fixtures(lock).items():
+        fixture["inputs"]["weight"] = 1.0
+        texts[name] = json.dumps(fixture, indent=2)
+    publication = {
+        "source": source,
+        "base": "new",
+        "lock": candidate["lockText"],
+        "accepted": candidate["planDigest"],
+        "fixtures": texts,
+        "planDigest": candidate["planDigest"],
+    }
+    path = f"/recipes/{RECIPE}/revisions"
+    # What a browser would send back after reading the lock: 1.0 becomes 1,
+    # which is not the lock the service signed.
+    browser = candidate["lockText"].replace('"minimum":1.0', '"minimum":1')
+    assert browser != candidate["lockText"]
+    with pytest.raises(Diagnostic, match="INVALID_LOCK"):
+        client.call("POST", path, {**publication, "lock": browser}, token)
+    broken = {**texts, "success.json": "{not json"}
+    with pytest.raises(Diagnostic, match="INVALID_FIXTURE"):
+        client.call("POST", path, {**publication, "fixtures": broken}, token)
+
+    published = client.call("POST", path, publication, token)
+    record = client.call(
+        "GET", f"{path}/{published['revision']}?text=1", token=token
+    )
+    assert record["fixtures"]["success.json"]["inputs"]["weight"] == 1.0
+    assert '"weight": 1.0' in record["fixtureTexts"]["success.json"]
+    plain = client.call("GET", f"{path}/{published['revision']}", token=token)
+    assert "fixtureTexts" not in plain
+
+
+@needs_db
+def test_resolving_without_a_name_refuses_a_caller_before_reading_the_source(api):
+    service, client, _, token, _ = api
+    viewer = "viewer-token-for-console-tests-test-secret"
+    service.change_grant(token, "viewer", ["read"], viewer)
+    body = {"source": "not python (", "base": "new"}
+    for caller in (viewer, "unknown-token"):
+        with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+            client.call("POST", "/recipes/resolve", body, caller)
+    with pytest.raises(Diagnostic, match="SYNTAX_ERROR"):
+        client.call("POST", "/recipes/resolve", body, token)
+    with pytest.raises(Diagnostic, match="INVALID_REQUEST"):
+        client.call("POST", "/recipes/resolve", {"source": 7, "base": "new"}, token)
+
+
+@needs_db
+def test_an_administrator_signed_in_by_email_adds_a_user_who_can_sign_in(api):
+    service, client, mailbox, token, auth = api
+    service.change_grant(
+        token, "ada", ["read", "administer"], email="ada@example.com"
+    )
+    auth.domains = frozenset({"example.com"})
+    session = sign_in(client, mailbox, "ada@example.com", 1)["accessToken"]
+
+    listed = client.call("GET", "/grants", token=session)
+    assert listed["signIn"] == {"email": True, "domains": ["example.com"]}
+    added = client.call(
+        "POST",
+        "/grants",
+        {"actor": "bob", "permissions": ["read"], "email": "Bob@Example.com"},
+        session,
+    )
+    assert added["email"] == "bob@example.com"
+    bob = sign_in(client, mailbox, "bob@example.com", 2)["accessToken"]
+    assert client.call("GET", "/workspace", token=bob)["permissions"] == ["read"]
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        client.call("GET", "/grants", token=bob)

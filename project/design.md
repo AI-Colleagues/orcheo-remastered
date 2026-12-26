@@ -2,6 +2,23 @@
 
 **Status** Private MVP in progress: M0–M4 verified; remote servers, schedules and webhooks, agent notifications and public access designed below · [Acceptance report](acceptance.md) · [Product requirements](requirements.md) · [Delivery plan](plan.md)
 
+### Hosted database permissions and grant tokens
+
+After creating or migrating tables, Orcheo revokes table privileges from
+`PUBLIC` and the hosted web API roles `anon`, `authenticated` and
+`service_role` when they exist. Only Orcheo's tables in the active schema
+are affected. Doctor checks effective privileges for those roles and explicit
+grants to `PUBLIC`. Run migrations as the table owner. Providers using other
+role names require the operator to revoke their privileges and verify them
+separately. Orcheo does not change default privileges or unrelated tables.
+
+New manually supplied grant tokens must contain 32 to 1024 non-whitespace
+characters. Generate them randomly. Existing tokens remain valid until rotated
+or removed. Grants represent workspace membership and have no automatic expiry.
+Grant tokens also have no automatic expiry, so operators must rotate or remove
+them when access changes. Email and OAuth sessions retain their documented
+expiration and revocation behavior.
+
 Orcheo uses **LangGraph as its graph engine**. A recipe is a single Python
 file using a small dialect of the [LangGraph Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api).
 An author defines operations, binds their arguments in `add_node`, then wires
@@ -296,9 +313,8 @@ maximum number of invocations per run for repeated writes. Include these
 limits in the request digest. In the dispatch transaction, check the grant
 and serialize reservations for each run and write path. Count every committed
 dispatch reservation against the limit, including unresolved attempts.
-Exceeding the limit fails before the next write request. Root-level MVP
-write approvals such as `--allow-write save` map to `["save"]` with a
-limit of one. Reject a second dispatch reservation for the same invocation
+Exceeding the limit fails before the next write request. A root-level MVP
+write set such as `["save"]` has a limit of one for each step it names. Reject a second dispatch reservation for the same invocation
 path before sending any request, even if its graph-qualified write path
 still has unused approved invocations.
 
@@ -444,8 +460,14 @@ integrations remain implementation work.
 
 ## The agent interface
 
-These are proposed commands. The first group uses only a bundled catalog
-and local files, so it also works in a clean CI environment.
+People publish, run and manage triggers and users in the web console, and
+agents use the [MCP tools](#mcp-server). The CLI sets up and administers a
+service, serves MCP over stdio and checks recipes offline. It has no commands
+to publish, run or manage triggers (decided 2026-12-25), so a new feature needs
+only the console and MCP, and nobody has to reach the host to use it.
+
+The offline commands use only a bundled catalog and local files, so they also
+work in a clean CI environment.
 
 ```sh
 orcheo schema release.py --json
@@ -462,7 +484,7 @@ of IDs, summaries and effects. Show returns one contract, a copyable step
 example and policy requirements. Preview emits an
 ordered call list and marks unresolved bindings. It cannot certify current
 access. A call list over 8 MiB, which an input named by many arguments can
-reach, is refused with `PAYLOAD_LIMIT`. Preview and run read their inputs
+reach, is refused with `PAYLOAD_LIMIT`. Preview reads its inputs
 from a file such as `input.json`,
 here `{"owner":"acme","repo":"widget"}`. A test takes its inputs from the
 fixture instead, so a stored fixture reproduces the test exactly.
@@ -538,10 +560,7 @@ The missing-body fixture produces a response of this form.
 Every `--json` response is one versioned object on stdout. Progress belongs
 on stderr. Exit codes are `0` for success, `2` for invalid input or a failed
 assertion, `3` for access or version conflicts and `1` for operational failure.
-A command that waits for a run also reports how the run ended: `4` when it
-`failed` or was `cancelled`, `5` when its outcome is `unknown` and `6` when
-the wait timed out while the run continues. `data.state` always carries the
-run's state. An example response after an agent types `contents` is shown
+An example response after an agent types `contents` is shown
 below.
 
 ```json
@@ -567,30 +586,31 @@ Source locations use 1-based lines and columns, with columns counted in
 Unicode code points. Python's AST reports 1-based lines but 0-based UTF-8
 byte offsets for columns, so the compiler converts the columns.
 
-The second group uses the private service. Every publication starts from a
-lock file that the service resolves, so connections are reviewed before any
-revision exists. Assume the first publication returns `r1` and submission
-returns `run_42`. Clients use the actual IDs returned.
+### Publishing and running
 
-```sh
-orcheo connections list --json
-orcheo recipes resolve release.py --base new --lock-out release.candidate.lock.json --json
-orcheo preview release.py --lock release.candidate.lock.json --input input.json --json
-```
+Publishing and running use the private service, through the console or the
+MCP tools, which call the same API routes. Every publication starts from a
+lock that the service resolves, so connections are reviewed before any
+revision exists. In the console, **New recipe** takes the source and **Check
+recipe** resolves it (`POST /recipes/resolve`, which reads the recipe's name
+from the source). For an existing recipe, `POST /recipes/{id}/resolve` takes
+the revision it builds on.
 
 Resolve returns a candidate lock, its plan digest and the pins it adds or
-changes. The versioned lock file distinguishes candidate and published
-revision locks. It carries the workspace and recipe IDs, base or revision ID,
-source and plan digests, compiled IR, compiler and backend versions, exact
-catalog manifests and their digests, and pins indexed by step path with the
-literal tool selector, connection ID and policy version. Include only public
-package metadata and authorized connection summaries. Omit credentials,
-secret handles, launch settings and run
-payloads.
+changes. The versioned lock distinguishes candidate and published revision
+locks. It carries the workspace and recipe IDs, base or revision ID, source
+and plan digests, compiled IR, compiler and backend versions, exact catalog
+manifests and their digests, and pins indexed by step path with the literal
+tool selector, connection ID and policy version. Include only public package
+metadata and authorized connection summaries. Omit credentials, secret
+handles, launch settings and run payloads. A browser reads `1.0` back as `1`,
+which would break the lock's signature, so with `lockText` the reply also
+carries the lock as text, and publication accepts the lock and each fixture as
+text.
 
-After reviewing the connection summaries, copy the `fixtures` directory to
-`release.fixtures` and add each step's reviewed connection ID to every
-`expectTarget`. For example, if the approved export connection has ID
+After reviewing the connection summaries, add each step's reviewed connection
+ID to every `expectTarget` of the fixtures. The console can also write a
+starting fixture from the candidate, to be corrected. For example, if the approved export connection has ID
 `conn_docs_42`, the writer's expected target becomes
 
 ```json
@@ -602,74 +622,55 @@ After reviewing the connection summaries, copy the `fixtures` directory to
 }
 ```
 
-Use each step's own reviewed ID. Set `reviewed_plan_digest` to the digest
-you reviewed, then test the candidate and publish it with its fixtures.
+Use each step's own reviewed ID, then publish the candidate with its fixtures
+(`POST /recipes/{id}/revisions`).
 
-```sh
-orcheo test release.py --lock release.candidate.lock.json --fixture release.fixtures --json
-orcheo publish release.py --base new --lock release.candidate.lock.json --accept-pin-changes "$reviewed_plan_digest" --fixture release.fixtures --json
-```
-
-Publication requires `--accept-pin-changes` with the exact candidate digest
-whenever it adds or changes pins, which includes every pin of a new recipe.
+Publication requires the exact candidate digest as `accepted` whenever it adds
+or changes pins, which includes every pin of a new recipe. The console sends
+it once the person accepts the listed pins.
 Every publication needs at least one fixture that ends successfully, and
 the successful fixtures together must reach every write step. Expected
 failures, such as the invalid release bodies, are further evidence that
 later upgrades must preserve. The service validates each fixture's inputs
 against the recipe's input schema, reruns every fixture, rejects the
 publication if any fails and stores each fixture with its inputs. Later
-checks rerun them from the revision record alone. On success the CLI writes
-the new revision's lock to the source's companion lock path,
-`release.lock.json` here, or to `--lock-out`.
+checks rerun them from the revision record alone.
 
-An operator reviews the published revision offline before authorizing its
-writes. Set `approval` to the write approval that preview reports for the
-fetched revision. It combines the workspace, recipe and revision IDs with
-the plan digest. Preview reports an approval only from a published revision
-lock whose recipe name, exact source digest (including comments and
-registration order) and plan digest all match the reviewed file. Candidate
-locks and edited copies do not yield an approval, even with an unchanged
-plan digest.
+A run of a published revision starts with its preview
+(`POST /recipes/{id}/revisions/{revision}/preview`), which returns the calls
+with their resolved arguments, the write set and the revision's write
+approval. The approval combines the workspace, recipe and revision IDs with
+the plan digest. A run that authorizes writes passes it to `POST /runs` with
+the write set, and the service checks that it names the workspace, recipe and
+revision being run and that revision's plan digest. An approval prepared for
+one revision therefore cannot authorize another, even when a comment-only
+edit, reordered registrations or a copy under another recipe name leaves the
+plan digest unchanged. The approval names the revision, not its inputs, so one
+approval serves every run of that revision. Submission returns a run ID
+immediately; the console and `get_run` follow the run to its final state.
+
+Every submission carries a request key made from the restore epoch
+(`GET /workspace/epoch`) and a new random ID. The console makes it and keeps
+it for a retry of the same inputs; an agent takes it from `new_request_key`.
+Reuse the exact key for retries, and generate a new one only for a deliberate
+new submission. See [backup and restore](#backup-and-restore).
+
+To review a published revision offline, download its source, lock and fixtures
+from its console page (`GET /recipes/{id}/revisions/{revision}?text=1` returns
+the lock and fixtures as the service wrote them). Keep the lock beside the
+source, named `review.lock.json` for `review.py`, and the fixtures in one
+directory.
 
 ```sh
-orcheo recipes history release-notes --json
-orcheo recipes get release-notes@r1 --out review.py --json
 orcheo preview review.py --lock review.lock.json --input input.json --json
 orcheo test review.py --lock review.lock.json --fixture review.fixtures --json
-orcheo runs new-key --json
-orcheo run release-notes@r1 --input input.json --allow-write save --approval "$approval" --key "$request_key" --wait --json
-orcheo runs get run_42 --json
 ```
 
-Running a revision that was already reviewed needs no local copy.
-`orcheo recipes preview release-notes@r1 --input input.json --approval-out
-approval.json` calls the API's revision preview, as the console and MCP
-server do, and writes the revision's approval for
-`orcheo run ... --approval-file approval.json`. It exits with code `3` and
-the blocking diagnostic when the revision can't run now. The approval names
-the revision, not its inputs, so one approval serves every run of that
-revision.
-
-Set `request_key` to the complete key returned in `data.key` by
-`runs new-key` and save it with the submission before invoking
-`orcheo run`. Reuse that exact key for retries, including from another machine.
-Generate a new key only for a deliberate new submission. See
-[backup and restore](#backup-and-restore).
-
-With `--out`, the caller gets the original recipe in `review.py`, a
-companion lock file named `review.lock.json` and the stored fixtures in
-`review.fixtures` by default. Use `--lock-out` and `--fixtures-out` to
-choose other locations. The JSON response on stdout identifies the revision
-and every exported file. Testing the exported fixtures repeats the evidence
-that publication stored. A run that authorizes writes must pass the write
-approval in `--approval`. The service checks that it names the workspace,
-recipe and revision being run and that revision's plan digest. An approval
-prepared for one revision therefore cannot authorize another, even when a
-comment-only edit, reordered registrations or a copy under another recipe
-name leaves the plan digest unchanged. Submission returns a run ID
-immediately. `--wait` blocks until the run reaches a final state or its
-`--timeout` expires, 10 minutes by default. Without it, inspect the
-returned state to determine the final outcome.
+Preview reports an approval only from a published revision lock whose recipe
+name, exact source digest (including comments and registration order) and plan
+digest all match the reviewed file, and it is the same approval the service
+gives. Candidate locks and edited copies do not yield one, even with an
+unchanged plan digest.
 
 The recipe remains a single Python file. The lock file provides the saved
 resolution context for offline review and editing. With unchanged source,
@@ -697,20 +698,16 @@ A filename change requires just this edit.
 +graph.add_node("save", write_file(path="/exports/release.md", content=state.fetch.body))
 ```
 
-Update the expected path in `review.fixtures/success.json`, repeat the
-offline checks with `--lock review.lock.json` and publish the edit.
-
-```sh
-orcheo publish review.py --base r1 --lock review.lock.json --fixture review.fixtures --json
-```
+In the console, choose **New revision from this one**, make the edit, update
+the expected path in `success.json`, check and publish.
 
 An argument-only edit keeps every pin, so it needs no accepted digest. Any
 run that authorizes its writes still needs a write approval for the new
 revision.
-Publishing an edit requires the expected base and a lock file associated
+Publishing an edit requires the expected base and a lock associated
 with that recipe and base. The source's `name` must match the lock's
 recipe, so a renamed source fails with a conflict and is published as a
-new recipe with `--base new`. The client sends its resolved pins and
+new recipe, with the base `new`. The client sends its resolved pins and
 execution plan digest. The service uses the authoritative base revision,
 verifies the requested pins against its catalog and connection records,
 recompiles the source in that context and compares the resulting digest.
@@ -719,32 +716,20 @@ return a conflict. A stale base returns the current revision ID for a
 refetch and merge.
 
 To add a new tool selector or deliberately update a pinned contract or
-connection, obtain a candidate lock file from the service.
-
-```sh
-orcheo recipes resolve review.py --base r1 --refresh-pins --lock-out candidate.lock.json --json
-orcheo preview review.py --lock candidate.lock.json --input input.json --json
-```
-
-The resolve command preserves existing step pins by default and fills in
-pins for new steps and changed selectors. `--refresh-pins` resolves every tool
-step in the source against current package recommendations and connection
-bindings, respecting
-explicit tool versions and aliases in the source. Naming steps, as in
-`--refresh-pins save`, limits the refresh to those steps, leaving other
-unchanged steps using the same selector pinned to their original values.
-`--refresh-policies` adopts the current policy version of each pinned
-connection and changes nothing else. Resolve returns the candidate plan
-digest and the differences from the base, including any changed versions,
-connection IDs and policies. Review those differences and copy
-`review.fixtures` to `candidate.fixtures`. Update expected targets and
-arguments for the changes that have been reviewed. Set
-`reviewed_plan_digest` to the reviewed candidate's plan digest.
-
-```sh
-orcheo test review.py --lock candidate.lock.json --fixture candidate.fixtures --json
-orcheo publish review.py --base r1 --lock candidate.lock.json --accept-pin-changes "$reviewed_plan_digest" --fixture candidate.fixtures --json
-```
+connection, resolve a new candidate against the current head. Resolving
+preserves existing step pins by default and fills in pins for new steps and
+changed selectors. `refresh` with `["*"]` resolves every tool step in the
+source against current package recommendations and connection bindings,
+respecting explicit tool versions and aliases in the source. Naming steps, as
+in `["save"]`, limits the refresh to those steps, leaving other unchanged
+steps using the same selector pinned to their original values.
+`refreshPolicies` adopts the current policy version of each pinned connection
+and changes nothing else. The console offers these as keeping the revision's
+pins, taking each connection's current policy, or taking current tool versions
+and policies; agents pass them to `resolve_recipe`. Resolve returns the
+candidate plan digest and the differences from the base, including any changed
+versions, connection IDs and policies. Review those differences and update
+the fixtures' expected targets and arguments to match before publishing.
 
 The server verifies the requested bindings, including their current policy
 versions, and the accepted digest in the publication transaction. It
@@ -755,10 +740,10 @@ acceptance of its new digest.
 ### MCP server
 
 The MCP server offers the same steps to agents as MCP tools, for clients that
-work through tools rather than a shell. It is a thin layer over the CLI's
-code. Offline tools call the shared compiler and fixture executor, and every
-other tool makes one API operation call, so the API authorizes every call as
-it does for the CLI. It has two transports:
+work through tools rather than a shell. It is a thin layer over the compiler
+and the API. Offline tools call the shared compiler and fixture executor, and
+every other tool makes one API operation call, so the API authorizes every
+call as it does for any client. It has two transports:
 
 - `orcheo mcp` runs over stdio and calls the API with the token in
   `ORCHEO_TOKEN`. It has no database access and keeps no state beyond lock
@@ -779,9 +764,9 @@ it does for the CLI. It has two transports:
 | `list_recipes`, `list_revisions`, `get_revision`, `preview_revision` | `GET /recipes`, `GET /recipes/{id}/revisions`, `GET /recipes/{id}/revisions/{revision}`, its `POST .../preview` |
 | `list_runs`, `get_run`, `cancel_run` | `GET /runs`, `GET /runs/{id}` with an optional wait of up to 60 seconds, `POST /runs/{id}/cancel` |
 | `list_events` | `GET /events` with an optional wait of up to 60 seconds |
-| `list_triggers`, `create_schedule`, `update_trigger`, `delete_trigger` | `orcheo triggers list`, `create --schedule`, `update` (including pause, resume and pointing at another revision with its approval), `delete` |
-| `resolve_recipe`, `publish_recipe` | `orcheo recipes resolve`, `orcheo publish` |
-| `new_request_key`, `submit_run` | `orcheo runs new-key`, `orcheo run` |
+| `list_triggers`, `create_schedule`, `update_trigger`, `delete_trigger` | `GET /triggers`, `POST /triggers`, `PATCH /triggers/{id}` (including pause, resume and pointing at another revision with its approval), `DELETE /triggers/{id}` |
+| `resolve_recipe`, `publish_recipe` | `POST /recipes/{id}/resolve`, `POST /recipes/{id}/revisions` |
+| `new_request_key`, `submit_run` | `GET /workspace/epoch`, `POST /runs` |
 | `pause_execution`, `resume_execution`, `check_runtime` | `orcheo workspace pause`, `orcheo workspace resume`, `orcheo runtime check` |
 
 Tools exchange content instead of paths. Recipe source and fixtures travel
@@ -790,14 +775,15 @@ derived from its digest, which later calls accept in place of the lock file
 for as long as the server runs. The complete lock is accepted too, but at
 `/mcp` only as the service signed it (`LOCK_NOT_ISSUED_BY_SERVICE`): a lock
 carries the schemas that the API then checks values against. Errors are
-tool results that carry the CLI's diagnostic codes, each with a hint toward
+tool results that carry the API's diagnostic codes, each with a hint toward
 the next step. The tool list follows the caller's permissions, so a
 read-only agent never sees publish or execute tools. The stdio server computes
 it once at startup, and the endpoint on each request. Fixture guidance tells
 agents to take expected connection IDs from the reviewed connections, never
 from the lock under test. Agents cannot add connections or sign in to
 remote servers, which need a person in the console. Grant changes, server
-approval, loss acknowledgment, installation and migration stay in the CLI.
+approval, loss acknowledgment, installation and migration stay with people, in
+the console or the CLI.
 
 The server implements the stateless 2026-07-28 revision of the protocol,
 including `server/discover`, and serves clients of earlier revisions after
@@ -902,6 +888,7 @@ flowchart LR
     N --> O[micropython-wasm]
     H --> I[MCP client]
     I -->|Sandboxed stdio| J[GitHub server]
+    I -->|Sandboxed stdio| Y[Bundled browser server]
     I -->|Sandboxed stdio| K[Filesystem server]
     I -->|Streamable HTTP over HTTPS| S[Remote servers such as Linear]
 ```
@@ -935,14 +922,14 @@ loopback port in `ORCHEO_PORT`, 8745 by default, which `orcheo serve` binds.
 | `GET /runs/{id}` | Return state, step history, safe diagnostics and authorized named outputs. Each settled step records whether its call began sending, so a step that failed before dispatch reads as not sent. When the run did not succeed, list completed and unresolved writes first. |
 | `GET /runs` | List safe run summaries newest first, without inputs or outputs, optionally filtered by recipe and state. Page with `limit` (1 to 200, default 50) and `before`, the last run ID of the previous page. While history is unverified, only administer access may read it, as a snapshot. |
 | `POST /runs/{id}/cancel` | Cancel a queued run, or durably record the cancellation of a running run under the same lock used for dispatch and transport send. Acknowledgment guarantees that no new request will be sent for the run. Calls already sent still settle and record their outcomes. |
-| `GET /triggers`, `POST /triggers`, `PATCH /triggers/{id}`, `DELETE /triggers/{id}` | List triggers with read access. Create, update, pause, resume and delete them with execute access, as [schedules and webhooks](#schedules-and-webhooks) describes. Creating a trigger or pointing it at a revision checks the approval as `POST /runs` does. The caller becomes its owner, as they do when changing its inputs, schedule or webhook mapping. |
+| `GET /triggers`, `POST /triggers`, `PATCH /triggers/{id}`, `DELETE /triggers/{id}` | List triggers with read access. Create, update, pause, resume and delete them with execute access, as [schedules and webhooks](#schedules-and-webhooks) describes. Creating a trigger or pointing it at a revision checks the approval as `POST /runs` does. The caller becomes its owner, as they do when changing its inputs, schedule or webhook mapping. `GET /triggers/{id}?text=1` also returns the fixed inputs and the conditions as JSON text, for a form that sends them back. |
 | `POST /triggers/{id}/secret`, `POST /triggers/{id}/map`, `GET /triggers/{id}/firings` | Rotate a webhook secret and return it once, to a first-party sign-in only; the caller becomes the trigger's owner. Show the inputs and condition results a sample delivery would produce. List firings, newest first. |
 | `POST /hooks/{trigger_id}` | Public. Verify a webhook delivery and start at most one run for it, as [schedules and webhooks](#schedules-and-webhooks) describes. |
 
 The API also serves a web console at `/ui/` for operators. It is a set of
 static JavaScript modules with no build step or third-party code, served with
-a restrictive content security policy. People sign in with an emailed code or
-a grant token. It calls the operations above with that token or the session's
+a restrictive content security policy. People sign in with an emailed code,
+or with a grant token where email sign-in is off. It calls the operations above with that token or the session's
 access token, which it keeps in the browser tab's session storage and renews
 before it expires, and shows only the controls the grant allows. A tab holds a
 browser lock for its session, so a duplicate of it, which copies the single-use
@@ -951,15 +938,31 @@ consent page for agents and lists and disconnects connected agents. It inspects 
 runs, the catalog and connections. It submits runs after their write steps
 are authorized, cancels runs, pauses and resumes execution and runs the
 compatibility check. With execute access it creates schedule and webhook
-triggers, shows a webhook secret once and rotates it, previews a sample
+triggers, edits their inputs, schedule or webhook mapping, shows a webhook
+secret once and rotates it, previews a sample
 delivery, lists firings, and pauses, resumes and re-points triggers. With
 administer access it adds remote connections,
 signs in to them or replaces their access tokens, refreshes their tool lists
 and disables tools or connections, as [remote servers](#remote-servers)
-describes. Publishing,
-local connection changes, grant changes, server approval and loss
-acknowledgment remain CLI operations. A browser rounds whole numbers beyond
-±2⁵³, so the console refuses one that was typed into it. When the reply to a
+describes, and adds and
+changes users (their email address and permissions) on the Workspace page.
+With publish access it checks a recipe, shows the pins to accept, edits
+fixtures and publishes a new recipe or revision. A revision's page downloads
+its source, lock and fixtures. Connections files, package registration, server
+approval, loss acknowledgment and setting an actor's token to a chosen value
+remain CLI operations.
+
+The publish page keeps an unpublished draft in the tab with the revision it
+builds on, so that a publication made meanwhile is refused as stale instead of
+overwritten. An unchanged draft follows the head, and any draft can be
+discarded. A form that sends a whole setting, such as a trigger's inputs or
+webhook mapping, a connection's disabled tools or an actor's permissions,
+reads the current value before saving and sends nothing if it changed since
+the form was filled. That is a check, not a lock: a change made between the
+two requests is still overwritten. JSON that was typed, or that the service
+returned as text, is sent as written, since JavaScript would write `1.0` back
+as `1`, which a webhook condition doesn't match. A browser rounds whole numbers
+beyond ±2⁵³, so the console refuses one that was typed into it. When the reply to a
 submission is lost, the launch page keeps that submission's request key for
 the same inputs, including after they are reviewed again, so submitting them
 can't start a second run.
@@ -972,6 +975,16 @@ and agents can be authorized with OAuth 2.1 to use the MCP endpoint as a
 person. Both are implemented in the API with the standard library and the
 existing database, and follow the same rules.
 
+- Where email sign-in is on, the console offers only that. The API still
+  accepts grant tokens, which the CLI, `orcheo mcp` and scripts use.
+- `ORCHEO_EMAIL_DOMAINS` lists the domains whose addresses may sign in by
+  email; unset, any address on a grant may. A domain matches exactly, without
+  its subdomains. Another address gets the same answers as one without a
+  grant, and no code. A session that began by email, including an agent's,
+  is no longer renewed once its domain is withdrawn.
+- A sign-in setting the API can't read, such as a domain list not separated by
+  commas, stops `orcheo serve` with `SERVICE_CONFIGURATION_REQUIRED`, naming
+  the setting; `orcheo doctor` reports the same before a start.
 - Codes and tokens are random, and the database keeps only their digests. A
   code has six digits, expires after 15 minutes, works once and allows five
   tries. Requests for codes are limited per address and per client address,
@@ -987,11 +1000,13 @@ existing database, and follow the same rules.
   session is removed. Console sessions last 12 hours and agent sessions 30
   days.
 - A session belongs to an actor and acts with the grant's current
-  permissions. It ends when it is signed out or disconnected, when the grant's
-  email or token changes, or when the restore epoch changes. Changing a
-  grant's email or token revokes every session of its actor, and any approval
-  an agent hasn't yet exchanged for tokens; the old value coming back revives
-  nothing. Sessions sit outside the fenced history, so signing in never
+  permissions. It ends when it is signed out or disconnected, when the email
+  or token it began with stops being the grant's, or when the restore epoch
+  changes. Changing a grant's email, or setting its token with
+  `orcheo grants apply`, revokes every session of its actor, and any approval
+  an agent hasn't yet exchanged for tokens. Creating, replacing or removing a
+  token with `tokenAction` revokes only those approved with the old token, so
+  email sign-ins stay. The old value coming back revives nothing. Sessions sit outside the fenced history, so signing in never
   advances the history head.
 - Anyone can register a client and start an authorization, so what that
   stores is bounded. Authorization requests are limited per client address, a
@@ -1042,7 +1057,12 @@ credential, as [administration](#administration) describes.
 - **OAuth.** Discover the authorization server's metadata and register in
   the way it supports: with a client ID metadata document served at
   `ORCHEO_PUBLIC_URL/oauth/client-metadata.json`, or by dynamic
-  registration. Send the administrator's browser to the authorization
+  registration. GitHub supports neither, so an operator registers a GitHub
+  App and sets `ORCHEO_GITHUB_CLIENT_ID` and `ORCHEO_GITHUB_CLIENT_SECRET`.
+  That client is used only for a server at `https://api.githubcopilot.com`
+  whose authorization server is `https://github.com/login/oauth`, and no
+  scopes are sent, since the app's permissions apply. The secret is read
+  from the environment when needed and never stored. Send the administrator's browser to the authorization
   endpoint with PKCE S256, a random `state` bound to their console session,
   the scopes the server's challenge or metadata names, and the
   [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707) `resource` parameter
@@ -1098,7 +1118,8 @@ credential, as [administration](#administration) describes.
   token fails with `TOKEN_NOT_OFFERED`.
 
 The audit log records adding, signing in to, refreshing and disconnecting
-each remote connection, with actor and time and without tokens.
+each remote connection, and removing any connection, with actor and time and
+without tokens.
 
 ### Administration
 
@@ -1110,24 +1131,69 @@ operation.
 | --- | --- | --- |
 | Change connections | `orcheo connections apply connections.toml --dry-run` | Create connections, change secret handles, retarget aliases, enable or disable connections and issue policy versions from a reviewed file that holds no secrets. The dry run lists each change and the recipe heads and revisions it would block, with an impact digest. Applying a change that blocks anything requires `--accept-impact` with that digest, and the service rejects it if the impact has changed since. |
 | Manage remote connections | Console Connections page | Add a remote connection, sign in or sign in again, replace its access token, refresh its tool list, disable tools, rename its alias, or disable or disconnect it, as [signing in to remote servers](#signing-in-to-remote-servers) describes. Each change that issues a policy version or blocks revisions shows the same impact list and requires confirming it, as the dry run does. Refreshing the tool list changes no pin. `connections apply` can also declare remote connections without credentials, which then need a sign-in in the console: an entry with `kind = "remote"`, a new connection ID, an unused alias and package name, `url`, `auth` (`oauth`, or `token` for a static token), `enabled` and optionally `disabledTools`. Applying it contacts no server, so the connection lists no tools until someone signs in or enters its token there. An entry that matches an existing remote connection changes nothing, and any other entry for one is refused with `REMOTE_CONNECTION_IN_CONSOLE`. |
+| Remove a connection | Console Connections page | Take a remote or local connection out of the workspace for good, as [removing a connection](#removing-a-connection) describes. It is always allowed: the console first lists the published revisions that will never run again and the triggers on them, and the request must accept that impact. |
 | Approve a server build | `orcheo servers approve <profile> --build <digest>` | The digest must be the one the profiles the API read when it started produce, or the approval is refused with `SERVER_BUILD_MISMATCH`, or with `SERVER_PROFILE_MISSING` for a profile it lacks. Requires passing package contract tests with the active runtime against the candidate build and, for a profile that verifies once per process, a recorded fixed-list finding for that build. Rerun affected revisions' stored fixtures and report any that would be blocked before activation. |
-| Check a runtime | `orcheo runtime check` | Run from a candidate installation. Reruns stored fixtures and package contract tests with its runtime and the selected server builds, records passing evidence for that combination and lists the revisions that would be blocked. |
+| Check a runtime | `orcheo runtime check` | Run from a candidate installation. Reruns stored fixtures and package contract tests with its runtime and the selected server builds, starts the [bundled browser server](#the-bundled-browser-server) where a revision uses it, records passing evidence for that combination and lists the revisions that would be blocked. |
 | Pause or resume execution | `orcheo workspace pause`, `orcheo workspace resume` | Pause closes dispatch under the send lock and remains set across restarts. The worker keeps running while paused, without claiming runs or recovering interrupted ones, and resumes claiming when execution resumes, so neither operation needs a restart. Unverified history still stops the worker. Resuming requires the database's history head to match the external state exactly, with no pending transaction. |
 | Acknowledge a loss | `orcheo workspace acknowledge-loss --reason <text>` | Allowed only while paused with incomplete history, as [backup and restore](#backup-and-restore) describes. Pauses every trigger, because a sender may redeliver a webhook whose run the restore lost, and the new epoch would give it a new request key. |
 
-Cancelling a run with `orcheo runs cancel run_42` needs execute access, not
-administer access. `orcheo runs list` and `orcheo recipes list` page through
-`GET /runs` and list `GET /recipes` with read access.
+#### Removing a connection
+
+Disabling or disconnecting a connection can be undone. Removing it can't, and
+nothing prevents it, so it is always preceded by a warning: published
+revisions that pin the connection stop working, and nothing brings them back.
+`POST /connections/{connection}/remove` previews with `dryRun`, returning the
+blocked revisions, the triggers on them and an impact digest, and applies with
+`acceptImpact` when any revision is blocked. Removing:
+
+- disables the connection and marks its record removed. The record, its tool
+  snapshots and every revision and run that names it stay readable;
+- frees its alias and package name for a new connection;
+- deletes its tokens and pending sign-ins, revoking a sign-in at the provider
+  when it supports that. The record changes first and the sign-in is deleted
+  after, so a process that stops in between leaves the sign-in stored. Removing
+  the connection again then revokes and deletes it, and `orcheo doctor` warns
+  until it has. No start-up task does this: Orcheo contacts a provider only when
+  asked to;
+- fails every later use of a pinned step with `CONNECTION_REMOVED`, before
+  anything is sent: queued runs, running runs at their next step, new runs,
+  resolving from a revision that carries the pin and trigger firings, which
+  pause their trigger. A recipe runs again once it is resolved with
+  `refresh_steps` against a current connection and published;
+- leaves those revisions out of `orcheo runtime check`, which has nothing to
+  test for them. `orcheo doctor` still warns about a recipe whose head
+  revision is one.
+
+A removed connection can't be enabled, signed in to or renamed, and a
+connections file that still lists its ID is refused with `CONNECTION_REMOVED`,
+so delete the entry after removing a connection that a file declares.
+
+Cancelling a run needs execute access, not administer access. Listing runs and
+recipes needs read access.
 
 Administrators can also review access and past administrative actions.
 `GET /grants` (`orcheo grants list`) lists each actor's permissions, email
 address and whether it has a token, never a token or its digest.
-`POST /grants` (`orcheo grants apply`) changes them. Whatever a request
-leaves out keeps its value, so replacing a token keeps the permissions, and
-removing every permission takes `--no-permissions`. `--token-env` must name a
-variable that is set. Grants are changed from the CLI, which signs in with a
-token, so a change that would leave no administrator with one is refused
-with `LAST_ADMINISTRATOR`.
+`POST /grants` (`orcheo grants apply`, or **Add user** and **Edit** on the
+console's Workspace page) changes them. Whatever a request leaves out keeps
+its value, so replacing a token keeps the permissions, and removing every
+permission takes `--no-permissions` or clearing every box.
+
+A token is set in one of two ways. `orcheo grants apply --token-env` takes it
+from a variable on the host, which must be set. A request with `tokenAction`
+`issue`, sent by **Create token**, **Replace token** or **Add user** on the
+Workspace page, has the server make a random one, which the reply carries that
+once; `tokenAction` `remove`, sent by **Remove token**, takes the actor's token
+away. A token doesn't expire. An account whose token was removed keeps its
+permissions, though nobody can sign in as it without an email address. A
+request that names both a token and a `tokenAction`, or another action, is
+refused with `INVALID_REQUEST`.
+
+A change that would leave no administrator with a token is refused with
+`LAST_ADMINISTRATOR`, so the host can still change grants if email sign-in
+stops working. `GET /grants` also reports whether email sign-in is on and which
+domains may use it, so the console can refuse an address that couldn't sign
+in.
 `GET /audit` (`orcheo audit list`) lists recorded administrative actions
 newest first with their actor, time and details, filtered by action and paged
 like `GET /runs`. Both read a marked snapshot while history is unverified.
@@ -1137,7 +1203,9 @@ The console shows both on its Workspace page.
 Run on the service host as the service account with the workspace's
 environment file loaded, it checks what the API and worker need before they
 start: Linux with systemd and cgroup v2, a bubblewrap sandbox that this user
-can create when any local server profile is configured, the profile file when
+can create when any local server profile is configured or the bundled browser
+is installed, that the browser starts in it, that no registered package hides
+behind its name, the profile file when
 one is named or a local connection is enabled, the configuration,
 that the credential key decrypts every stored sign-in, the production
 server's settings, PostgreSQL 17 or later with UTF8 encoding,
@@ -1381,6 +1449,183 @@ the API needs it to list tools and to sign in. Tool results can hold
 private data, such as email bodies, and are stored and expired like any
 other run payload.
 
+### The bundled browser server
+
+Reading web pages is common enough that Orcheo ships the server for it. Every
+workspace has a `browser` connection, with the ID `builtin_browser`, that needs
+no profile, connections file, curation or build approval: the server and its
+dependencies are part of the installation, so the runtime identifier covers
+them. The worker starts it as a stdio server for a run that calls it, and it
+starts Chromium on the first call. Its connection can't be removed, renamed or
+disabled.
+
+Chromium and its system libraries are installed apart from the runtime, so
+`orcheo runtime check` starts it when a revision it checks uses the
+connection, as `orcheo doctor` does but without loading a page. If Chromium
+doesn't start, the check blocks those revisions, sets `browser` in its reply
+to the diagnostic code and records the failure. Until a check passes, every run
+of a revision that calls the browser is refused with
+`CONTRACT_EVIDENCE_REQUIRED`, of one published since too. Approving a server
+build doesn't depend on it. Where no check has recorded a result for this
+runtime, a run starts without one, and fails with `BROWSER_NOT_INSTALLED` if
+there is no Chromium. The check runs in the API's process, so the API's unit
+allows for a browser.
+
+The name `browser` is reserved: no new connection or package can take it, and
+no other connection can be given it as an alias. A connection that already had
+the alias keeps it until renamed or removed. Renaming a local connection with
+`connections apply` releases its previous alias in the same transaction. The
+built-in one gets the alias back when the legacy connection releases it. The
+built-in connection resolves against
+the bundled manifest. A package `browser` that an earlier release registered is
+never recommended, and one at the bundled server's version is ignored, which
+`orcheo doctor` reports with `PACKAGE_NAME_IN_USE`. Its other versions resolve
+when a recipe names one, so revisions that pinned them keep running after a
+passing `orcheo runtime check`, which blocks those that pinned the ignored one.
+A connection to such a package has its contract tests run only for the
+revisions that pin it, so `orcheo servers approve` approves no build for it
+before there is one.
+Contracts are frozen for no package version of the built-in connection, so
+what an earlier release froze for such a package doesn't stop the bundled
+tools from being published. Publishing also leaves the bundled manifest in the
+runtime. It does not insert it into the shared table of registered packages,
+where a later runtime could mistake it for a conflicting registration.
+
+An earlier release also let a remote connection take the package `browser`.
+Its listing is recommended only while the connection has the alias too. Under
+another alias, a step that names it is still pinned to its own listing, but the
+catalog offers the bundled tools for that package, so `nodes search`,
+`nodes show` and offline validation don't find its own. Removing it and adding
+it again gives it a package name of its own.
+
+| Node | Arguments | Result for each page |
+| --- | --- | --- |
+| `read_pages` | `urls`, 1 to 20; optional `wait_for` selector | `title`, visible `text`, `links`, `meta`, `jsonld` and `truncated` |
+| `run_script` | `urls`; a literal `script`, one JavaScript expression, normally a function, run in each page; optional `arg` and `wait_for` | `value`, what it returned, as `JSON.stringify` writes it |
+
+The tools are general on purpose: what a site needs is in the recipe, as the
+script, not in the server. Both are classified as writes because URLs and
+script arguments can carry private run data to public hosts. Each result also
+carries `url`,
+`ok`, `error`, `detail`, `status` and `final_url`. A page that fails is data,
+not a failed call, so one bad address doesn't end a run: `error` is
+`invalid_url`, `blocked_address`, `navigation_failed`, `http_<status>`,
+`timeout`, `selector_not_found`, `script_failed`, `page_too_large`,
+`result_too_large` or `deadline`. A script that returns `NaN` or an infinite
+number fails with `script_failed`. In any text, half of a surrogate pair,
+which UTF-8 can't carry, becomes U+FFFD. A call loads three pages at once,
+gives each 60 seconds and returns what it has after 100. Those 100 include
+starting Chromium, which gets 30: a start that takes longer fails the call
+with `MCP_TOOL_ERROR`.
+
+Input URLs with userinfo, including an empty username, are rejected as
+`invalid_url`. Userinfo is removed from returned URLs, including failed
+addresses, final addresses and extracted links. Navigation error details also
+remove userinfo from URLs.
+
+A result is about the document that was read, which needn't be the first
+answer: a page can move itself on, with a script, a `meta` or header refresh
+or a form. The address asked for has to answer with a status under 400. The
+server then follows the tab's main frame. It waits up to 5 seconds for the
+network to go quiet, then for a `wait_for` selector, then for a navigation
+that is under way, up to 10 seconds, after which the page is `timeout`. If the
+page has moved meanwhile, the waits start over for where it is now. The server
+reads in a JavaScript context that belongs to one document, so nothing from
+another can be read in its place, and judges that document: `status` and
+`final_url` are its own. A status of 400 or more is `http_<status>`. An
+address that couldn't be reached or was refused is `navigation_failed`,
+`blocked_address` or `page_too_large`, and a form that posts is one of these,
+since no `POST` leaves the browser. A document that no site sent, such as
+`about:blank` or a `blob:` one, is `navigation_failed`. If the page moves
+while it is being read, `read_pages` judges and reads where it went.
+`run_script` never runs a script twice, so there the page fails, with the
+destination's error if it has one and else `script_failed`. A page still
+moving after five rounds of this is `navigation_failed`.
+
+Two things are read as content and not judged. A page is read once its
+network goes quiet, so one that moves itself after a delay is read before it
+moves, unless `wait_for` names something that only the destination has. And
+what a page's own script does to one document, from rewriting it to changing
+its address without loading another, is that page's content, an application's
+own "not found" view included.
+
+A page's result is capped at 500 kB and a call's at 1.5 MB, so long pages
+can't all come back from one call. A script's value over the page's cap stays
+in the page, and the page is `result_too_large`: the script can return less.
+`read_pages` has no argument that asks for less, so what it reads is cut to
+fit instead. Links go first, then `jsonld`, then `text` and last `meta`, each
+keeping as much of its start as fits, and `truncated` is true. The caps bound
+what a page hands back, not the memory it can make Chromium use, which only
+the worker's memory limit bounds. At that limit the kernel ends one of the
+unit's processes. The unit sets `OOMPolicy=continue`, so that systemd doesn't
+then stop the whole worker, and a page whose process ends fails alone while
+the others are still read. The unit's part hasn't been tried on Linux.
+
+Pages are untrusted, and so are the addresses a recipe passes in. What a page
+may send is enforced below its JavaScript, so that a page or a script can't
+step around it.
+
+- Each page gets a fresh anonymous context: no cookies, cache or sign-in
+  carries between pages or runs.
+- Only `GET`, `HEAD` and `OPTIONS` requests leave the browser. The server
+  checks every request at Chromium's browser target, which sees those of
+  pages, frames and workers, including what a page sends while it closes. A
+  speculation rules prefetch alone passes it by, and only ever uses `GET`.
+  Images, media and fonts aren't loaded. A site that loads its content with
+  `POST` shows only what it renders without one.
+- No WebSocket opens, from a page or from a worker. Each document and worker
+  gets a content security policy that allows none, and the proxy relays a
+  tunnel only if it starts with TLS that offers HTTP/2, which a WebSocket's
+  own connection never does. A WebSocket carried over an HTTP/2 connection
+  that is already open can't be seen by the proxy, so there the policy alone
+  prevents it. Chromium passes the server by for a speculation rules
+  prefetch, so a document that one would show is asked for again before any of
+  its scripts run. Web bundles and signed exchanges, whose documents bring
+  their own headers, are refused.
+- Downloads, service workers, shared workers, deferred fetches, QUIC and
+  WebRTC's direct UDP are off.
+- All traffic goes through a proxy inside the server. It resolves each name
+  itself, connects only to a public address on port 80 or 443, trying a
+  name's addresses in turn, and so also holds redirects and a page's own
+  requests to those addresses. `168.63.129.16`, where Azure serves its
+  platform to the machines it runs, is in public space and refused all the
+  same. The proxy also refuses site-local and reserved addresses. For IPv4
+  mapped, NAT64, 6to4 and Teredo addresses, it checks the embedded IPv4
+  destination. It refuses a plain HTTP request other than those three itself.
+  An address that can't be reached is `navigation_failed`.
+- The server holds each document whole while it adds the policy, so one over
+  10 MB fails with `page_too_large`.
+- `read_pages` reads the page from a JavaScript world of its own, which shares
+  the page's content and none of its code. A script runs in the page's own
+  world, where the page can see `arg` and can forge what the script reads.
+  Treat both tools' results as untrusted data.
+
+Both tools require the revision's write approval before a run is accepted.
+A recipe can put an earlier step's result into an address, which the site
+receives. A script given `arg` can send it in a `GET` to any public host,
+whatever `urls` says, and so can a hostile page that the script runs in.
+Review the addresses, scripts and data sources before approving the write set.
+The browser manifest at 1.1.0 and policy version 2 enforce this classification.
+Revisions pinned to the earlier built-in policy are blocked. Resolve the
+browser steps with a pin refresh, update any explicit version to 1.1.0, and
+publish a newly reviewed revision with passing fixtures. Policy refresh alone
+cannot authorize a legacy read plan. An administrator can't disable or remove
+the built-in connection:
+where Chromium was never installed, its runs fail.
+
+Chromium is the headless build that the installed Playwright version drives,
+downloaded by `orcheo browser install` into the application's environment.
+Unlike other local servers, this one shares the host's network, so a page that
+exploits the browser can reach the host's loopback services. Chromium's own
+sandbox is on where the host lets it make user namespaces inside bubblewrap's,
+and off where Chromium says at startup that the host refuses it, as Ubuntu's
+AppArmor rules can; there bubblewrap alone confines the server. No other
+failure turns it off: after a timeout or a process that died, the call fails
+with `MCP_TOOL_ERROR` and the next one tries with the sandbox again. So a host
+that refused it without saying so would have no browser, which `orcheo doctor`
+and the runtime check report as `BROWSER_START_FAILED`. `orcheo doctor` starts
+Chromium in the sandbox and reports which of these it is.
+
 ### First package contracts
 
 Enforce the bundled contract before invoking either a fixture or a live tool.
@@ -1497,9 +1742,8 @@ failure.
   runs with `TRIGGER_DELETED` and keeps its other runs.
 - **Secrets.** Orcheo generates a webhook secret, encrypts it with the
   credential key and shows it once in the console when a person creates
-  the trigger or rotates the secret. The CLI instead reads a secret from an
-  environment variable, as `grants apply` reads tokens. The MCP server never
-  returns a secret, so agents create only schedules, and can list, pause,
+  the trigger or rotates the secret. An API caller may instead supply a secret
+  it generated. The MCP server never returns a secret, so agents create only schedules, and can list, pause,
   resume, re-point and delete any trigger.
 
 The API process runs the scheduler, holding a PostgreSQL advisory lock so
@@ -1512,8 +1756,8 @@ Webhook inputs come from whoever can make the sender emit a delivery, such
 as anyone able to publish a release in the repository, and the stored
 approval covers whatever values arrive. Take destinations and other
 consequential arguments from fixed inputs or recipe literals, and map only
-fields that select what the recipe reads. `orcheo triggers map` and the
-console show the inputs and condition results a sample delivery would
+fields that select what the recipe reads. **Preview delivery** in the
+console (`POST /triggers/{id}/map`) shows the inputs and condition results a sample delivery would
 produce, without starting a run.
 
 ### Persisted state
@@ -1529,7 +1773,7 @@ documents stand for actual identifiers returned by the service.
 
 | Record | Data and invariants |
 | --- | --- |
-| Connection | Stable connection ID, server profile and approved build, grant, secret handle, policy version and enabled state. An active alias names one connection in the workspace. Credential rotation preserves the connection ID. Changing reviewed connection restrictions requires a new, never-reused policy version for that connection. Retargeting points the alias at another connection ID. Retain the old connection record for referenced revisions. A remote connection holds its URL, package name and sign-in state instead of a server profile and build, and its disabled tools are its policy. Its package belongs to it alone, so its alias isn't retargeted: moving to another server means adding that server and resolving the recipe against its tools. `connections apply` refuses to give a local connection a remote connection's alias or package name. |
+| Connection | Stable connection ID, server profile and approved build, grant, secret handle, policy version and enabled state. An active alias names one connection in the workspace. Credential rotation preserves the connection ID. Changing reviewed connection restrictions requires a new, never-reused policy version for that connection. Retargeting points the alias at another connection ID. Retain the old connection record for referenced revisions. A remote connection holds its URL, package name and sign-in state instead of a server profile and build, and its disabled tools are its policy. Its package belongs to it alone, so its alias isn't retargeted: moving to another server means adding that server and resolving the recipe against its tools. `connections apply` refuses to give a local connection a remote connection's alias or package name. A removed connection keeps its record, marked removed, with no alias and no credentials. |
 | Remote tool snapshot | Connection ID, never-reused snapshot ID, time and each listed tool's name, schemas, annotations and fingerprint. Immutable. The newest is the connection's generated package; retain older ones while a revision's lock refers to them. |
 | Sign-in | Connection ID, kind (OAuth or static token), encrypted tokens, expiry, OAuth client registration and authorization server, and the time of the last refresh or failure. Kept outside the fenced history and never returned by any operation. |
 | Event | Workspace ID, restore epoch, never-reused sequence number, time, kind, recipe, revision and run IDs, any trigger ID, final state or pause reason, and any failed step and safe diagnostic code. Inserted in the transaction that records the run's final state or the trigger's pause, and deleted after 30 days. |
@@ -1613,7 +1857,8 @@ every revision.
   republished. Activate the tested runtime and builds while execution is
   paused and the old worker group has stopped.
 - Submission and claiming both require passing fixture and contract
-  evidence for the active runtime and builds. Publication remains an
+  evidence for the active runtime and builds, with the two exceptions for
+  remote and bundled servers below. Publication remains an
   offline fixture check in the service and records the revision's first
   fixture evidence for the tested combination. It can reuse passing
   package contract evidence already recorded for that combination. A
@@ -1642,6 +1887,9 @@ every revision.
   a workspace with only remote connections, the check reports that the
   contract tests passed; a server build is still approved only after at
   least one passed.
+- The [bundled browser server](#the-bundled-browser-server) has no build
+  either. A check starts it instead of testing one, and its steps need
+  fixture evidence alone unless a check found that it doesn't start.
 - Before resuming after an upgrade, `orcheo doctor` reports a connection
   whose installed server artifacts differ from its approved build as
   `SERVER_BUILD_MISMATCH`, and lists the recipe heads still missing
@@ -1838,6 +2086,13 @@ workspace mutations use this protocol under the lock:
    verifying the preceding head. Otherwise retain it on an uncertain
    commit, rollback or external update.
 
+Every database session turns synchronous commits on and sets 15-second
+statement and lock timeouts and UTF8 client encoding, with a statement after
+connecting: a connection pooler may silently drop startup options. A pooler
+must give each client connection its own server session, as a session-mode
+pooler does, since the worker's and scheduler's advisory locks and event
+notifications belong to a session. Transaction-mode poolers aren't supported.
+
 If a process stops with a reservation pending, another process can finalize
 it after acquiring the lock and verifying that a fresh database snapshot
 contains the exact reserved head, including the transaction ID. If the
@@ -1924,17 +2179,17 @@ another transaction history then fails the head check, even at the same
 transaction number.
 
 A request key has the form `<restore-epoch>:<random-id>`. Both components
-are random identifiers. `orcheo runs new-key --json` fetches the verified
-current epoch from the service and returns a key with a fresh random ID.
-The caller must save the full key with the intended submission before
-sending it. The CLI and API require a complete key on every submission,
+are random identifiers. `GET /workspace/epoch` returns the verified current
+epoch, to which the caller adds a fresh random ID. The console does this
+itself, and `new_request_key` does it for agents. The caller must save the
+full key with the intended submission before sending it. The API requires a
+complete key on every submission,
 reject bare labels and never replace the epoch inside a key. After recovery,
 look up the entire key first, within the actor and workspace scope. If it
 matches an existing run, compare the full payload digest and recheck
 access. If it matches no run and encodes an earlier epoch, reject it with a
 recovery diagnostic, regardless of the client that sent it. A retry from
-a fresh CLI installation therefore works the same as a retry from the
-original installation. A caller that loses its key must reconcile the
+a fresh client therefore works the same as a retry from the original one. A caller that loses its key must reconcile the
 original operation before deliberately creating a new one. Never mint a
 replacement key automatically when a request fails or is lost.
 
@@ -2163,10 +2418,11 @@ that introduces it.
 | `INVALID_PACKAGE_MANIFEST` | A package manifest isn't valid, or registers a remote package. |
 | `IMMUTABLE_PACKAGE` | Another manifest already has that package name and version. |
 | `INVALID_PACKAGE_NAME` | A package name isn't valid. |
-| `PACKAGE_NAME_IN_USE` | Another package or remote connection has that name. |
+| `PACKAGE_NAME_IN_USE` | Another package or remote connection has that name, or it is the bundled browser server's. |
 | `INVALID_ALIAS` | A connection alias isn't valid. |
 | `ALIAS_IN_USE` | Another connection has that alias. |
 | `CONNECTION_UNAVAILABLE` | No connection has that ID or alias, or it is disabled. |
+| `CONNECTION_REMOVED` | The connection was removed from the workspace, for good. |
 | `INVALID_CONNECTION_CONFIG` | The connections file doesn't have the required shape. |
 | `INVALID_CONNECTION_POLICY` | A connection's policy isn't valid for its package. |
 | `INVALID_NEW_CONNECTION_ID` | A new connection's ID doesn't carry the current epoch. |
@@ -2180,12 +2436,17 @@ that introduces it.
 | `DESTINATION_DENIED` | The connection's policy doesn't allow the file type. |
 | `REMOTE_CONNECTION_IN_CONSOLE` | `connections apply` can't change a remote connection. |
 | `REMOTE_CONNECTION_REQUIRED` | The operation applies only to a remote connection. |
+| `BUILTIN_CONNECTION` | The bundled browser connection can't be removed. |
 
 ### Local servers
 
 | Code | Meaning |
 | --- | --- |
 | `SERVER_PROFILE_UNAVAILABLE` | The worker has no profile for the connection's server. |
+| `BROWSER_NOT_INSTALLED` | The bundled browser server has no Chromium to drive. |
+| `BROWSER_INSTALL_FAILED` | `orcheo browser install` couldn't download Chromium. |
+| `BROWSER_START_FAILED` | Chromium doesn't start in the sandbox, or this user can't read the directory it belongs in. |
+| `BROWSER_SANDBOX_UNAVAILABLE` | Chromium starts only without its own sandbox. |
 | `INVALID_SERVER_PROFILE` | A server profile's command isn't valid. |
 | `INVALID_SANDBOX_MOUNT` | A profile asks to mount a path the sandbox doesn't allow. |
 | `BUILD_ARTIFACTS_REQUIRED` | A profile lists no server files. |
@@ -2222,7 +2483,7 @@ that introduces it.
 | `PUBLIC_URL_REQUIRED` | OAuth needs `ORCHEO_PUBLIC_URL`. |
 | `CREDENTIAL_KEY_REQUIRED` | Storing or reading a sign-in needs `ORCHEO_CREDENTIAL_KEY`. |
 | `CREDENTIAL_KEY_MISMATCH` | The credential key isn't the one the sign-ins were stored with. |
-| `REMOTE_REQUIRES_CONSOLE` | Agents can't add, sign in to or change remote connections. |
+| `REMOTE_REQUIRES_CONSOLE` | Agents can't add, sign in to or change remote connections, or remove any connection. |
 
 ### Tool sessions and calls
 
@@ -2272,7 +2533,7 @@ that introduces it.
 | `WRITE_APPROVAL_REQUIRED` | The approval is missing or doesn't name this exact revision. |
 | `WRITE_SET_NOT_AUTHORIZED` | The listed write steps aren't exactly the revision's. |
 | `FIXTURE_EVIDENCE_REQUIRED` | No fixtures have passed on the active runtime and server builds. |
-| `CONTRACT_EVIDENCE_REQUIRED` | No contract check has passed for a step's tool on the active runtime and server build. |
+| `CONTRACT_EVIDENCE_REQUIRED` | No contract check has passed for a step's tool on the active runtime and server build, or the last one couldn't start the bundled browser. |
 | `RUN_NOT_FOUND` | The workspace has no such run. |
 | `RUN_CANCELLED` | The run was cancelled or is no longer running. |
 | `RUN_DEADLINE` | The run ran out of time, or its worker is stopping. |
@@ -2314,6 +2575,8 @@ that introduces it.
 | `ACCESS_DENIED` | The token or session is missing, invalid or lacks the permission. |
 | `INVALID_PERMISSIONS` | A grant names an actor or permission that isn't valid. |
 | `CREDENTIAL_REQUIRED` | A needed token or secret wasn't given, or a grant has neither a token nor an email. |
+| `INVALID_GRANT_TOKEN` | A newly supplied grant token is outside the permitted length or contains whitespace. |
+| `DATABASE_TABLES_EXPOSED` | A known web API role or PUBLIC has privileges on an Orcheo table. |
 | `LAST_ADMINISTRATOR` | A grant change would leave no administrator with a token. |
 | `CREDENTIAL_IN_USE` | Another grant has that token or email. |
 | `EMAIL_SIGN_IN_DISABLED` | No mail server is configured. |
@@ -2394,7 +2657,6 @@ that introduces it.
 | `INVALID_COMMAND` | The command line isn't valid. |
 | `INVALID_JSON` | A JSON file can't be read or parsed. |
 | `INVALID_SOURCE` | A source file can't be read as text. |
-| `INVALID_HEADER` | A header option isn't `name:value`. |
 | `INVALID_ARGUMENTS` | An MCP tool call's arguments don't fit the tool's schema. |
 | `INVALID_OR_UNAVAILABLE_DATA` | A file or reply was missing or had the wrong shape. |
 | `INVALID_RESPONSE` | The console got a reply that isn't an API response. |

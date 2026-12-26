@@ -1,5 +1,5 @@
-import { api } from "./api.js";
-import { AUDIT_ACTIONS, PERMISSIONS } from "./messages.js";
+import { api, isSession, setToken } from "./api.js";
+import { AUDIT_ACTIONS, PERMISSIONS, describe } from "./messages.js";
 import {
   badge,
   button,
@@ -8,6 +8,7 @@ import {
   chip,
   codeView,
   confirmDialog,
+  copyButton,
   errorCallout,
   h,
   icon,
@@ -21,6 +22,7 @@ import {
   table,
   timeAgo,
   toast,
+  uid,
 } from "./ui.js";
 
 export function mount(root, ctx) {
@@ -30,6 +32,9 @@ export function mount(root, ctx) {
   let checkError = null;
   let actionError = null;
   const agentsSlot = h("div");
+  // Kept apart from the Access card, which reloads after every change.
+  const tokenSlot = h("div", { "aria-live": "polite" });
+  let changingToken = false;
   const grantsSlot = h("div");
   const auditSlot = h("div");
   let auditEvents = [];
@@ -47,6 +52,7 @@ export function mount(root, ctx) {
       }),
       h("div", { class: "grid-2" }, executionCard(status, admin), accessCard(status)),
       agentsSlot,
+      admin ? tokenSlot : null,
       admin ? grantsSlot : null,
       admin ? auditSlot : null,
       admin && status.verified ? compatibilityCard(status) : null,
@@ -70,37 +76,215 @@ export function mount(root, ctx) {
 
   async function loadGrants() {
     try {
-      const { grants } = await api.grants({ signal: ctx.signal });
-      if (ctx.alive()) replace(grantsSlot, grantsCard(grants));
+      const { grants, signIn } = await api.grants({ signal: ctx.signal });
+      if (ctx.alive()) replace(grantsSlot, grantsCard(grants, signIn));
     } catch (error) {
       if (ctx.alive()) replace(grantsSlot, card({ title: "Access", body: errorCallout(error, { retry: loadGrants }) }));
     }
   }
 
-  function grantsCard(grants) {
+  function grantsCard(grants, signIn) {
+    const form = h("div");
+    const open = (row) => {
+      replace(form, grantForm(row, grants, signIn, () => replace(form)));
+      form.scrollIntoView({ block: "nearest" });
+    };
     return card({
       title: "Access",
-      subtitle: "Every actor with a grant in this workspace. Change grants on the host with orcheo grants apply.",
-      body: table({
-        caption: "Grants",
-        empty: h("p", { class: "muted" }, "No grants."),
-        columns: [
-          { label: "Actor", render: (row) => h("code", null, row.actor) },
-          { label: "Permissions", render: (row) => (row.permissions.length ? row.permissions.map((name) => chip(name)) : h("span", { class: "muted" }, "None")) },
-          {
-            label: "Signs in with",
-            render: (row) =>
-              h(
-                "span",
-                { class: "cell-stack" },
-                row.email ? h("span", null, "Email ", h("code", null, row.email)) : null,
-                row.token ? h("span", null, "API token") : null,
-              ),
-          },
-        ],
-        rows: grants,
-      }),
+      subtitle: "Everyone with access to this workspace.",
+      actions: button("Add user", { size: "sm", onClick: () => open(null) }),
+      body: [
+        table({
+          caption: "Grants",
+          empty: h("p", { class: "muted" }, "No grants."),
+          columns: [
+            { label: "Actor", render: (row) => h("code", null, row.actor) },
+            { label: "Permissions", render: (row) => (row.permissions.length ? row.permissions.map((name) => chip(name)) : h("span", { class: "muted" }, "None")) },
+            {
+              label: "Signs in with",
+              render: (row) =>
+                h(
+                  "span",
+                  { class: "cell-stack" },
+                  row.email ? h("span", null, "Email ", h("code", null, row.email)) : null,
+                  row.token ? h("span", null, "API token") : null,
+                  row.email || row.token ? null : h("span", { class: "muted" }, "Nothing"),
+                ),
+            },
+            {
+              label: "Actions",
+              render: (row) =>
+                h(
+                  "div",
+                  { class: "row-actions" },
+                  button("Edit", { size: "sm", title: `Edit ${row.actor}`, onClick: () => open(row) }),
+                  button(row.token ? "Replace token" : "Create token", { size: "sm", iconName: "key", title: `${row.token ? "Replace" : "Create"} the access token for ${row.actor}`, onClick: () => changeToken(row, "issue") }),
+                  row.token ? button("Remove token", { size: "sm", title: `Remove the access token for ${row.actor}`, onClick: () => changeToken(row, "remove") }) : null,
+                ),
+            },
+          ],
+          rows: grants,
+        }),
+        form,
+      ],
     });
+  }
+
+  // The server keeps only a token's digest, so this is the one chance to copy it.
+  function showToken(actor, token) {
+    replace(
+      tokenSlot,
+      callout(
+        "warning",
+        `Copy the access token for ${actor} now`,
+        h("p", null, "Orcheo shows it only once. Scripts and ", h("code", null, "orcheo mcp"), " expect it in ", h("code", null, "ORCHEO_TOKEN"), ". It doesn't expire, so remove it here when it's no longer needed."),
+        kv([["Token", h("span", { class: "id-value" }, h("code", { class: "secret" }, token), copyButton(token, "Copy token"))]]),
+        button("I've stored it", { size: "sm", onClick: () => replace(tokenSlot) }),
+      ),
+    );
+    tokenSlot.scrollIntoView({ block: "nearest" });
+  }
+
+  // Creates, replaces or removes an actor's token from their row.
+  async function changeToken(row, tokenAction) {
+    const remove = tokenAction === "remove";
+    // This tab may have signed in with the very token being changed.
+    const ownSignIn = row.actor === ctx.status.actor && !isSession();
+    if (row.token) {
+      const body = [h("p", null, "The current token stops working at once, for scripts, the command line and agents approved with it.")];
+      if (remove && !row.email) body.push(h("p", null, `${row.actor} has no email address, so nobody can sign in as them until you create a new token.`));
+      if (remove && ownSignIn) body.push(h("p", null, "This tab signed in with it, so you'll be signed out."));
+      const confirmed = await confirmDialog({
+        title: `${remove ? "Remove" : "Replace"} the access token for ${row.actor}?`,
+        body,
+        confirmLabel: remove ? "Remove token" : "Replace token",
+        tone: "danger",
+      });
+      if (!confirmed || !ctx.alive()) return;
+    }
+    // A second click must not replace a token before it has been shown.
+    if (changingToken) return;
+    changingToken = true;
+    replace(tokenSlot, spinner(remove ? "Removing the token" : "Creating the token"));
+    try {
+      const { token } = await api.changeGrant({ actor: row.actor, tokenAction });
+      // Carry on with the new token rather than being signed out.
+      if (token && ownSignIn) setToken(token);
+      if (!ctx.alive()) return;
+      if (token) {
+        showToken(row.actor, token);
+      } else {
+        replace(tokenSlot);
+        toast("Token removed", "success");
+      }
+      if (remove && ownSignIn) {
+        ctx.refreshStatus();
+      } else {
+        loadGrants();
+        loadAudit();
+      }
+    } catch (error) {
+      if (ctx.alive()) replace(tokenSlot, errorCallout(error));
+    } finally {
+      changingToken = false;
+    }
+  }
+
+  // Adds a user, or changes an actor's permissions and address. An existing
+  // actor's token is changed from their row.
+  function grantForm(row, grants, signIn, close) {
+    const actor = h("input", { class: "input mono", id: uid("actor"), value: row?.actor ?? "", readonly: Boolean(row), spellcheck: "false" });
+    const email = h("input", { class: "input", id: uid("email"), type: "email", value: row?.email ?? "", autocomplete: "off", spellcheck: "false" });
+    const boxes = Object.entries(PERMISSIONS).map(([name, description]) => {
+      const box = h("input", { type: "checkbox", id: uid(name), class: "checkbox", value: name, checked: row ? row.permissions.includes(name) : name === "read" });
+      return { name, box, element: h("label", { class: "checkbox-line", for: box.id }, box, h("span", null, h("code", null, name), " ", h("span", { class: "muted" }, description))) };
+    });
+    const create = h("input", { type: "checkbox", id: uid("token"), class: "checkbox", checked: Boolean(signIn && !signIn.email) });
+    const outcome = h("div", { "aria-live": "polite" });
+    const save = button("Save", { kind: "primary", type: "submit" });
+    const domains = signIn?.domains ?? [];
+
+    async function submit(event) {
+      event.preventDefault();
+      const name = actor.value.trim();
+      const address = email.value.trim().toLowerCase();
+      const permissions = boxes.filter(({ box }) => box.checked).map((item) => item.name);
+      const moved = address !== (row?.email ?? "");
+      const self = name === ctx.status.actor;
+      let wrong = null;
+      if (!name) wrong = "Give the user a name. It appears on their runs and in the audit log.";
+      else if (!row && grants.some((grant) => grant.actor === name)) wrong = `${name} already has access. Choose Edit on that row instead.`;
+      else if (!row && !address && !create.checked) wrong = "Give the email address their sign-in codes go to, create an access token, or both.";
+      else if (row?.email && !address) wrong = "An address can't be removed, only changed. To end this person's access, clear every permission.";
+      else if (!row && !permissions.length) wrong = "Choose at least one permission.";
+      else if (address && moved && domains.length && !domains.includes(address.slice(address.lastIndexOf("@") + 1))) wrong = `Only addresses at ${domains.join(", ")} can sign in here.`;
+      if (wrong) {
+        replace(outcome, callout("danger", wrong));
+        return;
+      }
+      const warnings = [];
+      if (row && !permissions.length && row.permissions.length) warnings.push(`${name} will be able to do nothing in this workspace.`);
+      if (self && moved && row?.email) warnings.push("Changing your own address signs you out everywhere. Sign in again with the new one.");
+      if (self && row?.permissions.includes("administer") && !permissions.includes("administer")) warnings.push("You will no longer be able to manage users or connections.");
+      else if (!self && moved && row?.email) warnings.push(`${name} is signed out everywhere, and agents they connected are disconnected.`);
+      if (moved && row && !row.email && row.token) warnings.push(`Agents approved with ${self ? "your" : `${name}'s`} token are disconnected.`);
+      if (warnings.length) {
+        const confirmed = await confirmDialog({ title: `Change ${name}'s access?`, body: warnings.map((warning) => h("p", null, warning)), confirmLabel: "Change access", tone: "danger" });
+        if (!confirmed || !ctx.alive()) return;
+      }
+      save.disabled = true;
+      replace(outcome, spinner("Saving"));
+      try {
+        // Saving sends every permission, so it must not put back what someone
+        // took away since this form was filled.
+        const { grants: latest } = await api.grants({ signal: ctx.signal });
+        if (!ctx.alive()) return;
+        const access = (grant) => JSON.stringify(grant ? [[...grant.permissions].sort(), grant.email ?? null] : null);
+        if (access(latest.find((grant) => grant.actor === name)) !== access(row)) {
+          replace(outcome, callout("warning", `${name}'s access changed since you opened this form`, h("p", null, "Nothing was saved, so that change stays."), button("Load current access", { size: "sm", onClick: loadGrants })));
+          return;
+        }
+        const tokenAction = !row && create.checked ? "issue" : null;
+        const { token } = await api.changeGrant({ actor: name, permissions, email: address || null, tokenAction }, { signal: ctx.signal });
+        if (!ctx.alive()) return;
+        toast(row ? "Access changed" : "User added", "success");
+        if (token) showToken(name, token);
+        if (self) {
+          await ctx.refreshStatus();
+          if (ctx.alive()) refresh();
+        } else {
+          loadGrants();
+          loadAudit();
+        }
+      } catch (error) {
+        if (!ctx.alive()) return;
+        save.disabled = false;
+        replace(outcome, errorCallout(error));
+      }
+    }
+
+    return h(
+      "form",
+      { class: "input-form grant-form", novalidate: true, on: { submit } },
+      h("h3", { class: "section-title" }, row ? `Edit ${row.actor}` : "Add user"),
+      signIn && !signIn.email
+        ? callout("warning", "Email sign-in isn't set up on this server", h("p", null, "Someone added here needs an access token to sign in."))
+        : null,
+      h("div", { class: "field" }, h("label", { class: "label", for: actor.id }, "Name"), actor),
+      h(
+        "div",
+        { class: "field" },
+        h("label", { class: "label", for: email.id }, "Email"),
+        email,
+        h("p", { class: "hint" }, "Sign-in codes are sent here.", domains.length ? ` Only addresses at ${domains.join(", ")} can sign in.` : "", row ? "" : " Leave it empty for a script or agent that only uses a token."),
+      ),
+      row
+        ? null
+        : h("label", { class: "checkbox-line", for: create.id }, create, h("span", null, "Create an access token ", h("span", { class: "muted" }, "for scripts, or agents that use one"))),
+      h("fieldset", { class: "permission-set" }, h("legend", { class: "label" }, "Permissions"), boxes.map((item) => item.element)),
+      outcome,
+      h("div", { class: "form-actions" }, save, button("Cancel", { onClick: close })),
+    );
   }
 
   async function loadAudit({ more = false } = {}) {
@@ -277,7 +461,7 @@ export function mount(root, ctx) {
     });
     return card({
       title: "Compatibility check",
-      subtitle: "Reruns raw contract tests and every revision's stored fixtures against the active runtime and server builds, then records the evidence that runs require.",
+      subtitle: "Reruns raw contract tests and every revision's stored fixtures against the active runtime and server builds, starts the bundled browser where a revision uses it, then records the evidence that runs require.",
       body: [
         status.paused
           ? h(
@@ -350,6 +534,7 @@ function checkSummary(result) {
     kv([
       ["Runtime", idValue(result.runtime, { length: 16 })],
       ["Contract tests", result.contractTestsPassed ? badge("passed", "success") : badge("failed", "danger")],
+      result.browser ? ["Browser", h("span", null, `${describe(result.browser).title}. ${describe(result.browser).hint ?? ""} `, h("code", null, result.browser))] : null,
       ["Checked", plural(result.checkedRevisions.length, "revision")],
       ["Blocked", result.blocked.length ? result.blocked.map((revision) => chip(revision)) : h("span", { class: "muted" }, "None")],
     ]),

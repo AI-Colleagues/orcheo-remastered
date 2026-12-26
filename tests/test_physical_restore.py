@@ -25,6 +25,7 @@ from orcheo.worker import Worker
 from test_service import (
     INPUTS,
     RECIPE,
+    ROOT,
     TOKEN,
     compatibility,
     environment,
@@ -295,8 +296,11 @@ def test_unannounced_restore_while_api_is_alive_and_replacement_without_state(
 
 
 def test_base_only_lost_history_marks_runs_unknown_and_rejects_lost_epoch_keys(
-    cluster, tmp_path
+    cluster, tmp_path, monkeypatch
 ):
+    monkeypatch.syspath_prepend(ROOT / "project/checks")
+    import service_calls
+
     service, exports = workspace(tmp_path)
     published = publish(service)
     compatibility(service)
@@ -346,56 +350,24 @@ def test_base_only_lost_history_marks_runs_unknown_and_rejects_lost_epoch_keys(
         "write",
         "write",
     ]
-    # A fresh installed CLI gets the new epoch, then must preserve the
-    # caller's complete old key on an attempted retry.
+    # A client of the API gets the new epoch, and its retry with the complete
+    # old key must still be refused.
     api = create_server(service, port=0, synthetic=True)
     thread = Thread(target=api.serve_forever, daemon=True)
     thread.start()
     try:
-        import sys
-
-        env = {
-            **os.environ,
-            "ORCHEO_URL": f"http://127.0.0.1:{api.server_port}",
-            "ORCHEO_TOKEN": TOKEN,
-        }
-        prefix = [sys.executable, "-m", "orcheo.cli"]
-        epoch = subprocess.run(
-            [*prefix, "runs", "new-key", "--json"],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        assert (
-            json.loads(epoch.stdout)["data"]["key"].split(":")[0]
-            == service.epoch(TOKEN)["epoch"]
-        )
+        monkeypatch.setenv("ORCHEO_URL", f"http://127.0.0.1:{api.server_port}")
+        monkeypatch.setenv("ORCHEO_TOKEN", TOKEN)
+        assert service_calls.new_key().split(":")[0] == service.epoch(TOKEN)["epoch"]
         input_file = tmp_path / "input.json"
         input_file.write_text(json.dumps(INPUTS))
-        old = subprocess.run(
-            [
-                *prefix,
-                "run",
+        with pytest.raises(Diagnostic, match="REQUEST_EPOCH_LOST"):
+            service_calls.submit(
                 f"{RECIPE}@{published['revision']}",
-                "--input",
-                str(input_file),
-                "--allow-write",
-                "save",
-                "--approval",
-                json.dumps(approval2),
-                "--key",
+                input_file,
                 key2,
-                "--json",
-            ],
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        assert (
-            old.returncode == 3
-            and json.loads(old.stdout)["diagnostics"][0]["code"] == "REQUEST_EPOCH_LOST"
-        )
+                approval=approval2,
+            )
     finally:
         api.shutdown()
         api.server_close()

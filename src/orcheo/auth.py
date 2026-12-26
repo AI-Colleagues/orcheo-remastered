@@ -57,6 +57,14 @@ CONSENT_PATH = "/ui/#/oauth/consent"
 EMAIL = re.compile(r"[^@\s]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 FORBIDDEN_SCHEMES = {"javascript", "data", "file", "vbscript", "about", "blob"}
 AUTH_METHODS = ("none", "client_secret_post", "client_secret_basic")
+TLS_MODES = ("starttls", "ssl", "none")
+
+
+def invalid_setting(name, hint):
+    """Stops the server naming the environment setting it can't use."""
+    return Diagnostic(
+        "SERVICE_CONFIGURATION_REQUIRED", exit_code=1, setting=name, hint=hint
+    )
 
 
 def normalize_email(value):
@@ -66,6 +74,24 @@ def normalize_email(value):
     if len(email) > 254 or not EMAIL.fullmatch(email):
         raise Diagnostic("INVALID_EMAIL")
     return email
+
+
+def email_domains(value):
+    """The domains whose addresses may sign in by email, from a comma-separated
+    list. Empty allows every address on a grant."""
+    domains = set()
+    for item in (value or "").split(","):
+        domain = item.strip().lower().removeprefix("@")
+        if not domain:
+            continue
+        if not EMAIL.fullmatch("a@" + domain):
+            raise invalid_setting(
+                "ORCHEO_EMAIL_DOMAINS",
+                "List domain names separated by commas, such as "
+                "example.com,example.org.",
+            )
+        domains.add(domain)
+    return frozenset(domains)
 
 
 def digest(value):
@@ -173,7 +199,7 @@ class SmtpMailer:
     def __init__(
         self, host, port, sender, username=None, password=None, tls="starttls"
     ):
-        if tls not in ("starttls", "ssl", "none"):
+        if tls not in TLS_MODES:
             raise ValueError("ORCHEO_SMTP_TLS must be starttls, ssl or none")
         self.host, self.port, self.sender = host, port, sender
         self.username, self.password, self.tls = username, password, tls
@@ -215,12 +241,18 @@ def mailer_from_env(environ=os.environ):
     if host:
         sender = environ.get("ORCHEO_SMTP_FROM")
         if not sender:
-            raise ValueError("ORCHEO_SMTP_FROM is required with ORCHEO_SMTP_HOST")
+            raise invalid_setting(
+                "ORCHEO_SMTP_FROM", "Set the sender's address, or unset ORCHEO_SMTP_HOST."
+            )
         tls = environ.get("ORCHEO_SMTP_TLS", "starttls")
-        port = int(environ.get("ORCHEO_SMTP_PORT", "465" if tls == "ssl" else "587"))
+        if tls not in TLS_MODES:
+            raise invalid_setting("ORCHEO_SMTP_TLS", "Set it to starttls, ssl or none.")
+        port = environ.get("ORCHEO_SMTP_PORT", "465" if tls == "ssl" else "587")
+        if not re.fullmatch(r"[0-9]{1,5}", port) or not 0 < int(port) < 65536:
+            raise invalid_setting("ORCHEO_SMTP_PORT", "Set it to a port from 1 to 65535.")
         return SmtpMailer(
             host,
-            port,
+            int(port),
             sender,
             environ.get("ORCHEO_SMTP_USERNAME"),
             environ.get("ORCHEO_SMTP_PASSWORD"),
@@ -321,8 +353,11 @@ def pkce_matches(challenge, verifier):
 
 
 class Auth:
-    def __init__(self, service, origin, mailer=None, *, trust_forwarded=False):
+    def __init__(
+        self, service, origin, mailer=None, *, trust_forwarded=False, domains=()
+    ):
         self.service = service
+        self.domains = frozenset(domains)
         self.workspace = service.workspace
         self.origin = public_origin(origin)
         self.resource = self.origin + MCP_PATH
@@ -335,12 +370,21 @@ class Auth:
         default = (
             f"http://{'localhost' if host in ('127.0.0.1', '::1') else host}:{port}"
         )
+        url = environ.get("ORCHEO_PUBLIC_URL", default)
+        try:
+            public_origin(url)
+        except ValueError as exc:
+            raise invalid_setting("ORCHEO_PUBLIC_URL", str(exc)) from None
         return cls(
             service,
-            environ.get("ORCHEO_PUBLIC_URL", default),
+            url,
             mailer_from_env(environ),
             trust_forwarded=environ.get("ORCHEO_TRUST_PROXY") == "1",
+            domains=email_domains(environ.get("ORCHEO_EMAIL_DOMAINS")),
         )
+
+    def domain_allowed(self, email):
+        return not self.domains or email.rpartition("@")[2] in self.domains
 
     # Database
 
@@ -456,6 +500,7 @@ class Auth:
         access = secrets.token_urlsafe(32)
         new_refresh = secrets.token_urlsafe(32)
         narrowed = None if scopes is None else Jsonb(scopes)
+        domains = sorted(self.domains) or None
         row = conn.execute(
             """
             UPDATE auth_sessions SET access_hash=%s, refresh_hash=%s,
@@ -465,6 +510,8 @@ class Auth:
               AND expires > clock_timestamp()
               AND client_id IS NOT DISTINCT FROM %s
               AND (%s::jsonb IS NULL OR scopes @> %s::jsonb)
+              AND (email IS NULL OR %s::text[] IS NULL
+                OR split_part(email, '@', 2) = ANY(%s::text[]))
               AND epoch=(SELECT head->>'epoch' FROM workspaces WHERE workspace_id=%s)
             RETURNING id, COALESCE(access_scopes, scopes) AS scopes
             """,
@@ -478,6 +525,8 @@ class Auth:
                 client_id,
                 narrowed,
                 narrowed,
+                domains,
+                domains,
                 self.workspace,
             ),
         ).fetchone()
@@ -532,6 +581,11 @@ class Auth:
     def options(self):
         return {"email": self.mailer is not None}
 
+    def email_sign_in(self):
+        """Whether codes can be emailed, and to which domains; all when none
+        is listed."""
+        return {**self.options(), "domains": sorted(self.domains)}
+
     def start_email(self, body, ip):
         if self.mailer is None:
             raise conflict("EMAIL_SIGN_IN_DISABLED")
@@ -542,7 +596,7 @@ class Auth:
         code = f"{secrets.randbelow(1_000_000):06d}"
         with self.db() as conn:
             self.prune(conn)
-            grant = conn.execute(
+            grant = self.domain_allowed(email) and conn.execute(
                 "SELECT actor FROM grants WHERE workspace_id=%s AND email=%s",
                 (self.workspace, email),
             ).fetchone()
@@ -633,7 +687,7 @@ class Auth:
                 "SELECT actor FROM grants WHERE workspace_id=%s AND email=%s",
                 (self.workspace, row["email"]),
             ).fetchone()
-            if not grant:
+            if not grant or not self.domain_allowed(row["email"]):
                 raise conflict("INVALID_CODE")
             _, access, refresh = self.start_session(
                 conn, grant["actor"], email=row["email"]

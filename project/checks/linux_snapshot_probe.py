@@ -5,6 +5,9 @@ import os
 import subprocess
 from pathlib import Path
 
+from orcheo.core import Diagnostic
+from service_calls import get_run, new_key
+
 
 def main():
     cli = "/opt/orcheo/.venv/bin/orcheo"
@@ -19,11 +22,16 @@ def main():
         assert process.returncode == expected, value
         return value
 
-    epoch = call("runs", "new-key", expected=3)
-    assert epoch["diagnostics"][0]["code"] == "HISTORY_UNVERIFIED"
+    try:
+        new_key()
+    except Diagnostic as exc:
+        epoch = exc
+    else:
+        raise AssertionError("A request key was issued for unverified history")
+    assert epoch.data["code"] == "HISTORY_UNVERIFIED" and epoch.exit_code == 3
     resume = call("workspace", "resume", expected=3)
     assert resume["diagnostics"][0]["code"] == "HISTORY_UNVERIFIED"
-    result = call("runs", "get", run, expected=0)["data"]
+    result = get_run(run)
     assert (
         result["state"] == "queued"
         and result["recoveryStatus"] == "unverified_snapshot"
@@ -60,7 +68,7 @@ def main():
         json.dumps(
             {
                 "snapshotRun": result,
-                "newKey": epoch["diagnostics"],
+                "newKey": [epoch.data],
                 "resume": resume["diagnostics"],
                 "worker": blocked["diagnostics"],
                 "externalPaused": True,

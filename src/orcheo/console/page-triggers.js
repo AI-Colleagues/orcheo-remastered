@@ -1,10 +1,10 @@
-// Schedules and webhooks: list, create, pause, resume, re-point, rotate and
-// delete, and preview what a delivery would do.
+// Schedules and webhooks: list, create, edit, pause, resume, re-point, rotate
+// and delete, and preview what a delivery would do.
 //
 // A webhook's secret is shown once, here, when it is created or rotated. The
 // API stores only its encryption and never returns it again.
 
-import { api, hookUrl } from "./api.js";
+import { api, Exact, hookUrl } from "./api.js";
 import {
   badge,
   button,
@@ -38,6 +38,8 @@ const GITHUB = {
   signaturePrefix: "sha256=",
   deliveryHeader: "X-GitHub-Delivery",
 };
+
+const NEW_WEBHOOK = { scheme: "hmac", ...GITHUB, inputs: { repo: "/repository/name" }, conditions: { "/action": "published" } };
 
 export function mount(root, ctx) {
   ctx.setTitle("Triggers");
@@ -99,6 +101,23 @@ export function mount(root, ctx) {
       toast("Trigger re-pointed", "success");
       load();
     };
+    const saved = () => {
+      close();
+      toast("Trigger changed", "success");
+      load();
+    };
+    // A form that changes a trigger is filled from what it holds now, not from
+    // when the list was read.
+    const form = async (trigger, card, done) => {
+      const settle = details.show(loading());
+      details.element.scrollIntoView({ block: "nearest" });
+      try {
+        const current = await api.trigger(trigger.id, { signal: ctx.signal });
+        if (ctx.alive()) settle(card(ctx, current, close, done, () => form(trigger, card, done)));
+      } catch (error) {
+        if (ctx.alive()) settle(errorCallout(error, { retry: () => form(trigger, card, done) }));
+      }
+    };
     const columns = [
       {
         label: "Trigger",
@@ -140,7 +159,8 @@ export function mount(root, ctx) {
                   t.state === "active"
                     ? button("Pause", { size: "sm", iconName: "pause", onClick: () => change(t, { paused: true }, "Paused") })
                     : button("Resume", { size: "sm", iconName: "play", onClick: () => resume(t) }),
-                  button("Re-point", { size: "sm", iconName: "commit", onClick: () => open(repointCard(ctx, t, close, moved)) }),
+                  button("Edit", { size: "sm", onClick: () => form(t, editCard, saved) }),
+                  button("Re-point", { size: "sm", iconName: "commit", onClick: () => form(t, repointCard, moved) }),
                   t.kind === "webhook" ? button("Rotate secret", { size: "sm", iconName: "key", onClick: () => rotate(t) }) : null,
                   button("Delete", { size: "sm", kind: "danger", onClick: () => remove(t) }),
                 ]
@@ -246,10 +266,150 @@ function field(label, control, hint) {
   return h("div", { class: "field" }, h("label", { class: "label", for: id }, label), control, hint ? h("p", { class: "hint" }, hint) : null);
 }
 
+// What was typed, checked here and sent as typed.
 function parseObject(text, name) {
-  const value = text.trim() ? parseExact(text) : {};
+  if (!text.trim()) return {};
+  const value = parseExact(text);
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${name} must be a JSON object`);
-  return value;
+  return new Exact(text);
+}
+
+// `text` is the service's own, where it has been asked for, which keeps 1.0.
+const jsonArea = (rows, value, text) => {
+  const area = h("textarea", { class: "input mono", rows, spellcheck: "false" });
+  area.value = text ?? JSON.stringify(value ?? {}, null, 2);
+  return area;
+};
+
+// A set of form controls. `patch` returns what they hold only if any was
+// changed, since a trigger's owner changes with its inputs or settings.
+function fieldSet(nodes, controls, value) {
+  const snapshot = () => JSON.stringify(controls.map((control) => control.value));
+  const initial = snapshot();
+  return { nodes, controls, value, patch: () => (snapshot() === initial ? {} : value()) };
+}
+
+function inputsFields(current, text) {
+  const inputs = jsonArea(4, current, text);
+  return fieldSet(
+    field("Fixed inputs", inputs, "A JSON object. A schedule needs every input; a webhook takes the rest from each delivery."),
+    [inputs],
+    () => ({ inputs: parseObject(inputs.value, "Fixed inputs") }),
+  );
+}
+
+function scheduleFields(current) {
+  const cron = h("input", { class: "input mono", value: current.cron, spellcheck: "false" });
+  const timezone = h("input", { class: "input mono", value: current.timezone, spellcheck: "false" });
+  return fieldSet(
+    h("div", null, field("Cron expression", cron, "Minute, hour, day of month, month, day of week. A firing is skipped while the previous run is unfinished."), field("Timezone", timezone, "IANA name. Times the clock skips aren't fired; repeated ones fire once.")),
+    [cron, timezone],
+    () => ({ schedule: { cron: cron.value.trim(), timezone: timezone.value.trim() } }),
+  );
+}
+
+function webhookFields(current) {
+  const scheme = h("select", { class: "select" }, h("option", { value: "hmac" }, "HMAC-SHA256 signature"), h("option", { value: "bearer" }, "Bearer secret"));
+  scheme.value = current.scheme;
+  const signatureHeader = h("input", { class: "input mono", value: current.signatureHeader ?? GITHUB.signatureHeader });
+  const signaturePrefix = h("input", { class: "input mono", value: current.signaturePrefix ?? GITHUB.signaturePrefix });
+  const deliveryHeader = h("input", { class: "input mono", value: current.deliveryHeader ?? "" });
+  const queueLimit = h("input", { class: "input mono", type: "number", min: "1", value: current.queueLimit ?? "" });
+  const pointers = jsonArea(3, current.inputs);
+  const conditions = jsonArea(3, current.conditions, current.conditionsText);
+  const hmacFields = h("div", { hidden: scheme.value !== "hmac" }, field("Signature header", signatureHeader), field("Signature prefix", signaturePrefix));
+  scheme.addEventListener("change", () => {
+    hmacFields.hidden = scheme.value !== "hmac";
+  });
+  return fieldSet(
+    h(
+      "div",
+      null,
+      field("Verification", scheme),
+      hmacFields,
+      field("Delivery ID header", deliveryHeader, "Each delivery ID starts at most one run. Leave empty to identify deliveries by the digest of their body."),
+      field("Inputs from the delivery", pointers, "Input name to JSON pointer. Map only fields that select what the recipe reads; take destinations from fixed inputs."),
+      field("Conditions", conditions, "JSON pointer to the value it must equal. Other deliveries are acknowledged and recorded as not matching."),
+      field("Queue limit", queueLimit, "Runs that may wait behind the running one. Leave empty for the most allowed."),
+    ),
+    [scheme, signatureHeader, signaturePrefix, deliveryHeader, pointers, conditions, queueLimit],
+    () => {
+      const webhook = {
+        scheme: scheme.value,
+        deliveryHeader: deliveryHeader.value.trim() || null,
+        inputs: parseObject(pointers.value, "Inputs from the delivery"),
+        conditions: parseObject(conditions.value, "Conditions"),
+      };
+      if (scheme.value === "hmac") Object.assign(webhook, { signatureHeader: signatureHeader.value.trim(), signaturePrefix: signaturePrefix.value });
+      if (queueLimit.value.trim()) webhook.queueLimit = Number(queueLimit.value);
+      return { webhook };
+    },
+  );
+}
+
+// What a form that changes a trigger was filled from.
+const SETTINGS = {
+  revision: (trigger) => trigger.revision,
+  inputs: (trigger) => trigger.inputsText,
+  schedule: (trigger) => [trigger.schedule.cron, trigger.schedule.timezone],
+  webhook: (trigger) => trigger.webhook,
+  state: (trigger) => [trigger.state, trigger.pausedReason],
+};
+
+// Whether any of these settings changed since the form was filled. A form sends
+// a setting whole, so it would put back what that change replaced.
+async function changedSince(ctx, trigger, names) {
+  const latest = await api.trigger(trigger.id, { signal: ctx.signal });
+  return names.some((name) => JSON.stringify(SETTINGS[name](latest)) !== JSON.stringify(SETTINGS[name](trigger)));
+}
+
+function changedElsewhere(reload) {
+  return callout(
+    "warning",
+    "This trigger changed since you opened it",
+    h("p", null, "Nothing was sent, so that change stays. Load the current settings and make yours again."),
+    button("Load current settings", { size: "sm", onClick: reload }),
+  );
+}
+
+// Changes a trigger's fixed inputs, schedule or webhook mapping.
+function editCard(ctx, trigger, close, saved, reload) {
+  const inputs = inputsFields(trigger.inputs, trigger.inputsText);
+  const when = trigger.kind === "schedule" ? scheduleFields(trigger.schedule) : webhookFields(trigger.webhook);
+  const feedback = h("div", { "aria-live": "polite" });
+  const save = button("Save", { kind: "primary" });
+  save.addEventListener("click", async () => {
+    let patch;
+    try {
+      patch = { ...inputs.patch(), ...when.patch() };
+    } catch (error) {
+      replace(feedback, callout("danger", error.message));
+      return;
+    }
+    if (!Object.keys(patch).length) {
+      replace(feedback, callout("info", "Nothing changed"));
+      return;
+    }
+    save.disabled = true;
+    try {
+      if (await changedSince(ctx, trigger, ["revision", ...Object.keys(patch)])) {
+        save.disabled = false;
+        if (ctx.alive()) replace(feedback, changedElsewhere(reload));
+        return;
+      }
+      await api.updateTrigger(trigger.id, patch, { signal: ctx.signal });
+      if (ctx.alive()) saved();
+    } catch (error) {
+      save.disabled = false;
+      if (ctx.alive()) replace(feedback, errorCallout(error));
+    }
+  });
+  return card({
+    title: h("span", null, "Edit ", h("span", { class: "mono" }, trigger.id)),
+    subtitle: h("span", null, "It runs ", recipeRef(trigger.recipe, trigger.revision), ". Changing it makes you its owner, so its runs act as you. A paused trigger stays paused."),
+    actions: button("Close", { size: "sm", onClick: close }),
+    body: h("div", { class: "input-form" }, inputs.nodes, when.nodes, h("div", { class: "form-actions" }, save), feedback),
+  });
 }
 
 // The area below the table, which shows one thing about a trigger at a time.
@@ -318,34 +478,54 @@ function approvalReview(ctx, preview, label, send) {
   ];
 }
 
-// Points a trigger at another revision, with that revision's approval.
-function repointCard(ctx, trigger, close, moved) {
+// Points a trigger at another revision, with that revision's approval. Its
+// inputs and webhook mapping can change in the same request, as a revision
+// with different inputs needs.
+function repointCard(ctx, trigger, close, moved, reload) {
   const revision = h("select", { class: "select", disabled: true });
+  const inputs = inputsFields(trigger.inputs, trigger.inputsText);
+  const mapping = trigger.kind === "webhook" ? webhookFields(trigger.webhook) : null;
   const listing = h("div", { "aria-live": "polite" });
   const review = h("div", { "aria-live": "polite" });
   const next = button("Review approval", { kind: "primary" });
-  // Counts choices, so a review of another revision is never shown.
+  // Counts edits, so a review requested before an edit is never shown.
   let edits = 0;
-  revision.addEventListener("input", () => {
-    edits += 1;
-    replace(review);
-  });
+  for (const control of [revision, ...inputs.controls, ...(mapping?.controls ?? [])]) {
+    control.addEventListener("input", () => {
+      edits += 1;
+      replace(review);
+    });
+  }
   next.addEventListener("click", async () => {
     const chosen = revision.value;
     if (!chosen) {
       replace(review, callout("danger", "Choose a revision"));
       return;
     }
+    let patch;
+    let fixed;
+    try {
+      patch = { ...inputs.patch(), ...mapping?.patch() };
+      fixed = patch.inputs ?? new Exact(trigger.inputsText);
+    } catch (error) {
+      replace(review, callout("danger", error.message));
+      return;
+    }
     replace(review, spinner("Previewing"));
     const reviewed = edits;
     try {
-      // A schedule keeps its fixed inputs, so the preview checks them too.
-      const preview = await api.preview(trigger.recipe, chosen, trigger.kind === "schedule" ? trigger.inputs : undefined, { signal: ctx.signal });
+      // A schedule's inputs are complete, so the preview checks them too.
+      const preview = await api.preview(trigger.recipe, chosen, trigger.kind === "schedule" ? fixed : undefined, { signal: ctx.signal });
       if (!ctx.alive() || edits !== reviewed) return;
       replace(
         review,
         approvalReview(ctx, preview, "Re-point trigger", async (approval) => {
-          await api.updateTrigger(trigger.id, { revision: chosen, ...approval }, { signal: ctx.signal });
+          // Re-pointing also resumes the trigger, so a pause since then counts.
+          if (await changedSince(ctx, trigger, ["revision", "state", ...Object.keys(patch)])) {
+            if (ctx.alive()) replace(review, changedElsewhere(reload));
+            return;
+          }
+          await api.updateTrigger(trigger.id, { ...patch, revision: chosen, ...approval }, { signal: ctx.signal });
           moved();
         }),
       );
@@ -363,8 +543,10 @@ function repointCard(ctx, trigger, close, moved) {
       "div",
       { class: "input-form" },
       trigger.state === "paused" ? callout("warning", "Re-pointing resumes this trigger", pausedNote(trigger)) : null,
-      field("Revision", revision, ["Its fixed inputs and settings stay as they are. To change them with the revision, use ", h("code", null, "orcheo triggers update"), "."]),
+      field("Revision", revision, "Change the inputs or mapping below too if the new revision needs different ones."),
       listing,
+      inputs.nodes,
+      mapping?.nodes,
       h("div", { class: "form-actions" }, next),
       review,
     ),
@@ -419,7 +601,8 @@ function deliveryCard(ctx, trigger, close) {
   preview.addEventListener("click", async () => {
     let delivery;
     try {
-      delivery = parseExact(sample.value);
+      parseExact(sample.value);
+      delivery = new Exact(sample.value);
     } catch (error) {
       replace(result, callout("danger", error instanceof SyntaxError ? "Enter the delivery as JSON." : error.message));
       return;
@@ -469,28 +652,12 @@ function revisionLister(ctx, select, feedback, current) {
 function creatorCard(ctx, close, created) {
   const recipe = h("select", { class: "select" }, h("option", { value: "" }, "Choose a recipe"));
   const revision = h("select", { class: "select", disabled: true });
-  const inputs = h("textarea", { class: "input mono", rows: 4, spellcheck: "false" }, "{}");
+  const inputs = inputsFields({});
   const kind = h("select", { class: "select" }, h("option", { value: "schedule" }, "Schedule"), h("option", { value: "webhook" }, "Webhook"));
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-  const cron = h("input", { class: "input mono", value: "0 9 * * mon-fri", spellcheck: "false" });
-  const timezone = h("input", { class: "input mono", value: zone, spellcheck: "false" });
-  const scheme = h("select", { class: "select" }, h("option", { value: "hmac" }, "HMAC-SHA256 signature"), h("option", { value: "bearer" }, "Bearer secret"));
-  const signatureHeader = h("input", { class: "input mono", value: GITHUB.signatureHeader });
-  const signaturePrefix = h("input", { class: "input mono", value: GITHUB.signaturePrefix });
-  const deliveryHeader = h("input", { class: "input mono", value: GITHUB.deliveryHeader });
-  const pointers = h("textarea", { class: "input mono", rows: 3, spellcheck: "false" }, '{"repo": "/repository/name"}');
-  const conditions = h("textarea", { class: "input mono", rows: 3, spellcheck: "false" }, '{"/action": "published"}');
-  const scheduleFields = h("div", null, field("Cron expression", cron, "Minute, hour, day of month, month, day of week. A firing is skipped while the previous run is unfinished."), field("Timezone", timezone, "IANA name. Times the clock skips aren't fired; repeated ones fire once."));
-  const hmacFields = h("div", null, field("Signature header", signatureHeader), field("Signature prefix", signaturePrefix));
-  const webhookFields = h(
-    "div",
-    { hidden: true },
-    field("Verification", scheme),
-    hmacFields,
-    field("Delivery ID header", deliveryHeader, "Each delivery ID starts at most one run. Leave empty to identify deliveries by the digest of their body."),
-    field("Inputs from the delivery", pointers, "Input name to JSON pointer. Map only fields that select what the recipe reads; take destinations from fixed inputs."),
-    field("Conditions", conditions, "JSON pointer to the value it must equal. Other deliveries are acknowledged and recorded as not matching."),
-  );
+  const schedule = scheduleFields({ cron: "0 9 * * mon-fri", timezone: zone });
+  const webhook = webhookFields(NEW_WEBHOOK);
+  webhook.nodes.hidden = true;
   const review = h("div", { "aria-live": "polite" });
   const next = button("Review approval", { kind: "primary" });
   // Counts edits, so a review requested before an edit is never shown.
@@ -501,14 +668,11 @@ function creatorCard(ctx, close, created) {
   }
 
   kind.addEventListener("change", () => {
-    scheduleFields.hidden = kind.value !== "schedule";
-    webhookFields.hidden = kind.value !== "webhook";
-  });
-  scheme.addEventListener("change", () => {
-    hmacFields.hidden = scheme.value !== "hmac";
+    schedule.nodes.hidden = kind.value !== "schedule";
+    webhook.nodes.hidden = kind.value !== "webhook";
   });
   // Every control the request is built from clears the review.
-  for (const control of [recipe, revision, inputs, kind, cron, timezone, scheme, signatureHeader, signaturePrefix, deliveryHeader, pointers, conditions]) control.addEventListener("input", changed);
+  for (const control of [recipe, revision, kind, ...inputs.controls, ...schedule.controls, ...webhook.controls]) control.addEventListener("input", changed);
 
   const listing = h("div", { "aria-live": "polite" });
   async function listRecipes() {
@@ -525,19 +689,8 @@ function creatorCard(ctx, close, created) {
   recipe.addEventListener("change", () => listRevisions(recipe.value));
 
   function payload() {
-    const body = { recipe: recipe.value, revision: revision.value, inputs: parseObject(inputs.value, "Fixed inputs") };
-    if (kind.value === "schedule") {
-      body.schedule = { cron: cron.value.trim(), timezone: timezone.value.trim() };
-    } else {
-      body.webhook = {
-        scheme: scheme.value,
-        deliveryHeader: deliveryHeader.value.trim() || null,
-        inputs: parseObject(pointers.value, "Inputs from the delivery"),
-        conditions: parseObject(conditions.value, "Conditions"),
-      };
-      if (scheme.value === "hmac") Object.assign(body.webhook, { signatureHeader: signatureHeader.value.trim(), signaturePrefix: signaturePrefix.value });
-    }
-    return body;
+    const when = kind.value === "schedule" ? schedule : webhook;
+    return { recipe: recipe.value, revision: revision.value, ...inputs.value(), ...when.value() };
   }
 
   next.addEventListener("click", async () => {
@@ -581,10 +734,10 @@ function creatorCard(ctx, close, created) {
       field("Recipe", recipe),
       field("Revision", revision),
       listing,
-      field("Fixed inputs", inputs, "A JSON object. A schedule needs every input; a webhook takes the rest from each delivery."),
+      inputs.nodes,
       field("Kind", kind),
-      scheduleFields,
-      webhookFields,
+      schedule.nodes,
+      webhook.nodes,
       h("div", { class: "form-actions" }, next),
       review,
     ),

@@ -6,6 +6,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from service_calls import get_run, new_key, submit
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -34,18 +36,11 @@ def main():
         return result["data"]
 
     def queue():
-        key = cli("runs", "new-key")["key"]
-        return cli(
-            "run",
+        return submit(
             f"release-notes@{revision}",
-            "--input",
             state["inputs"],
-            "--key",
-            key,
-            "--allow-write",
-            "save",
-            "--approval",
-            json.dumps(approved),
+            new_key(),
+            approval=approved,
         )
 
     def control(*command, check=True):
@@ -145,8 +140,8 @@ def main():
         assert time.monotonic() < deadline
         time.sleep(0.05)
     replacement()
-    recovered = cli("runs", "get", first["id"])
-    successor = cli("runs", "get", following["id"])
+    recovered = get_run(first["id"])
+    successor = get_run(following["id"])
     assert recovered["state"] == "unknown"
     assert successor["state"] == "succeeded"
     print(

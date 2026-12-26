@@ -8,7 +8,8 @@ export function mount(root, ctx) {
   root.append(
     pageHeader({
       title: "Recipes",
-      subtitle: "Published recipes, their head revisions and latest runs. Authors publish revisions with the orcheo CLI.",
+      subtitle: "Published recipes, their head revisions and latest runs.",
+      actions: ctx.can("publish") ? button("New recipe", { kind: "primary", href: href.publish() }) : null,
     }),
     card({ body }),
   );
@@ -62,7 +63,7 @@ export function mount(root, ctx) {
       empty: emptyState({
         icon: "recipes",
         title: "No recipes published yet",
-        body: "Review a recipe's plan and fixtures locally, then publish it with orcheo publish.",
+        body: ctx.can("publish") ? "Choose New recipe to write one, check its plan and publish it." : "Someone with publish access can add one here, or an agent can.",
       }),
     });
   }

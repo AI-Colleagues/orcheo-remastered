@@ -15,11 +15,13 @@ NOT_CODES = {
     # HTTP methods
     "DELETE", "HEAD", "OPTIONS", "PATCH", "POST",
     # Environment variables given to local servers
-    "HOME", "LANG", "PATH",
+    "HOME", "LANG", "PATH", "PLAYWRIGHT_BROWSERS_PATH",
+    # The file Playwright writes beside a browser it has installed
+    "INSTALLATION_COMPLETE",
     # Command-line placeholders
     "CRON", "INPUT_JSON_FILE", "JSON_FILE", "JSON_FILE_OR_DIR", "VARIABLE",
     # Header, SQL, protocol and recipe words
-    "DENY", "DESC", "S256", "START", "UTF8",
+    "DENY", "DESC", "PUBLIC", "S256", "START", "UTF8",
     # What the console shows for a reply without a code
     "UNKNOWN",
 }

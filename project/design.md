@@ -1483,7 +1483,9 @@ it again gives it a package name of its own.
 | `run_script` | `urls`; a literal `script`, one JavaScript expression, normally a function, run in each page; optional `arg` and `wait_for` | `value`, what it returned, as `JSON.stringify` writes it |
 
 The tools are general on purpose: what a site needs is in the recipe, as the
-script, not in the server. Both are reads. Each result also carries `url`,
+script, not in the server. Both are classified as writes because URLs and
+script arguments can carry private run data to public hosts. Each result also
+carries `url`,
 `ok`, `error`, `detail`, `status` and `final_url`. A page that fails is data,
 not a failed call, so one bad address doesn't end a run: `error` is
 `invalid_url`, `blocked_address`, `navigation_failed`, `http_<status>`,
@@ -1572,12 +1574,17 @@ step around it.
   world, where the page can see `arg` and can forge what the script reads.
   Treat both tools' results as untrusted data.
 
-A read can still carry data out, without any write approval. A recipe can put
-an earlier step's result into an address, which the site receives. A script
-given `arg` can send it in a `GET` to any public host, whatever `urls` says,
-and so can a hostile page that the script runs in. Review where a recipe's
-addresses come from, and every script that is given `arg`, as you would a tool
-that sends. An administrator can't disable or remove the built-in connection:
+Both tools require the revision's write approval before a run is accepted.
+A recipe can put an earlier step's result into an address, which the site
+receives. A script given `arg` can send it in a `GET` to any public host,
+whatever `urls` says, and so can a hostile page that the script runs in.
+Review the addresses, scripts and data sources before approving the write set.
+The browser manifest at 1.1.0 and policy version 2 enforce this classification.
+Revisions pinned to the earlier built-in policy are blocked. Resolve the
+browser steps with a pin refresh, update any explicit version to 1.1.0, and
+publish a newly reviewed revision with passing fixtures. Policy refresh alone
+cannot authorize a legacy read plan. An administrator can't disable or remove
+the built-in connection:
 where Chromium was never installed, its runs fail.
 
 Chromium is the headless build that the installed Playwright version drives,

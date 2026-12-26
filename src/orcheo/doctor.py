@@ -879,7 +879,7 @@ def check_connections(report, env, profiles, conn, workspace):
         (bundled.NAME,),
     ).fetchall():
         current = packaged.get((bundled.NAME, row["version"]))
-        if current is not None and row["manifest"] != current:
+        if row["version"] in bundled.RESERVED_VERSIONS and row["manifest"] != current:
             report.add(
                 f"package {bundled.NAME} {row['version']}",
                 "warn",

@@ -1,10 +1,10 @@
 {
   "package": "browser",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "tools": {
     "read_pages": {
       "summary": "Open up to 20 public web pages in a headless browser and return each one's text, links, metadata and JSON-LD. A page that fails has ok false and an error.",
-      "effect": "read",
+      "effect": "write",
       "arguments": {
         "type": "object",
         "properties": {
@@ -141,7 +141,7 @@
     },
     "run_script": {
       "summary": "Open up to 20 public web pages in a headless browser, run a JavaScript function on each and return its JSON value. The script is a literal in the recipe; arg can come from state.",
-      "effect": "read",
+      "effect": "write",
       "arguments": {
         "type": "object",
         "properties": {

@@ -105,6 +105,10 @@ accepted this risk on 2026-12-21. Agents keep recipes working as providers
 change their tools: a changed tool stops the run before the call, Orcheo
 notifies the agent, and the agent publishes a corrected revision.
 
+Both bundled browser tools require write approval because URLs and script
+arguments can send run data to public hosts. Earlier browser read revisions
+must be resolved and published again under the write policy before running.
+
 A drag-and-drop editor is outside the product scope. The MVP also excludes
 arbitrary scripts, self-installing servers, an open package marketplace,
 recurring billing and autonomous tool selection during a run. The one

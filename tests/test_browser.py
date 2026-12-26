@@ -323,6 +323,8 @@ def writes_and_sockets(site):
 
 def test_manifest_matches_the_server():
     listed = browser.tool_list(browser.manifest())
+    assert browser.manifest()["version"] == bundled.VERSION
+    assert {tool["effect"] for tool in browser.manifest()["tools"].values()} == {"write"}
     contracts = bundled.connection()["contracts"]
     assert contracts == {f"browser.{tool['name']}": fingerprint(tool) for tool in listed}
     assert sorted(bundled.connection()["allowedTools"]) == [
@@ -3038,7 +3040,7 @@ workflow = graph.compile(name="release-notes", output={{"saved": state.save}})
         service.runtime = "upgraded-runtime"
         publish_reading(service, published["revision"])
         result = check_runtime(service)
-        if version == browser.manifest()["version"]:
+        if version in bundled.RESERVED_VERSIONS:
             # Blocked without a server of the workspace's being tried.
             assert result["blocked"] == [published["revision"]], result
             assert result["contractTestsPassed"], result
@@ -3063,7 +3065,7 @@ def publish_reading(service, base="new"):
     source = """
 from orcheo import END, START, Input, StateGraph, state, tool
 
-read = tool("browser.read_pages", version="1.0.0", connection="browser")
+read = tool("browser.read_pages", version="1.1.0", connection="browser")
 
 graph = StateGraph(inputs={"site": Input(str, min_length=1)})
 graph.add_node("read", read(urls=[state.site]))
@@ -3083,7 +3085,7 @@ workflow = graph.compile(name="release-notes", output={"pages": state.read.pages
             "read": {
                 "expectTarget": {
                     "tool": "browser.read_pages",
-                    "version": "1.0.0",
+                    "version": bundled.VERSION,
                     "connection": "browser",
                     "connectionId": bundled.CONNECTION_ID,
                 },
@@ -3103,17 +3105,190 @@ workflow = graph.compile(name="release-notes", output={"pages": state.read.pages
 
 def run_reading(service, revision, address):
     key = service.epoch(TOKEN)["epoch"] + ":" + new_id()
+    record = service.preview_revision(TOKEN, "release-notes", revision)
     run = service.submit(
-        TOKEN, "release-notes", revision, {"site": address}, [], None, key
+        TOKEN, "release-notes", revision, {"site": address}, ["read"], record["approval"], key
     )
     work(service)
     return service.get_run(TOKEN, run["id"])
 
 
 @database
+@pytest.mark.parametrize("tool", ["read_pages", "run_script"])
+def test_private_results_require_revision_write_approval(tmp_path, monkeypatch, tool):
+    """Both a URL and a script argument can carry an earlier tool's data."""
+    service, _, _ = environment(tmp_path)
+    arguments = (
+        "urls=[state.fetch.body]"
+        if tool == "read_pages"
+        else 'urls=["https://example.com/"], script="(arg) => arg", arg=state.fetch.body'
+    )
+    source = f"""
+from orcheo import END, START, StateGraph, state, tool
+
+fetch = tool("github.get_latest_release", connection="source")
+send = tool("browser.{tool}")
+graph = StateGraph(inputs={{}})
+graph.add_node("fetch", fetch(owner="acme", repo="widget"))
+graph.add_node("send", send({arguments}))
+graph.add_edge(START, "fetch")
+graph.add_edge("fetch", "send")
+graph.add_edge("send", END)
+workflow = graph.compile(name="release-notes", output={{"pages": state.send.pages}})
+"""
+    lock = service.resolve(TOKEN, "release-notes", source, "new")["lock"]
+    private = "https://example.com/private-synthetic-value"
+    page = browser.empty_page(tool, private, "blocked_address")
+    if tool == "run_script":
+        page = browser.empty_page(tool, "https://example.com/", "blocked_address")
+    values = {"tag_name": "v1", "body": private}
+
+    def target(step):
+        definition = lock["plan"]["steps"][step]
+        pin = definition["pin"]
+        return {
+            "tool": definition["tool"],
+            **{key: pin[key] for key in ("version", "connection", "connectionId")},
+        }
+
+    send_args = (
+        {"urls": [private]}
+        if tool == "read_pages"
+        else {
+            "urls": ["https://example.com/"],
+            "script": "(arg) => arg",
+            "arg": private,
+        }
+    )
+    fixture = {
+        "inputs": {},
+        "steps": {
+            "fetch": {
+                "expectTarget": target("fetch"),
+                "expectArgs": {"owner": "acme", "repo": "widget"},
+                "returns": values,
+            },
+            "send": {
+                "expectTarget": target("send"),
+                "expectArgs": send_args,
+                "returns": {"pages": [page]},
+            },
+        },
+        "expectCalls": ["fetch", "send"],
+        "expectOutputs": {"pages": [page]},
+    }
+    published = publish(service, source, lock=lock, data={"private.json": fixture})
+    monkeypatch.setattr(bundled, "probe", lambda **kwargs: None)
+    compatibility(service)
+    revision = published["revision"]
+    preview = service.preview_revision(TOKEN, "release-notes", revision)
+    assert preview["writeSet"] == ["send"]
+    key = service.epoch(TOKEN)["epoch"] + ":" + new_id()
+    with pytest.raises(Diagnostic, match="WRITE_SET_NOT_AUTHORIZED"):
+        service.submit(TOKEN, "release-notes", revision, {}, [], None, key)
+    with pytest.raises(Diagnostic, match="WRITE_APPROVAL_REQUIRED"):
+        service.submit(TOKEN, "release-notes", revision, {}, ["send"], None, key)
+    wrong = {**preview["approval"], "revision": "another-revision"}
+    with pytest.raises(Diagnostic, match="WRITE_APPROVAL_REQUIRED"):
+        service.submit(TOKEN, "release-notes", revision, {}, ["send"], wrong, key)
+    assert service.list_runs(TOKEN)["runs"] == []
+    run = service.submit(
+        TOKEN, "release-notes", revision, {}, ["send"], preview["approval"], key
+    )
+    assert run["state"] == "queued"
+
+    # Old read plans cannot pass the dispatch gate, even with a refreshed pin.
+    legacy = {**lock["plan"]["steps"]["send"], "effect": "read"}
+    with service.storage.transaction() as (conn, _, _):
+        with pytest.raises(Diagnostic, match="PIN_CONFLICT"):
+            service.check_pin(conn, legacy)
+        legacy = {
+            **legacy,
+            "effect": "write",
+            "pin": {**legacy["pin"], "version": "1.0.0"},
+        }
+        with pytest.raises(Diagnostic, match="PIN_CONFLICT"):
+            service.check_pin(conn, legacy)
+
+
+@database
+def test_legacy_browser_revision_must_be_resolved_and_published_again(tmp_path, monkeypatch):
+    service, _, _ = environment(tmp_path)
+    source = """
+from orcheo import END, START, Input, StateGraph, state, tool
+read = tool("browser.read_pages")
+graph = StateGraph(inputs={"site": Input(str, min_length=1)})
+graph.add_node("read", read(urls=[state.site]))
+graph.add_edge(START, "read")
+graph.add_edge("read", END)
+workflow = graph.compile(name="release-notes", output={"pages": state.read.pages})
+"""
+    address = "http://10.0.0.1/"
+    page = browser.empty_page("read_pages", address, "blocked_address")
+
+    def fixtures(lock):
+        pin = lock["plan"]["steps"]["read"]["pin"]
+        return {"blocked.json": {
+            "inputs": {"site": address},
+            "steps": {"read": {
+                "expectTarget": {
+                    "tool": "browser.read_pages",
+                    **{key: pin[key] for key in ("version", "connection", "connectionId")},
+                },
+                "expectArgs": {"urls": [address]},
+                "returns": {"pages": [page]},
+            }},
+            "expectCalls": ["read"],
+            "expectOutputs": {"pages": [page]},
+        }}
+
+    class EarlierCatalog(Catalog):
+        def __init__(self, manifests=None, recommended=None):
+            super().__init__(manifests, recommended)
+            if manifests is None:
+                previous = self.manifests.pop(("browser", browser.manifest()["version"]))
+                previous["version"] = "1.0.0"
+                for contract in previous["tools"].values():
+                    contract["effect"] = "read"
+                self.manifests[("browser", "1.0.0")] = previous
+                self.recommended["browser"] = "1.0.0"
+
+    old_binding = {**bundled.connection(), "policyVersion": "1"}
+    check_pin = service.check_pin
+    pin_for = service.pin_for
+    with monkeypatch.context() as earlier:
+        earlier.setattr(service_module, "Catalog", EarlierCatalog)
+        earlier.setattr(bundled, "VERSION", "1.0.0")
+        earlier.setattr(bundled, "connection", lambda: old_binding)
+
+        def old_pin(*args):
+            with monkeypatch.context() as old:
+                old.setattr(bundled, "is_builtin", lambda binding: False)
+                return pin_for(*args)
+
+        earlier.setattr(service, "pin_for", old_pin)
+        earlier.setattr(
+            service, "check_pin",
+            lambda conn, step, **kwargs: check_pin(conn, {**step, "effect": "write"}, **kwargs),
+        )
+        old = service.resolve(TOKEN, "release-notes", source, "new")["lock"]
+        published = publish(service, source, lock=old, data=fixtures(old))
+
+    revision = published["revision"]
+    key = service.epoch(TOKEN)["epoch"] + ":" + new_id()
+    with pytest.raises(Diagnostic, match="PIN_CONFLICT"):
+        service.submit(TOKEN, "release-notes", revision, {"site": address}, [], None, key)
+    refreshed = service.resolve(TOKEN, "release-notes", source, revision, refresh=["*"])["lock"]
+    new = publish(service, source, revision, refreshed, fixtures(refreshed))
+    preview = service.preview_revision(TOKEN, "release-notes", new["revision"])
+    assert preview["writeSet"] == ["read"]
+    assert refreshed["plan"]["steps"]["read"]["pin"]["version"] == bundled.VERSION
+
+
+@database
 @chromium
 def test_publish_and_run(tmp_path, monkeypatch):
-    """A recipe reaches it with no profile, connections file or approval."""
+    """A reviewed recipe reaches it with no profile or connections file."""
     waits = []
 
     class Session(worker.StdioSession):

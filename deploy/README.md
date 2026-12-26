@@ -669,10 +669,14 @@ lists what the browser refuses: anything but `GET`, `HEAD` and `OPTIONS`,
 private, site-local and reserved addresses and Azure's platform address, ports
 other than 80 and 443, WebSockets and downloads.
 
-Both tools are reads, so no approval stands between a recipe and what they
-send. An address built from run state reaches that site, and a script given
-`arg` can send it to any public host, as can the page it runs in. Review
-either as you would a tool that sends. An administrator can't disable or
+Both tools require write approval for the exact revision. An address built
+from run state reaches that site, and a script given `arg` can send it to any
+public host, as can the page it runs in. Review the addresses, scripts and
+data sources before approving the write set in the revision preview. Existing
+revisions using the earlier built-in browser policy are blocked. Resolve the
+browser steps with a pin refresh, update any explicit version to 1.1.0, and
+publish the newly reviewed revision with passing fixtures. Update triggers to
+the new revision and its approval as well. An administrator can't disable or
 remove the `browser` connection; where Chromium was never installed, its runs
 fail.
 

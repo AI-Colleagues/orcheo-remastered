@@ -252,8 +252,9 @@ class Service:
             manifest = row["manifest"]
             # The bundled server's own manifest stands, whatever an earlier
             # release let a package register as; `doctor` reports that.
-            if manifest["package"] == bundled.NAME and (
-                (bundled.NAME, manifest["version"]) in catalog.manifests
+            if (
+                manifest["package"] == bundled.NAME
+                and manifest["version"] in bundled.RESERVED_VERSIONS
             ):
                 continue
             catalog.register(manifest)
@@ -522,6 +523,10 @@ class Service:
         if is_remote(binding):
             return self.remote_pin(conn, catalog, selector, alias, binding)
         manifest, contract = catalog.resolve(selector["tool"], selector.get("version"))
+        if bundled.is_builtin(binding) and (
+            manifest["version"] != bundled.VERSION or contract["effect"] != "write"
+        ):
+            raise conflict("PIN_CONFLICT", connectionId=binding["id"])
         if (
             binding["package"] != package
             or selector["tool"] not in binding["allowedTools"]
@@ -580,6 +585,12 @@ class Service:
     def check_pin(self, conn, step, *, allow_disabled=False):
         pin = step["pin"]
         binding = self.connection(conn, pin["connectionId"])
+        # A legacy browser plan called these tools reads. Never dispatch it
+        # under the new policy, even if a policy refresh changed its pin.
+        if bundled.is_builtin(binding) and (
+            pin["version"] != bundled.VERSION or step["effect"] != "write"
+        ):
+            raise conflict("PIN_CONFLICT", connectionId=binding["id"])
         if binding.get("removed"):
             raise conflict("CONNECTION_REMOVED", connectionId=binding["id"])
         if is_remote(binding):

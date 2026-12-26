@@ -839,13 +839,10 @@ without it, and the suite passes on macOS with `--synthetic`.
 Deferred by the owner on 2026-12-25: whatever else the crawler workflows need
 is settled when they migrate.
 
-Open question for the owner, 2026-12-25: should an administrator be able to
-disable the built-in connection? None can today. Both of its tools are reads,
-so no write approval covers what they send: run data in an address reaches
-that site, and a script given `arg` can send it to any public host. The only
-checks on that are who may publish and run recipes. The second review asked,
-on 2026-12-26, for the answer to be recorded in the requirements before
-release.
+2026-12-26: Both browser tools now require revision-specific write approval
+because URLs and script arguments can send run data to public hosts. Legacy
+built-in read pins are blocked and must be republished. The separate question
+of allowing administrators to disable the built-in connection remains open.
 
 ## M7 · Extend the graph language
 

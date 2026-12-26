@@ -51,6 +51,8 @@ checks the prerequisites before starting or after upgrading the services.
 
 Every workspace includes a `browser` server for reading public web pages. Run
 `uv run orcheo browser install` once to download the Chromium it drives.
+Both browser tools require revision-specific write approval because requests
+can carry run data to public hosts.
 
 ## Web console
 

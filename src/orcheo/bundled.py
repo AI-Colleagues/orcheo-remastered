@@ -22,6 +22,10 @@ from .mcp import sandbox
 # The package, the connection alias and the reserved name are one word.
 NAME = "browser"
 CONNECTION_ID = "builtin_browser"
+VERSION = "1.1.0"
+# Both versions shipped as the built-in server. Older installations may have
+# registered packages with either version before it was reserved.
+RESERVED_VERSIONS = {"1.0.0", VERSION}
 # The longest reply wait a stdio session allows.
 TIMEOUT = 120
 # The server's `--probe` exit status for Chromium without its own sandbox.
@@ -48,7 +52,9 @@ def connection():
         "kind": "builtin",
         "package": NAME,
         "enabled": True,
-        "policyVersion": "1",
+        # Version 1 classified outbound browser calls as reads. Its pins must
+        # be resolved and reviewed again before they can execute.
+        "policyVersion": "2",
         "policy": {},
         "allowedTools": list(contracts),
         "contracts": contracts,

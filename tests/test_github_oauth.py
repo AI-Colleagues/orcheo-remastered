@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 import pytest
+from fixture_assertions import publish_checked
 
 from orcheo import github_pr
 from orcheo.compiler import approval
@@ -194,8 +195,10 @@ def test_oauth_triage_runs_through_worker(tmp_path, monkeypatch):
                 target["tool"] = names[target["tool"]]
             target.pop("version", None)
             target["connectionId"] = first["id"] if target["connection"] == "source" else second["id"]
-        published = service.publish(TOKEN, recipe, text, "new", lock, candidate["planDigest"],
-                                    {"mixed.json": fixture}, candidate["planDigest"])
+        published = publish_checked(
+            lock["plan"], service.publish, TOKEN, recipe, text, "new", lock,
+            candidate["planDigest"], {"mixed.json": fixture}, candidate["planDigest"],
+        )
         reviewed = approval(service.workspace, recipe, published["revision"], published["planDigest"])
         key = service.epoch(TOKEN)["epoch"] + ":" + new_id()
         run = service.submit(TOKEN, recipe, published["revision"],

@@ -7,6 +7,28 @@ import threading
 import time
 
 
+def run_module(engine, linker, store, path):
+    from wasmtime import Func, Module
+
+    # Compilation is bounded by the worker's CPU and parent wall limits.
+    # Start the guest epoch only once compilation has finished: under CPU
+    # contention compilation alone can exceed the guest's time budget.
+    module = Module.from_file(engine, path)
+    store.set_epoch_deadline(1)
+    timer = threading.Timer(1.5, engine.increment_epoch)
+    timer.daemon = True
+    timer.start()
+    try:
+        instance = linker.instantiate(store, module)
+        start = instance.exports(store).get("_start")
+        if not isinstance(start, Func):
+            os._exit(74)
+        start(store)
+    finally:
+        timer.cancel()
+        timer.join()
+
+
 def main():
     # Apply limits before loading the WASM engine. No guest directories,
     # environment variables, host functions or inherited file descriptors.
@@ -27,7 +49,7 @@ def main():
     if len(code) > 4 * 1024 * 1024:
         os._exit(73)
     try:
-        from wasmtime import Config, Engine, ExitTrap, Func, FuncType, Linker, Module, Store, Trap, TrapCode, ValType, WasiConfig
+        from wasmtime import Config, Engine, ExitTrap, Func, FuncType, Linker, Store, Trap, TrapCode, ValType, WasiConfig
         from .nodes import MAX_OUTPUT, provenance
         import micropython_wasm
 
@@ -45,7 +67,6 @@ def main():
         store.set_limits(memory_size=16 * 1024 * 1024, instances=1, memories=1,
                          tables=8, table_elements=10_000)
         store.set_fuel(20_000_000)
-        store.set_epoch_deadline(1)
         stdout, stderr = bytearray(), bytearray()
 
         def capture(target, data):
@@ -69,16 +90,8 @@ def main():
                       Func(store, FuncType([ValType.i32()] * 6, [ValType.i32()]), denied_host_call))
         linker.define(store, "micropython_wasm", "host_result_cap",
                       Func(store, FuncType([], [ValType.i32()]), lambda: 0))
-        timer = threading.Timer(1.5, engine.increment_epoch)
-        timer.daemon = True
-        timer.start()
         try:
-            module = Module.from_file(engine, str(micropython_wasm.default_wasm_path()))
-            instance = linker.instantiate(store, module)
-            start = instance.exports(store).get("_start")
-            if not isinstance(start, Func):
-                os._exit(74)
-            start(store)
+            run_module(engine, linker, store, str(micropython_wasm.default_wasm_path()))
         except Trap as exc:
             if exc.trap_code in (TrapCode.OUT_OF_FUEL, TrapCode.INTERRUPT):
                 os._exit(73)
@@ -86,9 +99,6 @@ def main():
         except ExitTrap as exc:
             if exc.code:
                 os._exit(74)
-        finally:
-            timer.cancel()
-            timer.join()
         if stderr:
             os._exit(74)
         sys.stdout.buffer.write(stdout)

@@ -138,7 +138,7 @@ arguments, and supplies its result:
 
     {"inputs": {"owner": "acme", "repo": "widget"},
      "steps": {"fetch": {
-         "expectTarget": {"tool": "github.get_latest_release", "version": "1.0.0", "connection": "source"},
+         "expectTarget": {"tool": "github.get_latest_release", "version": "1.1.0", "connection": "source"},
          "expectArgs": {"owner": "acme", "repo": "widget"},
          "returns": {"tag_name": "v2.1.0", "body": "Notes"}}},
      "expectCalls": ["fetch"],

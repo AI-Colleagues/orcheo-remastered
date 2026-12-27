@@ -254,3 +254,8 @@ The Python 3.12 locked environment passed the LangGraph semantics check,
 260 skipped). No database, live provider, production workflow or physical
 restore drill was used. Run the checks as described in the README; database
 and platform dependent tests require their documented prerequisites.
+
+The stdio discovery test also retrieves the examples from the actual
+`validate_recipe` and `test_recipe` tool descriptions, checks their versions
+against `show_node`, and validates and runs the fixture together. The
+2026-12-27 synthetic rerun passed 574 tests with 260 skipped.

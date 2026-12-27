@@ -6,6 +6,7 @@ import re
 import select
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 from orcheo.mcp_http import RemoteServer, REMOTE_INSTRUCTIONS
@@ -51,6 +52,26 @@ def test_stdio_client_authors_and_edits_from_discovered_guide(tmp_path):
         init = client.request("initialize", {"protocolVersion": "2025-11-25",
                                               "capabilities": {}})
         assert DIALECT_URI in init["instructions"]
+        # Exercise the examples clients actually see in the tool descriptions
+        # together, as well as the separate dialect resource below.
+        tools = {tool["name"]: tool for tool in client.request("tools/list")["tools"]}
+
+        def displayed_example(name):
+            blocks = re.findall(r"(?:^    .*\n?)+", tools[name]["description"], re.M)
+            assert len(blocks) == 1, (name, blocks)
+            return textwrap.dedent(blocks[0])
+
+        guided_source = displayed_example("validate_recipe")
+        guided_fixture = json.loads(displayed_example("test_recipe"))
+        for step in guided_fixture["steps"].values():
+            target = step["expectTarget"]
+            contract = client.call("show_node", tool=target["tool"])
+            assert contract["version"] == target["version"]
+        assert client.call("validate_recipe", source=guided_source)["recipe"] == "latest-release"
+        guided_test = client.call("test_recipe", source=guided_source,
+                                  fixtures={"guided.json": guided_fixture})
+        assert guided_test["ok"] and guided_test["fixtures"][0]["observedCalls"] == ["fetch"]
+
         listed = client.request("resources/list")["resources"]
         assert [r["uri"] for r in listed] == [DIALECT_URI]
         content = client.request("resources/read", {"uri": listed[0]["uri"]})["contents"][0]

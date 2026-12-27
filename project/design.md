@@ -236,31 +236,44 @@ Multiple nodes can use one definition with different argument bindings.
   `Input` that adds constraints.
 - A node may read only inputs and results guaranteed available on every
   route to it.
-- The MVP supports one acyclic path from `START` to `END`. Reject duplicate
+- The compiler supports acyclic paths from `START` to `END`. Reject duplicate
   IDs, unknown endpoints, disconnected nodes, unsupported graph shapes and
   output references unavailable at termination. Complete registration of
   all nodes before checking edges and references.
-- After the MVP, a router may additionally read the node that just
-  completed. Start with predicates comparing a state path to a literal
+- A router may additionally read the node that just
+  completed. Use predicates comparing a state path to a literal
   using `==` or `!=` and an explicit destination for each Boolean outcome.
   A multi-source join guarantees all named predecessors. An exclusive branch
   guarantees only values common to the possible paths after they rejoin.
   Whenever a successful route enables any predecessor of a multi-source
   join, it must enable all of them. Reject joins that could wait for a
   skipped predecessor.
-- After the MVP, each step must execute at most once per invocation of its
+- Each step must execute at most once per invocation of its
   graph. If multiple incoming triggers for a step can activate on the same
   route, require an explicit list-source join. Separate incoming edges may
   converge at a step only when the compiler can prove their triggers are
   mutually exclusive. Reject ambiguous convergence and competing triggers
   into a multi-source join.
 
+The compiler checks all combinations of up to eight Boolean branches. Writes
+must run alone in their graph step. Put a list-source join before a write
+that depends on parallel reads. State comparisons use canonical JSON values.
+
 ### Branches, joins and iteration
 
-The [PR triage recipe](examples/pr_triage.py) illustrates the next stage.
-Its provider contracts are illustrative. The current GitHub server, for
-example, reads check runs and reviews through methods of one
-`pull_request_read` tool, which [M7](plan.md#graph-extensions) adapts. This
+The [OAuth triage example](examples/pr_triage_oauth.py) uses a remote
+GitHub connection named `source`, with package `github_oauth`. For the
+GitHub-hosted OAuth endpoint, Orcheo adds read-only triage aliases to the
+listed package when the required upstream tools and parameters are present.
+The aliases pin the actual upstream fingerprints and apply the same bounded
+pagination, head checks and result normalization as the local server.
+Disabling an upstream tool also disables its aliases. Other remote endpoints
+and token connections do not receive these aliases.
+
+The [PR triage recipe](examples/pr_triage.py) uses the curated GitHub reads
+and the Linear tool verified in M6. Its Slack binding remains a placeholder.
+The [offline harness](checks/m7_triage.py) substitutes a synthetic
+notification tool. This
 is the entire routing block for a single PR.
 
 ```python
@@ -298,6 +311,12 @@ list that exceeds the configured item limit before starting any child.
 A separate workspace limit controls tool calls. LangGraph's inherited
 concurrency setting can also constrain parallel steps inside the child.
 
+The current bounds are 100 items per collection, 10,000 child invocations
+per run, five nested collections and 100 expanded graph steps. The worker's
+tool-call limit defaults to eight and is configured with
+`ORCHEO_TOOL_CONCURRENCY`. Each child has its own state and independent
+transport sessions. Indexed `Send` tasks collect results in input order.
+
 Use the path of step IDs through the graph as the stable write authorization
 identity, expressed as a JSON array. For example, `["rows", "ticket"]`
 identifies the conditional ticket step. Each step invocation also records the
@@ -317,6 +336,12 @@ Exceeding the limit fails before the next write request. A root-level MVP
 write set such as `["save"]` has a limit of one for each step it names. Reject a second dispatch reservation for the same invocation
 path before sending any request, even if its graph-qualified write path
 still has unused approved invocations.
+
+Root writes retain their string IDs. Repeated writes are authorized with
+objects such as `{"path":["rows","ticket"],"limit":5}`. The request digest
+includes the chosen limits. Run records expose each invocation's path,
+including its zero-based collection indices. Schema migration 7 backfills
+the path of existing root records under the workspace history fence.
 
 When any child fails, immediately close the run's in-memory dispatch gate
 and recheck it before each transport send, using the synchronization
@@ -338,7 +363,7 @@ Keep the single-file authoring syntax in [pr_triage.py](examples/pr_triage.py).
 1. Extract the function definition without its decorator using the AST.
    Only the function reaches the guest, so validation rejects references
    to names other than its parameters, locals and MicroPython builtins, and
-   imports outside an allowlist. Compile it with the pinned MicroPython
+   imports and unsupported syntax. Compile it with the pinned MicroPython
    runtime without calling it, so unsupported syntax fails before
    publication. Record its typed signature and source hash in the plan,
    and its runtime versions and WASI artifact digest as provenance.
@@ -373,6 +398,13 @@ responses, so it cannot enforce the guest output budget.
 is not a complete security boundary by itself. Keep it behind an Orcheo
 interface that takes a definition and JSON arguments and returns a JSON
 result, so the runtime can be replaced without changing recipes.
+
+The runner limits guest memory to 16 MiB and fuel to 20 million units.
+The worker has a three-second CPU limit, a five-second parent deadline,
+a 1.5-second epoch deadline and a 64 KiB combined stream budget. Linux
+also limits address space to 1 GiB. A worker watchdog stops processes
+whose peak resident memory exceeds 512 MiB on either platform. No host
+callbacks or filesystem preopens are available.
 
 ### Compilation and execution
 
@@ -1057,7 +1089,9 @@ credential, as [administration](#administration) describes.
 - **OAuth.** Discover the authorization server's metadata and register in
   the way it supports: with a client ID metadata document served at
   `ORCHEO_PUBLIC_URL/oauth/client-metadata.json`, or by dynamic
-  registration. GitHub supports neither, so an operator registers a GitHub
+  registration. For loopback deployments, prefer dynamic registration when
+  available because a remote provider cannot fetch the local document.
+  GitHub supports neither, so an operator registers a GitHub
   App and sets `ORCHEO_GITHUB_CLIENT_ID` and `ORCHEO_GITHUB_CLIENT_SECRET`.
   That client is used only for a server at `https://api.githubcopilot.com`
   whose authorization server is `https://github.com/login/oauth`, and no
@@ -1226,6 +1260,18 @@ repair hint, and any failure exits with code `1`.
 A local server's tools become nodes through curation, below. A remote
 server's tools become nodes directly from the list the server publishes, as
 [remote servers](#remote-servers) describes.
+
+GitHub package 1.1.0 adds `list_pull_requests`, `get_checks` and
+`get_reviews`. The latter two call `pull_request_read` with fixed
+`get_check_runs` and `get_reviews` methods. The checks read also calls
+`get_status` and uses its combined state, since the returned status list can
+be truncated. The server collects up to 100 pages of 100 results and rejects
+duplicate IDs, changing check counts, incomplete checks and mismatched
+commit SHAs. Each additional live request repeats the access and cancellation
+checks. The review verdict uses the latest decision per reviewer, excluding
+comments and pending reviews. A missing or skipped-only check set does not
+count as passing. These verdicts describe observed checks and reviews and do
+not certify GitHub's branch protection rules.
 
 1. **Curate.** A maintainer starts a pinned, trusted server build with an
    explicit configuration. Discover its supported protocol, enumerate every
@@ -2357,7 +2403,7 @@ that introduces it.
 | `INVALID_LITERAL` | A literal value can't be represented in JSON. |
 | `UNSUPPORTED_INPUT_TYPE` | An input declares a type that recipes don't support. |
 | `INVALID_INPUT_CONSTRAINT` | An input constraint isn't a literal or doesn't fit the input's type. |
-| `UNSUPPORTED_GRAPH_SHAPE` | The graph is declared twice, or its edges branch or join. |
+| `UNSUPPORTED_GRAPH_SHAPE` | The graph has an unsupported shape, such as a join that can wait for a skipped step or competing incoming triggers. |
 | `UNKNOWN_ENDPOINT` | An edge names a step that doesn't exist. |
 | `UNREACHABLE_STEP` | A step isn't on the path from start to end, or the path stops early. |
 | `CYCLE` | The edges form a loop. |
@@ -2516,6 +2562,13 @@ that introduces it.
 | `MCP_INVALID_RESULT` | A local tool's reply doesn't have the expected shape. |
 | `UNKNOWN_DECODER` | A package names a result decoder that this build lacks. |
 | `INVALID_NODE_RESULT` | A tool's result breaks its result schema. |
+| `INVALID_WRITE_LIMIT` | A write authorization has an invalid path or invocation limit. |
+| `ITEM_LIMIT` | A collection exceeds the maximum number of items. |
+| `INVALID_CUSTOM_NODE` | A custom function uses unsupported syntax or names. |
+| `NODE_RUNTIME_MISMATCH` | The custom node or its runtime differs from its pinned digest. |
+| `NODE_LIMIT` | The isolated custom node exceeded a resource limit. |
+| `NODE_FAILED` | The isolated custom node failed or trapped. |
+| `NODE_INVALID_RESULT` | The isolated custom node did not return a valid JSON envelope. |
 | `MISSING_STATE_VALUE` | A value read from state isn't there. |
 | `PAYLOAD_LIMIT` | A source, request, message, payload or preview exceeds the size limit. |
 | `SCHEMA_CHECK_LIMIT` | Checking a value against a remote tool's schema or a recipe's input pattern didn't finish within its time and memory limits. |

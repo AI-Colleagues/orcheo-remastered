@@ -254,20 +254,8 @@ def test_adapter_generated_node_names_ignore_ir_channel_names():
                 'graph.add_conditional_edges("fetch", lambda s: "save")',
             ),
             "UNSUPPORTED_SYNTAX",
-            "add_conditional_edges",
-            "Connect the steps in one sequence with add_edge",
-        ),
-        (
-            SOURCE.replace("state, tool", "state, tool, node"),
-            "UNSUPPORTED_IMPORT",
-            "node",
-            "Custom @node functions are planned",
-        ),
-        (
-            (ROOT / "project/examples/pr_triage.py").read_text(),
-            "UNSUPPORTED_IMPORT",
-            "each",
-            "Iterating with each and item is planned",
+            None,
+            "3 positional arguments",
         ),
         (
             SOURCE.replace("state, tool", "state as s, tool"),
@@ -280,7 +268,7 @@ def test_adapter_generated_node_names_ignore_ir_channel_names():
             SOURCE + "\nif True:\n    pass\n",
             "UNSUPPORTED_SYNTAX",
             None,
-            "Branches, conditional edges",
+            "add_conditional_edges",
         ),
         (
             SOURCE
@@ -293,9 +281,9 @@ def test_adapter_generated_node_names_ignore_ir_channel_names():
             SOURCE.replace(
                 'graph.add_edge(START, "fetch")', 'graph.add_edge(START, "save")'
             ),
-            "UNSUPPORTED_GRAPH_SHAPE",
+            "UNREACHABLE_STEP",
             None,
-            "single sequence from START to END",
+            "Connect every step to START and END",
         ),
         (
             SOURCE.replace("Input(str, min_length=1)", "Input(str, minlength=1)", 1),

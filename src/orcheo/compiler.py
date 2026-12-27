@@ -14,6 +14,7 @@ from typing import Callable
 from jsonschema import Draft202012Validator
 
 from .catalog import Catalog
+from . import graph_rules
 from .core import (
     Diagnostic,
     IR_VERSION,
@@ -50,17 +51,18 @@ CONSTRAINTS = {
     "max_items": "maxItems",
     "pattern": "pattern",
 }
-DIALECT = ["END", "Input", "START", "StateGraph", "state", "tool"]
+DIALECT = ["END", "Input", "START", "StateGraph", "each", "item", "node", "state", "tool"]
 PLANNED_GRAPH = (
-    "Branches, conditional edges, joins and iteration are planned but not yet "
-    "supported. Connect the steps in one sequence with add_edge."
+    "Use add_edge for forks and list-source joins, or add_conditional_edges "
+    "with a state comparison using == or != and both Boolean destinations."
 )
 # Repair guidance for syntax outside the v1 dialect. Every diagnostic keeps
 # its stable code; the hint says what the dialect accepts instead.
 HINTS = {
     "statement": (
         "A recipe holds only the orcheo import, tool(...) definitions, one "
-        "StateGraph(...), graph.add_node(...) and graph.add_edge(...) calls, and "
+        "StateGraph(...), graph.add_node(...), graph.add_edge(...) and "
+        "graph.add_conditional_edges(...) calls, and "
         "workflow = graph.compile(...). Run orcheo validate --help for the "
         "recipe shape."
     ),
@@ -76,10 +78,10 @@ HINTS = {
         "lists and dicts with string keys) or references such as state.owner "
         "and state.fetch.body."
     ),
-    "graph_method": "The graph supports add_node and add_edge only. " + PLANNED_GRAPH,
+    "graph_method": "Use add_node, add_edge or add_conditional_edges. " + PLANNED_GRAPH,
     "edges": (
-        "Each step has one incoming and one outgoing edge, so the route is a "
-        "single sequence from START to END. " + PLANNED_GRAPH
+        "Each step must run at most once. Use a list-source join for concurrent "
+        "paths and separate incoming edges only for exclusive paths. " + PLANNED_GRAPH
     ),
     "graph": "A recipe declares one StateGraph.",
     "after_compile": (
@@ -92,14 +94,14 @@ HINTS = {
     ),
     "iteration": (
         "Iterating with each and item is planned but not yet supported. A "
-        "recipe runs its steps once, in one sequence."
+        "recipe cannot iterate over a list yet."
     ),
     "input_type": (
         "Declare an input as str, int, float, bool, dict, list[<type>] or "
         "Input(<type>, <constraint>=<literal>, ...)."
     ),
 }
-PLANNED_IMPORTS = {"node": "custom_node", "each": "iteration", "item": "iteration"}
+PLANNED_IMPORTS = {}
 
 
 def server_validator(contract, side="arguments"):
@@ -234,8 +236,89 @@ def argument_site(call, name):
                     return key
 
 
+MAX_ITEMS = 100
+MAX_INVOCATIONS = 10_000
+MAX_GRAPH_DEPTH = 5
+
+
 def write_set(plan):
-    return [step for step in plan["route"] if plan["steps"][step]["effect"] == "write"]
+    return [path[0] if len(path) == 1 else {"path": list(path), "limit": min(MAX_INVOCATIONS, MAX_ITEMS ** (len(path) - 1))}
+            for path, step in leaf_steps(plan) if step["effect"] == "write"]
+
+
+def leaf_steps(plan, prefix=()):
+    """Yield graph-qualified leaf steps, including steps in child graphs."""
+    for name in plan.get("route", plan["steps"]):
+        step = plan["steps"][name]
+        path = (*prefix, name)
+        if "each" in step:
+            yield from leaf_steps(step["each"]["plan"], path)
+        else:
+            yield path, step
+
+
+def step_key(path):
+    return "/".join(path)
+
+
+def invocation_key(path):
+    return path[0] if len(path) == 1 else canonical(list(path)).decode()
+
+
+def invocation_path(key):
+    import json
+
+    return json.loads(key) if key.startswith("[") else [key]
+
+
+def graph_path(path):
+    return tuple(part for part in path if type(part) is str)
+
+
+def write_limits(writes):
+    limits = {}
+    if not isinstance(writes, list):
+        raise Diagnostic("INVALID_WRITE_LIMIT")
+    for entry in writes:
+        if isinstance(entry, str):
+            path, limit = (entry,), 1
+        elif isinstance(entry, dict) and set(entry) == {"path", "limit"}:
+            path, limit = entry["path"], entry["limit"]
+            if not isinstance(path, list) or len(path) < 2:
+                raise Diagnostic("INVALID_WRITE_LIMIT")
+            path = tuple(path)
+        else:
+            raise Diagnostic("INVALID_WRITE_LIMIT")
+        if (not path or not all(isinstance(part, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", part)
+                                for part in path)
+            or type(limit) is not int or not 1 <= limit <= min(MAX_INVOCATIONS, MAX_ITEMS ** (len(path) - 1))
+                or path in limits):
+            raise Diagnostic("INVALID_WRITE_LIMIT")
+        limits[path] = limit
+    return limits
+
+
+def flat_steps(plan):
+    return {step_key(path): step for path, step in leaf_steps(plan)}
+
+
+def compiler_leaves(compiler, prefix=()):
+    for name, (selector, _, _) in compiler.nodes.items():
+        path = (*prefix, name)
+        if name in compiler.each:
+            yield from compiler_leaves(compiler.subgraphs[compiler.each[name]["graph"]], path)
+        else:
+            yield step_key(path), selector
+
+
+def bound_item(expr):
+    if expr == {"$item": True}:
+        return {"$state": ["__item"]}
+    if isinstance(expr, dict):
+        return {key: bound_item(value) for key, value in expr.items()}
+    if isinstance(expr, list):
+        return [bound_item(value) for value in expr]
+    return expr
 
 
 @dataclass
@@ -265,9 +348,21 @@ class Compiler:
         self.catalog = catalog or Catalog()
         self.resolve_pin = resolve_pin
         self.definitions = {}
+        self.custom = {}
+        self.each = {}
+        self.subgraphs = {}
+        self.tree = None
+        self.budget = [0]
+        self.depth = 0
         self.inputs = {}
         self.nodes = {}
         self.edges = []
+        self.branches = []
+        self.branch_sites = {}
+        self.graph_spec = None
+        self.available_at = None
+        self.final_available = None
+        self.parallel = set()
         self.graph = None
         self.root = None
         self.imports = set()
@@ -383,6 +478,8 @@ class Compiler:
         return result
 
     def expression(self, expr):
+        if isinstance(expr, ast.Name) and expr.id == "item" and getattr(self, "in_each", False):
+            return {"$item": True}
         if isinstance(expr, ast.Constant) and type(expr.value) in (
             str,
             int,
@@ -543,24 +640,83 @@ class Compiler:
             self.fail("UNSUPPORTED_SYNTAX", stmt, hint=HINTS["statement"])
         if self.root:
             self.fail("UNSUPPORTED_SYNTAX", stmt, hint=HINTS["after_compile"])
-        if expr.func.attr not in ("add_edge", "add_node"):
+        if expr.func.attr not in ("add_edge", "add_node", "add_conditional_edges"):
             self.fail(
                 "UNSUPPORTED_SYNTAX",
                 expr,
                 name=expr.func.attr,
-                expected=["add_edge", "add_node"],
+                expected=["add_edge", "add_node", "add_conditional_edges"],
                 hint=HINTS["graph_method"],
             )
+        if expr.func.attr == "add_conditional_edges":
+            self.call(expr, 3, set())
+            source = self.endpoint(expr.args[0])
+            test = expr.args[1]
+            if (
+                not isinstance(test, ast.Compare)
+                or len(test.ops) != 1
+                or not isinstance(test.ops[0], (ast.Eq, ast.NotEq))
+            ):
+                self.fail("UNSUPPORTED_SYNTAX", test, hint="Compare a state value with a literal using == or !=.")
+            left = self.expression(test.left)
+            right = self.expression(test.comparators[0])
+            if not reference(left) or is_dynamic(right):
+                self.fail("UNSUPPORTED_SYNTAX", test, hint="Compare a state value with a literal using == or !=.")
+            mapping = expr.args[2]
+            if not isinstance(mapping, ast.Dict) or len(mapping.keys) != 2:
+                self.fail("EXPECTED_MAPPING", mapping)
+            targets = {}
+            for key, value in zip(mapping.keys, mapping.values):
+                if not isinstance(key, ast.Constant) or type(key.value) is not bool or key.value in targets:
+                    self.fail("EXPECTED_MAPPING", mapping)
+                targets[key.value] = self.endpoint(value)
+            if set(targets) != {False, True}:
+                self.fail("EXPECTED_MAPPING", mapping)
+            self.branches.append({
+                "from": source,
+                "test": {"op": "eq" if isinstance(test.ops[0], ast.Eq) else "ne",
+                         "left": left, "right": literal_value(right)},
+                "true": targets[True], "false": targets[False],
+            })
+            self.branch_sites[source] = test
+            return
         self.call(expr, 2, set())
         if expr.func.attr == "add_edge":
+            source = expr.args[0]
+            if isinstance(source, ast.List):
+                source = [self.endpoint(item) for item in source.elts]
+                if len(source) < 2:
+                    self.fail("UNSUPPORTED_GRAPH_SHAPE", expr, hint="A join needs at least two source steps.")
+            else:
+                source = self.endpoint(source)
             self.edges.append(
-                (self.endpoint(expr.args[0]), self.endpoint(expr.args[1]), expr)
+                (source, self.endpoint(expr.args[1]), expr)
             )
             return
         step = self.identifier(self.string(expr.args[0]), expr.args[0])
         if step in self.nodes or step in self.inputs:
             self.fail("DUPLICATE_STEP", expr.args[0], step=step)
         node = expr.args[1]
+        if isinstance(node, ast.Call) and self.name(node.func) == "each":
+            values = self.call(node, 1, {"over", "inputs", "concurrency"})
+            child = self.name(node.args[0])
+            if child not in self.subgraphs or set(values) != {"over", "inputs", "concurrency"}:
+                self.fail("UNSUPPORTED_GRAPH_SHAPE", node, hint="Bind a compiled child graph with over, inputs and concurrency.")
+            limit = self.expression(values["concurrency"])
+            if type(limit) is not int or not 1 <= limit <= 100:
+                self.fail("UNSUPPORTED_GRAPH_SHAPE", values["concurrency"], hint="Use a concurrency from 1 to 100.")
+            over = self.expression(values["over"])
+            if not reference(over):
+                self.fail("UNSUPPORTED_GRAPH_SHAPE", values["over"], hint="Iterate over a state reference.")
+            self.in_each = True
+            try:
+                inputs = {key: self.expression(value) for key, value in self.mapping(values["inputs"]).items()}
+            finally:
+                self.in_each = False
+            self.each[step] = {"graph": child, "over": over, "inputs": inputs, "concurrency": limit}
+            self.nodes[step] = ({"each": child}, {}, node)
+            self.source_map[f"/steps/{step}"] = self.location(node)
+            return
         if (
             not isinstance(node, ast.Call)
             or self.name(node.func) not in self.definitions
@@ -591,11 +747,67 @@ class Compiler:
             return PLANNED_GRAPH + " " + HINTS["statement"]
         return HINTS["statement"]
 
+    def split_graphs(self, tree):
+        """Give each graph its own state scope, preserving original AST locations."""
+        body = tree.body
+        prefix = []
+        index = 0
+        while index < len(body):
+            stmt = body[index]
+            if (isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call)
+                    and self.name(stmt.value.func) == "StateGraph"):
+                break
+            prefix.append(stmt)
+            index += 1
+        if index == len(body):
+            return tree
+        while index < len(body):
+            start = index
+            decl = body[index]
+            if not (isinstance(decl, ast.Assign) and isinstance(decl.value, ast.Call)
+                    and self.name(decl.value.func) == "StateGraph"
+                    and len(decl.targets) == 1 and isinstance(decl.targets[0], ast.Name)):
+                self.fail("UNSUPPORTED_SYNTAX", decl, hint="Declare graphs in order, then compile each graph.")
+            graph = decl.targets[0].id
+            index += 1
+            while index < len(body):
+                stmt = body[index]
+                if (isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call)
+                        and isinstance(stmt.value.func, ast.Attribute)
+                        and stmt.value.func.attr == "compile"):
+                    break
+                index += 1
+            if index == len(body):
+                return tree
+            stmt = body[index]
+            if not (len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+                    and self.name(stmt.value.func.value) == graph):
+                self.fail("INVALID_ROOT", stmt)
+            alias = stmt.targets[0].id
+            if alias == "workflow":
+                return ast.Module(body=prefix + body[start:], type_ignores=[])
+            if alias in self.subgraphs or alias in self.imports:
+                self.fail("DUPLICATE_DECLARATION", stmt)
+            import copy
+            root = copy.deepcopy(stmt)
+            root.targets[0].id = "workflow"
+            if not any(kw.arg == "name" for kw in root.value.keywords):
+                root.value.keywords.append(ast.keyword(arg="name", value=ast.Constant(value="child")))
+            child = Compiler(self.source, self.filename, self.catalog)
+            child.tree = ast.Module(body=prefix + body[start:index] + [root], type_ignores=[])
+            child.subgraphs = dict(self.subgraphs)
+            child.parse()
+            self.subgraphs[alias] = child
+            index += 1
+        return tree
+
     def parse(self):
         if len(self.source.encode()) > MAX_BYTES:
             raise Diagnostic("PAYLOAD_LIMIT")
         try:
-            tree = ast.parse(self.source, filename=self.filename)
+            tree = self.tree or ast.parse(self.source, filename=self.filename)
+            if self.tree is None:
+                tree = self.split_graphs(tree)
         except SyntaxError as exc:
             raise Diagnostic(
                 "SYNTAX_ERROR",
@@ -652,6 +864,15 @@ class Compiler:
                     self.imports.add(alias.name)
             elif isinstance(stmt, ast.Assign):
                 self.assignment(stmt)
+            elif isinstance(stmt, ast.FunctionDef):
+                from .nodes import definition
+
+                if self.graph or stmt.name in self.definitions or stmt.name in self.imports:
+                    self.fail("DUPLICATE_DECLARATION", stmt)
+                spec = definition(stmt)
+                selector = {"custom": stmt.name}
+                self.custom[stmt.name] = spec
+                self.definitions[stmt.name] = selector
             elif isinstance(stmt, ast.Expr):
                 self.builder(stmt)
             else:
@@ -669,7 +890,9 @@ class Compiler:
             raise Diagnostic(
                 "INVALID_ROOT", hint=f"A recipe has at most {MAX_STEPS} steps."
             )
-        required = {"StateGraph", "tool", "START", "END"}
+        required = {"StateGraph", "START", "END"}
+        if any("tool" in selector for selector in self.definitions.values()):
+            required.add("tool")
         for node in ast.walk(tree):
             if isinstance(node, ast.Name) and node.id in allowed:
                 required.add(node.id)
@@ -680,6 +903,23 @@ class Compiler:
         return tree
 
     def route(self):
+        starts = [start for start, _, _ in self.edges if isinstance(start, str)]
+        ends = [end for _, end, _ in self.edges]
+        if (
+            self.branches
+            or any(isinstance(start, list) for start, _, _ in self.edges)
+            or len(starts) != len(set(starts))
+            or len(ends) != len(set(ends))
+        ):
+            edges = [(start, end) for start, end, _ in self.edges]
+            route, self.available_at, self.final_available, self.parallel = graph_rules.analyze(
+                self.nodes, edges, self.branches
+            )
+            self.graph_spec = {
+                "edges": [{"from": start, "to": end} for start, end in edges],
+                "branches": self.branches,
+            }
+            return route
         outgoing = {}
         incoming = set()
         for start, end, node in self.edges:
@@ -860,21 +1100,80 @@ class Compiler:
     def compile(self):
         self.parse()
         route = self.route()
-        available = dict(self.inputs)
+        schemas = {}
         steps = {}
         for step in route:
+            self.budget[0] += 1
+            if self.budget[0] > MAX_STEPS:
+                self.fail("UNSUPPORTED_GRAPH_SHAPE", self.nodes[step][2], hint="A recipe has at most 100 expanded steps.")
+            available = dict(self.inputs)
+            prior = self.available_at.get(step, set()) if self.available_at is not None else set(schemas)
+            available.update({name: schemas[name] for name in prior})
             selector, args, node = self.nodes[step]
-            tool = selector["tool"]
-            pin = self.resolve_pin(step, selector) if self.resolve_pin else None
+            if step in self.each:
+                if self.depth >= MAX_GRAPH_DEPTH:
+                    self.fail("UNSUPPORTED_GRAPH_SHAPE", node, hint="A recipe supports at most five nested collections.")
+                config = self.each[step]
+                template = self.subgraphs[config["graph"]]
+                def resolve_child(name, selected, parent=step):
+                    return self.resolve_pin(step_key((parent, name)), selected)
+
+                child = Compiler(self.source, self.filename, self.catalog,
+                                 resolve_child if self.resolve_pin else None)
+                child.tree = template.tree
+                child.subgraphs = template.subgraphs
+                child.budget = self.budget
+                child.depth = self.depth + 1
+                compiled = child.compile()
+                self.manifests.update({digest(m): m for m in compiled.manifests})
+                over_schema = self.inferred_schema(config["over"], available, node, f"/steps/{step}/over", step)
+                if over_schema.get("type") not in (None, "array"):
+                    self.fail("INVALID_ARGUMENT_VALUE", node, step=step, path=f"/steps/{step}/over")
+                item_schema = over_schema.get("items", {})
+                child_inputs = compiled.plan["inputs"]["properties"]
+                if set(config["inputs"]) != set(child_inputs):
+                    self.fail("MISSING_ARGUMENT", node, step=step, expected=sorted(child_inputs))
+                for key, expr in config["inputs"].items():
+                    rewritten = bound_item(expr)
+                    inferred = self.inferred_schema(rewritten, {**available, "__item": item_schema}, node,
+                                                    f"/steps/{step}/inputs/{pointer(key)}", step)
+                    self.check_expression(rewritten, inferred, child_inputs[key], node,
+                                          f"/steps/{step}/inputs/{pointer(key)}", step, None)
+                steps[step] = {"selector": selector, "effect": "read", "args": {},
+                               "each": {"plan": compiled.plan, "over": config["over"],
+                                        "inputs": config["inputs"], "concurrency": config["concurrency"]}}
+                schemas[step] = {"type": "array", "items": child.output_schema}
+                continue
+            custom = self.custom.get(selector.get("custom"))
+            if custom:
+                tool = "custom." + custom["name"]
+                contract = {"summary": "Sandboxed custom node", "effect": "read",
+                            "arguments": custom["arguments"], "result": custom["result"],
+                            "decoder": "custom"}
+                manifest = {"package": "custom", "version": custom["digest"],
+                            "tools": {custom["name"]: contract}}
+                pin = {"version": custom["digest"], "manifestDigest": digest(manifest),
+                       "connection": "custom", "connectionId": "builtin_micropython",
+                       "policyVersion": "1", "contractFingerprint": custom["digest"]}
+            else:
+                tool = selector["tool"]
+                pin = self.resolve_pin(step, selector) if self.resolve_pin else None
             package = tool.partition(".")[0]
             recommended = self.catalog.manifests.get(
                 (package, self.catalog.recommended.get(package)), {}
             )
-            if pin is None and "version" in selector and recommended.get("kind") == "remote":
+            if custom:
+                pass
+            elif pin is None and "version" in selector and recommended.get("kind") == "remote":
                 manifest = recommended
             else:
                 manifest, contract = self.catalog.resolve(
                     tool, pin["version"] if pin else selector.get("version")
+                )
+            if step in self.parallel and contract["effect"] == "write":
+                self.fail(
+                    "UNSUPPORTED_GRAPH_SHAPE", node, step=step,
+                    hint="Place write steps after a join so they run alone.",
                 )
             if manifest.get("kind") == "remote" and "version" in selector:
                 self.fail(
@@ -947,9 +1246,22 @@ class Compiler:
                 "effect": contract["effect"],
                 "args": bound,
             }
-            available[step] = contract["result"]
+            if custom:
+                steps[step]["custom"] = custom
+            schemas[step] = contract["result"]
+        for branch in self.branches:
+            source = branch["from"]
+            available = dict(self.inputs)
+            available.update({name: schemas[name] for name in self.available_at[source] | {source}})
+            self.inferred_schema(
+                branch["test"]["left"], available, self.branch_sites[source],
+                f"/branches/{source}/test", source,
+            )
         recipe, output, node = self.root
-        self.inferred_schema(output, available, node, "/output", None)
+        available = dict(self.inputs)
+        final = self.final_available if self.final_available is not None else set(schemas)
+        available.update({name: schemas[name] for name in final})
+        self.output_schema = self.inferred_schema(output, available, node, "/output", None)
         self.source_map["/output"] = self.location(node)
         input_schema = {
             "type": "object",
@@ -964,6 +1276,8 @@ class Compiler:
             "route": route,
             "output": output,
         }
+        if self.graph_spec is not None:
+            plan["graph"] = self.graph_spec
         return Compilation(
             recipe,
             self.source,
@@ -993,9 +1307,25 @@ def check_lock(lock):
         if plan["version"] != IR_VERSION or plan_digest(plan) != lock["planDigest"]:
             raise ValueError
         catalog = Catalog(lock["manifests"])
-        for step in plan["steps"].values():
+        for _, step in leaf_steps(plan):
             pin = step["pin"]
             manifest, contract = catalog.resolve(step["tool"], pin["version"])
+            if "custom" in step:
+                spec = step["custom"]
+                from .nodes import provenance
+                if (spec["runtime"] != provenance()
+                    or digest({k: v for k, v in spec.items() if k != "digest"}) != spec["digest"]
+                    or pin["contractFingerprint"] != spec["digest"]
+                    or step["selector"] != {"custom": spec["name"]}
+                    or step["tool"] != "custom." + spec["name"]
+                    or contract["arguments"] != spec["arguments"]
+                    or contract["result"] != spec["result"]
+                    or pin["connectionId"] != "builtin_micropython"
+                    or pin["connection"] != "custom" or pin["policyVersion"] != "1"):
+                    raise ValueError
+                if digest(manifest) != pin["manifestDigest"] or step["effect"] != "read":
+                    raise ValueError
+                continue
             if contract.get(
                 "upstreamFingerprint", pin.get("contractFingerprint")
             ) != pin.get("contractFingerprint"):
@@ -1036,7 +1366,7 @@ def compile_locked(source, filename, lock):
         )
 
     def resolve(step, selector):
-        previous = lock["plan"]["steps"].get(step)
+        previous = flat_steps(lock["plan"]).get(step)
         if not previous or selector != previous["selector"]:
             raise conflict("PIN_RESOLUTION_REQUIRED", step=step)
         return previous["pin"]
@@ -1063,12 +1393,29 @@ def preview(compilation, inputs=None, lock=None):
     if inputs is not None:
         validate_inputs(inputs, plan["inputs"])
     calls = []
-    for step in plan["route"]:
-        definition = plan["steps"][step]
+    def preview_steps(current, prefix=(), count=1, values=None):
+        for name in current["route"]:
+            definition = current["steps"][name]
+            path = (*prefix, name)
+            if "each" in definition:
+                config = definition["each"]
+                size = MAX_ITEMS
+                try:
+                    collection = resolve_value(config["over"], values or {}, name, "")
+                    if isinstance(collection, list):
+                        size = len(collection)
+                except Diagnostic:
+                    pass
+                yield from preview_steps(config["plan"], path, count * size)
+            else:
+                yield path, definition, count, values
+
+    for path, definition, count, values in preview_steps(plan, values=inputs):
+        step = step_key(path)
         args = {}
         for key, expr in definition["args"].items():
             try:
-                args[key] = resolve_value(expr, inputs or {}, step, "")
+                args[key] = resolve_value(expr, values or {}, step, "")
             except Diagnostic:
                 args[key] = expr
         calls.append(
@@ -1077,6 +1424,7 @@ def preview(compilation, inputs=None, lock=None):
                 **definition,
                 "args": args,
                 "bindingResolved": bool(definition["pin"].get("connectionId")),
+                **({"path": list(path), "possibleInvocations": count} if len(path) > 1 else {}),
             }
         )
     # An input named by many arguments is written out in full for each.

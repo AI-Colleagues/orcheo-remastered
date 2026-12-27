@@ -1,0 +1,199 @@
+{
+  "package": "github",
+  "version": "1.1.0",
+  "tools": {
+    "get_latest_release": {
+      "summary": "Get the latest published release of a GitHub repository.",
+      "effect": "read",
+      "arguments": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string",
+            "minLength": 1
+          },
+          "repo": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "owner",
+          "repo"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "tag_name": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tag_name"
+        ],
+        "additionalProperties": false
+      },
+      "decoder": "release",
+      "policy": "approved_repositories",
+      "example": "read_release = tool(\"github.get_latest_release\", version=\"1.1.0\", connection=\"source\")\ngraph.add_node(\"fetch\", read_release(owner=state.owner, repo=state.repo))"
+    },
+    "list_pull_requests": {
+      "summary": "List all open pull requests in an approved repository.",
+      "effect": "read",
+      "arguments": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string",
+            "minLength": 1
+          },
+          "repo": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "owner",
+          "repo"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "number": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "title": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "number",
+                "title"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "decoder": "json",
+      "policy": "approved_repositories",
+      "upstreamFingerprint": "e79773d1070f2cef63d7876144248fb34383afc0cc0bb03cbd39e0914491eb1d",
+      "example": "list_pull_requests = tool(\"github.list_pull_requests\", version=\"1.1.0\", connection=\"source\")\ngraph.add_node(\"list_pull_requests\", list_pull_requests(owner=state.owner, repo=state.repo))"
+    },
+    "get_checks": {
+      "summary": "Get the combined check runs and commit status verdict for a pull request.",
+      "effect": "read",
+      "arguments": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string",
+            "minLength": 1
+          },
+          "repo": {
+            "type": "string",
+            "minLength": 1
+          },
+          "number": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "owner",
+          "repo",
+          "number"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "failed": {
+            "type": "boolean"
+          },
+          "passed": {
+            "type": "boolean"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "failed",
+          "passed",
+          "summary"
+        ],
+        "additionalProperties": false
+      },
+      "decoder": "json",
+      "policy": "approved_repositories",
+      "upstreamFingerprint": "fd55e82c9fd5012250e5eb0eb087345aa8389c3d8b65dc68c36c4fc6a2724855",
+      "example": "get_checks = tool(\"github.get_checks\", version=\"1.1.0\", connection=\"source\")\ngraph.add_node(\"get_checks\", get_checks(owner=state.owner, repo=state.repo, number=state.number))"
+    },
+    "get_reviews": {
+      "summary": "Get the latest review verdicts for a pull request.",
+      "effect": "read",
+      "arguments": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string",
+            "minLength": 1
+          },
+          "repo": {
+            "type": "string",
+            "minLength": 1
+          },
+          "number": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "owner",
+          "repo",
+          "number"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "approved": {
+            "type": "boolean"
+          },
+          "changes_requested": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "approved",
+          "changes_requested"
+        ],
+        "additionalProperties": false
+      },
+      "decoder": "json",
+      "policy": "approved_repositories",
+      "upstreamFingerprint": "fd55e82c9fd5012250e5eb0eb087345aa8389c3d8b65dc68c36c4fc6a2724855",
+      "example": "get_reviews = tool(\"github.get_reviews\", version=\"1.1.0\", connection=\"source\")\ngraph.add_node(\"get_reviews\", get_reviews(owner=state.owner, repo=state.repo, number=state.number))"
+    }
+  }
+}

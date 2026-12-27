@@ -8,15 +8,22 @@ Run with uv run --script. To check a candidate runtime, change the pins above.
 """
 
 import ast
+import hashlib
+import importlib.metadata
 import json
 import unittest
 from pathlib import Path
 
-from micropython_wasm import MicroPythonWasmError, run
+from micropython_wasm import MicroPythonWasmError, default_wasm_path, run
 
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "pr_triage.py"
 LIMITS = dict(memory_bytes=16 * 1024 * 1024, fuel=20_000_000, wall_timeout_seconds=1.0)
+PINS = {
+    "micropython-wasm": "0.1a2",
+    "wasmtime": "51.0.0",
+    "wasmSha256": "1c054a4d21d4a6589bc568821ebf562889988ddaaf8a17a2e2985a56cf228051",
+}
 
 
 def extract_nodes():
@@ -51,6 +58,12 @@ def invoke(name, **args):
 
 
 class MicroPythonNodes(unittest.TestCase):
+    def test_artifact(self):
+        actual = {name: importlib.metadata.version(name)
+                  for name in ("micropython-wasm", "wasmtime")}
+        actual["wasmSha256"] = hashlib.sha256(Path(default_wasm_path()).read_bytes()).hexdigest()
+        self.assertEqual(actual, PINS)
+
     def test_triage(self):
         rows = []
         for number, (failed, passed, changes, approved, status) in enumerate(

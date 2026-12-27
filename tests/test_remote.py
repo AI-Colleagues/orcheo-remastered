@@ -29,7 +29,7 @@ from cryptography.x509.oid import NameOID
 
 from orcheo import remote, schemas
 from orcheo.catalog import Catalog
-from orcheo.compiler import approval, compile_locked, compile_source
+from orcheo.compiler import approval, compile_locked, compile_source, invocation_key
 from orcheo.core import Diagnostic, new_id
 from orcheo.doctor import Report, check_connections
 from orcheo.mcp_server import HINTS
@@ -1688,6 +1688,50 @@ def test_a_remote_recipe_resolves_publishes_and_runs(tmp_path):
 
 
 @needs_database
+def test_remote_revision_scans_include_child_graphs(tmp_path):
+    source = """from orcheo import StateGraph, START, END, each, item, state, tool
+read = tool("tracker.get_issue", connection="tracker")
+child = StateGraph(inputs={"key": str})
+child.add_node("fetch", read(key=state.key))
+child.add_edge(START, "fetch")
+child.add_edge("fetch", END)
+sub = child.compile(output=state.fetch.title)
+graph = StateGraph(inputs={"keys": list[str]})
+graph.add_node("rows", each(sub, over=state.keys, inputs={"key": item}, concurrency=2))
+graph.add_edge(START, "rows")
+graph.add_edge("rows", END)
+workflow = graph.compile(name="nested-remote", output=state.rows)
+"""
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+        connection = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        connection_id = connection["id"]
+        candidate = service.resolve(TOKEN, "nested-remote", source, "new")
+        lock = candidate["lock"]
+        key = invocation_key(("rows", 0, "fetch"))
+        fixture = {"success.json": {
+            "inputs": {"keys": ["ENG-7"]},
+            "steps": {key: {
+                "expectTarget": {"tool": "tracker.get_issue", "connection": "tracker",
+                                 "connectionId": connection_id},
+                "expectArgs": {"key": "ENG-7"},
+                "returns": {"key": "ENG-7", "title": "Fix it"},
+            }},
+            "expectCalls": [key], "expectOutputs": ["Fix it"],
+        }}
+        published = service.publish(TOKEN, "nested-remote", source, "new", lock,
+                                    candidate["planDigest"], fixture, candidate["planDigest"])
+        with service.storage.transaction() as (conn, _, _):
+            pinned = service.remotes.pinned(conn, connection_id)
+        assert any(p["revision"] == published["revision"] for p in pinned)
+        tools = service.remotes.tools(TOKEN, connection_id)["tools"]
+        assert next(t for t in tools if t["tool"] == "tracker.get_issue")["revisions"]
+        server.change("get_issue", annotations={"readOnlyHint": False})
+        refreshed = service.remotes.refresh(TOKEN, connection_id)
+        assert any(a["step"] == "rows/fetch" for a in refreshed["affected"])
+
+
+@needs_database
 def test_arguments_from_a_dictionary_reach_the_server_under_their_names(tmp_path):
     service = workspace(tmp_path)
     source = SOURCE.replace(
@@ -2093,14 +2137,15 @@ def scan(service, server, *texts):
 
 
 @needs_database
-@pytest.mark.parametrize("document", [False, True])
-def test_oauth_sign_in_binds_state_to_the_session_and_runs(tmp_path, document, caplog, capfd):
+@pytest.mark.parametrize("document,also_register", [(False, False), (True, False), (True, True)])
+def test_oauth_sign_in_binds_state_to_the_session_and_runs(tmp_path, document, also_register, caplog, capfd):
     import logging
 
     caplog.set_level(logging.DEBUG)
     service = workspace(tmp_path)
     with RemoteServer(auth="oauth") as server:
         server.metadata_document = document
+        server.also_register = also_register
         probed = service.remotes.probe(TOKEN, server.url)
         # Before sign-in the server's name is unknown, and an address proposes none.
         assert probed["signIn"] == "oauth" and probed["package"] is None
@@ -2116,7 +2161,7 @@ def test_oauth_sign_in_binds_state_to_the_session_and_runs(tmp_path, document, c
         assert query["resource"] == [server.url]
         assert query["code_challenge_method"] == ["S256"]
         assert query["redirect_uri"] == ["http://127.0.0.1:9/connections/oauth/callback"]
-        if document:
+        if document and not also_register:
             assert query["client_id"] == ["http://127.0.0.1:9/oauth/client-metadata.json"]
             assert server.clients == {}
         else:

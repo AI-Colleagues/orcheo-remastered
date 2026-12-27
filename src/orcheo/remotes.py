@@ -29,6 +29,8 @@ from cryptography.fernet import Fernet, InvalidToken
 from psycopg.types.json import Jsonb
 
 from . import bundled
+from . import github_pr
+from .compiler import flat_steps
 from .core import Diagnostic, canonical, conflict, digest, new_id, parse_json
 from .remote import (
     DEFAULT_TIMEOUT,
@@ -473,7 +475,10 @@ class Remotes:
 
     @staticmethod
     def snapshot(record, alias, tools, session):
-        generated = manifest(record["package"], alias, tools)
+        generated = manifest(
+            record["package"], alias, tools,
+            github_triage=github_pr.oauth_connection(record),
+        )
         return {
             "connection": record["id"],
             "package": record["package"],
@@ -648,7 +653,7 @@ class Remotes:
         """Revisions with a step pinned to this connection."""
         found = set()
         for record in self.service.revisions(conn):
-            for step in record["lock"]["plan"]["steps"].values():
+            for step in flat_steps(record["lock"]["plan"]).values():
                 if step["pin"]["connectionId"] == connection_id:
                     found.add(
                         (
@@ -830,16 +835,17 @@ class Remotes:
             used = {}
             for revision in self.pinned(conn, connection_id):
                 lock = self.service.revision(conn, revision["recipe"], revision["revision"])["lock"]
-                for step in lock["plan"]["steps"].values():
+                for step in flat_steps(lock["plan"]).values():
                     if step["pin"]["connectionId"] == connection_id:
                         used.setdefault(step["tool"], []).append(
                             {**revision, "fingerprint": step["pin"]["contractFingerprint"]}
                         )
             view = self.view(conn, record)
         tools = []
-        for tool in (latest or {}).get("tools", []):
-            qualified = f"{record['package']}.{tool['name']}"
-            contract = latest["manifest"]["tools"][tool["name"]]
+        listed = {tool["name"]: tool for tool in (latest or {}).get("tools", [])}
+        for name, contract in (latest or {}).get("manifest", {}).get("tools", {}).items():
+            tool = listed.get(name, {})
+            qualified = f"{record['package']}.{name}"
             tools.append(
                 {
                     "tool": qualified,
@@ -847,7 +853,7 @@ class Remotes:
                     "summary": contract["summary"],
                     "effect": contract["effect"],
                     "fingerprint": contract["upstreamFingerprint"],
-                    "disabled": qualified in record["disabledTools"],
+                    "disabled": github_pr.oauth_disabled(record, qualified),
                     "revisions": used.get(qualified, []),
                 }
             )
@@ -938,8 +944,12 @@ class Remotes:
     def register(self, metadata, previous, server):
         redirect = self.callback_url()
         parts = urlsplit(self.public_url)
+        loopback = parts.hostname in ("localhost", "127.0.0.1", "::1")
+        # A remote authorization server cannot fetch a loopback metadata URL.
+        # Prefer dynamic registration when it is available for local deployments.
         if metadata.get("client_id_metadata_document_supported") is True and (
-            parts.scheme == "https" or parts.hostname in ("localhost", "127.0.0.1", "::1")
+            (parts.scheme == "https" and not loopback)
+            or (loopback and not isinstance(metadata.get("registration_endpoint"), str))
         ):
             return {"id": self.metadata_url(), "auth": "none", "kind": "metadata"}
         endpoint = metadata.get("registration_endpoint")
@@ -1271,7 +1281,7 @@ class Remotes:
             affected = []
             for revision in self.pinned(conn, connection_id):
                 lock = self.service.revision(conn, revision["recipe"], revision["revision"])["lock"]
-                for name, step in sorted(lock["plan"]["steps"].items()):
+                for name, step in sorted(flat_steps(lock["plan"]).items()):
                     tool = step["tool"].partition(".")[2]
                     if step["pin"]["connectionId"] == connection_id and (
                         tool not in new

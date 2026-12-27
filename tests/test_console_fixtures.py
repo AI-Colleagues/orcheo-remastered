@@ -95,3 +95,13 @@ def test_what_the_plan_would_send_follows_the_fixture():
     ]
     del fixture["steps"]["fetch"]["returns"]["body"]
     assert node("plannedArgs(lock, 'save', fixture) ?? null", lock=lock, fixture=fixture) is None
+
+
+def test_a_starting_fixture_omits_custom_nodes_and_handles_collections():
+    from project.checks.m7_triage import compile_triage
+
+    compiled = compile_triage()
+    lock = {"plan": compiled.plan, "manifests": compiled.manifests}
+    fixture = node("fixtureSkeleton(lock)", lock=lock)
+    assert "verdict" not in fixture["steps"] and "digest" not in fixture["steps"]
+    assert run(compiled, fixture)["ok"]

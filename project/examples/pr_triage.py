@@ -1,15 +1,15 @@
-"""Proposed Orcheo syntax. Tool names and result fields are illustrative."""
+"""Review pull requests and file tickets. The Slack binding remains a placeholder."""
 
 from orcheo import END, START, StateGraph, each, item, node, state, tool
 
 
 # 1. Node definitions
 
-list_pulls = tool("github.list_pull_requests")
-get_checks = tool("github.get_checks")
-get_reviews = tool("github.get_reviews")
-create_issue = tool("linear.create_issue")
-post_message = tool("slack.post_message")
+list_pulls = tool("github.list_pull_requests", version="1.1.0", connection="source")
+get_checks = tool("github.get_checks", version="1.1.0", connection="source")
+get_reviews = tool("github.get_reviews", version="1.1.0", connection="source")
+create_issue = tool("linear.CreateIssue", connection="tracker")
+post_message = tool("slack.post_message", connection="notifications")
 
 
 @node
@@ -32,16 +32,16 @@ def render(rows: list[dict]) -> str:
 
 # 2. Review one pull request
 
-review = StateGraph(inputs={"repo": str, "pr": dict})
-review.add_node("checks", get_checks(repo=state.repo, number=state.pr.number))
-review.add_node("reviews", get_reviews(repo=state.repo, number=state.pr.number))
+review = StateGraph(inputs={"owner": str, "repo": str, "pr": dict, "team": str})
+review.add_node("checks", get_checks(owner=state.owner, repo=state.repo, number=state.pr.number))
+review.add_node("reviews", get_reviews(owner=state.owner, repo=state.repo, number=state.pr.number))
 review.add_node(
     "verdict",
     classify(number=state.pr.number, checks=state.checks, reviews=state.reviews),
 )
 review.add_node(
     "ticket",
-    create_issue(title=state.pr.title, description=state.checks.summary),
+    create_issue(title=state.pr.title, description=state.checks.summary, team={"key": state.team}),
 )
 
 review.add_edge(START, "checks")
@@ -59,14 +59,14 @@ review_pr = review.compile(output=state.verdict)
 
 # 3. Review a batch and send one digest
 
-batch = StateGraph(inputs={"repo": str, "channel": str})
-batch.add_node("pulls", list_pulls(repo=state.repo, state="open"))
+batch = StateGraph(inputs={"owner": str, "repo": str, "team": str, "channel": str})
+batch.add_node("pulls", list_pulls(owner=state.owner, repo=state.repo))
 batch.add_node(
     "rows",
     each(
         review_pr,
         over=state.pulls.items,
-        inputs={"repo": state.repo, "pr": item},
+        inputs={"owner": state.owner, "repo": state.repo, "pr": item, "team": state.team},
         concurrency=5,
     ),
 )

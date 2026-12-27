@@ -31,7 +31,7 @@ USERNS_SYSCTLS = {
         "sys/kernel/apparmor_restrict_unprivileged_userns"
     ),
 }
-SCHEMA_VERSIONS = {1, 2, 3, 4, 5, 6}
+SCHEMA_VERSIONS = {1, 2, 3, 4, 5, 6, 7}
 MIN_POSTGRESQL = 170000
 # Repairs for the worker's own profile diagnostics, raised by launch().
 PROFILE_HINTS = {
@@ -526,8 +526,16 @@ def check_database(report, env, storage):
             )
             conn.close()
             return None
+        from .storage import exposed_tables, missing_invocation_paths
+
+        if missing_invocation_paths(conn, storage.workspace):
+            report.add(
+                "schema", "fail", "SCHEMA_MIGRATION_REQUIRED",
+                "Run orcheo migrate for this workspace to backfill invocation paths.",
+            )
+            conn.close()
+            return None
         report.add("schema", "pass", version=max(versions))
-        from .storage import exposed_tables
 
         exposed = exposed_tables(conn)
         if exposed:

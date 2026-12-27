@@ -16,6 +16,9 @@ def _declaration(*args, **kwargs):
 tool = _declaration
 Input = _declaration
 StateGraph = _declaration
+node = _declaration
+each = _declaration
+item = _declaration
 
 
 class _State:

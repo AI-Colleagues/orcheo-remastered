@@ -30,6 +30,12 @@ from orcheo.mcp_server import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_item_limit_hint_explains_both_bounds():
+    assert all(text in HINTS["ITEM_LIMIT"] for text in ("100 items", "10,000", "Reduce"))
+
+
 EXAMPLE = ROOT / "project/examples/release.py"
 SOURCE = EXAMPLE.read_text()
 FIXTURES = {
@@ -217,7 +223,7 @@ def test_offline_tools_author_without_a_server(offline):
     matches = data(offline, "search_nodes", {"query": "release"})["matches"]
     assert "github.get_latest_release" in [match["tool"] for match in matches]
     contract = data(offline, "show_node", {"tool": "github.get_latest_release"})
-    assert contract["version"] == "1.0.0" and contract["effect"] == "read"
+    assert contract["version"] == "1.1.0" and contract["effect"] == "read"
 
     validated = data(offline, "validate_recipe", {"source": SOURCE})
     assert validated["recipe"] == "release-notes"

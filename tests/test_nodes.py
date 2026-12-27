@@ -1,0 +1,156 @@
+import ast
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from orcheo.compiler import compile_source
+from orcheo.core import Diagnostic
+from orcheo.nodes import definition, guest, invoke
+from orcheo.runtime import test_fixture as run_fixture
+
+
+def spec(source):
+    return definition(ast.parse(source).body[0])
+
+
+@pytest.mark.parametrize("body", [
+    "return external", "import os\n    return 1", "return x.__class__",
+    "return open('x')", "return [v for v in x if missing]",
+    "return (lambda: 1)()", "return x ** 100",
+])
+def test_rejects_unsupported_nodes_without_running(body):
+    with pytest.raises(Diagnostic) as exc:
+        spec("@node\ndef f(x: int) -> int:\n    " + body)
+    assert exc.value.data["code"] == "INVALID_CUSTOM_NODE"
+
+
+def test_isolated_guest_limits_and_no_shared_state():
+    assert guest("marker = 1\nprint(marker)") == "1\n"
+    assert guest("print('marker' in globals())") == "False\n"
+    for code in ("while True: pass", "print('x' * 100000)"):
+        with pytest.raises(Diagnostic) as exc:
+            guest(code)
+        assert exc.value.data["code"] == "NODE_LIMIT"
+    with pytest.raises(Diagnostic) as exc:
+        guest("raise Exception('private guest output')")
+    assert "private" not in str(exc.value.data)
+
+
+def test_parent_deadline_terminates_guest(monkeypatch):
+    from orcheo import nodes
+
+    monkeypatch.setattr(nodes, "WALL_SECONDS", 0.000001)
+    with pytest.raises(Diagnostic) as exc:
+        nodes.guest("print('private')")
+    assert exc.value.data == {"code": "NODE_LIMIT"}
+
+
+def test_concurrent_guest_processes_exit_cleanly():
+    def run(index):
+        if index % 2:
+            with pytest.raises(Diagnostic) as exc:
+                guest("raise Exception('private')")
+            assert exc.value.data == {"code": "NODE_FAILED"}
+        else:
+            assert guest(f"print({index})") == f"{index}\n"
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(run, range(16)))
+
+
+def test_custom_nodes_run_in_fixtures_and_cannot_be_stubbed():
+    source = """from orcheo import StateGraph, START, END, node, state
+@node
+def classify(x: int) -> str:
+    if x < 0:
+        return "failed"
+    return "ready"
+graph = StateGraph(inputs={"x": int})
+graph.add_node("verdict", classify(x=state.x))
+graph.add_edge(START, "verdict")
+graph.add_edge("verdict", END)
+workflow = graph.compile(name="classify", output=state.verdict)
+"""
+    compiled = compile_source(source)
+    fixture = {"inputs": {"x": -1}, "steps": {}, "expectCalls": [], "expectOutputs": "failed"}
+    def run(compilation, data):
+        return asyncio.run(run_fixture(compilation.plan, compilation.manifests, data))
+
+    assert run(compiled, fixture)["ok"]
+    stub = {**fixture, "steps": {"verdict": {"returns": "failed"}}}
+    assert not run(compiled, stub)["ok"]
+    changed = compile_source(source.replace('"failed"', '"pending"'))
+    assert not run(changed, fixture)["ok"]
+    bad = compile_source(source.replace('return "failed"', "return 1"))
+    result = run(bad, fixture)
+    assert result["workflowDiagnostics"][0]["code"] == "INVALID_NODE_RESULT"
+
+
+def test_trusted_example_nodes():
+    source = (Path(__file__).parents[1] / "project/examples/pr_triage.py").read_text()
+    functions = {fn.name: definition(fn) for fn in ast.parse(source).body
+                 if isinstance(fn, ast.FunctionDef)}
+    assert invoke(functions["classify"], {
+        "number": 4, "checks": {"failed": True}, "reviews": {}
+    }) == {"number": 4, "status": "ci_failed"}
+    assert invoke(functions["render"], {"rows": [{"number": 4, "status": "ready"}]}) == "#4 — ready"
+
+
+def test_malformed_guest_output_is_rejected(monkeypatch):
+    from orcheo import nodes
+
+    function = spec("@node\ndef f(x: int) -> int:\n    return x")
+    for output in ("private traceback", '{"result": 1}\nextra', '{"other": 1}'):
+        monkeypatch.setattr(nodes, "guest", lambda _code: output)
+        with pytest.raises(Diagnostic) as exc:
+            nodes.invoke(function, {"x": 1})
+        assert exc.value.data == {"code": "NODE_INVALID_RESULT"}
+
+
+def test_stored_node_cannot_bypass_ast_validation():
+    from orcheo.core import digest
+
+    function = spec("@node\ndef f(x: int) -> int:\n    return x")
+    function["source"] = "def f(x):\n    import os\n    return x"
+    function["digest"] = digest({k: v for k, v in function.items() if k != "digest"})
+    with pytest.raises(Diagnostic) as exc:
+        invoke(function, {"x": 1})
+    assert exc.value.data["code"] == "INVALID_CUSTOM_NODE"
+
+
+@pytest.mark.parametrize("body,code", [
+    ("return 1 / 0", "NODE_FAILED"),
+    ("while True: pass", "NODE_LIMIT"),
+    ("return 1", "INVALID_NODE_RESULT"),
+    ("return 'x'", "NODE_LIMIT"),
+])
+def test_failed_custom_node_blocks_dependent_write(body, code, monkeypatch):
+    from orcheo.runtime import Executor, execute
+
+    source = f"""from orcheo import StateGraph, START, END, node, state, tool
+@node
+def compute() -> str:
+    {body}
+write = tool("filesystem.write_file", version="1.0.0")
+graph = StateGraph()
+graph.add_node("bad", compute())
+graph.add_node("save", write(path="/exports/x.md", content=state.bad))
+graph.add_edge(START, "bad")
+graph.add_edge("bad", "save")
+graph.add_edge("save", END)
+workflow = graph.compile(name="bad-node", output=state.save)
+"""
+    compiled = compile_source(source)
+    if body == "return 'x'":
+        from orcheo import nodes
+        monkeypatch.setattr(nodes, "WALL_SECONDS", 0.000001)
+
+    class NoWrites(Executor):
+        async def invoke(self, *_):
+            pytest.fail("A dependent write was dispatched")
+
+    with pytest.raises(Diagnostic) as exc:
+        asyncio.run(execute(compiled.plan, compiled.manifests, {}, NoWrites()))
+    assert exc.value.data["code"] == code

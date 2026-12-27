@@ -28,7 +28,7 @@ from jsonschema.exceptions import best_match
 from . import __version__
 from .catalog import Catalog
 from .cli import api, api_url, local_catalog
-from .compiler import Compiler, compile_locked, compile_source, preview, write_set
+from .compiler import Compiler, compile_locked, compile_source, flat_steps, preview, write_set
 from .core import MAX_BYTES, Diagnostic, digest, new_id, parse_json
 from .runtime import test_fixtures
 from .schemas import caller_checks
@@ -137,6 +137,12 @@ connection that list_connections shows for that alias, never from the lock
 under test."""
 
 HINTS = {
+    "ITEM_LIMIT": "Reduce the number of items or nested collections. Each collection allows at most 100 items and a run allows 10,000 child invocations.",
+    "INVALID_CUSTOM_NODE": "Use a typed @node function with supported expressions and no external names.",
+    "NODE_RUNTIME_MISMATCH": "Ask the operator to install the pinned runtime and resolve the recipe again.",
+    "NODE_LIMIT": "Reduce the computation or output size and test the recipe again.",
+    "NODE_FAILED": "Check the custom function with a fixture and correct its computation.",
+    "NODE_INVALID_RESULT": "Return a JSON-compatible value matching the function's annotation.",
     "ACCESS_DENIED": "The token's grant doesn't allow this operation. workspace_status lists its permissions.",
     "SERVICE_UNAVAILABLE": "The Orcheo API didn't answer, or something else answered for it. Check that it is running and that ORCHEO_URL, or ORCHEO_PORT without it, points to it.",
     "WORKSPACE_PAUSED": "Execution is paused. Until an administrator resumes it, new request keys and runs are refused and queued runs wait.",
@@ -233,17 +239,17 @@ def failure(detail):
 def pins(lock):
     """Summarize each step's pin in route order for review."""
     plan = lock["plan"]
+    steps = flat_steps(plan)
     return {
         step: {
-            "tool": plan["steps"][step]["tool"],
-            "effect": plan["steps"][step]["effect"],
+            "tool": steps[step]["tool"],
+            "effect": steps[step]["effect"],
             **{
-                key: plan["steps"][step]["pin"].get(key)
+                key: steps[step]["pin"].get(key)
                 for key in ("version", "connection", "connectionId", "policyVersion")
             },
         }
-        for step in plan["route"]
-        if step in plan["steps"]
+        for step in steps
     }
 
 
@@ -796,7 +802,13 @@ def new_request_key(server, args, cancelled):
         "inputs": INPUTS,
         "writes": {
             "type": "array",
-            "items": {"type": "string", "minLength": 1},
+            "items": {"oneOf": [
+                {"type": "string", "minLength": 1},
+                {"type": "object", "properties": {
+                    "path": {"type": "array", "items": {"type": "string"}, "minItems": 2},
+                    "limit": {"type": "integer", "minimum": 1}},
+                 "required": ["path", "limit"], "additionalProperties": False},
+            ]},
             "uniqueItems": True,
             "description": "The revision's write steps, exactly as preview_revision lists them in writeSet. Empty for a recipe that only reads.",
         },

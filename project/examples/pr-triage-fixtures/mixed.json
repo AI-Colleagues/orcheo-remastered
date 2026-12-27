@@ -1,0 +1,307 @@
+{
+  "inputs": {
+    "owner": "acme",
+    "repo": "widget",
+    "team": "ORCH",
+    "channel": "engineering"
+  },
+  "steps": {
+    "pulls": {
+      "expectTarget": {
+        "tool": "github.list_pull_requests",
+        "connection": "source",
+        "connectionId": "fixture_github",
+        "version": "1.1.0"
+      },
+      "expectArgs": {
+        "owner": "acme",
+        "repo": "widget"
+      },
+      "returns": {
+        "items": [
+          {
+            "number": 1,
+            "title": "PR 1"
+          },
+          {
+            "number": 2,
+            "title": "PR 2"
+          },
+          {
+            "number": 3,
+            "title": "PR 3"
+          },
+          {
+            "number": 4,
+            "title": "PR 4"
+          },
+          {
+            "number": 5,
+            "title": "PR 5"
+          }
+        ]
+      }
+    },
+    "[\"rows\",0,\"checks\"]": {
+      "expectTarget": {
+        "tool": "github.get_checks",
+        "connection": "source",
+        "connectionId": "fixture_github",
+        "version": "1.1.0"
+      },
+      "expectArgs": {
+        "owner": "acme",
+        "repo": "widget",
+        "number": 1
+      },
+      "returns": {
+        "failed": true,
+        "passed": false,
+        "summary": "Checks for PR 1"
+      }
+    },
+    "[\"rows\",0,\"reviews\"]": {
+      "expectTarget": {
+        "tool": "github.get_reviews",
+        "connection": "source",
+        "connectionId": "fixture_github",
+        "version": "1.1.0"
+      },
+      "expectArgs": {
+        "owner": "acme",
+        "repo": "widget",
+        "number": 1
+      },
+      "returns": {
+        "approved": false,
+        "changes_requested": false
+      }
+    },
+    "[\"rows\",0,\"ticket\"]": {
+      "expectTarget": {
+        "tool": "linear.CreateIssue",
+        "connection": "tracker",
+        "connectionId": "fixture_linear"
+      },
+      "expectArgs": {
+        "title": "PR 1",
+        "description": "Checks for PR 1",
+        "team": {
+          "key": "ORCH"
+        }
+      },
+      "returns": {
+        "id": "ORCH-1"
+      }
+    },
+    "[\"rows\",1,\"checks\"]": {
+      "expectTarget": {
+        "tool": "github.get_checks",
+        "connection": "source",
+        "connectionId": "fixture_github",
+        "version": "1.1.0"
+      },
+      "expectArgs": {
+        "owner": "acme",
+        "repo": "widget",
+        "number": 2
+      },
+      "returns": {
+        "failed": true,
+        "passed": false,
+        "summary": "Checks for PR 2"
+      }
+    },
+    "[\"rows\",1,\"reviews\"]": {
+      "expectTarget": {
+        "tool": "github.get_reviews",
+        "connection": "source",
+        "connectionId": "fixture_github",
+        "version": "1.1.0"
+      },
+      "expectArgs": {
+        "owner": "acme",
+        "repo": "widget",
+        "number": 2
+      },
+      "returns": {
+        "approved": false,
+        "changes_requested": false
+      }
+    },
+    "[\"rows\",1,\"ticket\"]": {
+      "expectTarget": {
+        "tool": "linear.CreateIssue",
+        "connection": "tracker",
+        "connectionId": "fixture_linear"
+      },
+      "expectArgs": {
+        "title": "PR 2",
+        "description": "Checks for PR 2",
+        "team": {
+          "key": "ORCH"
+        }
+      },
+      "returns": {
+        "id": "ORCH-2"
+      }
+    },
+    "[\"rows\",2,\"checks\"]": {
+      "expectTarget": {
+        "tool": "github.get_checks",
+        "connection": "source",
+        "connectionId": "fixture_github",
+        "version": "1.1.0"
+      },
+      "expectArgs": {
+        "owner": "acme",
+        "repo": "widget",
+        "number": 3
+      },
+      "returns": {
+        "failed": false,
+        "passed": true,
+        "summary": "Checks for PR 3"
+      }
+    },
+    "[\"rows\",2,\"reviews\"]": {
+      "expectTarget": {
+        "tool": "github.get_reviews",
+        "connection": "source",
+        "connectionId": "fixture_github",
+        "version": "1.1.0"
+      },
+      "expectArgs": {
+        "owner": "acme",
+        "repo": "widget",
+        "number": 3
+      },
+      "returns": {
+        "approved": false,
+        "changes_requested": true
+      }
+    },
+    "[\"rows\",3,\"checks\"]": {
+      "expectTarget": {
+        "tool": "github.get_checks",
+        "connection": "source",
+        "connectionId": "fixture_github",
+        "version": "1.1.0"
+      },
+      "expectArgs": {
+        "owner": "acme",
+        "repo": "widget",
+        "number": 4
+      },
+      "returns": {
+        "failed": false,
+        "passed": true,
+        "summary": "Checks for PR 4"
+      }
+    },
+    "[\"rows\",3,\"reviews\"]": {
+      "expectTarget": {
+        "tool": "github.get_reviews",
+        "connection": "source",
+        "connectionId": "fixture_github",
+        "version": "1.1.0"
+      },
+      "expectArgs": {
+        "owner": "acme",
+        "repo": "widget",
+        "number": 4
+      },
+      "returns": {
+        "approved": true,
+        "changes_requested": false
+      }
+    },
+    "[\"rows\",4,\"checks\"]": {
+      "expectTarget": {
+        "tool": "github.get_checks",
+        "connection": "source",
+        "connectionId": "fixture_github",
+        "version": "1.1.0"
+      },
+      "expectArgs": {
+        "owner": "acme",
+        "repo": "widget",
+        "number": 5
+      },
+      "returns": {
+        "failed": false,
+        "passed": false,
+        "summary": "Checks for PR 5"
+      }
+    },
+    "[\"rows\",4,\"reviews\"]": {
+      "expectTarget": {
+        "tool": "github.get_reviews",
+        "connection": "source",
+        "connectionId": "fixture_github",
+        "version": "1.1.0"
+      },
+      "expectArgs": {
+        "owner": "acme",
+        "repo": "widget",
+        "number": 5
+      },
+      "returns": {
+        "approved": false,
+        "changes_requested": false
+      }
+    },
+    "notify": {
+      "expectTarget": {
+        "tool": "notifications.post_message",
+        "connection": "notifications",
+        "connectionId": "fixture_notifications"
+      },
+      "expectArgs": {
+        "channel": "engineering",
+        "text": "#1 — ci_failed\n#2 — ci_failed\n#3 — revise\n#4 — ready\n#5 — pending"
+      },
+      "returns": {
+        "ok": true
+      }
+    }
+  },
+  "expectCalls": [
+    "pulls",
+    "[\"rows\",0,\"checks\"]",
+    "[\"rows\",0,\"reviews\"]",
+    "[\"rows\",0,\"ticket\"]",
+    "[\"rows\",1,\"checks\"]",
+    "[\"rows\",1,\"reviews\"]",
+    "[\"rows\",1,\"ticket\"]",
+    "[\"rows\",2,\"checks\"]",
+    "[\"rows\",2,\"reviews\"]",
+    "[\"rows\",3,\"checks\"]",
+    "[\"rows\",3,\"reviews\"]",
+    "[\"rows\",4,\"checks\"]",
+    "[\"rows\",4,\"reviews\"]",
+    "notify"
+  ],
+  "expectOutputs": [
+    {
+      "number": 1,
+      "status": "ci_failed"
+    },
+    {
+      "number": 2,
+      "status": "ci_failed"
+    },
+    {
+      "number": 3,
+      "status": "revise"
+    },
+    {
+      "number": 4,
+      "status": "ready"
+    },
+    {
+      "number": 5,
+      "status": "pending"
+    }
+  ]
+}

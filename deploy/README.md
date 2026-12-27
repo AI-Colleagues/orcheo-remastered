@@ -1,5 +1,20 @@
 # Private MVP operator guide
 
+## Upgrade to schema 7
+
+Stop the API and worker for each workspace before installing this build.
+With that workspace's environment loaded, run `orcheo migrate --json` as
+the service account. Migration 7 backfills invocation paths in run history
+under the workspace history fence. Run it once for every workspace sharing
+the database, then run `orcheo doctor --json` and restart the services.
+An unverified history must be recovered before the backfill can proceed.
+
+The worker permits eight concurrent tool calls by default. Set
+`ORCHEO_TOOL_CONCURRENCY` to an integer from 1 to 100 in the workspace
+environment to change the limit. Collection concurrency is set in each
+recipe. Review the graph-qualified write paths and their invocation limits
+when authorizing a batch run.
+
 ## Installation
 
 Follow these steps once per workspace. Run each local `orcheo` command as the
@@ -344,7 +359,7 @@ dispatch lock.
 
 ## Curate server builds
 
-The bundled packages define normalized contracts for the two selected tools.
+The bundled packages define normalized contracts for selected tools.
 The curated upstream builds are
 [GitHub MCP Server v2.4.1](https://github.com/github/github-mcp-server/releases/tag/v2.4.1)
 and [Filesystem MCP Server 2.5.0](https://www.npmjs.com/package/@modelcontextprotocol/server-filesystem/v/2.5.0).
@@ -367,6 +382,19 @@ tool-list change notifications. It re-lists tools before each call when the
 server does not advertise notifications. Repeated pagination is retried once;
 inconsistent or changed contracts block dispatch. The client never advertises
 roots or interactive request capabilities.
+
+GitHub package 1.1.0 also offers `list_pull_requests`, `get_checks` and
+`get_reviews`. To enable them on a local GitHub connection, launch the
+profile with `--tools get_latest_release,list_pull_requests,pull_request_read`.
+Add the three curated names to the connection's `allowedTools` and map them
+in `contracts` to the fingerprints shown in
+`orcheo nodes show github.<name> --json` and the
+[curation evidence](../project/evidence/m7/README.md). Both `get_checks`
+and `get_reviews` use the upstream `pull_request_read` fingerprint.
+Configure a successful and a failing `contractTests` case for each enabled
+tool using a controlled test repository. Pause execution, apply the
+connection changes, restart the API if the profile changed, and run the
+runtime check before resuming.
 
 The worker launches tools as children using bubblewrap with a new PID namespace,
 a minimal environment, and reviewed read-only filesystem mounts. The Filesystem
@@ -712,8 +740,9 @@ installation and to `PLAYWRIGHT_BROWSERS_PATH`. The worker
 unit allows 2 GB and 512 tasks for the browser, and the API unit 1.5 GB and
 512 tasks, for the runtime check. A page that needs more memory than the worker
 has should fail alone: the unit sets `OOMPolicy=continue`, so that the kernel
-ending one of the browser's processes doesn't stop the worker. That hasn't been
-tried on a Linux host.
+ending one of the browser's processes doesn't stop the worker. The
+[Linux browser verification](../project/evidence/browser-linux-2026-12-27.md)
+records a successful isolated cgroup OOM drill.
 
 ## Remote MCP servers
 
@@ -738,9 +767,9 @@ To add a server, choose **Add remote server**, enter its URL and choose
   console tab that started the sign-in finishes it. Orcheo identifies itself
   with the client metadata document it serves at
   `https://orcheo.example.com/oauth/client-metadata.json`, or registers
-  dynamically when the provider doesn't accept metadata documents. Of the
-  providers that accept only clients registered by hand, GitHub is
-  supported, as below.
+  dynamically when the provider doesn't accept metadata documents. For a
+  loopback deployment, Orcheo also prefers dynamic registration when available.
+  GitHub is supported through a manually registered client, as below.
 - **Access token.** A server that requires authorization but publishes no
   OAuth metadata takes a token, which is encrypted and sent only to it.
 - **None.** The server is listed at once.
@@ -759,6 +788,21 @@ register. Without one, its sign-in fails with
 3. Generate a client secret, set `ORCHEO_GITHUB_CLIENT_ID` and
    `ORCHEO_GITHUB_CLIENT_SECRET` in the environment file, and restart the API
    and worker.
+
+For OAuth PR triage, give the app read access to **Pull requests**,
+**Checks** and **Commit statuses**, and install it on the intended
+repositories. Add the remote server at `https://api.githubcopilot.com/mcp/`
+with package `github_oauth` and alias `source`, then sign in. The hosted
+listing must include `list_pull_requests` and `pull_request_read` with
+the required methods and pagination parameters. When available, the catalog
+also lists `github_oauth.triage_list_pull_requests`,
+`github_oauth.triage_get_checks` and `github_oauth.triage_get_reviews`.
+Use the [OAuth triage recipe](../project/examples/pr_triage_oauth.py) with
+an authorized Linear connection named `tracker`. No personal access token
+is needed. Disable `github_oauth.list_pull_requests` or
+`github_oauth.pull_request_read` to disable the corresponding aliases too.
+For a separate test instance, register its own callback URL and configure
+its GitHub App credentials in that instance's environment.
 
 Then add the server, or sign in to a connection declared with
 `auth = "oauth"`. A connection keeps the way it signs in: one declared with

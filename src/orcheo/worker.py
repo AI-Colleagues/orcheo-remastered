@@ -10,7 +10,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import bundled
+from . import bundled, github_pr
+from .compiler import flat_steps, graph_path, invocation_key, invocation_path, write_limits
 from .core import Diagnostic, conflict
 from .mcp import StdioSession, launch
 from .runtime import Executor, check_result, execute
@@ -29,6 +30,24 @@ def enforce_policy(binding, definition, args):
     elif binding["package"] == "filesystem":
         if Path(args["path"]).suffix not in policy.get("extensions", []):
             raise conflict("DESTINATION_DENIED")
+
+
+def authorize_reservation(run, step, effect):
+    """Reserve each invocation once and count writes before transport send."""
+    path = invocation_path(step)
+    if step in run["steps"]:
+        raise conflict("DISPATCH_NOT_AUTHORIZED", step=step)
+    if effect != "write":
+        return path
+    limits = write_limits(run["writeSet"])
+    qualified = graph_path(path)
+    count = sum(
+        graph_path(item.get("path", invocation_path(key))) == qualified
+        for key, item in run["steps"].items()
+    )
+    if qualified not in limits or count >= limits[qualified]:
+        raise conflict("DISPATCH_NOT_AUTHORIZED", step=step)
+    return path
 
 
 def current_cgroup():
@@ -123,6 +142,8 @@ class LiveExecutor(Executor):
         self.run_id = run["id"]
         self.record = record
         self.sessions = {}
+        self.session_locks = {}
+        self.sessions_lock = threading.Lock()
         self.send_lock = threading.Lock()
         self.stopped = threading.Event()
         self.deadline = time.monotonic() + self.service.run_timeout
@@ -130,6 +151,14 @@ class LiveExecutor(Executor):
     def stop(self):
         with self.send_lock:
             self.stopped.set()
+
+    @staticmethod
+    def session_key(definition):
+        connection = definition["pin"]["connectionId"]
+        path = definition.get("_invocation", [])
+        # A transport has one response reader. Independent child
+        # invocations use independent sessions.
+        return connection if len(path) < 2 else connection + "|" + invocation_key(path)
 
     def prepare(self, definition, args):
         pin = definition["pin"]
@@ -144,10 +173,11 @@ class LiveExecutor(Executor):
             return self.prepare_remote(definition, binding, args)
         expected = {
             step["tool"]: step["pin"]["contractFingerprint"]
-            for step in self.record["lock"]["plan"]["steps"].values()
+            for step in flat_steps(self.record["lock"]["plan"]).values()
             if step["pin"]["connectionId"] == connection_id
         }
-        session = self.sessions.get(connection_id)
+        session_key = self.session_key(definition)
+        session = self.sessions.get(session_key)
         if session is None:
             if bundled.is_builtin(binding):
                 command, env = bundled.launch(synthetic=self.worker.synthetic)
@@ -164,7 +194,7 @@ class LiveExecutor(Executor):
                 timeout,
                 lifetime=max(1, self.deadline - time.monotonic()),
             )
-            self.sessions[connection_id] = session
+            self.sessions[session_key] = session
         session.prepare(expected)
         return session
 
@@ -173,12 +203,14 @@ class LiveExecutor(Executor):
         compare the step's own tool with its pinned fingerprint, listing
         again unless an acknowledged subscription shows no change, and check
         the arguments against the live input schema."""
-        connection_id = binding["id"]
+        connection_id = self.session_key(definition)
         session = self.sessions.get(connection_id)
         if session is None:
             session = self.service.remotes.session(
                 binding, lifetime=max(1, self.deadline - time.monotonic())
             )
+            if github_pr.oauth_connection(binding):
+                session = github_pr.OAuthSession(session)
             self.sessions[connection_id] = session
         tool = definition["tool"]
         session.prepare({tool: definition["pin"]["contractFingerprint"]}, {tool: args})
@@ -202,7 +234,52 @@ class LiveExecutor(Executor):
         # returns. The reply is settled outside that lock.
         return await asyncio.to_thread(self.dispatch, step, definition, contract, args)
 
+    async def invoke_custom(self, step, definition, args):
+        from .nodes import invoke
+
+        def compute():
+            storage = self.service.storage
+            with storage.transaction(write=True, execution=True, session=self.worker.session) as (conn, _, _):
+                run = self.service.run_record(conn, self.run_id)
+                self.gate(conn, run)
+                if step in run["steps"]:
+                    raise conflict("DISPATCH_NOT_AUTHORIZED", step=step)
+                run["steps"][step] = {"step": step, "path": definition["_invocation"],
+                                      "tool": definition["tool"], "effect": "read",
+                                      "state": "dispatching", "started": now()}
+                self.service.update_run(conn, run)
+            try:
+                result = invoke(definition["custom"], args)
+                check_result({"result": definition["custom"]["result"]}, result, step)
+            except Diagnostic as exc:
+                self.stop()
+                self.outcome(step, "failed", exc.data, sent=False)
+                raise
+            self.outcome(step, "succeeded", sent=False)
+            return result
+
+        return await asyncio.to_thread(compute)
+
     def dispatch(self, step, definition, contract, args):
+        # A stdio or HTTP session has one response reader. Serialize calls
+        # sharing a connection while allowing other connections to progress.
+        connection = self.session_key(definition)
+        with self.sessions_lock:
+            lock = self.session_locks.setdefault(connection, threading.Lock())
+        with lock:
+            try:
+                return self.dispatch_locked(step, definition, contract, args)
+            except BaseException:
+                # Prevent queued sibling calls from being sent after a failure.
+                self.stop()
+                raise
+            finally:
+                if "|" in connection:
+                    session = self.sessions.pop(connection, None)
+                    if session is not None:
+                        session.close()
+
+    def dispatch_locked(self, step, definition, contract, args):
         storage = self.service.storage
         path = f"/steps/{step}"
         reserved = False
@@ -218,12 +295,10 @@ class LiveExecutor(Executor):
                     self.gate(conn, run)
                     binding = self.service.check_pin(conn, definition)
                     enforce_policy(binding, definition, args)
-                    if step in run["steps"] or (
-                        definition["effect"] == "write" and step not in run["writeSet"]
-                    ):
-                        raise conflict("DISPATCH_NOT_AUTHORIZED", step=step)
+                    path_parts = authorize_reservation(run, step, definition["effect"])
                     run["steps"][step] = {
                         "step": step,
+                        "path": path_parts,
                         "tool": definition["tool"],
                         "effect": definition["effect"],
                         "state": "dispatching",
@@ -238,7 +313,33 @@ class LiveExecutor(Executor):
                     session.validate_call(definition["tool"], args)
                     sending = True
                     request_id = session.send_call(definition["tool"], args)
-            result = session.call_result(request_id, definition["tool"], contract)
+            def next_page(page, method):
+                # Each additional read observes the same cancellation, pin and
+                # repository gates as the initial dispatch.
+                self.prepare(definition, args)
+                with storage.lock():
+                    with storage.transaction(
+                        execution=True, session=self.worker.session, locked=True
+                    ) as (conn, _, _):
+                        run = self.service.run_record(conn, self.run_id)
+                        self.gate(conn, run)
+                        binding = self.service.check_pin(conn, definition)
+                        enforce_policy(binding, definition, args)
+                    with self.send_lock:
+                        if self.stopped.is_set() or time.monotonic() >= self.deadline:
+                            raise conflict("RUN_DEADLINE")
+                        return session.github_page(definition["tool"], args, page, method)
+
+            if isinstance(session, github_pr.OAuthSession) and definition["tool"] in github_pr.OAUTH_TOOLS:
+                result = session.call_result(
+                    request_id, definition["tool"], contract, args=args, next_page=next_page
+                )
+            elif definition["tool"] in github_pr.UPSTREAM and not getattr(session, "remote", False):
+                result = session.call_result(
+                    request_id, definition["tool"], contract, args=args, next_page=next_page
+                )
+            else:
+                result = session.call_result(request_id, definition["tool"], contract)
             if getattr(session, "remote", False):
                 # A remote reply that isn't an error settles the call, so a
                 # write that succeeded is never unknown because of its shape.
@@ -246,6 +347,7 @@ class LiveExecutor(Executor):
             else:
                 check_result(contract, result, step)
         except Diagnostic as exc:
+            self.stop()
             if reserved:
                 outcome = (
                     "unknown"
@@ -270,6 +372,7 @@ class LiveExecutor(Executor):
                 exc.data["code"], step=step, path=exc.data.get("path", path)
             ) from None
         except Exception:
+            self.stop()
             # A commit may have succeeded while external finalization failed.
             # When this process still has its dedicated session and knows
             # that send never began, record the withheld call after verifying
@@ -448,6 +551,7 @@ class Worker:
                         record["lock"]["manifests"],
                         self.service.decrypt(run["inputs"]),
                         executor,
+                        tool_concurrency=self.service.tool_concurrency,
                     ),
                     timeout=self.service.run_timeout,
                 )
@@ -479,6 +583,7 @@ class Worker:
                 # was sent.
                 run["steps"][step] = {
                     "step": step,
+                    "path": invocation_path(step),
                     "state": "failed",
                     "sent": False,
                     "diagnostic": diagnostic,

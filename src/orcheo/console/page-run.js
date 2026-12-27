@@ -245,7 +245,14 @@ function steps(run, plan, expanded) {
     "ol",
     { class: "run-steps" },
     all.map((step) => {
-      const definition = plan?.steps?.[step.step];
+      const path = step.path ?? [step.step];
+      let current = plan;
+      let definition;
+      for (const part of path) {
+        if (typeof part !== "string") continue;
+        definition = current?.steps?.[part];
+        current = definition?.each?.plan;
+      }
       const effect = step.effect ?? definition?.effect;
       const tool = step.tool ?? definition?.tool;
       const duration = step.started ? durationBetween(step.started, step.finished) : null;
@@ -261,7 +268,7 @@ function steps(run, plan, expanded) {
           h(
             "div",
             { class: "run-step-header" },
-            h("span", { class: "mono strong" }, step.step),
+            h("span", { class: "mono strong" }, path.join("/")),
             effect ? effectBadge(effect) : null,
             tool ? h("code", { class: "muted-code" }, tool) : null,
             step.state === "pending" ? badge("not started", "neutral") : statePill(step.state),

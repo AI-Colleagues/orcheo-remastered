@@ -22,6 +22,8 @@ NOT_CODES = {
     "CRON", "INPUT_JSON_FILE", "JSON_FILE", "JSON_FILE_OR_DIR", "VARIABLE",
     # Header, SQL, protocol and recipe words
     "DENY", "DESC", "PUBLIC", "S256", "START", "UTF8",
+    # GitHub pull request review states
+    "APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING",
     # What the console shows for a reply without a code
     "UNKNOWN",
 }

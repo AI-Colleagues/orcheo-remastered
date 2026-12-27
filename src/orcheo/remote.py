@@ -619,7 +619,7 @@ def contract(tool, qualified, alias, spare=None):
     }
 
 
-def manifest(package, alias, tools):
+def manifest(package, alias, tools, *, github_triage=False):
     """A generated package for one listing. Its version is the digest of its
     content, so each distinct listing is its own immutable package."""
     contracts = {}
@@ -633,6 +633,14 @@ def manifest(package, alias, tools):
         if size > LISTING_BYTES:
             raise Diagnostic("MCP_TOOL_LIST_LIMIT")
         contracts[tool["name"]] = entry
+    if github_triage:
+        from .github_pr import oauth_contracts
+
+        for name, entry in oauth_contracts(tools).items():
+            size += len(canonical(entry))
+            if size > LISTING_BYTES:
+                raise Diagnostic("MCP_TOOL_LIST_LIMIT")
+            contracts[name] = entry
     body = {"package": package, "kind": "remote", "tools": contracts}
     return {**body, "version": "remote-" + digest(body)[:16]}
 

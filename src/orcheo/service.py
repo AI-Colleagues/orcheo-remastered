@@ -18,7 +18,7 @@ from cryptography.fernet import Fernet
 import psycopg
 from psycopg.types.json import Jsonb
 
-from . import bundled
+from . import bundled, github_pr
 from .catalog import Catalog
 from .compiler import (
     Compiler,
@@ -26,9 +26,14 @@ from .compiler import (
     check_lock,
     compile_locked,
     compile_source,
+    compiler_leaves,
+    flat_steps,
+    graph_path,
+    invocation_path,
     preview,
     validate_inputs,
     write_set,
+    write_limits,
 )
 from .core import (
     Diagnostic,
@@ -137,6 +142,7 @@ class Service:
         runtime=None,
         retention_seconds=604800,
         run_timeout=600,
+        tool_concurrency=8,
         credential_key=None,
         public_url=None,
         oauth_clients=(),
@@ -163,7 +169,8 @@ class Service:
             self, credential_key, public_url, clients=oauth_clients
         )
         self.run_timeout = run_timeout
-        if retention_seconds < 0 or not 1 <= run_timeout <= 3600:
+        self.tool_concurrency = tool_concurrency
+        if retention_seconds < 0 or not 1 <= run_timeout <= 3600 or not 1 <= tool_concurrency <= 100:
             raise ValueError("Invalid retention period or run deadline")
 
     def caller(self, conn, token):
@@ -572,7 +579,7 @@ class Service:
         package = selector["tool"].partition(".")[0]
         if binding["package"] != package:
             raise conflict("TOOL_NOT_PERMITTED", tool=selector["tool"])
-        if selector["tool"] in binding["disabledTools"]:
+        if github_pr.oauth_disabled(binding, selector["tool"]):
             raise conflict("TOOL_NOT_PERMITTED", tool=selector["tool"])
         if not binding["enabled"]:
             raise conflict("CONNECTION_UNAVAILABLE", connection=alias)
@@ -605,7 +612,7 @@ class Service:
             if (
                 binding["policyVersion"] != pin["policyVersion"]
                 or binding["package"] != step["tool"].partition(".")[0]
-                or step["tool"] in binding["disabledTools"]
+                or github_pr.oauth_disabled(binding, step["tool"])
                 or (not allow_disabled and not binding["enabled"])
             ):
                 raise conflict("PIN_CONFLICT", connectionId=binding["id"])
@@ -635,7 +642,7 @@ class Service:
             self.authorize(conn, token, "publish")
             try:
                 previous = (
-                    self.revision(conn, recipe, base)["lock"]["plan"]["steps"]
+                    flat_steps(self.revision(conn, recipe, base)["lock"]["plan"])
                     if base != "new"
                     else {}
                 )
@@ -643,7 +650,9 @@ class Service:
                 return
             aliases = self.aliases(conn)
             targets = set()
-            for step, (selector, _, _) in compiler.nodes.items():
+            for step, selector in compiler_leaves(compiler):
+                if "custom" in selector:
+                    continue
                 old = previous.get(step)
                 if (
                     old
@@ -673,7 +682,7 @@ class Service:
             self.verify_base(conn, recipe, base)
             catalog = self.catalog(conn)
             previous = (
-                self.revision(conn, recipe, base)["lock"]["plan"]["steps"]
+                flat_steps(self.revision(conn, recipe, base)["lock"]["plan"])
                 if base != "new"
                 else {}
             )
@@ -692,7 +701,7 @@ class Service:
                     and step not in refresh
                 ):
                     pin = dict(old["pin"])
-                    if refresh_policies:
+                    if refresh_policies and "custom" not in selector:
                         connection = self.connection(conn, pin["connectionId"])
                         if connection.get("removed"):
                             raise conflict("CONNECTION_REMOVED", connectionId=connection["id"])
@@ -715,9 +724,10 @@ class Service:
             if result.recipe != recipe:
                 raise conflict("LOCK_RECIPE_MISMATCH")
             lock = self.lock_for(conn, result, base)
-            for step in result.plan["steps"].values():
-                self.check_pin(conn, step)
-            changes = self.pin_changes(previous, result.plan["steps"])
+            for step in flat_steps(result.plan).values():
+                if "custom" not in step:
+                    self.check_pin(conn, step)
+            changes = self.pin_changes(previous, flat_steps(result.plan))
             return {"lock": lock, "planDigest": result.digest, "pinChanges": changes}
 
     def lock_for(self, conn, compiled, base, revision=None):
@@ -739,7 +749,7 @@ class Service:
                 step["pin"]["connectionId"]: safe_connection(
                     self.connection(conn, step["pin"]["connectionId"])
                 )
-                for step in plan["steps"].values()
+                for step in flat_steps(plan).values() if "custom" not in step
             },
             "diagnostics": compiled.diagnostics,
             "sourceMap": compiled.source_map,
@@ -778,7 +788,7 @@ class Service:
         if result.recipe != recipe or result.digest != client_digest:
             raise conflict("PLAN_DIGEST_MISMATCH")
         # Always reparse the submitted source, even if its hash matches the lock.
-        plan_steps = result.plan["steps"]
+        plan_steps = flat_steps(result.plan)
 
         def resolve_pin(name, selector):
             step = plan_steps.get(name)
@@ -810,14 +820,16 @@ class Service:
         if (
             not all(item["ok"] for item in results)
             or not successful
-            or set(write_set(authoritative.plan)) - covered
+            or set(write_limits(write_set(authoritative.plan))) - {
+                graph_path(invocation_path(step)) for step in covered
+            }
         ):
             raise Diagnostic("PUBLICATION_FIXTURES_FAILED", fixtures=results)
         with self.storage.transaction(write=True) as (conn, _, _):
             actor = self.authorize(conn, token, "publish")
             self.verify_base(conn, recipe, base)
             previous = (
-                self.revision(conn, recipe, base)["lock"]["plan"]["steps"]
+                flat_steps(self.revision(conn, recipe, base)["lock"]["plan"])
                 if base != "new"
                 else {}
             )
@@ -829,6 +841,8 @@ class Service:
                     "PIN_ACCEPTANCE_REQUIRED", planDigest=authoritative.digest
                 )
             for step in plan_steps.values():
+                if "custom" in step:
+                    continue
                 if bundled.is_builtin(self.check_pin(conn, step)):
                     # The runtime ships its contract, so none is frozen.
                     continue
@@ -913,7 +927,8 @@ class Service:
             step["pin"]["connectionId"]: self.build_identity(
                 self.check_pin(conn, step, allow_disabled=allow_disabled)
             )
-            for step in record["lock"]["plan"]["steps"].values()
+            for step in flat_steps(record["lock"]["plan"]).values()
+            if "custom" not in step
         }
 
     def evidence_key(self, record, builds):
@@ -961,7 +976,9 @@ class Service:
         builds = self.build_map(conn, record)
         if not self.evidence(conn, "fixture", self.evidence_key(record, builds)):
             raise conflict("FIXTURE_EVIDENCE_REQUIRED")
-        for step in record["lock"]["plan"]["steps"].values():
+        for step in flat_steps(record["lock"]["plan"]).values():
+            if "custom" in step:
+                continue
             binding = self.check_pin(conn, step)
             if is_remote(binding):
                 # A remote tool is checked live before every call.
@@ -1015,12 +1032,10 @@ class Service:
             or not all(isinstance(value, str) for value in reviewed.values())
         ):
             raise Diagnostic("INVALID_WRITE_APPROVAL")
-        if (
-            not isinstance(writes, list)
-            or not all(isinstance(value, str) for value in writes)
-            or len(writes) != len(set(writes))
-        ):
-            raise Diagnostic("INVALID_WRITE_SET")
+        try:
+            write_limits(writes)
+        except Diagnostic:
+            raise Diagnostic("INVALID_WRITE_SET") from None
         self.check_ahead(recipe, revision, inputs, token)
         with self.storage.transaction(write=True, execution=True) as (conn, state, _):
             actor = self.authorize(conn, token, "execute")
@@ -1068,7 +1083,7 @@ class Service:
                 "recipe": recipe,
                 "revision": revision,
                 "inputs": inputs,
-                "writes": sorted(writes),
+                "writes": sorted(writes, key=canonical),
                 "approval": reviewed,
             }
         )
@@ -1086,7 +1101,8 @@ class Service:
         builds = self.executable(conn, record)
         plan = record["lock"]["plan"]
         validate_inputs(inputs, plan["inputs"])
-        if sorted(writes) != sorted(write_set(plan)):
+        limits = write_limits(writes)
+        if set(limits) != set(write_limits(write_set(plan))):
             raise conflict("WRITE_SET_NOT_AUTHORIZED", expected=write_set(plan))
         if writes and reviewed != approval(
             self.workspace, recipe, revision, record["lock"]["planDigest"]
@@ -1108,7 +1124,7 @@ class Service:
             "builds": builds,
             "steps": {},
             "diagnostics": [],
-            "order": plan["route"],
+            "order": [name for name in plan["route"] if "each" not in plan["steps"][name]],
         }
         if origin:
             run.update(origin)
@@ -1201,13 +1217,17 @@ class Service:
         result = {key: run[key] for key in fields if key in run}
 
         def priority(step):
+            item = run["steps"][step]
+            path = item.get("path", invocation_path(step))
             consequential = (
                 run["state"] != "succeeded"
-                and step in run["writeSet"]
-                and run["steps"][step]["state"]
+                and item.get("effect") == "write"
+                and item["state"]
                 in ("succeeded", "unknown", "dispatching")
             )
-            return (0 if consequential else 1, run["order"].index(step))
+            root = path[0]
+            order = run["order"].index(root) if root in run["order"] else len(run["order"])
+            return (0 if consequential else 1, order, canonical(path))
 
         result["steps"] = [
             run["steps"][step] for step in sorted(run["steps"], key=priority)
@@ -1289,7 +1309,7 @@ class Service:
             run["diagnostics"].append(diagnostic)
         for step in run["order"]:
             if step not in run["steps"]:
-                run["steps"][step] = {"step": step, "state": "skipped"}
+                run["steps"][step] = {"step": step, "path": [step], "state": "skipped"}
 
     def expire_payloads(self, *, session=None):
         """Drop the inputs and outputs of runs that finished longer ago than
@@ -1698,7 +1718,7 @@ class Service:
                     for record in self.revisions(conn):
                         if any(
                             step["pin"]["connectionId"] == id
-                            for step in record["lock"]["plan"]["steps"].values()
+                            for step in flat_steps(record["lock"]["plan"]).values()
                         ):
                             blocked.append(
                                 {

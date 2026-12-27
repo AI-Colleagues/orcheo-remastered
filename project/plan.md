@@ -719,6 +719,10 @@ run's test CA.*
       The API and worker are active. `orcheo doctor` passes with
       `STATE_VOLUME_NOT_INDEPENDENT`. Ingress uses a tunnel. See the
       [host verification](evidence/m6/verification-2026-12-26.md).
+- [x] Deploy the full merged release to production on 2026-12-26. Migration,
+      runtime checks and service verification passed. See the
+      [rollout evidence](evidence/m6/full-rollout-2026-12-26.md) for the
+      browser and state volume warnings.
 - [x] Follow the installation and upgrade procedure on the production host.
       The initial upgrade had no published revision to check.
 - [x] Verify worker takeover on the host in an isolated workspace. A
@@ -829,9 +833,9 @@ Chromium's own sandbox was on. That kernel has no AppArmor, so a host whose
 rules forbid nested user namespaces was only simulated, with bubblewrap's
 `--disable-userns`: there Chromium falls back to running without it.
 
-- [ ] On the production host, run `orcheo doctor` and see whether it reports
+- [x] On the production host, run `orcheo doctor` and see whether it reports
       `BROWSER_SANDBOX_UNAVAILABLE`.
-- [ ] On Linux, see that a refused sandbox is recognized where the host is
+- [x] On Linux, see that a refused sandbox is recognized where the host is
       what refuses it: under bubblewrap's `--disable-userns`, and on a host
       whose AppArmor rules forbid nested user namespaces (added 2026-12-25).
       `orcheo doctor` should report `BROWSER_SANDBOX_UNAVAILABLE` there;
@@ -842,14 +846,20 @@ rules forbid nested user namespaces was only simulated, with bubblewrap's
       in the page, a proxy failure isn't taken for the site's answer, the name
       `browser` is reserved, and the upgrade steps install what the browser
       needs.
-- [ ] Repeat the 2026-12-25 Linux check with these changes: the request filter,
+- [x] Repeat the 2026-12-25 Linux check with these changes: the request filter,
       the worker's peak memory and process count, and cleanup.
-- [ ] On Linux, have a page pass the worker's memory limit and see that the
+- [x] On Linux, have a page pass the worker's memory limit and see that the
       worker keeps running (`OOMPolicy=continue`, added 2026-12-25) and the
       page fails alone. Run `orcheo runtime check` in the API unit, too: it
       starts Chromium there, under limits no host has tried.
 - [ ] On Linux, time Chromium's first start under bubblewrap after a boot
       against the 30 seconds it gets (added 2026-12-26).
+      The first probe after restarting the lab machine took 0.377 seconds.
+      A cold kernel boot remains unverified because OrbStack shares the
+      host kernel and cache.
+
+The 2026-12-27 results and reproduction commands are in the
+[Linux browser evidence](evidence/browser-linux-2026-12-27.md).
 
 2026-12-25, on macOS with `--synthetic`: each limit has a test that fails when
 it is removed, the suite passes, and both tools read public sites over HTTPS.
@@ -891,7 +901,7 @@ reads and its issue and chat tools.
 
 ### Graph extensions
 
-- [ ] Adapt the GitHub package to the triage reads by the M0 procedure.
+- [x] Adapt the GitHub package to the triage reads by the M0 procedure.
       The current server has no separate checks or reviews tools. Both are
       methods of `pull_request_read`, which requires `owner`, `repo`,
       `pullNumber` and a `method` such as `get_check_runs`, `get_status` or
@@ -904,9 +914,20 @@ reads and its issue and chat tools.
       curation whether its list of statuses can be truncated and, if so,
       classify from its combined state. Update the example's definitions
       and inputs, including `owner`, to the curated contracts.
-- [ ] Curate packages for the triage example's issue and chat tools by the
-      same procedure, or adapt the example to curated servers.
-- [ ] Support forks, list-source joins and `add_conditional_edges` with
+
+      Completed on 2026-12-26. The [pinned server probe](evidence/m7/README.md)
+      verified the curated contracts, multi-page checks and reviews, and
+      combined-status behavior. The curated aliases fix the upstream methods
+      internally and do not accept a method argument. The sequential
+      [example](examples/github_pr_reads.py) passes its fixture.
+- [x] Adapt the issue call to the Linear tool verified in M6.
+      The example uses `linear.CreateIssue` with the reviewed title,
+      description and team fields. The [M7 fixtures](evidence/m7/iteration.md)
+      exercise the call with a synthetic response. Completed on 2026-12-26.
+- [ ] Slack curation and live notification verification are skipped at the
+      owner's request on 2026-12-26. The example retains a placeholder and
+      the offline suite uses a synthetic notification.
+- [x] Support forks, list-source joins and `add_conditional_edges` with
       restricted predicates. Verify both reads finish before classification.
       Reject joins with a potentially skipped predecessor and reads of a
       skipped ticket. Both successful paths must return the verdict.
@@ -915,10 +936,15 @@ reads and its issue and chat tools.
       the destination runs exactly once after both paths complete. Verify
       mutually exclusive incoming edges can converge with one invocation
       on either route.
-- [ ] Compile `each` to indexed LangGraph `Send` tasks, a child graph per PR
+
+      Completed on 2026-12-26. The [graph route evidence](evidence/m7/graph-routes.md)
+      covers the compiler, LangGraph adapter and PostgreSQL worker checks.
+      Writes on parallel edges within a graph remain prohibited. Child
+      invocations use the limits and cancellation rules below.
+- [x] Compile `each` to indexed LangGraph `Send` tasks, a child graph per PR
       and ordered collection. Reject leaked child state and out-of-scope
       `item` references. Preview the possible per-item writes.
-- [ ] Before enabling child graphs, migrate step history to invocation paths
+- [x] Before enabling child graphs, migrate step history to invocation paths
       and backfill root-level records. Extend fixture assertions and run
       inspection with the same paths. Authorize graph-qualified write steps
       and reserve each dispatch against its approved invocation limit.
@@ -927,49 +953,62 @@ reads and its issue and chat tools.
       the approved invocation count and verify no extra write is attempted.
       Attempt to reserve the same invocation path twice with remaining
       write allowance and verify no second request is sent.
-- [ ] Simulate slow and fast iterations. Verify independent item and tool
+- [x] Simulate slow and fast iterations. Verify independent item and tool
       limits, stable output order and one digest per nonempty batch. Empty
       batches must produce an empty list and no writes.
-- [ ] Simulate two ticket writes with one confirmed success and one lost
+- [x] Simulate two ticket writes with one confirmed success and one lost
       response. Verify distinct persisted outcomes, an `unknown` run, no
       digest or notification, and no new dispatch after failure is observed.
       Repeat after restart and confirm neither ticket is replayed.
-- [ ] Fail one child while a sibling's ticket write awaits its reply. Verify
+- [x] Fail one child while a sibling's ticket write awaits its reply. Verify
       that the sibling's write records its own outcome, that no further
       dispatch starts and that the run is `unknown` only if that write stays
       unresolved.
 
+      The graph and worker checks are recorded in
+      [M7 iteration evidence](evidence/m7/iteration.md), dated 2026-12-26.
+
 ### MicroPython sandbox
 
-- [ ] Pin `micropython-wasm`, Wasmtime and the WASI artifact digest. Run
+- [x] Pin `micropython-wasm`, Wasmtime and the WASI artifact digest. Run
       `uv run --script project/checks/micropython_nodes.py` in CI against
       the trusted example. Repeat the checks on runtime upgrades by changing
       the script's pins to the candidate versions.
-- [ ] Extract each `@node` without executing the recipe. Invoke it with
+- [x] Extract each `@node` without executing the recipe. Invoke it with
       JSON arguments in a fresh one-shot guest in a separate worker.
       Keep host functions, network access, credentials and mounts disabled.
       Put the runtime behind an interface that takes a definition and JSON
       arguments and returns a JSON result.
-- [ ] Enforce guest fuel, memory and timeout limits plus worker CPU, memory,
+- [x] Enforce guest fuel, memory and timeout limits plus worker CPU, memory,
       deadline and stream capture limits. Capture output with a runner that
       stops at the budget, because `micropython_wasm.run()` buffers it
       without a limit. Test that oversized output stops during capture and
       that consecutive invocations share no guest state.
-- [ ] Reject references to module-level names, disallowed imports and
+- [x] Reject references to module-level names, disallowed imports and
       unsupported syntax during validation without calling the function.
-- [ ] Run custom nodes in every fixture test and reject a fixture that
+- [x] Run custom nodes in every fixture test and reject a fixture that
       supplies a custom node's result. Change `classify` so a failing PR
       becomes `pending` and verify the triage fixture fails because the
       ticket call disappears.
-- [ ] Verify a trap, unsupported import, timeout, malformed output or
+- [x] Verify a trap, unsupported import, timeout, malformed output or
       wrong return type blocks dependent writes. Confirm that diagnostics
       omit raw guest output and that no host Python fallback runs.
+
+      Completed on 2026-12-26. See the [M7 iteration evidence](evidence/m7/iteration.md).
 
 **M7 passes** when the triage recipe's fixture suite passes with custom
 nodes running in the sandbox. It must cover empty, single-PR and multi-PR
 batches, a failing child while a sibling's write awaits its reply, and a lost
 ticket response across a restart. A live run against test accounts must
 create exactly the expected tickets and post one digest.
+
+The offline gate passes with synthetic Linear and notification responses.
+The [OAuth triage adapter](examples/pr_triage_oauth.py) also passes a
+synthetic OAuth worker test. The live OAuth run on 2026-12-27 classified
+one failing test PR, created one Linear issue and returned one digest.
+See the [M7 evidence](evidence/m7/iteration.md).
+Slack is excluded by the owner's instruction, so live notification
+verification is deferred and the digest was not posted.
 
 ## M8 · Enable shared hosting
 

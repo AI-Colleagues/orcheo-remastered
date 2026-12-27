@@ -134,6 +134,7 @@ class RemoteServer:
         self.trickles = {}
         self.closing = threading.Event()
         self.calls = []
+        self.custom_results = {}
         self.requests = []
         self.issues = {}
         self.lock = threading.Lock()
@@ -151,6 +152,7 @@ class RemoteServer:
         self.refresh_counter = 0
         self.refresh_delay = 0
         self.metadata_document = False
+        self.also_register = False
         # A client registered by hand, as (id, secret), at a provider that
         # offers no way to register.
         self.hand_registered = None
@@ -337,6 +339,8 @@ class RemoteServer:
                         pass
                     elif outer.metadata_document:
                         metadata["client_id_metadata_document_supported"] = True
+                        if outer.also_register:
+                            metadata["registration_endpoint"] = outer.base + "/as/register"
                     else:
                         metadata["registration_endpoint"] = outer.base + "/as/register"
                     return self.reply(200, metadata)
@@ -554,7 +558,10 @@ class RemoteServer:
                         message,
                         {"content": [{"type": "text", "text": "failed"}], "isError": True},
                     )
-                if name == "get_issue":
+                if name in outer.custom_results:
+                    value = outer.custom_results[name](args)
+                    result = {"content": [{"type": "text", "text": json.dumps(value)}]}
+                elif name == "get_issue":
                     key = args["key"]
                     result = {
                         "content": [{"type": "text", "text": json.dumps({"key": key, "title": "Fix it"})}],

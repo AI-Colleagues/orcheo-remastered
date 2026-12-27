@@ -117,6 +117,15 @@ export function routeFlow(plan, { values } = {}) {
   );
   plan.route.forEach((name, index) => {
     const step = plan.steps[name];
+    if (step.each) {
+      list.append(h("li", { class: "flow-step" },
+        h("div", { class: "flow-card" },
+          h("div", { class: "flow-step-header" }, h("span", { class: "flow-name mono" }, name),
+            h("span", null, "For each item")),
+          h("p", null, `Up to ${step.each.concurrency} concurrent items`),
+          h("details", null, h("summary", null, "Child graph"), routeFlow(step.each.plan)))));
+      return;
+    }
     const args = values?.[name] ?? step.args;
     list.append(
       h(
@@ -192,7 +201,33 @@ function outputSummary(output) {
 
 export function writeSetChips(writeSet) {
   if (!writeSet?.length) return h("span", { class: "muted" }, "read-only");
-  return writeSet.map((step) => chip(step, { title: "Write step" }));
+  return writeSet.map((step) => chip(writeLabel(step), { title: "Write step" }));
+}
+
+export function writeLabel(step) {
+  return typeof step === "string" ? step : `${step.path.join("/")} (up to ${step.limit})`;
+}
+
+export function writePath(step) {
+  return typeof step === "string" ? step : step.path.join("/");
+}
+
+export function flatSteps(plan, prefix = []) {
+  return plan.route.flatMap((name) => {
+    const step = plan.steps[name];
+    const path = [...prefix, name];
+    return step.each ? flatSteps(step.each.plan, path) : [{ name: path.join("/"), ...step }];
+  });
+}
+
+export function writeSet(plan, prefix = []) {
+  return plan.route.flatMap((name) => {
+    const step = plan.steps[name];
+    const path = [...prefix, name];
+    if (step.each) return writeSet(step.each.plan, path);
+    if (step.effect !== "write") return [];
+    return [path.length === 1 ? name : { path, limit: Math.min(10000, 100 ** (path.length - 1)) }];
+  });
 }
 
 export function policySummary(policy) {

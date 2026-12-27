@@ -210,6 +210,14 @@ def exposed_tables(conn):
     ).fetchall()
 
 
+def missing_invocation_paths(conn, workspace):
+    return conn.execute(
+        """SELECT id FROM runs WHERE workspace_id=%s AND EXISTS (
+           SELECT 1 FROM jsonb_each(COALESCE(record->'steps', '{}'::jsonb))
+           WHERE NOT (value ? 'path'))""", (workspace,)
+    ).fetchall()
+
+
 class Storage:
     def __init__(self, dsn, workspace, state_dir):
         self.dsn = dsn
@@ -331,6 +339,34 @@ class Storage:
             conn.execute(
                 "INSERT INTO schema_migrations(version) VALUES (1), (2), (3), (4), (5), (6) ON CONFLICT DO NOTHING"
             )
+        # Backfill through the workspace history fence. Each workspace runs
+        # its own migration with its own independently stored history head.
+        with self.connect() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM workspaces WHERE workspace_id=%s", (self.workspace,)
+            ).fetchone()
+        if exists:
+            with self.transaction() as (conn, _, _):
+                rows = missing_invocation_paths(conn, self.workspace)
+            if rows:
+                from .compiler import invocation_path
+
+                with self.transaction(write=True) as (conn, _, _):
+                    for row in rows:
+                        # Re-read under the write lock in case a worker
+                        # completed a run since the inspection.
+                        current = conn.execute(
+                            "SELECT record FROM runs WHERE workspace_id=%s AND id=%s",
+                            (self.workspace, row["id"]),
+                        ).fetchone()["record"]
+                        for key, step in current.get("steps", {}).items():
+                            step.setdefault("path", invocation_path(key))
+                        conn.execute(
+                            "UPDATE runs SET record=%s WHERE workspace_id=%s AND id=%s",
+                            (Jsonb(current), self.workspace, row["id"]),
+                        )
+        with self.connect() as conn:
+            conn.execute("INSERT INTO schema_migrations(version) VALUES (7) ON CONFLICT DO NOTHING")
 
     def initialize(self, actor, token_hash, permissions):
         self.migrate()

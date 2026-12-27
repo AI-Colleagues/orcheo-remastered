@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 from . import bundled
+from .compiler import flat_steps
 from .core import Diagnostic, canonical, conflict, digest
 from .mcp import StdioSession, build_digest, launch
 from .runtime import check_arguments, check_result, test_fixtures
@@ -27,6 +28,23 @@ def check_candidate(service, profile_name, candidate_build):
         hint="The API reads the profile file when it starts. Restart it after "
         "changing the file, and take the digest from orcheo build-digest.",
     )
+
+
+def binding_contracts(catalog, tool, fingerprint):
+    """Test every compatible version, including non-recommended versions."""
+    package, _, name = tool.partition(".")
+    matches = []
+    for (candidate, version), manifest in sorted(catalog.manifests.items()):
+        contract = manifest["tools"].get(name)
+        if (
+            candidate == package
+            and contract
+            and contract.get("upstreamFingerprint", fingerprint) == fingerprint
+        ):
+            matches.append((manifest, contract))
+    if not matches:
+        raise conflict("CONTRACT_PACKAGE_MISMATCH")
+    return matches
 
 
 def check_contract(service, binding, step, contract, *, synthetic=False):
@@ -53,7 +71,7 @@ def check_contract(service, binding, step, contract, *, synthetic=False):
             session.prepare(expected)
             try:
                 request = session.begin_call(step["tool"], args)
-                value = session.call_result(request, step["tool"], contract)
+                value = session.call_result(request, step["tool"], contract, args=args)
                 check_result(contract, value, "contract")
             except Diagnostic as exc:
                 if case.get("expectError") != exc.data["code"]:
@@ -167,20 +185,22 @@ def runtime_check(
             if profile_name and binding["profile"] != profile_name:
                 continue
             for tool in binding["allowedTools"]:
-                manifest, contract = catalog.resolve(tool)
-                step = {
-                    "tool": tool,
-                    "pin": {
-                        "manifestDigest": digest(manifest),
-                        "contractFingerprint": binding["contracts"][tool],
-                    },
-                }
-                key = service.contract_key(binding, step)
-                contract_results[key] = check_contract(
-                    service, binding, step, contract, synthetic=synthetic
-                )
+                for manifest, contract in binding_contracts(
+                    catalog, tool, binding["contracts"][tool]
+                ):
+                    step = {
+                        "tool": tool,
+                        "pin": {
+                            "manifestDigest": digest(manifest),
+                            "contractFingerprint": binding["contracts"][tool],
+                        },
+                    }
+                    key = service.contract_key(binding, step)
+                    contract_results[key] = check_contract(
+                        service, binding, step, contract, synthetic=synthetic
+                    )
         for record in records:
-            steps = record["lock"]["plan"]["steps"]
+            steps = flat_steps(record["lock"]["plan"])
             if any(
                 bindings.get(step["pin"]["connectionId"], {}).get("removed")
                 for step in steps.values()
@@ -201,6 +221,8 @@ def runtime_check(
             keys = []
             builds = {}
             for step in steps.values():
+                if "custom" in step:
+                    continue
                 pin = step["pin"]
                 binding = selected.get(pin["connectionId"])
                 if binding and binding.get("kind") == "remote":

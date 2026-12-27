@@ -34,13 +34,13 @@ provides tool discovery, state generation and static checks.
 
 In [release.py](examples/release.py), the operator binds `source` to a
 read-only GitHub connection and `docs` to a confined export directory.
-The versions identify proposed Orcheo package releases.
+The filesystem version identifies its bundled package. The GitHub tool resolves from the hosted connection listing.
 
 ```python
 from orcheo import END, START, Input, StateGraph, state, tool
 
 # Definitions
-read_release = tool("github.get_latest_release", version="1.0.0", connection="source")
+read_release = tool("github_oauth.get_latest_release", connection="source")
 write_file = tool("filesystem.write_file", version="1.0.0", connection="docs")
 
 # Inputs and nodes
@@ -76,8 +76,7 @@ illustrative.
   "steps": {
     "fetch": {
       "expectTarget": {
-        "tool": "github.get_latest_release",
-        "version": "1.0.0",
+        "tool": "github_oauth.get_latest_release",
         "connection": "source"
       },
       "expectArgs": { "owner": "acme", "repo": "widget" },
@@ -110,8 +109,7 @@ writer.
   "steps": {
     "fetch": {
       "expectTarget": {
-        "tool": "github.get_latest_release",
-        "version": "1.0.0",
+        "tool": "github_oauth.get_latest_release",
         "connection": "source"
       },
       "expectArgs": { "owner": "acme", "repo": "widget" },
@@ -132,17 +130,12 @@ The other invalid bodies use the same call expectation, one fixture each.
 | Fixture | Body | Expected failure code | Step | Diagnostic path |
 | --- | --- | --- | --- | --- |
 | `missing-body.json` | Absent | `MISSING_STATE_VALUE` | `save` | `/steps/save/args/content` |
-| `null-body.json` | `null` | `INVALID_NODE_RESULT` | `fetch` | `/steps/fetch/result/body` |
+| `null-body.json` | `null` | `INVALID_ARGUMENT_VALUE` | `save` | `/steps/save/args/content` |
 | `empty-body.json`, `whitespace-body.json` | Empty or whitespace-only string | `INVALID_ARGUMENT_VALUE` | `save` | `/steps/save/args/content` |
 
-The normalized release contract allows an absent body or a string. The
-current GitHub server's structured result omits an empty body, and a
-decoder for any other representation maps a provider's `null` body to an
-absent one, so a release without notes normally ends with
-`MISSING_STATE_VALUE`. A normalized `null` can come only from a faulty
-decoder or fixture, so it fails result validation. Missing bindings and
-blank content fail validation before dispatch. All of these cases leave
-the file untouched.
+The hosted result may omit the body or contain a null or blank value.
+Missing bindings and invalid file content fail before the writer is dispatched.
+All of these cases leave the file untouched.
 
 ### A recipe that uses a remote server
 
@@ -156,7 +149,7 @@ The CLI's `orcheo nodes show` reads it from a catalog snapshot taken with
 ```python
 from orcheo import END, START, Input, StateGraph, state, tool
 
-read_release = tool("github.get_latest_release", version="1.0.0", connection="source")
+read_release = tool("github_oauth.get_latest_release", connection="source")
 create_issue = tool("linear.create_issue", connection="tracker")
 
 graph = StateGraph(inputs={
@@ -203,7 +196,7 @@ use the author's names, and the mapping stays inside the adapter.
 
 The only operations specific to an integration are catalog entries.
 `tool("server.tool")` splits at the first dot. The first segment names a
-registered server package, such as `github`, and the remainder is its exact
+registered server package, such as `filesystem`, and the remainder is its exact
 tool name. A remote connection contributes a generated package named when
 the connection is added, such as `linear`, holding the tools that server
 lists for that connection.
@@ -264,9 +257,10 @@ that depends on parallel reads. State comparisons use canonical JSON values.
 The [OAuth triage example](examples/pr_triage_oauth.py) uses a remote
 GitHub connection named `source`, with package `github_oauth`. For the
 GitHub-hosted OAuth endpoint, Orcheo adds read-only triage aliases to the
-listed package when the required upstream tools and parameters are present.
+listed package when the required upstream tools and parameters are present
+and both upstream tools declare a true read-only hint.
 The aliases pin the actual upstream fingerprints and apply the same bounded
-pagination, head checks and result normalization as the local server.
+pagination, head checks and result normalization for the hosted server.
 Disabling an upstream tool also disables its aliases. Other remote endpoints
 and token connections do not receive these aliases.
 
@@ -419,7 +413,7 @@ callbacks or filesystem preopens are available.
 2. **Resolve.** Look up literal tool names in a local catalog snapshot.
    For a new recipe, an omitted version selects the single recommended
    version and an omitted connection alias defaults to the server name,
-   such as `github`. A remote tool resolves against the tool list of the
+   such as `filesystem`. A remote tool resolves against the tool list of the
    connection its alias names, taken from the workspace's catalog snapshot.
    When
    reviewing or editing a published revision, use its exported lock file
@@ -508,7 +502,7 @@ work in a clean CI environment.
 ```sh
 orcheo schema release.py --json
 orcheo nodes search release --json
-orcheo nodes show github.get_latest_release --json
+orcheo nodes show github_oauth.get_latest_release --json
 orcheo nodes show filesystem.write_file --json
 orcheo validate release.py --json
 orcheo preview release.py --input input.json --json
@@ -934,7 +928,7 @@ flowchart LR
     M -->|Custom node after MVP| N[Isolated worker]
     N --> O[micropython-wasm]
     H --> I[MCP client]
-    I -->|Sandboxed stdio| J[GitHub server]
+    I -->|Sandboxed stdio| J[Filesystem server]
     I -->|Sandboxed stdio| Y[Bundled browser server]
     I -->|Sandboxed stdio| K[Filesystem server]
     I -->|Streamable HTTP over HTTPS| S[Remote servers such as Linear]
@@ -1285,11 +1279,18 @@ A local server's tools become nodes through curation, below. A remote
 server's tools become nodes directly from the list the server publishes, as
 [remote servers](#remote-servers) describes.
 
-GitHub package 1.1.0 adds `list_pull_requests`, `get_checks` and
-`get_reviews`. The latter two call `pull_request_read` with fixed
+The hosted GitHub OAuth connection can add `triage_list_pull_requests`,
+`triage_get_checks` and `triage_get_reviews` to its generated package.
+All three aliases require the expected schemas and a true read-only hint on
+both `list_pull_requests` and `pull_request_read`. If either hint is missing
+or false, the aliases are omitted and the upstream tool retains its normal
+write classification.
+Dispatch also checks the live read-only hint for aliases in older stored
+snapshots, before sending a call.
+The latter two call `pull_request_read` with fixed
 `get_check_runs` and `get_reviews` methods. The checks read also calls
 `get_status` and uses its combined state, since the returned status list can
-be truncated. The server collects up to 100 pages of 100 results and rejects
+be truncated. The adapter collects up to 100 pages of 100 results and rejects
 duplicate IDs, changing check counts, incomplete checks and mismatched
 commit SHAs. Each additional live request repeats the access and cancellation
 checks. The review verdict uses the latest decision per reviewer, excluding
@@ -1366,7 +1367,7 @@ establish its own subscription and perform fresh checks.
 
 A profile without notification support verifies once per process only when
 curation shows that its tool list is fixed for the pinned build and launch
-settings, such as a GitHub server launched with a fixed toolset. Otherwise
+settings, such as a local server launched with a fixed toolset. Otherwise
 it re-lists before every call. Protocol conformance alone never shows that a
 list is fixed. The 2026-07-28 tools contract lets a server's list change
 over time and vary with the authorization presented on each request. It
@@ -1704,14 +1705,18 @@ Live connections can further restrict access.
 MVP acceptance used the verified upstream MCP binaries in the Linux sandbox,
 authentic public GitHub release data through a route-scoped synthetic-credential
 gateway, and a disposable export volume. The project owner accepted this
-provider verification on 2026-12-18. See the
-[release evidence](acceptance.md). Production GitHub connections use reviewed
-repository-scoped read-only credentials.
+historical provider verification on 2026-12-18. See the
+[release evidence](acceptance.md). GitHub now uses the hosted MCP server.
 
-| Node | Bundled contract | Live connection policy |
+| Node | Contract | Live connection policy |
 | --- | --- | --- |
-| [GitHub](https://github.com/github/github-mcp-server) `get_latest_release` | Pass `owner` and `repo`. Project the [release result](https://pkg.go.dev/github.com/github/github-mcp-server/pkg/github#MinimalRelease) to required string `tag_name` and optional string `body`. | Read only. Restrict access to approved repositories. |
-| [Filesystem](https://github.com/modelcontextprotocol/servers/blob/main/src/filesystem/README.md) `write_file` | Require a literal `path` directly under `/exports` and a nonblank `content` string. May overwrite a file. Return text confirmation. Only error replies that M0 shows leave the file unchanged count as having no effect. | Allow only approved extensions. Mount only the dedicated export volume as writable. Launch with fixed directories that client roots cannot replace. |
+| `github_oauth.get_latest_release` | Generated from the hosted tool listing. The example uses `owner`, `repo`, `tag_name` and `body`. | Review the provider's read-only hint and the GitHub App's repository access. |
+| [Filesystem](https://github.com/modelcontextprotocol/servers/blob/main/src/filesystem/README.md) `write_file` | Require a literal `path` directly under `/exports` and a nonblank `content` string. May overwrite a file. Return text confirmation. | Allow only approved extensions. Mount only the dedicated export volume as writable. Launch with fixed directories that client roots cannot replace. |
+
+Existing local GitHub pins remain readable in their stored locks. They cannot
+dispatch. Resolve the updated recipe against a hosted connection and publish
+a new revision with new fixtures and write approval. The operator guide covers
+repointing triggers.
 
 Treat the release notes as untrusted data. The example allows them to
 populate file content only. Run the file server without network access or

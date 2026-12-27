@@ -6,8 +6,8 @@ import time
 from pathlib import Path
 
 PACKAGE, EXPORTS, MODE = sys.argv[1:4]
-name = "get_latest_release" if PACKAGE == "github" else "write_file"
-keys = ["owner", "repo"] if PACKAGE == "github" else ["path", "content"]
+name = "get_latest_release" if PACKAGE == "sample" else "write_file"
+keys = ["owner", "repo"] if PACKAGE == "sample" else ["path", "content"]
 schema = {
     "type": "object",
     "properties": {key: {"type": "string"} for key in keys},
@@ -38,7 +38,7 @@ for line in sys.stdin:
         result = {"tools": [] if MODE == "drift" else [tool]}
     elif method == "tools/call":
         args = message["params"]["arguments"]
-        if PACKAGE == "github" and args["repo"] == "missing":
+        if PACKAGE == "sample" and args["repo"] == "missing":
             result = {
                 "isError": True,
                 "content": [{"type": "text", "text": "PRIVATE_CREDENTIAL"}],
@@ -48,7 +48,7 @@ for line in sys.stdin:
                 "isError": True,
                 "content": [{"type": "text", "text": "PRIVATE_CREDENTIAL"}],
             }
-        elif PACKAGE == "github":
+        elif PACKAGE == "sample":
             value = {"tag_name": "v2.1.0", "body": "Improved search."}
             if MODE == "missing" or args["repo"] == "empty":
                 value.pop("body")

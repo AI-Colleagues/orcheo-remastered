@@ -3209,7 +3209,7 @@ def test_private_results_require_revision_write_approval(tmp_path, monkeypatch, 
     source = f"""
 from orcheo import END, START, StateGraph, state, tool
 
-fetch = tool("github.get_latest_release", connection="source")
+fetch = tool("sample.get_latest_release", connection="source")
 send = tool("browser.{tool}")
 graph = StateGraph(inputs={{}})
 graph.add_node("fetch", fetch(owner="acme", repo="widget"))

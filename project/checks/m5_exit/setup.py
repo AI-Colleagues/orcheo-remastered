@@ -1,7 +1,7 @@
 """Prepare the M5 exit run: a workspace whose API is reached only through a
 local TLS proxy at https://localhost:8443.
 
-Writes certificates, keys, an environment file and a GitHub profile backed
+Writes certificates, keys, an environment file and a synthetic local profile backed
 by the tests' controlled stdio server into ORCHEO_M5_RUN, a new directory
 outside the repository, and creates an empty database through
 ORCHEO_M5_ADMIN_DSN.
@@ -69,15 +69,15 @@ def main():
     python = sys.executable
     profiles = {
         "profiles": {
-            "github": {
-                "package": "github",
+            "sample": {
+                "package": "sample",
                 "synthetic": True,
                 "artifacts": [str(fake)],
-                "command": [python, str(fake), "github", str(RUN / "exports"), "normal"],
-                "testCommand": [python, str(fake), "github", str(RUN / "test-exports"), "normal"],
+                "command": [python, str(fake), "sample", str(RUN / "exports"), "normal"],
+                "testCommand": [python, str(fake), "sample", str(RUN / "test-exports"), "normal"],
                 "timeout": 30,
                 "contractTests": {
-                    "github.get_latest_release": [
+                    "sample.get_latest_release": [
                         {
                             "args": {"owner": "acme", "repo": "widget"},
                             "expect": {"tag_name": "v2.1.0", "body": "Improved search."},

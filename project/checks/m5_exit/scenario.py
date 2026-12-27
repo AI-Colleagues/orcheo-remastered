@@ -188,7 +188,7 @@ def steps_of(run):
 
 SOURCE = '''from orcheo import END, START, Input, StateGraph, state, tool
 
-read_release = tool("github.get_latest_release", version="1.0.0", connection="source")
+read_release = tool("sample.get_latest_release", version="1.0.0", connection="source")
 create_issue = tool("linear.create_issue", connection="tracker")
 
 graph = StateGraph(inputs={

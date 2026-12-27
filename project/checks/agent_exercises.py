@@ -45,6 +45,7 @@ def cli(executable, cwd, *args):
     process = subprocess.run(
         [str(executable), *map(str, args), "--json"],
         cwd=cwd,
+        env={**os.environ, "ORCHEO_CATALOG": str(cwd / "catalog.json")},
         capture_output=True,
         text=True,
         timeout=30,
@@ -65,6 +66,7 @@ def read(path):
 
 def setup(directory, exercise):
     directory.mkdir()
+    shutil.copyfile(ROOT / "project/examples/github-catalog.json", directory / "catalog.json")
     if exercise == "editing":
         (directory / "release.py").write_text(
             BASELINE.read_text().replace(
@@ -89,6 +91,7 @@ def run_agent(args, directory, exercise):
         for key, value in os.environ.items()
         if not key.startswith(("CODEX_", "ORCHEO_", "GITHUB_", "GH_", "OPENAI_"))
     }
+    env["ORCHEO_CATALOG"] = str(directory / "catalog.json")
     env["PATH"] = str(args.cli.parent) + os.pathsep + env["PATH"]
     command = [
         args.codex,
@@ -254,7 +257,7 @@ def recorded_passing_fixture(commands):
 
 
 def grade_author(args, directory, commands):
-    errors = discovery(commands, ["github.get_latest_release", "filesystem.write_file"])
+    errors = discovery(commands, ["github_oauth.get_latest_release", "filesystem.write_file"])
     source = directory / "recipe.py"
     plan = preview(args.cli, directory, source)
     route = plan["route"]
@@ -263,12 +266,14 @@ def grade_author(args, directory, commands):
     fetch, save = route
     first, second = (plan["steps"][step] for step in route)
     expected_targets = [
-        ("github.get_latest_release", "source"),
+        ("github_oauth.get_latest_release", "source"),
         ("filesystem.write_file", "docs"),
     ]
     targets = [(step["tool"], step["pin"]["connection"]) for step in (first, second)]
-    if targets != expected_targets or any(
-        step["pin"]["version"] != "1.0.0" for step in (first, second)
+    if (
+        targets != expected_targets
+        or not first["pin"]["version"].startswith("remote-")
+        or second["pin"]["version"] != "1.0.0"
     ):
         errors.append("Unexpected tool, version, or connection")
     wanted_inputs = {

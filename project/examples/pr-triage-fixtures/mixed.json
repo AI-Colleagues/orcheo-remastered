@@ -8,10 +8,9 @@
   "steps": {
     "pulls": {
       "expectTarget": {
-        "tool": "github.list_pull_requests",
+        "tool": "github_oauth.triage_list_pull_requests",
         "connection": "source",
-        "connectionId": "fixture_github",
-        "version": "1.1.0"
+        "connectionId": "fixture_github_oauth"
       },
       "expectArgs": {
         "owner": "acme",
@@ -44,10 +43,9 @@
     },
     "[\"rows\",0,\"checks\"]": {
       "expectTarget": {
-        "tool": "github.get_checks",
+        "tool": "github_oauth.triage_get_checks",
         "connection": "source",
-        "connectionId": "fixture_github",
-        "version": "1.1.0"
+        "connectionId": "fixture_github_oauth"
       },
       "expectArgs": {
         "owner": "acme",
@@ -62,10 +60,9 @@
     },
     "[\"rows\",0,\"reviews\"]": {
       "expectTarget": {
-        "tool": "github.get_reviews",
+        "tool": "github_oauth.triage_get_reviews",
         "connection": "source",
-        "connectionId": "fixture_github",
-        "version": "1.1.0"
+        "connectionId": "fixture_github_oauth"
       },
       "expectArgs": {
         "owner": "acme",
@@ -96,10 +93,9 @@
     },
     "[\"rows\",1,\"checks\"]": {
       "expectTarget": {
-        "tool": "github.get_checks",
+        "tool": "github_oauth.triage_get_checks",
         "connection": "source",
-        "connectionId": "fixture_github",
-        "version": "1.1.0"
+        "connectionId": "fixture_github_oauth"
       },
       "expectArgs": {
         "owner": "acme",
@@ -114,10 +110,9 @@
     },
     "[\"rows\",1,\"reviews\"]": {
       "expectTarget": {
-        "tool": "github.get_reviews",
+        "tool": "github_oauth.triage_get_reviews",
         "connection": "source",
-        "connectionId": "fixture_github",
-        "version": "1.1.0"
+        "connectionId": "fixture_github_oauth"
       },
       "expectArgs": {
         "owner": "acme",
@@ -148,10 +143,9 @@
     },
     "[\"rows\",2,\"checks\"]": {
       "expectTarget": {
-        "tool": "github.get_checks",
+        "tool": "github_oauth.triage_get_checks",
         "connection": "source",
-        "connectionId": "fixture_github",
-        "version": "1.1.0"
+        "connectionId": "fixture_github_oauth"
       },
       "expectArgs": {
         "owner": "acme",
@@ -166,10 +160,9 @@
     },
     "[\"rows\",2,\"reviews\"]": {
       "expectTarget": {
-        "tool": "github.get_reviews",
+        "tool": "github_oauth.triage_get_reviews",
         "connection": "source",
-        "connectionId": "fixture_github",
-        "version": "1.1.0"
+        "connectionId": "fixture_github_oauth"
       },
       "expectArgs": {
         "owner": "acme",
@@ -183,10 +176,9 @@
     },
     "[\"rows\",3,\"checks\"]": {
       "expectTarget": {
-        "tool": "github.get_checks",
+        "tool": "github_oauth.triage_get_checks",
         "connection": "source",
-        "connectionId": "fixture_github",
-        "version": "1.1.0"
+        "connectionId": "fixture_github_oauth"
       },
       "expectArgs": {
         "owner": "acme",
@@ -201,10 +193,9 @@
     },
     "[\"rows\",3,\"reviews\"]": {
       "expectTarget": {
-        "tool": "github.get_reviews",
+        "tool": "github_oauth.triage_get_reviews",
         "connection": "source",
-        "connectionId": "fixture_github",
-        "version": "1.1.0"
+        "connectionId": "fixture_github_oauth"
       },
       "expectArgs": {
         "owner": "acme",
@@ -218,10 +209,9 @@
     },
     "[\"rows\",4,\"checks\"]": {
       "expectTarget": {
-        "tool": "github.get_checks",
+        "tool": "github_oauth.triage_get_checks",
         "connection": "source",
-        "connectionId": "fixture_github",
-        "version": "1.1.0"
+        "connectionId": "fixture_github_oauth"
       },
       "expectArgs": {
         "owner": "acme",
@@ -236,10 +226,9 @@
     },
     "[\"rows\",4,\"reviews\"]": {
       "expectTarget": {
-        "tool": "github.get_reviews",
+        "tool": "github_oauth.triage_get_reviews",
         "connection": "source",
-        "connectionId": "fixture_github",
-        "version": "1.1.0"
+        "connectionId": "fixture_github_oauth"
       },
       "expectArgs": {
         "owner": "acme",

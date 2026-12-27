@@ -72,12 +72,14 @@ author names remain visible in diagnostics, previews and run records.
 
 ## Example: read and export
 
-Use the versions and aliases shown by your catalog and connections.
+Use the versions and aliases shown by your catalog and connections. The
+release example needs the hosted GitHub tool in the workspace catalog or an
+offline catalog snapshot.
 
 ```python
 from orcheo import END, START, Input, StateGraph, state, tool
 
-read = tool("github.get_latest_release", version="1.1.0", connection="source")
+read = tool("github_oauth.get_latest_release", connection="source")
 write = tool("filesystem.write_file", version="1.0.0", connection="docs")
 graph = StateGraph(inputs={"owner": Input(str, min_length=1), "repo": Input(str, min_length=1)})
 graph.add_node("fetch", read(owner=state.owner, repo=state.repo))
@@ -98,7 +100,7 @@ Pass source to `validate_recipe`; use its input schema and write set.
   "inputs": {"owner": "acme", "repo": "widget"},
   "steps": {
     "fetch": {
-      "expectTarget": {"tool": "github.get_latest_release", "version": "1.1.0", "connection": "source"},
+      "expectTarget": {"tool": "github_oauth.get_latest_release", "connection": "source"},
       "expectArgs": {"owner": "acme", "repo": "widget"},
       "returns": {"tag_name": "v2.1.0", "body": "Notes"}
     },

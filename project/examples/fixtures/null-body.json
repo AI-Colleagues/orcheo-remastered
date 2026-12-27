@@ -1,20 +1,30 @@
 {
-  "inputs": { "owner": "acme", "repo": "widget" },
+  "inputs": {
+    "owner": "acme",
+    "repo": "widget"
+  },
   "steps": {
     "fetch": {
       "expectTarget": {
-        "tool": "github.get_latest_release",
-        "version": "1.0.0",
+        "tool": "github_oauth.get_latest_release",
         "connection": "source"
       },
-      "expectArgs": { "owner": "acme", "repo": "widget" },
-      "returns": { "tag_name": "v2.1.0", "body": null }
+      "expectArgs": {
+        "owner": "acme",
+        "repo": "widget"
+      },
+      "returns": {
+        "tag_name": "v2.1.0",
+        "body": null
+      }
     }
   },
-  "expectCalls": ["fetch"],
+  "expectCalls": [
+    "fetch"
+  ],
   "expectFailure": {
-    "code": "INVALID_NODE_RESULT",
-    "step": "fetch",
-    "path": "/steps/fetch/result/body"
+    "code": "INVALID_ARGUMENT_VALUE",
+    "step": "save",
+    "path": "/steps/save/args/content"
   }
 }

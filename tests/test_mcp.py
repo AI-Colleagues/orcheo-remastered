@@ -12,7 +12,7 @@ from orcheo.core import Diagnostic
 from orcheo.mcp import build_digest, decode_result, fingerprint, launch, sandbox
 
 CATALOG = Catalog()
-RELEASE = CATALOG.resolve("github.get_latest_release")[1]
+RELEASE = CATALOG.resolve("sample.get_latest_release")[1]
 WRITER = CATALOG.resolve("filesystem.write_file")[1]
 
 
@@ -82,8 +82,8 @@ def test_notifying_server_rechecks_a_changed_expected_tool_set(monkeypatch):
     assert calls == [expected]
 
 
-@pytest.mark.parametrize("package", ["filesystem", "github", "tracker"])
-def test_only_github_among_local_servers_reaches_the_network(
+@pytest.mark.parametrize("package", ["filesystem", "sample", "tracker"])
+def test_network_access_requires_an_explicit_profile_setting(
     tmp_path, monkeypatch, package
 ):
     monkeypatch.setattr(os, "uname", lambda: SimpleNamespace(sysname="Linux"))
@@ -91,11 +91,12 @@ def test_only_github_among_local_servers_reaches_the_network(
         "command": [sys.executable],
         "artifacts": [__file__],
         "exportDirectory": str(tmp_path),
+        "network": package == "sample",
     }
     binding = {"package": package, "build": build_digest(profile)}
     command, _ = launch(profile, binding)
     assert command[0] == "/usr/bin/bwrap" and "--unshare-all" in command
-    assert ("--share-net" in command) == (package == "github")
+    assert ("--share-net" in command) == (package == "sample")
 
 
 @pytest.mark.parametrize(

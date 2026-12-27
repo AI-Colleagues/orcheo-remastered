@@ -136,7 +136,7 @@ uv run python project/checks/m5_exit/scenario.py
 
 The proxy listens on port 8443, the API on 8745, the synthetic server on
 9300 and its control endpoint on 9301. `--synthetic` lets the runtime check
-and the worker start the controlled GitHub test server without the Linux
+and the worker start the controlled synthetic local test server without the Linux
 sandbox. It doesn't change remote calls.
 
 ## Requirements traceability
@@ -259,3 +259,11 @@ The stdio discovery test also retrieves the examples from the actual
 `validate_recipe` and `test_recipe` tool descriptions, checks their versions
 against `show_node`, and validates and runs the fixture together. The
 2026-12-27 synthetic rerun passed 574 tests with 260 skipped.
+
+## ORCH-119 · Hosted GitHub migration
+
+The former local GitHub acceptance results above are historical. The hosted
+connection uses the provider's current tool listing and OAuth permissions.
+Synthetic catalog and fixture checks cover the migrated release and PR examples.
+Live GitHub access, production migration and deployment require separate
+verification on an authorized workspace.

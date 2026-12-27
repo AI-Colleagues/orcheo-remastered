@@ -5,9 +5,9 @@ from orcheo import END, START, StateGraph, each, item, node, state, tool
 
 # 1. Node definitions
 
-list_pulls = tool("github.list_pull_requests", version="1.1.0", connection="source")
-get_checks = tool("github.get_checks", version="1.1.0", connection="source")
-get_reviews = tool("github.get_reviews", version="1.1.0", connection="source")
+list_pulls = tool("github_oauth.triage_list_pull_requests", connection="source")
+get_checks = tool("github_oauth.triage_get_checks", connection="source")
+get_reviews = tool("github_oauth.triage_get_reviews", connection="source")
 create_issue = tool("linear.CreateIssue", connection="tracker")
 post_message = tool("slack.post_message", connection="notifications")
 

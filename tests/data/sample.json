@@ -1,0 +1,47 @@
+{
+  "package": "sample",
+  "version": "1.0.0",
+  "tools": {
+    "get_latest_release": {
+      "summary": "Get the latest published release of a GitHub repository.",
+      "effect": "read",
+      "arguments": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string",
+            "minLength": 1
+          },
+          "repo": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "owner",
+          "repo"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "tag_name": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tag_name"
+        ],
+        "additionalProperties": false
+      },
+      "decoder": "release",
+      "policy": "synthetic",
+      "example": "read = tool(\"sample.get_latest_release\", version=\"1.0.0\", connection=\"source\")",
+      "upstreamFingerprint": "a2c6aebf963f4dc7ec7471e16fe1647e2e835fc29a0e11f02b99b5be697a3fa3"
+    }
+  }
+}

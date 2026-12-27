@@ -113,12 +113,13 @@ only its grant's permissions."""
 
 RECIPE_GUIDE = """\
 For the full dialect, graph rules and runnable examples, read
-orcheo://dialect with resources/read.
+orcheo://dialect with resources/read. The release example needs the hosted
+GitHub tool in the workspace catalog or an offline catalog snapshot.
 
 A recipe is one Python file:
 
     from orcheo import END, START, Input, StateGraph, state, tool
-    release = tool("github.get_latest_release", version="1.1.0", connection="source")
+    release = tool("github_oauth.get_latest_release", connection="source")
     graph = StateGraph(inputs={"owner": Input(str, min_length=1), "repo": Input(str, min_length=1)})
     graph.add_node("fetch", release(owner=state.owner, repo=state.repo))
     graph.add_edge(START, "fetch")
@@ -138,7 +139,7 @@ arguments, and supplies its result:
 
     {"inputs": {"owner": "acme", "repo": "widget"},
      "steps": {"fetch": {
-         "expectTarget": {"tool": "github.get_latest_release", "version": "1.1.0", "connection": "source"},
+         "expectTarget": {"tool": "github_oauth.get_latest_release", "connection": "source"},
          "expectArgs": {"owner": "acme", "repo": "widget"},
          "returns": {"tag_name": "v2.1.0", "body": "Notes"}}},
      "expectCalls": ["fetch"],

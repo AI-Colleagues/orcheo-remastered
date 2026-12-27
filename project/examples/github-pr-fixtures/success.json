@@ -1,26 +1,82 @@
 {
-  "inputs": {"owner": "acme", "repo": "widget", "number": 7},
+  "inputs": {
+    "owner": "acme",
+    "repo": "widget",
+    "number": 7
+  },
   "steps": {
     "pulls": {
-      "expectTarget": {"tool": "github.list_pull_requests", "version": "1.1.0", "connection": "source"},
-      "expectArgs": {"owner": "acme", "repo": "widget"},
-      "returns": {"items": [{"number": 7, "title": "Fix search"}]}
+      "expectTarget": {
+        "tool": "github_oauth.triage_list_pull_requests",
+        "connection": "source"
+      },
+      "expectArgs": {
+        "owner": "acme",
+        "repo": "widget"
+      },
+      "returns": {
+        "items": [
+          {
+            "number": 7,
+            "title": "Fix search"
+          }
+        ]
+      }
     },
     "checks": {
-      "expectTarget": {"tool": "github.get_checks", "version": "1.1.0", "connection": "source"},
-      "expectArgs": {"owner": "acme", "repo": "widget", "number": 7},
-      "returns": {"failed": true, "passed": false, "summary": "1 check runs; commit status absent."}
+      "expectTarget": {
+        "tool": "github_oauth.triage_get_checks",
+        "connection": "source"
+      },
+      "expectArgs": {
+        "owner": "acme",
+        "repo": "widget",
+        "number": 7
+      },
+      "returns": {
+        "failed": true,
+        "passed": false,
+        "summary": "1 check runs; commit status absent."
+      }
     },
     "reviews": {
-      "expectTarget": {"tool": "github.get_reviews", "version": "1.1.0", "connection": "source"},
-      "expectArgs": {"owner": "acme", "repo": "widget", "number": 7},
-      "returns": {"approved": true, "changes_requested": false}
+      "expectTarget": {
+        "tool": "github_oauth.triage_get_reviews",
+        "connection": "source"
+      },
+      "expectArgs": {
+        "owner": "acme",
+        "repo": "widget",
+        "number": 7
+      },
+      "returns": {
+        "approved": true,
+        "changes_requested": false
+      }
     }
   },
-  "expectCalls": ["pulls", "checks", "reviews"],
+  "expectCalls": [
+    "pulls",
+    "checks",
+    "reviews"
+  ],
   "expectOutputs": {
-    "pulls": {"items": [{"number": 7, "title": "Fix search"}]},
-    "checks": {"failed": true, "passed": false, "summary": "1 check runs; commit status absent."},
-    "reviews": {"approved": true, "changes_requested": false}
+    "pulls": {
+      "items": [
+        {
+          "number": 7,
+          "title": "Fix search"
+        }
+      ]
+    },
+    "checks": {
+      "failed": true,
+      "passed": false,
+      "summary": "1 check runs; commit status absent."
+    },
+    "reviews": {
+      "approved": true,
+      "changes_requested": false
+    }
   }
 }

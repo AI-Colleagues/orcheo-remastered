@@ -9,7 +9,7 @@ from fixture_assertions import publish_checked
 
 from orcheo import github_pr
 from orcheo.compiler import approval
-from orcheo.core import new_id
+from orcheo.core import Diagnostic, new_id
 from orcheo.remote import fingerprint, manifest
 from remote_server import RemoteServer
 from test_remote import TOKEN, sign_in, work, workspace
@@ -65,11 +65,53 @@ def test_oauth_aliases_require_the_official_oauth_connection_and_tools():
     assert not github_pr.oauth_disabled(record, "github_oauth.triage_list_pull_requests")
 
 
+@pytest.mark.parametrize("name", ["list_pull_requests", "pull_request_read"])
+@pytest.mark.parametrize("annotations", [
+    None, {}, {"readOnlyHint": False}, {"readOnlyHint": "true"}, {"readOnlyHint": 1},
+])
+def test_oauth_aliases_require_true_upstream_read_hints(name, annotations):
+    tools = github_tools()
+    if annotations is None:
+        del tools[name]["annotations"]
+    else:
+        tools[name]["annotations"] = annotations
+
+    generated = manifest("github_oauth", "source", tools, github_triage=True)["tools"]
+    assert generated[name]["effect"] == "write"
+    assert not set(generated) & {"triage_list_pull_requests", "triage_get_checks", "triage_get_reviews"}
+
+
+@pytest.mark.parametrize("alias, upstream", [
+    ("triage_list_pull_requests", "list_pull_requests"),
+    ("triage_get_checks", "pull_request_read"),
+    ("triage_get_reviews", "pull_request_read"),
+])
+def test_legacy_read_alias_cannot_dispatch_to_write_upstream(alias, upstream):
+    class Transport:
+        def __init__(self):
+            self.tools = github_tools()
+            self.tools[upstream]["annotations"] = {"readOnlyHint": False}
+
+        def prepare(self, expected, arguments):
+            # A legacy pin can match the write-classified upstream fingerprint.
+            assert expected == {"github_oauth." + upstream: fingerprint(self.tools[upstream])}
+
+        def send_call(self, *args):
+            pytest.fail("A write-classified upstream tool must never be sent as a read")
+
+    transport = Transport()
+    session = github_pr.OAuthSession(transport)
+    with pytest.raises(Diagnostic) as error:
+        session.prepare({"github_oauth." + alias: fingerprint(transport.tools[upstream])})
+    assert error.value.data["code"] == "TOOL_CONTRACT_CHANGED"
+
+
 def test_oauth_session_paginates_and_uses_only_read_methods():
     class Transport:
         def __init__(self):
             self.checked = {}
             self.calls = []
+            self.tools = github_tools()
 
         def prepare(self, expected, arguments):
             assert set(expected) == set(arguments)
@@ -186,13 +228,8 @@ def test_oauth_triage_runs_through_worker(tmp_path, monkeypatch):
         rows = fixture["expectOutputs"]
         fixture["expectOutputs"] = {
             "rows": rows, "digest": "\n".join(f"#{row['number']} — {row['status']}" for row in rows)}
-        names = {"github.list_pull_requests": "github_oauth.triage_list_pull_requests",
-                 "github.get_checks": "github_oauth.triage_get_checks",
-                 "github.get_reviews": "github_oauth.triage_get_reviews"}
         for step in fixture["steps"].values():
             target = step["expectTarget"]
-            if target["tool"] in names:
-                target["tool"] = names[target["tool"]]
             target.pop("version", None)
             target["connectionId"] = first["id"] if target["connection"] == "source" else second["id"]
         published = publish_checked(

@@ -2630,11 +2630,11 @@ def test_connections_apply_never_takes_a_remote_alias_or_package(tmp_path):
     local = {
         "id": f"conn_{epoch}_{new_id()}",
         "alias": "tracker",
-        "package": "github",
-        "profile": "github",
+        "package": "sample",
+        "profile": "sample",
         "build": "1" * 64,
-        "allowedTools": ["github.get_latest_release"],
-        "contracts": {"github.get_latest_release": "2" * 64},
+        "allowedTools": ["sample.get_latest_release"],
+        "contracts": {"sample.get_latest_release": "2" * 64},
         "policy": {"repositories": ["acme/widget"]},
         "enabled": True,
     }

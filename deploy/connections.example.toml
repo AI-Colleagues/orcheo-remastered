@@ -1,18 +1,15 @@
 # Substitute actual IDs from "orcheo connections new-id", and the build and
-# exact tool schema fingerprints from "orcheo servers discover".
-# The following fingerprints were verified with the curated upstream builds;
-# verify them against discovery on the actual deployment before review.
+# exact tool schema fingerprints from "orcheo servers discover" for local builds.
+# Verify the filesystem fingerprint against the actual installation.
+# Register the GitHub App and sign in after applying this connection.
 [[connections]]
+kind = "remote"
 id = "REVIEWED_SOURCE_ID"
 alias = "source"
-package = "github"
-profile = "github"
-build = "REVIEWED_GITHUB_BUILD_DIGEST"
+package = "github_oauth"
+url = "https://api.githubcopilot.com/mcp/"
+auth = "oauth"
 enabled = true
-allowedTools = ["github.get_latest_release"]
-credentialRef = "ORCHEO_GITHUB_TOKEN"
-contracts = { "github.get_latest_release" = "b68e75cc8ec9ab1ddb3878fc67fb9e6e6aed11050861d6e2c20673e9764447cd" }
-policy = { repositories = ["YOUR_TEST_OWNER/YOUR_TEST_REPO"] }
 
 [[connections]]
 id = "REVIEWED_DOCS_ID"

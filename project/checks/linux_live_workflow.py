@@ -1,8 +1,7 @@
-"""Exercise the installed private service with reviewed upstream MCP profiles.
+"""Exercise the installed private service with a hosted GitHub connection and a reviewed Filesystem profile.
 
 Run in the disposable Linux acceptance installation as an operator able to
-start/stop the worker. The public-release gateway uses a synthetic scoped
-credential; this does not need a user's GitHub credential.
+start/stop the worker. Configure the hosted GitHub OAuth connection as source before running.
 """
 
 from __future__ import annotations
@@ -22,11 +21,33 @@ from service_calls import submit as submit_run
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def repository(value):
+    parts = value.split("/")
+    if len(parts) != 2 or not all(parts) or any(c.isspace() for c in value):
+        raise argparse.ArgumentTypeError("expected OWNER/REPO")
+    return {"owner": parts[0], "repo": parts[1]}
+
+
+def check_no_notes(run):
+    """Require a successful read and a withheld write for a missing body."""
+    assert run["state"] == "failed", run["state"]
+    steps = {step["step"]: step for step in run["steps"]}
+    assert steps["fetch"]["state"] == "succeeded" and steps["fetch"]["sent"] is True
+    assert steps["save"]["state"] == "failed" and steps["save"]["sent"] is False
+    assert steps["save"].get("diagnostic", {}).get("code") in {
+        "INVALID_ARGUMENT_VALUE", "MISSING_STATE_VALUE"
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workdir", type=Path, required=True)
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--public-release", type=Path, required=True)
+    parser.add_argument(
+        "--no-notes-repository", type=repository, required=True, metavar="OWNER/REPO",
+        help="Accessible GitHub repository whose latest release has no body",
+    )
     parser.add_argument("--exports", type=Path, required=True)
     parser.add_argument("--worker", default="orcheo-worker@gates.service")
     args = parser.parse_args()
@@ -61,41 +82,22 @@ def main():
         subprocess.run(["systemctl", operation, args.worker], check=True, timeout=25)
 
     bindings = []
-    for package, alias, qualified, policy, fingerprint in [
-        (
-            "github",
-            "source",
-            "github.get_latest_release",
-            {
-                "repositories": [
-                    "github/github-mcp-server",
-                    "github/orcheo-empty-notes-probe",
-                ]
-            },
-            "b68e75cc8ec9ab1ddb3878fc67fb9e6e6aed11050861d6e2c20673e9764447cd",
-        ),
-        (
-            "filesystem",
-            "docs",
-            "filesystem.write_file",
-            {"extensions": [".md"]},
-            "77f3f31bffac75418b8642b245c14d7a9f16341d920622e8a4c41f2c2c6fdf3f",
-        ),
-    ]:
-        connection = {
-            "id": cli("connections", "new-id")["id"],
-            "alias": alias,
-            "package": package,
-            "profile": package,
-            "build": cli("build-digest", package)["build"],
-            "allowedTools": [qualified],
-            "contracts": {qualified: fingerprint},
-            "policy": policy,
-            "enabled": True,
-        }
-        if package == "github":
-            connection["credentialRef"] = "ORCHEO_GITHUB_TOKEN"
-        bindings.append(connection)
+    connections = cli("connections", "list")
+    source = next((c for c in connections if c["alias"] == "source"), None)
+    if not source or source.get("kind") != "remote" or source["package"] != "github_oauth":
+        raise RuntimeError("Configure the hosted github_oauth source connection first")
+    qualified = "filesystem.write_file"
+    bindings.append({
+        "id": cli("connections", "new-id")["id"],
+        "alias": "docs",
+        "package": "filesystem",
+        "profile": "filesystem",
+        "build": cli("build-digest", "filesystem")["build"],
+        "allowedTools": [qualified],
+        "contracts": {qualified: "77f3f31bffac75418b8642b245c14d7a9f16341d920622e8a4c41f2c2c6fdf3f"},
+        "policy": {"extensions": [".md"]},
+        "enabled": True,
+    })
     config = args.workdir / "connections.json"
     config.write_text(json.dumps({"connections": bindings}))
     cli("connections", "apply", config, "--dry-run")
@@ -110,7 +112,7 @@ def main():
     shutil.copytree(ROOT / "project/examples/fixtures", fixtures)
     lock = args.workdir / "candidate.lock.json"
     candidate = resolve("release-notes", recipe, "new", lock)
-    ids = {binding["alias"]: binding["id"] for binding in bindings}
+    ids = {binding["alias"]: binding["id"] for binding in [source, *bindings]}
     for path in fixtures.glob("*.json"):
         fixture = json.loads(path.read_text())
         for step in fixture["steps"].values():
@@ -126,9 +128,7 @@ def main():
     inputs = args.workdir / "inputs.json"
     inputs.write_text(json.dumps({"owner": "github", "repo": "github-mcp-server"}))
     empty = args.workdir / "empty.json"
-    empty.write_text(
-        json.dumps({"owner": "github", "repo": "orcheo-empty-notes-probe"})
-    )
+    empty.write_text(json.dumps(args.no_notes_repository))
 
     def submit(revision, approval, *, input_file=inputs, wait=True):
         return submit_run(
@@ -151,12 +151,7 @@ def main():
     assert (args.exports / "latest.md").read_bytes() == body
     no_notes = submit(first_id, first, input_file=empty)
     assert no_notes["state"] == "failed"
-    no_notes_steps = get_run(no_notes["id"])["steps"]
-    assert all(
-        step["state"] != "succeeded"
-        for step in no_notes_steps
-        if step["step"] == "save"
-    )
+    check_no_notes(get_run(no_notes["id"]))
     assert (args.exports / "latest.md").read_bytes() == body
 
     recipe.write_text(

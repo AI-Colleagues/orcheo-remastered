@@ -9,6 +9,7 @@ import sys
 import textwrap
 from pathlib import Path
 
+from example_catalog import EXAMPLE_CATALOG
 from orcheo.mcp_http import RemoteServer, REMOTE_INSTRUCTIONS
 from orcheo.mcp_server import DIALECT_URI, EVENTS_URI
 
@@ -40,9 +41,9 @@ class Client:
 
 
 def test_stdio_client_authors_and_edits_from_discovered_guide(tmp_path):
-    # No inherited tokens, URLs, credentials or test database settings.
+    # Use the synthetic catalog without inheriting tokens, URLs or database settings.
     env = {"PATH": os.defpath, "HOME": str(tmp_path), "PYTHONPATH": str(ROOT / "src"),
-           "PYTHONDONTWRITEBYTECODE": "1"}
+           "PYTHONDONTWRITEBYTECODE": "1", "ORCHEO_CATALOG": str(EXAMPLE_CATALOG)}
     process = subprocess.Popen(
         [sys.executable, "-m", "orcheo.cli", "mcp"], stdin=subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd=tmp_path,
@@ -66,7 +67,11 @@ def test_stdio_client_authors_and_edits_from_discovered_guide(tmp_path):
         for step in guided_fixture["steps"].values():
             target = step["expectTarget"]
             contract = client.call("show_node", tool=target["tool"])
-            assert contract["version"] == target["version"]
+            assert contract["tool"] == target["tool"]
+            if "version" in target:
+                assert contract["version"] == target["version"]
+            else:
+                assert contract["version"].startswith("remote-")
         assert client.call("validate_recipe", source=guided_source)["recipe"] == "latest-release"
         guided_test = client.call("test_recipe", source=guided_source,
                                   fixtures={"guided.json": guided_fixture})
@@ -85,7 +90,11 @@ def test_stdio_client_authors_and_edits_from_discovered_guide(tmp_path):
         for step in fixture["steps"].values():
             target = step["expectTarget"]
             contract = client.call("show_node", tool=target["tool"])
-            assert contract["version"] == target["version"]
+            assert contract["tool"] == target["tool"]
+            if "version" in target:
+                assert contract["version"] == target["version"]
+            else:
+                assert contract["version"].startswith("remote-")
         assert client.call("validate_recipe", source=source)["writeSet"] == ["save"]
         preview = client.call("preview_recipe", source=source, inputs=fixture["inputs"])
         assert preview["calls"][1]["args"]["path"] == "/exports/latest.md"

@@ -1,3 +1,7 @@
+> Historical evidence. The local GitHub probe was retired in ORCH-119.
+> Current hosted behavior is covered by the synthetic GitHub OAuth tests and
+> the [operator migration guide](../../../deploy/README.md#migrate-local-github-pins).
+
 # M7 GitHub PR triage curation
 
 On 2026-12-26, the [probe](../../checks/curate_pr_triage.py) ran the official

@@ -173,7 +173,7 @@ def test_nodes_cover_the_workspaces_remote_tools(client):
         assert "tracker.create_issue" in found("issue")
         assert nodes("show", "tracker.create_issue")[0]["effect"] == "write"
         # The bundled packages are still there.
-        assert "github.get_latest_release" in found("release")
+        assert "filesystem.write_file" in found("file")
         assert set(paths) == {"/packages"}
 
 
@@ -182,7 +182,7 @@ def test_nodes_work_offline_without_a_token_or_a_server(client, tmp_path):
         client.setenv("ORCHEO_URL", f"http://127.0.0.1:{port}")
         client.delenv("ORCHEO_TOKEN")
         assert "tracker.create_issue" not in found("issue")
-        assert "github.get_latest_release" in found("release")
+        assert "filesystem.write_file" in found("file")
         # A snapshot named for offline work is used as it is.
         snapshot = tmp_path / "catalog.json"
         snapshot.write_text(json.dumps(workspace_packages()))
@@ -192,7 +192,7 @@ def test_nodes_work_offline_without_a_token_or_a_server(client, tmp_path):
         assert paths == []
     # A token whose API doesn't answer falls back to the bundled packages.
     client.delenv("ORCHEO_CATALOG")
-    assert "github.get_latest_release" in found("release")
+    assert "github.get_latest_release" not in found("release")
     assert nodes("show", "filesystem.write_file")[0]["effect"] == "write"
 
 
@@ -334,7 +334,7 @@ def test_connections_apply_refuses_remote_entries_it_could_not_keep(tmp_path):
         ({"url": "http://tracker.example/mcp"}, "HTTPS_REQUIRED"),
         ({"url": "tracker"}, "INVALID_REMOTE_URL"),
         ({"package": "Tracker"}, "INVALID_PACKAGE_NAME"),
-        ({"package": "github"}, "PACKAGE_NAME_IN_USE"),
+        ({"package": "browser"}, "PACKAGE_NAME_IN_USE"),
         ({"alias": "Not an alias"}, "INVALID_ALIAS"),
         ({"id": "conn_mine"}, "INVALID_NEW_CONNECTION_ID"),
     ]

@@ -23,11 +23,7 @@ def enforce_policy(binding, definition, args):
         # A remote connection restricts which tools run, not their arguments.
         return
     policy = binding["policy"]
-    if binding["package"] == "github":
-        repo = f"{args.get('owner')}/{args.get('repo')}"
-        if repo not in policy.get("repositories", []):
-            raise conflict("REPOSITORY_DENIED")
-    elif binding["package"] == "filesystem":
+    if binding["package"] == "filesystem":
         if Path(args["path"]).suffix not in policy.get("extensions", []):
             raise conflict("DESTINATION_DENIED")
 
@@ -331,10 +327,6 @@ class LiveExecutor(Executor):
                         return session.github_page(definition["tool"], args, page, method)
 
             if isinstance(session, github_pr.OAuthSession) and definition["tool"] in github_pr.OAUTH_TOOLS:
-                result = session.call_result(
-                    request_id, definition["tool"], contract, args=args, next_page=next_page
-                )
-            elif definition["tool"] in github_pr.UPSTREAM and not getattr(session, "remote", False):
                 result = session.call_result(
                     request_id, definition["tool"], contract, args=args, next_page=next_page
                 )

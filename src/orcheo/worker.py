@@ -10,7 +10,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import bundled
+from . import bundled, github_pr
 from .core import Diagnostic, conflict
 from .mcp import StdioSession, launch
 from .runtime import Executor, check_result, execute
@@ -123,6 +123,8 @@ class LiveExecutor(Executor):
         self.run_id = run["id"]
         self.record = record
         self.sessions = {}
+        self.session_locks = {}
+        self.sessions_lock = threading.Lock()
         self.send_lock = threading.Lock()
         self.stopped = threading.Event()
         self.deadline = time.monotonic() + self.service.run_timeout
@@ -203,6 +205,20 @@ class LiveExecutor(Executor):
         return await asyncio.to_thread(self.dispatch, step, definition, contract, args)
 
     def dispatch(self, step, definition, contract, args):
+        # A stdio or HTTP session has one response reader. Serialize calls
+        # sharing a connection while allowing other connections to progress.
+        connection = definition["pin"]["connectionId"]
+        with self.sessions_lock:
+            lock = self.session_locks.setdefault(connection, threading.Lock())
+        with lock:
+            try:
+                return self.dispatch_locked(step, definition, contract, args)
+            except BaseException:
+                # Prevent queued sibling calls from being sent after a failure.
+                self.stop()
+                raise
+
+    def dispatch_locked(self, step, definition, contract, args):
         storage = self.service.storage
         path = f"/steps/{step}"
         reserved = False
@@ -238,7 +254,29 @@ class LiveExecutor(Executor):
                     session.validate_call(definition["tool"], args)
                     sending = True
                     request_id = session.send_call(definition["tool"], args)
-            result = session.call_result(request_id, definition["tool"], contract)
+            def next_page(page, method):
+                # Each additional read observes the same cancellation, pin and
+                # repository gates as the initial dispatch.
+                self.prepare(definition, args)
+                with storage.lock():
+                    with storage.transaction(
+                        execution=True, session=self.worker.session, locked=True
+                    ) as (conn, _, _):
+                        run = self.service.run_record(conn, self.run_id)
+                        self.gate(conn, run)
+                        binding = self.service.check_pin(conn, definition)
+                        enforce_policy(binding, definition, args)
+                    with self.send_lock:
+                        if self.stopped.is_set() or time.monotonic() >= self.deadline:
+                            raise conflict("RUN_DEADLINE")
+                        return session.github_page(definition["tool"], args, page, method)
+
+            if definition["tool"] in github_pr.UPSTREAM and not getattr(session, "remote", False):
+                result = session.call_result(
+                    request_id, definition["tool"], contract, args=args, next_page=next_page
+                )
+            else:
+                result = session.call_result(request_id, definition["tool"], contract)
             if getattr(session, "remote", False):
                 # A remote reply that isn't an error settles the call, so a
                 # write that succeeded is never unknown because of its shape.
@@ -246,6 +284,7 @@ class LiveExecutor(Executor):
             else:
                 check_result(contract, result, step)
         except Diagnostic as exc:
+            self.stop()
             if reserved:
                 outcome = (
                     "unknown"
@@ -270,6 +309,7 @@ class LiveExecutor(Executor):
                 exc.data["code"], step=step, path=exc.data.get("path", path)
             ) from None
         except Exception:
+            self.stop()
             # A commit may have succeeded while external finalization failed.
             # When this process still has its dedicated session and knows
             # that send never began, record the withheld call after verifying

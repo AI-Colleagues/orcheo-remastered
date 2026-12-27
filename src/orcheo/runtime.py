@@ -10,6 +10,8 @@ from langsmith import tracing_context
 
 from .catalog import Catalog
 from .compiler import (
+    END as GRAPH_END,
+    START as GRAPH_START,
     children,
     reference,
     server_validator,
@@ -131,12 +133,40 @@ async def execute(plan, manifests, inputs, executor):
 
         return invoke
 
-    previous = START
     for step in plan["route"]:
         graph.add_node(names[step], node_for(step))
-        graph.add_edge(previous, names[step])
-        previous = names[step]
-    graph.add_edge(previous, END)
+    if "graph" not in plan:
+        previous = START
+        for step in plan["route"]:
+            graph.add_edge(previous, names[step])
+            previous = names[step]
+        graph.add_edge(previous, END)
+    else:
+        def endpoint(name):
+            return START if name == GRAPH_START else END if name == GRAPH_END else names[name]
+
+        def condition(branch):
+            def evaluate(native):
+                state = {name: native[key] for name, key in names.items() if key in native}
+                test = branch["test"]
+                value = resolve_value(test["left"], state, branch["from"], "/branches/test")
+                equal = canonical(value) == canonical(test["right"])
+                return equal if test["op"] == "eq" else not equal
+
+            return evaluate
+
+        for edge in plan["graph"]["edges"]:
+            source = edge["from"]
+            graph.add_edge(
+                [endpoint(name) for name in source] if isinstance(source, list) else endpoint(source),
+                endpoint(edge["to"]),
+            )
+        for branch in plan["graph"]["branches"]:
+            graph.add_conditional_edges(
+                endpoint(branch["from"]),
+                condition(branch),
+                {True: endpoint(branch["true"]), False: endpoint(branch["false"])},
+            )
     try:
         with tracing_context(enabled=False):
             result = await graph.compile().ainvoke(

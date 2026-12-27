@@ -1,0 +1,20 @@
+{
+  "version": "2.4.1",
+  "archiveSha256": "1828c3ceeca346ef8c27646b05266bb1a66748660b0c145203d38a7599812f70",
+  "sample": "synthetic",
+  "fingerprints": {
+    "list_pull_requests": "e79773d1070f2cef63d7876144248fb34383afc0cc0bb03cbd39e0914491eb1d",
+    "pull_request_read": "fd55e82c9fd5012250e5eb0eb087345aa8389c3d8b65dc68c36c4fc6a2724855"
+  },
+  "checks": 101,
+  "reviews": 101,
+  "status": {
+    "state": "failure",
+    "totalCount": 31,
+    "returnedStatuses": 30,
+    "paginationForwarded": false
+  },
+  "listedPulls": 1,
+  "curatedContractsPassed": true,
+  "requests": 30
+}

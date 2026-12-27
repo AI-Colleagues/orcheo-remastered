@@ -188,6 +188,43 @@ class LangGraphSemantics(unittest.TestCase):
         graph.compile().invoke({"log": []})
         self.assertEqual(calls, ["c", "c"])
 
+    def test_list_source_join_waits_for_both_unequal_paths(self):
+        calls = []
+        graph = StateGraph(Log)
+        for name in ("a", "b1", "b2", "join"):
+            graph.add_node(name, logging_node(name, calls))
+        graph.add_edge(START, "a")
+        graph.add_edge(START, "b1")
+        graph.add_edge("b1", "b2")
+        graph.add_edge(["a", "b2"], "join")
+        graph.add_edge("join", END)
+        result = graph.compile().invoke({"log": []})
+        self.assertEqual(calls.count("join"), 1)
+        self.assertGreater(calls.index("join"), calls.index("a"))
+        self.assertGreater(calls.index("join"), calls.index("b2"))
+        self.assertEqual(result["log"][-1], "join")
+
+    def test_exclusive_paths_converge_once_and_return_verdict(self):
+        class State(TypedDict, total=False):
+            failed: bool
+            verdict: str
+
+        for failed in (False, True):
+            calls = []
+            graph = StateGraph(State)
+            graph.add_node("classify", lambda state: {"verdict": "failed" if state["failed"] else "ready"})
+            graph.add_node("ticket", lambda state: calls.append("ticket") or {})
+            graph.add_node("finish", lambda state: calls.append("finish") or {})
+            graph.add_edge(START, "classify")
+            graph.add_conditional_edges(
+                "classify", lambda state: state["failed"], {True: "ticket", False: "finish"}
+            )
+            graph.add_edge("ticket", "finish")
+            graph.add_edge("finish", END)
+            result = graph.compile().invoke({"failed": failed})
+            self.assertEqual(result["verdict"], "failed" if failed else "ready")
+            self.assertEqual(calls, ["ticket", "finish"] if failed else ["finish"])
+
     def test_join_waiting_for_skipped_node_never_runs(self):
         calls = []
         graph = StateGraph(Log)

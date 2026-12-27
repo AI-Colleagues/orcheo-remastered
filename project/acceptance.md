@@ -168,7 +168,7 @@ Milestones M0 through M4 are accepted. The recorded evidence closes the
 M4 verification gate. On 2026-12-21 the owner added remote servers, schedules
 and webhooks, agent notifications and public access to the MVP, so the release gate now closes
 in M6. The MVP's code, through M5, was merged to `main` on 2026-12-25, ahead
-of that gate. It has not been deployed.
+of that gate. The full release was deployed on 2026-12-26.
 
 ## M6 review evidence
 
@@ -212,9 +212,18 @@ core service. The [M5 exit run](#m5-exit-run) and its
 The hosted-database guide and permission protection passed on an isolated
 empty hosted database. The database-only patch was deployed to production on
 2026-12-26. The token and CDN policies are recorded in the design and operator
-guide. The token policy changes in PR 3 have not been deployed to production.
+guide. The token policy changes in PR 3 were subsequently deployed with the
+[full release](evidence/m6/full-rollout-2026-12-26.md).
 The local PostgreSQL 17 suite passed with 696 tests and 74 skips on macOS.
 The owner accepted M6 on 2026-12-26 and waived the independent-volume
 requirement for this production installation. The single-disk
 `STATE_VOLUME_NOT_INDEPENDENT` warning remains. Restore and static-token
 verification were skipped, and the full 24-hour schedule window was waived.
+
+## M7 development checks
+
+The [GitHub PR curation](evidence/m7/README.md) passed against the pinned MCP
+binary with synthetic and public snapshot data. The [graph route checks](evidence/m7/graph-routes.md)
+cover forks, joins and restricted conditions. The full local suite with a
+disposable PostgreSQL 17 database passed 724 tests with 74 skipped on
+2026-12-26. These changes have not been deployed to production.

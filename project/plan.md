@@ -719,6 +719,10 @@ run's test CA.*
       The API and worker are active. `orcheo doctor` passes with
       `STATE_VOLUME_NOT_INDEPENDENT`. Ingress uses a tunnel. See the
       [host verification](evidence/m6/verification-2026-12-26.md).
+- [x] Deploy the full merged release to production on 2026-12-26. Migration,
+      runtime checks and service verification passed. See the
+      [rollout evidence](evidence/m6/full-rollout-2026-12-26.md) for the
+      browser and state volume warnings.
 - [x] Follow the installation and upgrade procedure on the production host.
       The initial upgrade had no published revision to check.
 - [x] Verify worker takeover on the host in an isolated workspace. A
@@ -891,7 +895,7 @@ reads and its issue and chat tools.
 
 ### Graph extensions
 
-- [ ] Adapt the GitHub package to the triage reads by the M0 procedure.
+- [x] Adapt the GitHub package to the triage reads by the M0 procedure.
       The current server has no separate checks or reviews tools. Both are
       methods of `pull_request_read`, which requires `owner`, `repo`,
       `pullNumber` and a `method` such as `get_check_runs`, `get_status` or
@@ -904,9 +908,15 @@ reads and its issue and chat tools.
       curation whether its list of statuses can be truncated and, if so,
       classify from its combined state. Update the example's definitions
       and inputs, including `owner`, to the curated contracts.
+
+      Completed on 2026-12-26. The [pinned server probe](evidence/m7/README.md)
+      verified the curated contracts, multi-page checks and reviews, and
+      combined-status behavior. The curated aliases fix the upstream methods
+      internally and do not accept a method argument. The sequential
+      [example](examples/github_pr_reads.py) passes its fixture.
 - [ ] Curate packages for the triage example's issue and chat tools by the
       same procedure, or adapt the example to curated servers.
-- [ ] Support forks, list-source joins and `add_conditional_edges` with
+- [x] Support forks, list-source joins and `add_conditional_edges` with
       restricted predicates. Verify both reads finish before classification.
       Reject joins with a potentially skipped predecessor and reads of a
       skipped ticket. Both successful paths must return the verdict.
@@ -915,6 +925,11 @@ reads and its issue and chat tools.
       the destination runs exactly once after both paths complete. Verify
       mutually exclusive incoming edges can converge with one invocation
       on either route.
+
+      Completed on 2026-12-26. The [graph route evidence](evidence/m7/graph-routes.md)
+      covers the compiler, LangGraph adapter and PostgreSQL worker checks.
+      Parallel writes remain prohibited until the invocation limits and
+      cancellation work is complete.
 - [ ] Compile `each` to indexed LangGraph `Send` tasks, a child graph per PR
       and ordered collection. Reject leaked child state and out-of-scope
       `item` references. Preview the possible per-item writes.

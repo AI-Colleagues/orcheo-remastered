@@ -14,6 +14,7 @@ from typing import Callable
 from jsonschema import Draft202012Validator
 
 from .catalog import Catalog
+from . import graph_rules
 from .core import (
     Diagnostic,
     IR_VERSION,
@@ -52,15 +53,16 @@ CONSTRAINTS = {
 }
 DIALECT = ["END", "Input", "START", "StateGraph", "state", "tool"]
 PLANNED_GRAPH = (
-    "Branches, conditional edges, joins and iteration are planned but not yet "
-    "supported. Connect the steps in one sequence with add_edge."
+    "Use add_edge for forks and list-source joins, or add_conditional_edges "
+    "with a state comparison using == or != and both Boolean destinations."
 )
 # Repair guidance for syntax outside the v1 dialect. Every diagnostic keeps
 # its stable code; the hint says what the dialect accepts instead.
 HINTS = {
     "statement": (
         "A recipe holds only the orcheo import, tool(...) definitions, one "
-        "StateGraph(...), graph.add_node(...) and graph.add_edge(...) calls, and "
+        "StateGraph(...), graph.add_node(...), graph.add_edge(...) and "
+        "graph.add_conditional_edges(...) calls, and "
         "workflow = graph.compile(...). Run orcheo validate --help for the "
         "recipe shape."
     ),
@@ -76,10 +78,10 @@ HINTS = {
         "lists and dicts with string keys) or references such as state.owner "
         "and state.fetch.body."
     ),
-    "graph_method": "The graph supports add_node and add_edge only. " + PLANNED_GRAPH,
+    "graph_method": "Use add_node, add_edge or add_conditional_edges. " + PLANNED_GRAPH,
     "edges": (
-        "Each step has one incoming and one outgoing edge, so the route is a "
-        "single sequence from START to END. " + PLANNED_GRAPH
+        "Each step must run at most once. Use a list-source join for concurrent "
+        "paths and separate incoming edges only for exclusive paths. " + PLANNED_GRAPH
     ),
     "graph": "A recipe declares one StateGraph.",
     "after_compile": (
@@ -92,7 +94,7 @@ HINTS = {
     ),
     "iteration": (
         "Iterating with each and item is planned but not yet supported. A "
-        "recipe runs its steps once, in one sequence."
+        "recipe cannot iterate over a list yet."
     ),
     "input_type": (
         "Declare an input as str, int, float, bool, dict, list[<type>] or "
@@ -268,6 +270,12 @@ class Compiler:
         self.inputs = {}
         self.nodes = {}
         self.edges = []
+        self.branches = []
+        self.branch_sites = {}
+        self.graph_spec = None
+        self.available_at = None
+        self.final_available = None
+        self.parallel = set()
         self.graph = None
         self.root = None
         self.imports = set()
@@ -543,18 +551,57 @@ class Compiler:
             self.fail("UNSUPPORTED_SYNTAX", stmt, hint=HINTS["statement"])
         if self.root:
             self.fail("UNSUPPORTED_SYNTAX", stmt, hint=HINTS["after_compile"])
-        if expr.func.attr not in ("add_edge", "add_node"):
+        if expr.func.attr not in ("add_edge", "add_node", "add_conditional_edges"):
             self.fail(
                 "UNSUPPORTED_SYNTAX",
                 expr,
                 name=expr.func.attr,
-                expected=["add_edge", "add_node"],
+                expected=["add_edge", "add_node", "add_conditional_edges"],
                 hint=HINTS["graph_method"],
             )
+        if expr.func.attr == "add_conditional_edges":
+            self.call(expr, 3, set())
+            source = self.endpoint(expr.args[0])
+            test = expr.args[1]
+            if (
+                not isinstance(test, ast.Compare)
+                or len(test.ops) != 1
+                or not isinstance(test.ops[0], (ast.Eq, ast.NotEq))
+            ):
+                self.fail("UNSUPPORTED_SYNTAX", test, hint="Compare a state value with a literal using == or !=.")
+            left = self.expression(test.left)
+            right = self.expression(test.comparators[0])
+            if not reference(left) or is_dynamic(right):
+                self.fail("UNSUPPORTED_SYNTAX", test, hint="Compare a state value with a literal using == or !=.")
+            mapping = expr.args[2]
+            if not isinstance(mapping, ast.Dict) or len(mapping.keys) != 2:
+                self.fail("EXPECTED_MAPPING", mapping)
+            targets = {}
+            for key, value in zip(mapping.keys, mapping.values):
+                if not isinstance(key, ast.Constant) or type(key.value) is not bool or key.value in targets:
+                    self.fail("EXPECTED_MAPPING", mapping)
+                targets[key.value] = self.endpoint(value)
+            if set(targets) != {False, True}:
+                self.fail("EXPECTED_MAPPING", mapping)
+            self.branches.append({
+                "from": source,
+                "test": {"op": "eq" if isinstance(test.ops[0], ast.Eq) else "ne",
+                         "left": left, "right": literal_value(right)},
+                "true": targets[True], "false": targets[False],
+            })
+            self.branch_sites[source] = test
+            return
         self.call(expr, 2, set())
         if expr.func.attr == "add_edge":
+            source = expr.args[0]
+            if isinstance(source, ast.List):
+                source = [self.endpoint(item) for item in source.elts]
+                if len(source) < 2:
+                    self.fail("UNSUPPORTED_GRAPH_SHAPE", expr, hint="A join needs at least two source steps.")
+            else:
+                source = self.endpoint(source)
             self.edges.append(
-                (self.endpoint(expr.args[0]), self.endpoint(expr.args[1]), expr)
+                (source, self.endpoint(expr.args[1]), expr)
             )
             return
         step = self.identifier(self.string(expr.args[0]), expr.args[0])
@@ -680,6 +727,23 @@ class Compiler:
         return tree
 
     def route(self):
+        starts = [start for start, _, _ in self.edges if isinstance(start, str)]
+        ends = [end for _, end, _ in self.edges]
+        if (
+            self.branches
+            or any(isinstance(start, list) for start, _, _ in self.edges)
+            or len(starts) != len(set(starts))
+            or len(ends) != len(set(ends))
+        ):
+            edges = [(start, end) for start, end, _ in self.edges]
+            route, self.available_at, self.final_available, self.parallel = graph_rules.analyze(
+                self.nodes, edges, self.branches
+            )
+            self.graph_spec = {
+                "edges": [{"from": start, "to": end} for start, end in edges],
+                "branches": self.branches,
+            }
+            return route
         outgoing = {}
         incoming = set()
         for start, end, node in self.edges:
@@ -860,9 +924,12 @@ class Compiler:
     def compile(self):
         self.parse()
         route = self.route()
-        available = dict(self.inputs)
+        schemas = {}
         steps = {}
         for step in route:
+            available = dict(self.inputs)
+            prior = self.available_at.get(step, set()) if self.available_at is not None else set(schemas)
+            available.update({name: schemas[name] for name in prior})
             selector, args, node = self.nodes[step]
             tool = selector["tool"]
             pin = self.resolve_pin(step, selector) if self.resolve_pin else None
@@ -875,6 +942,11 @@ class Compiler:
             else:
                 manifest, contract = self.catalog.resolve(
                     tool, pin["version"] if pin else selector.get("version")
+                )
+            if step in self.parallel and contract["effect"] == "write":
+                self.fail(
+                    "UNSUPPORTED_GRAPH_SHAPE", node, step=step,
+                    hint="Place write steps after a join so they run alone.",
                 )
             if manifest.get("kind") == "remote" and "version" in selector:
                 self.fail(
@@ -947,8 +1019,19 @@ class Compiler:
                 "effect": contract["effect"],
                 "args": bound,
             }
-            available[step] = contract["result"]
+            schemas[step] = contract["result"]
+        for branch in self.branches:
+            source = branch["from"]
+            available = dict(self.inputs)
+            available.update({name: schemas[name] for name in self.available_at[source] | {source}})
+            self.inferred_schema(
+                branch["test"]["left"], available, self.branch_sites[source],
+                f"/branches/{source}/test", source,
+            )
         recipe, output, node = self.root
+        available = dict(self.inputs)
+        final = self.final_available if self.final_available is not None else set(schemas)
+        available.update({name: schemas[name] for name in final})
         self.inferred_schema(output, available, node, "/output", None)
         self.source_map["/output"] = self.location(node)
         input_schema = {
@@ -964,6 +1047,8 @@ class Compiler:
             "route": route,
             "output": output,
         }
+        if self.graph_spec is not None:
+            plan["graph"] = self.graph_spec
         return Compilation(
             recipe,
             self.source,

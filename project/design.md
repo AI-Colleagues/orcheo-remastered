@@ -236,24 +236,28 @@ Multiple nodes can use one definition with different argument bindings.
   `Input` that adds constraints.
 - A node may read only inputs and results guaranteed available on every
   route to it.
-- The MVP supports one acyclic path from `START` to `END`. Reject duplicate
+- The compiler supports acyclic paths from `START` to `END`. Reject duplicate
   IDs, unknown endpoints, disconnected nodes, unsupported graph shapes and
   output references unavailable at termination. Complete registration of
   all nodes before checking edges and references.
-- After the MVP, a router may additionally read the node that just
-  completed. Start with predicates comparing a state path to a literal
+- A router may additionally read the node that just
+  completed. Use predicates comparing a state path to a literal
   using `==` or `!=` and an explicit destination for each Boolean outcome.
   A multi-source join guarantees all named predecessors. An exclusive branch
   guarantees only values common to the possible paths after they rejoin.
   Whenever a successful route enables any predecessor of a multi-source
   join, it must enable all of them. Reject joins that could wait for a
   skipped predecessor.
-- After the MVP, each step must execute at most once per invocation of its
+- Each step must execute at most once per invocation of its
   graph. If multiple incoming triggers for a step can activate on the same
   route, require an explicit list-source join. Separate incoming edges may
   converge at a step only when the compiler can prove their triggers are
   mutually exclusive. Reject ambiguous convergence and competing triggers
   into a multi-source join.
+
+The compiler checks all combinations of up to eight Boolean branches. Writes
+must run alone in their graph step. Put a list-source join before a write
+that depends on parallel reads. State comparisons use canonical JSON values.
 
 ### Branches, joins and iteration
 
@@ -1226,6 +1230,18 @@ repair hint, and any failure exits with code `1`.
 A local server's tools become nodes through curation, below. A remote
 server's tools become nodes directly from the list the server publishes, as
 [remote servers](#remote-servers) describes.
+
+GitHub package 1.1.0 adds `list_pull_requests`, `get_checks` and
+`get_reviews`. The latter two call `pull_request_read` with fixed
+`get_check_runs` and `get_reviews` methods. The checks read also calls
+`get_status` and uses its combined state, since the returned status list can
+be truncated. The server collects up to 100 pages of 100 results and rejects
+duplicate IDs, changing check counts, incomplete checks and mismatched
+commit SHAs. Each additional live request repeats the access and cancellation
+checks. The review verdict uses the latest decision per reviewer, excluding
+comments and pending reviews. A missing or skipped-only check set does not
+count as passing. These verdicts describe observed checks and reviews and do
+not certify GitHub's branch protection rules.
 
 1. **Curate.** A maintainer starts a pinned, trusted server build with an
    explicit configuration. Discover its supported protocol, enumerate every
@@ -2357,7 +2373,7 @@ that introduces it.
 | `INVALID_LITERAL` | A literal value can't be represented in JSON. |
 | `UNSUPPORTED_INPUT_TYPE` | An input declares a type that recipes don't support. |
 | `INVALID_INPUT_CONSTRAINT` | An input constraint isn't a literal or doesn't fit the input's type. |
-| `UNSUPPORTED_GRAPH_SHAPE` | The graph is declared twice, or its edges branch or join. |
+| `UNSUPPORTED_GRAPH_SHAPE` | The graph has an unsupported shape, such as a join that can wait for a skipped step or competing incoming triggers. |
 | `UNKNOWN_ENDPOINT` | An edge names a step that doesn't exist. |
 | `UNREACHABLE_STEP` | A step isn't on the path from start to end, or the path stops early. |
 | `CYCLE` | The edges form a loop. |

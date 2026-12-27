@@ -18,6 +18,9 @@ class Catalog:
         for manifest in manifests:
             self.register(manifest)
         self.recommended = recommended or {}
+        # Keep the older GitHub manifest available to published locks.
+        if ("github", "1.1.0") in self.manifests:
+            self.recommended.setdefault("github", "1.1.0")
         for package, version in self.manifests:
             self.recommended.setdefault(package, version)
 

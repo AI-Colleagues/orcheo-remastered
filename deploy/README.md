@@ -344,7 +344,7 @@ dispatch lock.
 
 ## Curate server builds
 
-The bundled packages define normalized contracts for the two selected tools.
+The bundled packages define normalized contracts for selected tools.
 The curated upstream builds are
 [GitHub MCP Server v2.4.1](https://github.com/github/github-mcp-server/releases/tag/v2.4.1)
 and [Filesystem MCP Server 2.5.0](https://www.npmjs.com/package/@modelcontextprotocol/server-filesystem/v/2.5.0).
@@ -367,6 +367,19 @@ tool-list change notifications. It re-lists tools before each call when the
 server does not advertise notifications. Repeated pagination is retried once;
 inconsistent or changed contracts block dispatch. The client never advertises
 roots or interactive request capabilities.
+
+GitHub package 1.1.0 also offers `list_pull_requests`, `get_checks` and
+`get_reviews`. To enable them on a local GitHub connection, launch the
+profile with `--tools get_latest_release,list_pull_requests,pull_request_read`.
+Add the three curated names to the connection's `allowedTools` and map them
+in `contracts` to the fingerprints shown in
+`orcheo nodes show github.<name> --json` and the
+[curation evidence](../project/evidence/m7/README.md). Both `get_checks`
+and `get_reviews` use the upstream `pull_request_read` fingerprint.
+Configure a successful and a failing `contractTests` case for each enabled
+tool using a controlled test repository. Pause execution, apply the
+connection changes, restart the API if the profile changed, and run the
+runtime check before resuming.
 
 The worker launches tools as children using bubblewrap with a new PID namespace,
 a minimal environment, and reviewed read-only filesystem mounts. The Filesystem

@@ -35,6 +35,7 @@ from orcheo.auth import (
     RateLimiter,
     RateLimited,
     SmtpMailer,
+    console_session_seconds,
     email_domains,
     form_fields,
     normalize_email,
@@ -436,11 +437,25 @@ def test_email_domain_list():
         assert refused.value.data["setting"] == "ORCHEO_EMAIL_DOMAINS"
 
 
+def test_console_session_lifetime_setting():
+    assert console_session_seconds(None) == 7 * 86400
+    assert console_session_seconds("1") == 86400
+    assert console_session_seconds("30") == 30 * 86400
+    for bad in ("", "0", "31", "-1", "1.5", " 7", "7 ", "1e1", "７"):
+        with pytest.raises(Diagnostic, match="SERVICE_CONFIGURATION_REQUIRED") as refused:
+            console_session_seconds(bad)
+        assert refused.value.data["setting"] == "ORCHEO_CONSOLE_SESSION_DAYS"
+    service = SimpleNamespace(workspace="test")
+    auth = Auth.from_env(service, "127.0.0.1", 8745, {"ORCHEO_CONSOLE_SESSION_DAYS": "30"})
+    assert auth.console_lifetime == 30 * 86400
+
+
 @pytest.mark.parametrize(
     "settings,named",
     [
         ({"ORCHEO_EMAIL_DOMAINS": "example.com; example.org"}, "ORCHEO_EMAIL_DOMAINS"),
         ({"ORCHEO_PUBLIC_URL": "http://orcheo.example.com"}, "ORCHEO_PUBLIC_URL"),
+        ({"ORCHEO_CONSOLE_SESSION_DAYS": "31"}, "ORCHEO_CONSOLE_SESSION_DAYS"),
         ({"ORCHEO_SMTP_HOST": "mail"}, "ORCHEO_SMTP_FROM"),
         (
             {"ORCHEO_SMTP_HOST": "mail", "ORCHEO_SMTP_FROM": "o@example.com", "ORCHEO_SMTP_PORT": "smtp"},
@@ -596,6 +611,68 @@ def test_email_sign_in_sessions(api):
         client.call("GET", "/workspace", token=session["accessToken"])
     with pytest.raises(Diagnostic):
         client.call("POST", "/auth/refresh", {"refreshToken": session["refreshToken"]})
+
+
+@needs_db
+@pytest.mark.parametrize("days", [1, 7, 30])
+def test_console_session_has_an_absolute_deadline(api, days):
+    service, client, mailbox, token, auth = api
+    auth.console_lifetime = console_session_seconds(str(days))
+    service.change_grant(token, "ada", ["read"], email="ada@example.com")
+    session = sign_in(client, mailbox, "ada@example.com", 1)
+    assert session["expiresIn"] == 900
+    with auth.db() as conn:
+        row = conn.execute(
+            "SELECT expires-created AS lifetime, access_expires-created AS access_lifetime "
+            "FROM auth_sessions WHERE workspace_id=%s", (service.workspace,),
+        ).fetchone()
+        assert abs(row["lifetime"].total_seconds() - days * 86400) < 1
+        assert abs(row["access_lifetime"].total_seconds() - 900) < 1
+        # Simulate the end of the session without waiting days.
+        deadline = conn.execute(
+            "UPDATE auth_sessions SET expires=clock_timestamp() + interval '10 seconds', "
+            "access_expires=clock_timestamp() - interval '1 second' "
+            "WHERE workspace_id=%s RETURNING expires", (service.workspace,),
+        ).fetchone()["expires"]
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        client.call("GET", "/workspace", token=session["accessToken"])
+    renewed = client.call("POST", "/auth/refresh", {"refreshToken": session["refreshToken"]})
+    with auth.db() as conn:
+        row = conn.execute(
+            "SELECT expires, access_expires FROM auth_sessions WHERE workspace_id=%s",
+            (service.workspace,),
+        ).fetchone()
+        assert row["expires"] == deadline
+        assert row["access_expires"] == deadline
+        conn.execute(
+            "UPDATE auth_sessions SET expires=clock_timestamp() - interval '1 second' "
+            "WHERE workspace_id=%s", (service.workspace,),
+        )
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        client.call("GET", "/workspace", token=renewed["accessToken"])
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        client.call("POST", "/auth/refresh", {"refreshToken": renewed["refreshToken"]})
+
+
+@needs_db
+@pytest.mark.parametrize("end", ["logout", "replay", "grant_change"])
+def test_extended_console_session_can_still_be_revoked(api, end):
+    service, client, mailbox, token, auth = api
+    auth.console_lifetime = console_session_seconds("30")
+    service.change_grant(token, "ada", ["read"], email="ada@example.com")
+    session = sign_in(client, mailbox, "ada@example.com", 1)
+    renewed = client.call("POST", "/auth/refresh", {"refreshToken": session["refreshToken"]})
+    if end == "logout":
+        client.call("POST", "/auth/logout", {}, token=renewed["accessToken"])
+    elif end == "replay":
+        with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+            client.call("POST", "/auth/refresh", {"refreshToken": session["refreshToken"]})
+    else:
+        service.change_grant(token, "ada", ["read"], email="new@example.com")
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        client.call("GET", "/workspace", token=renewed["accessToken"])
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        client.call("POST", "/auth/refresh", {"refreshToken": renewed["refreshToken"]})
 
 
 @needs_db

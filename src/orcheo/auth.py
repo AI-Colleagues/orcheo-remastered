@@ -41,7 +41,8 @@ from .service import PERMISSIONS, MCPToken, token_hash
 CODE_SECONDS = 15 * 60
 CODE_ATTEMPTS = 5
 ACCESS_SECONDS = 15 * 60
-CONSOLE_SESSION_SECONDS = 12 * 3600
+CONSOLE_SESSION_DAYS = 7
+MAX_CONSOLE_SESSION_DAYS = 30
 CLIENT_SESSION_SECONDS = 30 * 24 * 3600
 REQUEST_SECONDS = 10 * 60
 GRANT_CODE_SECONDS = 5 * 60
@@ -92,6 +93,21 @@ def email_domains(value):
             )
         domains.add(domain)
     return frozenset(domains)
+
+
+def console_session_seconds(value):
+    """Absolute lifetime for new console sessions, in whole days."""
+    if value is None:
+        return CONSOLE_SESSION_DAYS * 86400
+    if (
+        not re.fullmatch(r"[0-9]{1,2}", value)
+        or not 1 <= int(value) <= MAX_CONSOLE_SESSION_DAYS
+    ):
+        raise invalid_setting(
+            "ORCHEO_CONSOLE_SESSION_DAYS",
+            f"Set it to a whole number from 1 to {MAX_CONSOLE_SESSION_DAYS}.",
+        )
+    return int(value) * 86400
 
 
 def digest(value):
@@ -354,10 +370,18 @@ def pkce_matches(challenge, verifier):
 
 class Auth:
     def __init__(
-        self, service, origin, mailer=None, *, trust_forwarded=False, domains=()
+        self,
+        service,
+        origin,
+        mailer=None,
+        *,
+        trust_forwarded=False,
+        domains=(),
+        console_lifetime=CONSOLE_SESSION_DAYS * 86400,
     ):
         self.service = service
         self.domains = frozenset(domains)
+        self.console_lifetime = console_lifetime
         self.workspace = service.workspace
         self.origin = public_origin(origin)
         self.resource = self.origin + MCP_PATH
@@ -381,6 +405,9 @@ class Auth:
             mailer_from_env(environ),
             trust_forwarded=environ.get("ORCHEO_TRUST_PROXY") == "1",
             domains=email_domains(environ.get("ORCHEO_EMAIL_DOMAINS")),
+            console_lifetime=console_session_seconds(
+                environ.get("ORCHEO_CONSOLE_SESSION_DAYS")
+            ),
         )
 
     def domain_allowed(self, email):
@@ -457,10 +484,12 @@ class Auth:
         grant_hash=None,
         client_id=None,
         scopes=None,
-        lifetime=CONSOLE_SESSION_SECONDS,
+        lifetime=None,
     ):
         """Start a session for a person signed in by email, or one bound to
         the grant token that approved an OAuth client."""
+        if lifetime is None:
+            lifetime = self.console_lifetime
         access = secrets.token_urlsafe(32)
         refresh = secrets.token_urlsafe(32)
         session = secrets.token_hex(16)

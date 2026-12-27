@@ -1,6 +1,6 @@
 """Safe summaries for synthetic fixture failures in acceptance tests."""
 
-from orcheo.compiler import graph_path, invocation_key, invocation_path, leaf_steps
+from orcheo.compiler import MAX_ITEMS, graph_path, invocation_key, invocation_path
 from orcheo.core import Diagnostic
 
 # Only fixed diagnostic codes are printable. Never include paths, fixture names,
@@ -15,9 +15,19 @@ SAFE_CODES = frozenset({
 })
 
 
+def graph_steps(plan, prefix=()):
+    """Yield both iteration containers and leaves at their graph paths."""
+    for name in plan.get("route", plan["steps"]):
+        path = (*prefix, name)
+        yield path
+        step = plan["steps"][name]
+        if "each" in step:
+            yield from graph_steps(step["each"]["plan"], path)
+
+
 def fixture_summary(results, plan):
     """Return codes and plan known step identifiers for failed fixtures only."""
-    steps = {path for path, _ in leaf_steps(plan)}
+    steps = set(graph_steps(plan))
     messages = []
     for result in results:
         if result.get("ok"):
@@ -32,9 +42,10 @@ def fixture_summary(results, plan):
                 if isinstance(step, str):
                     try:
                         path = invocation_path(step)
-                        if (isinstance(path, list)
-                                and all(type(part) is str or type(part) is int and 0 <= part < 1000
-                                        for part in path)
+                        if (isinstance(path, list) and len(path) % 2 == 1
+                                and all(type(part) is str if i % 2 == 0 else
+                                        type(part) is int and 0 <= part < MAX_ITEMS
+                                        for i, part in enumerate(path))
                                 and graph_path(path) in steps):
                             message += f" step={invocation_key(path)}"
                     except (ValueError, TypeError):

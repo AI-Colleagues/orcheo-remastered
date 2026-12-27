@@ -406,6 +406,9 @@ with `orcheo packages apply manifest.json --recommend`. A custom manifest
 includes an `upstreamFingerprint` for each tool. The first published use of
 the bundled version freezes its reviewed upstream fingerprint in the catalog.
 Connection IDs remain stable across credential rotation and build patches.
+Manifest descriptions also contribute to the pinned digest. Catalog displays
+may use newer wording while the published manifest keeps its original text;
+existing browser 1.1.0 pins need no refresh for the terminology change.
 
 The API reads the profile file only when it starts. Restart it once the file
 is filled in, and again after any later change to it, before the commands

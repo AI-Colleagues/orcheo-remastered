@@ -1577,6 +1577,10 @@ what an earlier release froze for such a package doesn't stop the bundled
 tools from being published. Publishing also leaves the bundled manifest in the
 runtime. It does not insert it into the shared table of registered packages,
 where a later runtime could mistake it for a conflicting registration.
+The full manifest, including descriptions, contributes to its digest. Catalog
+and console displays can use current workflow terminology while the stored
+1.1.0 manifest retains its original wording and digest. Changing the manifest
+itself requires a new package version.
 
 An earlier release also let a remote connection take the package `browser`.
 Its listing is recommended only while the connection has the alias too. Under

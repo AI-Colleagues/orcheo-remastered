@@ -28,7 +28,7 @@ uv run orcheo test project/examples/release.py --fixture project/examples/fixtur
 ```
 
 The included catalog is synthetic and supports offline examples. For a real
-workspace, connect GitHub as described in the [operator guide](deploy/README.md#remote-servers)
+workspace, connect GitHub as described in the [operator guide](deploy/README.md#remote-mcp-servers)
 and export its catalog with `orcheo packages snapshot --out catalog.json`. Set
 `ORCHEO_CATALOG` to that file for offline checks. Unset it to use the bundled
 catalog again.

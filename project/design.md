@@ -401,7 +401,10 @@ result, so the runtime can be replaced without changing recipes.
 
 The runner limits guest memory to 16 MiB and fuel to 20 million units.
 The worker has a three-second CPU limit, a five-second parent deadline,
-a 1.5-second epoch deadline and a 64 KiB combined stream budget. Linux
+a 1.5-second epoch deadline and a 64 KiB combined stream budget. Start the
+epoch deadline after compiling the WASM module and before instantiation so
+compilation under CPU contention does not consume the guest's time budget.
+The CPU and parent deadlines still cover compilation. Linux
 also limits address space to 1 GiB. A worker watchdog stops processes
 whose peak resident memory exceeds 512 MiB on either platform. No host
 callbacks or filesystem preopens are available.

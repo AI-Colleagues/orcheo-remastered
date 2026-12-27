@@ -47,6 +47,42 @@ def test_parent_deadline_terminates_guest(monkeypatch):
     assert exc.value.data == {"code": "NODE_LIMIT"}
 
 
+def test_guest_epoch_starts_after_slow_compilation(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from wasmtime import Config, Engine, Linker, Module, Store, Trap, TrapCode, wat2wasm
+    from orcheo.node_worker import run_module
+
+    config = Config()
+    config.epoch_interruption = True
+    engine = Engine(config)
+    original_compile = Module.from_file
+    original_timer = threading.Timer
+
+    def slow_compile(*args):
+        # Simulate compilation taking longer than the guest epoch budget.
+        time.sleep(0.12)
+        return original_compile(*args)
+
+    def short_timer(delay, callback):
+        assert delay == 1.5
+        return original_timer(0.03, callback)
+
+    monkeypatch.setattr(Module, "from_file", slow_compile)
+    monkeypatch.setattr(threading, "Timer", short_timer)
+    for name, body in (("finite", ""), ("infinite", "(loop br 0)")):
+        path = tmp_path / (name + ".wasm")
+        path.write_bytes(wat2wasm(f'(module (func (export "_start") {body}))'))
+        store = Store(engine)
+        if name == "finite":
+            run_module(engine, Linker(engine), store, str(path))
+        else:
+            with pytest.raises(Trap) as exc:
+                run_module(engine, Linker(engine), store, str(path))
+            assert exc.value.trap_code == TrapCode.INTERRUPT
+
+
 def test_concurrent_guest_processes_exit_cleanly():
     def run(index):
         if index % 2:

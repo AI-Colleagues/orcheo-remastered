@@ -6,11 +6,11 @@ import sys
 from pathlib import Path
 
 import pytest
+from fixture_assertions import assert_fixtures_pass, run_fixtures
 
 from orcheo.catalog import Catalog
 from orcheo.compiler import compile_source
 from orcheo.core import Diagnostic, read_json
-from orcheo.runtime import test_fixtures as run_fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "project/examples/release.py"
@@ -118,7 +118,7 @@ def test_compiler_rejects(source, code):
 def test_all_example_fixtures():
     compiled = compile_source(SOURCE)
     result = asyncio.run(run_fixtures(compiled.plan, compiled.manifests, FIXTURES))
-    assert all(item["ok"] for item in result)
+    assert_fixtures_pass(result, compiled.plan)
     assert [
         item["observedCalls"] for item in result if item["workflowOutcome"] == "failed"
     ] == [["fetch"]] * 4

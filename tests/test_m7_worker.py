@@ -4,6 +4,7 @@ import threading
 import time
 
 import pytest
+from fixture_assertions import publish_checked
 from psycopg.types.json import Jsonb
 
 from orcheo.compiler import approval, invocation_key
@@ -72,8 +73,10 @@ workflow = graph.compile(name="custom-test", output=state.save)
                          "connection": "docs", "connectionId": pin["connectionId"]},
         "expectArgs": {"path": "/exports/custom.md", "content": "HELLO"},
         "returns": "File written"}}, "expectCalls": ["save"], "expectOutputs": "File written"}
-    published = service.publish(TOKEN, "custom-test", source, "new", lock, resolved["planDigest"],
-                                {"success.json": fixture}, resolved["planDigest"])
+    published = publish_checked(
+        lock["plan"], service.publish, TOKEN, "custom-test", source, "new", lock,
+        resolved["planDigest"], {"success.json": fixture}, resolved["planDigest"],
+    )
     compatibility(service)
     reviewed = approval(service.workspace, "custom-test", published["revision"], published["planDigest"])
     key = service.epoch(TOKEN)["epoch"] + ":" + new_id()

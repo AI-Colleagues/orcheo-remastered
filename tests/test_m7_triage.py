@@ -2,10 +2,11 @@ import asyncio
 import json
 
 import pytest
+from fixture_assertions import assert_fixtures_pass, run_fixtures
 
 from orcheo.compiler import compile_source, preview, write_limits, write_set
 from orcheo.core import Diagnostic
-from orcheo.runtime import Executor, execute, test_fixtures as run_fixtures
+from orcheo.runtime import Executor, execute
 from project.checks.m7_triage import ROOT, compile_triage
 
 FIXTURES = ROOT / "project/examples/pr-triage-fixtures"
@@ -18,7 +19,7 @@ def fixtures():
 def test_triage_fixtures_and_mutation():
     compiled = compile_triage()
     results = asyncio.run(run_fixtures(compiled.plan, compiled.manifests, fixtures()))
-    assert all(result["ok"] for result in results)
+    assert_fixtures_pass(results, compiled.plan)
     assert write_set(compiled.plan) == [{"path": ["rows", "ticket"], "limit": 100}, "notify"]
     source = (ROOT / "project/examples/pr_triage.py").read_text()
     changed = compile_triage(source.replace('status = "ci_failed"', 'status = "pending"'))
@@ -42,7 +43,7 @@ def test_no_slack_example_returns_digest_without_notification():
             "digest": "\n".join(f"#{row['number']} — {row['status']}" for row in rows),
         }
     results = asyncio.run(run_fixtures(compiled.plan, compiled.manifests, cases))
-    assert all(result["ok"] for result in results)
+    assert_fixtures_pass(results, compiled.plan)
     assert write_set(compiled.plan) == [{"path": ["rows", "ticket"], "limit": 100}]
 
 

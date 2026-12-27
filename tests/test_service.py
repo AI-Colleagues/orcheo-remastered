@@ -13,6 +13,7 @@ from pathlib import Path
 
 import psycopg
 import pytest
+from fixture_assertions import publish_checked
 from cryptography.fernet import Fernet
 from jsonschema import Draft202012Validator
 from psycopg.types.json import Jsonb, set_json_loads
@@ -141,14 +142,15 @@ def fixtures(lock):
     return result
 
 
-def publish(service, source=SOURCE, base="new", lock=None, data=None, accepted=True):
+def publish(service, source=SOURCE, base="new", lock=None, data=None, accepted=True,
+            check_fixtures=True):
     if lock is None:
         candidate = service.resolve(TOKEN, RECIPE, source, base)
         lock = candidate["lock"]
     if data is None:
         data = fixtures(lock)
     compiled = compile_locked(source, "recipe.py", lock)
-    return service.publish(
+    args = (
         TOKEN,
         RECIPE,
         source,
@@ -158,6 +160,9 @@ def publish(service, source=SOURCE, base="new", lock=None, data=None, accepted=T
         data,
         compiled.digest,
     )
+    if check_fixtures:
+        return publish_checked(lock["plan"], service.publish, *args)
+    return service.publish(*args)
 
 
 def compatibility(service):
@@ -445,7 +450,7 @@ def test_targeted_refresh_retains_distinct_step_pins(tmp_path):
     assert steps["fetch"]["pin"]["connectionId"] == connections[0]["id"]
     assert steps["fetch2"]["pin"]["connectionId"] == alternate["id"]
     with pytest.raises(Diagnostic, match="PUBLICATION_FIXTURES_FAILED"):
-        publish(service, source, first["revision"], fresh["lock"], data)
+        publish(service, source, first["revision"], fresh["lock"], data, check_fixtures=False)
     for fixture in data.values():
         if "fetch2" in fixture["steps"]:
             fixture["steps"]["fetch2"]["expectTarget"]["connectionId"] = alternate["id"]
@@ -459,6 +464,43 @@ def test_targeted_refresh_retains_distinct_step_pins(tmp_path):
     assert third["lock"]["plan"]["steps"]["fetch2"]["pin"] == steps["fetch2"]["pin"]
 
 
+def test_publication_reports_the_actual_guest_step(tmp_path, monkeypatch):
+    from orcheo import nodes
+
+    source = '''from orcheo import StateGraph, START, END, node, state
+@node
+def first(x: int) -> int:
+    return x
+@node
+def second(x: int) -> int:
+    return x
+graph = StateGraph(inputs={"x": int})
+graph.add_node("start_value", first(x=state.x))
+graph.add_node("verdict", second(x=state.start_value))
+graph.add_edge(START, "start_value")
+graph.add_edge("start_value", "verdict")
+graph.add_edge("verdict", END)
+workflow = graph.compile(name="release-notes", output=state.verdict)
+'''
+    service, _, _ = environment(tmp_path)
+    lock = service.resolve(TOKEN, RECIPE, source, "new")["lock"]
+    data = {"case.json": {"inputs": {"x": 1}, "steps": {}, "expectCalls": [],
+                          "expectOutputs": 1}}
+
+    def guest(code):
+        if "def second" in code:
+            raise Diagnostic("NODE_LIMIT", payload="private guest data")
+        return '{"result":1}'
+
+    monkeypatch.setattr(nodes, "guest", guest)
+    with pytest.raises(AssertionError) as failure:
+        publish(service, source, lock=lock, data=data)
+    assert str(failure.value) == (
+        "Synthetic publication failed (PUBLICATION_FIXTURES_FAILED): "
+        "NODE_LIMIT step=verdict; FIXTURE_OUTPUT_MISMATCH"
+    )
+
+
 def test_publication_requires_success_and_approval_is_recipe_and_revision_scoped(
     tmp_path,
 ):
@@ -470,11 +512,12 @@ def test_publication_requires_success_and_approval_is_recipe_and_revision_scoped
             service,
             lock=candidate,
             data={"missing-body.json": data["missing-body.json"]},
+            check_fixtures=False,
         )
     bad = copy.deepcopy(data)
     bad["success.json"]["inputs"]["owner"] = ""
     with pytest.raises(Diagnostic, match="PUBLICATION_FIXTURES_FAILED"):
-        publish(service, lock=candidate, data=bad)
+        publish(service, lock=candidate, data=bad, check_fixtures=False)
     first = publish(service, lock=candidate)
     second = publish(
         service,

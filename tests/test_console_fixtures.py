@@ -10,8 +10,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from fixture_assertions import assert_fixtures_pass, run_fixtures
 
-from orcheo import runtime
 from orcheo.catalog import Catalog
 from orcheo.compiler import compile_source
 
@@ -46,7 +46,7 @@ def compiled_lock(source):
 
 def run(compiled, fixture):
     [result] = asyncio.run(
-        runtime.test_fixtures(
+        run_fixtures(
             compiled.plan, compiled.manifests, {"success.json": fixture}
         )
     )
@@ -62,7 +62,8 @@ def test_a_starting_fixture_passes_for_the_example_recipe():
         "content": fixture["steps"]["fetch"]["returns"]["body"],
     }
     result = run(compiled, fixture)
-    assert result["ok"] and result["workflowOutcome"] == "succeeded", result
+    assert_fixtures_pass([result], compiled.plan)
+    assert result["workflowOutcome"] == "succeeded"
 
 
 def test_a_starting_fixture_follows_input_constraints_and_nested_arguments():
@@ -79,7 +80,7 @@ def test_a_starting_fixture_follows_input_constraints_and_nested_arguments():
     fixture = node("fixtureSkeleton(lock)", lock=lock)
     assert fixture["inputs"]["count"] == 5 and len(fixture["inputs"]["repo"]) == 30
     result = run(compiled, fixture)
-    assert result["ok"], result
+    assert_fixtures_pass([result], compiled.plan)
 
 
 def test_what_the_plan_would_send_follows_the_fixture():
@@ -104,4 +105,4 @@ def test_a_starting_fixture_omits_custom_nodes_and_handles_collections():
     lock = {"plan": compiled.plan, "manifests": compiled.manifests}
     fixture = node("fixtureSkeleton(lock)", lock=lock)
     assert "verdict" not in fixture["steps"] and "digest" not in fixture["steps"]
-    assert run(compiled, fixture)["ok"]
+    assert_fixtures_pass([run(compiled, fixture)], compiled.plan)

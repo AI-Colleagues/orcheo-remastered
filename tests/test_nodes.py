@@ -4,11 +4,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from fixture_assertions import assert_fixtures_pass, run_fixture
 
 from orcheo.compiler import compile_source
 from orcheo.core import Diagnostic
 from orcheo.nodes import definition, guest, invoke
-from orcheo.runtime import test_fixture as run_fixture
 
 
 def spec(source):
@@ -133,7 +133,7 @@ workflow = graph.compile(name="classify", output=state.verdict)
     def run(compilation, data):
         return asyncio.run(run_fixture(compilation.plan, compilation.manifests, data))
 
-    assert run(compiled, fixture)["ok"]
+    assert_fixtures_pass([run(compiled, fixture)], compiled.plan)
     stub = {**fixture, "steps": {"verdict": {"returns": "failed"}}}
     assert not run(compiled, stub)["ok"]
     changed = compile_source(source.replace('"failed"', '"pending"'))

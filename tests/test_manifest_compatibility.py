@@ -3,6 +3,7 @@
 from orcheo.core import digest, source_digest
 from orcheo.catalog import Catalog
 from orcheo.compiler import compile_locked, compile_source
+from example_catalog import example_catalog
 
 
 # Digest of browser 1.1.0 before the workflow terminology change.
@@ -16,6 +17,18 @@ graph.add_edge(START, "read")
 graph.add_edge("read", END)
 workflow = graph.compile(name="browser-example", output={"pages": state.read.pages})
 '''
+
+
+def test_example_browser_manifest_matches_bundled_pins():
+    bundled = Catalog()
+    example = example_catalog()
+    bundled_manifest, _ = bundled.resolve("browser.run_script", "1.1.0")
+    example_manifest, _ = example.resolve("browser.run_script", "1.1.0")
+    assert example_manifest == bundled_manifest
+    assert digest(example_manifest) == digest(bundled_manifest) == LEGACY_DIGEST
+    assert compile_source(SOURCE, catalog=example).digest == compile_source(
+        SOURCE, catalog=bundled
+    ).digest
 
 
 def test_existing_browser_pin_survives_workflow_wording():

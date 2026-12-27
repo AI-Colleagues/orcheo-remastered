@@ -139,6 +139,9 @@ checks every call:
 | execute | `new_request_key`, `submit_run`, `cancel_run` |
 | administer | `pause_execution`, `resume_execution`, `check_runtime` |
 
+Read the `orcheo://dialect` MCP resource for the recipe language, graph rules
+and runnable examples. It is available without workspace permissions.
+
 Tools take recipe source and fixtures as arguments and never read or write
 files. A lock comes back as a handle such as `lock_3f2a9c0d1e4b5a67`, which
 later calls accept while the server keeps it in memory. Publishing new pins needs

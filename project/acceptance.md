@@ -240,6 +240,25 @@ production doctor, sandbox refusal, request filtering, worker cleanup, OOM
 recovery and the API runtime check. A cold kernel-boot measurement remains
 open after the OrbStack machine restart probe.
 
+## MCP dialect discovery
+
+On 2026-12-27, a synthetic stdio client read the dialect resource, inspected
+tool contracts, validated and previewed the release recipe, tested its
+fixture, and changed the export filename and matching fixture. It also
+validated and tested the documented child graph with branching and iteration.
+An in-process HTTP server check verified that dialect reads need no workspace
+permission and event reads still require read access.
+
+The Python 3.12 locked environment passed the LangGraph semantics check,
+`ruff check --select F,E9 src tests` and the synthetic suite (574 passed,
+260 skipped). No database, live provider, production workflow or physical
+restore drill was used. Run the checks as described in the README; database
+and platform dependent tests require their documented prerequisites.
+
+The stdio discovery test also retrieves the examples from the actual
+`validate_recipe` and `test_recipe` tool descriptions, checks their versions
+against `show_node`, and validates and runs the fixture together. The
+2026-12-27 synthetic rerun passed 574 tests with 260 skipped.
 
 ## ORCH-119 · Hosted GitHub migration
 

@@ -1,4 +1,4 @@
-"""Compile the v1 recipe dialect from Python AST into a canonical JSON plan."""
+"""Compile the v1 workflow dialect from Python AST into a canonical JSON plan."""
 
 from __future__ import annotations
 
@@ -60,14 +60,14 @@ PLANNED_GRAPH = (
 # its stable code; the hint says what the dialect accepts instead.
 HINTS = {
     "statement": (
-        "A recipe holds only the orcheo import, tool(...) definitions, one "
+        "A workflow holds only the orcheo import, tool(...) definitions, one "
         "StateGraph(...), graph.add_node(...), graph.add_edge(...) and "
         "graph.add_conditional_edges(...) calls, and "
         "workflow = graph.compile(...). Run orcheo validate --help for the "
-        "recipe shape."
+        "workflow shape."
     ),
     "module": (
-        "Recipes can't import modules or run host Python. Import only from "
+        "Workflows can't import modules or run host Python. Import only from "
         "orcheo: from orcheo import " + ", ".join(DIALECT) + "."
     ),
     "import_order": "Put the orcheo import first, before definitions and the graph.",
@@ -83,10 +83,10 @@ HINTS = {
         "Each step must run at most once. Use a list-source join for concurrent "
         "paths and separate incoming edges only for exclusive paths. " + PLANNED_GRAPH
     ),
-    "graph": "A recipe declares one StateGraph.",
+    "graph": "A workflow declares one StateGraph.",
     "after_compile": (
         "Declare every step and edge before workflow = graph.compile(...), "
-        "which ends the recipe."
+        "which ends the workflow."
     ),
     "custom_node": (
         "Custom @node functions are planned but not yet supported. Use a tool "
@@ -94,7 +94,7 @@ HINTS = {
     ),
     "iteration": (
         "Iterating with each and item is planned but not yet supported. A "
-        "recipe cannot iterate over a list yet."
+        "workflow cannot iterate over a list yet."
     ),
     "input_type": (
         "Declare an input as str, int, float, bool, dict, list[<type>] or "
@@ -116,7 +116,7 @@ def validation_error(value, schema, limited=None):
     if limited is None:
         error = first_error(value, schema)
     else:
-        # A server or a recipe wrote the schema, so checking has limits.
+        # A server or a workflow wrote the schema, so checking has limits.
         error = bounded_error(value, schema, limited)
     if error is not None:
         return error
@@ -149,7 +149,7 @@ def validate_value(value, schema, code, path, step=None, limited=None):
 
 
 def validate_inputs(inputs, schema):
-    """Check run inputs against a recipe's input schema. The recipe's author
+    """Check run inputs against the workflow's input schema. The workflow's author
     wrote its patterns, so the check has limits."""
     validate_value(
         inputs,
@@ -339,7 +339,7 @@ class Compiler:
     def __init__(
         self,
         source,
-        filename="recipe.py",
+        filename="workflow.py",
         catalog=None,
         resolve_pin: Callable | None = None,
     ):
@@ -373,7 +373,7 @@ class Compiler:
         self.columns = {}
 
     def location(self, node):
-        # A recipe has a position for every input and argument, so the source
+        # A workflow has a position for every input and argument, so the source
         # is split once and each line is counted once.
         if self.lines is None:
             # Split where Python's parser ends a line. splitlines() also splits
@@ -844,7 +844,7 @@ class Compiler:
                             expected=DIALECT,
                             hint=HINTS[PLANNED_IMPORTS[alias.name]]
                             if alias.name in PLANNED_IMPORTS
-                            else f"{alias.name} isn't part of the recipe dialect. "
+                            else f"{alias.name} isn't part of the workflow dialect. "
                             + HINTS["module"],
                         )
                     if alias.asname:
@@ -880,7 +880,7 @@ class Compiler:
         if not self.root:
             raise Diagnostic(
                 "INVALID_ROOT",
-                hint="End the recipe with workflow = graph.compile(name=..., output={...}).",
+                hint="End the workflow with workflow = graph.compile(name=..., output={...}).",
             )
         if not self.nodes:
             raise Diagnostic(
@@ -888,7 +888,7 @@ class Compiler:
             )
         if len(self.nodes) > MAX_STEPS:
             raise Diagnostic(
-                "INVALID_ROOT", hint=f"A recipe has at most {MAX_STEPS} steps."
+                "INVALID_ROOT", hint=f"A workflow has at most {MAX_STEPS} steps."
             )
         required = {"StateGraph", "START", "END"}
         if any("tool" in selector for selector in self.definitions.values()):
@@ -1105,14 +1105,14 @@ class Compiler:
         for step in route:
             self.budget[0] += 1
             if self.budget[0] > MAX_STEPS:
-                self.fail("UNSUPPORTED_GRAPH_SHAPE", self.nodes[step][2], hint="A recipe has at most 100 expanded steps.")
+                self.fail("UNSUPPORTED_GRAPH_SHAPE", self.nodes[step][2], hint="A workflow has at most 100 expanded steps.")
             available = dict(self.inputs)
             prior = self.available_at.get(step, set()) if self.available_at is not None else set(schemas)
             available.update({name: schemas[name] for name in prior})
             selector, args, node = self.nodes[step]
             if step in self.each:
                 if self.depth >= MAX_GRAPH_DEPTH:
-                    self.fail("UNSUPPORTED_GRAPH_SHAPE", node, hint="A recipe supports at most five nested collections.")
+                    self.fail("UNSUPPORTED_GRAPH_SHAPE", node, hint="A workflow supports at most five nested collections.")
                 config = self.each[step]
                 template = self.subgraphs[config["graph"]]
                 def resolve_child(name, selected, parent=step):
@@ -1290,12 +1290,12 @@ class Compiler:
 
 def declared_name(source):
     """The recipe name a source compiles to, found without a catalog."""
-    compiler = Compiler(source, "recipe.py")
+    compiler = Compiler(source, "workflow.py")
     compiler.parse()
     return compiler.root[0]
 
 
-def compile_source(source, filename="recipe.py", catalog=None, resolve_pin=None):
+def compile_source(source, filename="workflow.py", catalog=None, resolve_pin=None):
     return Compiler(source, filename, catalog, resolve_pin).compile()
 
 

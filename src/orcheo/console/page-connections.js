@@ -39,7 +39,7 @@ export function mount(root, ctx) {
   root.append(
     pageHeader({
       title: "Connections",
-      subtitle: "Each alias names one connection: a server and the tools recipes may call through it. Credentials are never shown.",
+      subtitle: "Each alias names one connection: a server and the tools workflows may call through it. Credentials are never shown.",
       actions: [
         button("Refresh", { size: "sm", iconName: "refresh", onClick: () => load() }),
         admin ? button("Add remote server", { size: "sm", kind: "primary", iconName: "connections", onClick: () => openAdder() }) : null,
@@ -206,7 +206,7 @@ export function mount(root, ctx) {
         label: "Used by",
         render: (t) =>
           t.revisions.length
-            ? t.revisions.map((r) => h("div", null, h("a", { href: href.revision(r.recipe, r.revision) }, h("code", null, `${r.recipe}@${r.revision.slice(0, 8)}`)), r.fingerprint !== t.fingerprint ? [" ", badge("changed", "warning", "The server changed this tool since the revision pinned it. Its step fails before sending until the recipe is resolved again.")] : null))
+            ? t.revisions.map((r) => h("div", null, h("a", { href: href.revision(r.recipe, r.revision) }, h("code", null, `${r.recipe}@${r.revision.slice(0, 8)}`)), r.fingerprint !== t.fingerprint ? [" ", badge("changed", "warning", "The server changed this tool since the revision pinned it. Its step fails before sending until the workflow is resolved again.")] : null))
             : h("span", { class: "hint" }, "—"),
       },
       {
@@ -247,7 +247,7 @@ export function mount(root, ctx) {
             ? h(
                 "div",
                 null,
-                h("p", null, "These published steps now fail before sending, until their recipe is resolved again with refreshed pins and republished:"),
+                h("p", null, "These published steps now fail before sending, until their workflow is resolved again with refreshed pins and republished:"),
                 h("ul", null, result.affected.map((item) => h("li", null, h("a", { href: href.revision(item.recipe, item.revision) }, h("code", null, `${item.recipe}@${item.revision.slice(0, 8)}`)), " step ", h("code", null, item.step), " ", chip(item.tool)))),
               )
             : null,
@@ -263,7 +263,7 @@ export function mount(root, ctx) {
     const input = h("input", { class: "input mono", value: connection.alias, spellcheck: "false", id: uid("alias") });
     const ok = await confirmDialog({
       title: "Rename this connection",
-      body: h("div", null, h("label", { class: "label", for: input.id }, "Alias"), input, h("p", { class: "hint" }, "Recipes name connections by alias. Published revisions keep working; new edits use the new name.")),
+      body: h("div", null, h("label", { class: "label", for: input.id }, "Alias"), input, h("p", { class: "hint" }, "Workflows name connections by alias. Published revisions keep working; new edits use the new name.")),
       confirmLabel: "Rename",
     });
     if (ok && input.value.trim() !== connection.alias) update(connection, { alias: input.value.trim() }, "Renamed");
@@ -328,7 +328,7 @@ export function mount(root, ctx) {
           null,
           h("p", null, `This can't be undone. Its alias and package name become free${remote ? ", and any sign-in or access token is deleted" : ""}.`),
           preview.blocked.length
-            ? impactBody(preview.blocked, "Existing recipes stop working: these published revisions can never run again. Publish a new revision against another connection to run them. Run history stays.")
+            ? impactBody(preview.blocked, "Existing workflows stop working: these published revisions can never run again. Publish a new revision against another connection to run them. Run history stays.")
             : h("p", null, "No published revision uses it."),
           preview.triggers.length
             ? h(
@@ -445,8 +445,8 @@ function adderCard(ctx, close, added) {
             : h("p", null, `This server needs no sign-in. It lists ${found.tools} tools.`),
       ),
       kv([["Server", h("code", null, found.url)]]),
-      field("Package", pkg, "Recipes call its tools as package.tool. Lowercase letters, digits, - and _."),
-      field("Alias", alias, "The connection name recipes select."),
+      field("Package", pkg, "Workflows call its tools as package.tool. Lowercase letters, digits, - and _."),
+      field("Alias", alias, "The connection name workflows select."),
       found.signIn === "token" ? field("Access token", token) : null,
       h("div", { class: "row-actions" }, submit),
       result,

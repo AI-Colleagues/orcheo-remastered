@@ -5,10 +5,10 @@
 The first release is complete when an agent can author, edit and test a
 two-server workflow offline and an operator can safely run the reviewed
 revision in a private workspace, and when the same person can connect a
-remote MCP server, run a recipe that uses it on a schedule or webhook
+remote MCP server, run a workflow that uses it on a schedule or webhook
 without anyone watching and have an agent notified of the outcome, all from a browser and an agent session through the public
-HTTPS address of their own server. Use the [release notes example](design.md#a-complete-recipe)
-and the [remote recipe](design.md#a-recipe-that-uses-a-remote-server) as
+HTTPS address of their own server. Use the [release notes example](design.md#a-complete-workflow)
+and the [remote workflow](design.md#a-workflow-that-uses-a-remote-server) as
 the acceptance cases. The MVP's code, through M5, was merged to `main` on
 2026-12-25, ahead of the MVP release gate in M6. The production installation
 is not put to use until that gate closes.
@@ -63,7 +63,7 @@ M5's exit checks.
       roots cannot replace its configured directories. Record whether an
       overwrite is atomic and what an interrupted write leaves behind.
 - [x] Write the first package manifests and a small contract test per node.
-      Keep raw MCP responses separate from normalized recipe fixtures.
+      Keep raw MCP responses separate from normalized workflow fixtures.
 
 **M0 passes** when the expected tag and body come back from a known release
 and the bytes written to the disposable volume match those notes. If
@@ -75,7 +75,7 @@ freezing the package contract.
 
 - [x] Specify the v1 grammar for `StateGraph`, `add_node`, `add_edge` and
       `compile` using [release.py](examples/release.py). Parse the AST without
-      importing or executing the recipe. Preserve source locations and text.
+      importing or executing the workflow. Preserve source locations and text.
 - [x] Resolve generic `server.tool` definitions from manifests. Register a
       third fixture server without modifying the grammar. Compile named
       argument bindings and the explicit route. Validate result availability
@@ -101,7 +101,7 @@ freezing the package contract.
       recording executor entry before fixture lookup or target and argument
       matching. Assert each tool's qualified name, version and connection
       alias. Compile
-      recipes changing only the tool, package version or connection while
+      workflows changing only the tool, package version or connection while
       keeping step IDs, arguments and results identical. Verify that the
       fixture fails on each target mismatch. Support expected workflow
       failures with stable code, step and path assertions, and return
@@ -110,7 +110,7 @@ freezing the package contract.
       fixture writer during a failure fixture and verify the test fails even
       when the workflow also reports the expected error. Accept a directory
       of fixtures and report one result per file.
-- [x] Ship the example recipe, its [fixtures](examples/fixtures) and
+- [x] Ship the example workflow, its [fixtures](examples/fixtures) and
       command help. Test stdout envelopes, exit codes, 1-based source columns
       counted in code points and the difference between errors and deferred
       runtime checks.
@@ -138,13 +138,13 @@ connections and zero MCP subprocesses.
       publication. Discover the companion lock for offline review and
       argument-only edits, and support `--no-lock`. Emit a write approval
       only from a published revision lock matching its exact source digest,
-      recipe name and plan digest. Reject mismatched pins,
+      workflow name and plan digest. Reject mismatched pins,
       execution plan digests and a source whose name differs from its
-      lock's recipe on publication. Require a successful fixture, with the
+      lock's workflow on publication. Require a successful fixture, with the
       successful fixtures together reaching every write step. Validate each
       submitted fixture's inputs, rerun the fixtures on the service, reject
       the publication if any fails and store each fixture with its inputs.
-- [x] Implement candidate lock resolution, including for new recipes,
+- [x] Implement candidate lock resolution, including for new workflows,
       refreshes limited to named steps or to policy versions, and explicit
       acceptance of the reviewed plan digest whenever pins are added or
       changed. Match saved pins by stable step path and unchanged literal
@@ -154,12 +154,12 @@ connections and zero MCP subprocesses.
       in the digest, and keep provenance out of it. Verify the base, pins
       and authorization transactionally before advancing the head.
 - [x] Implement the administrative commands behind administer access:
-      connection changes with a dry run that lists the recipe heads and
+      connection changes with a dry run that lists the workflow heads and
       revisions they would block and an impact digest that applying
       requires, runtime checks, pause and resume, and the audited loss
       acknowledgment. Record the actor and time of each.
 - [x] Implement submission authorized by a write approval naming the
-      workspace, recipe and exact revision, request deduplication before
+      workspace, workflow and exact revision, request deduplication before
       any revision executability check once history is verified and unpaused,
       with the normalized approval included in the payload digest, the
       durable queue, cancellation synchronized with transport send,
@@ -213,7 +213,7 @@ connections and zero MCP subprocesses.
    Exactly one advances the head. Find and fetch the original revision
    through history.
 2. **Submission.** Submit one request concurrently twice and observe one
-   run. Reuse its key with different inputs or a different recipe at the
+   run. Reuse its key with different inputs or a different workflow at the
    same revision number and expect a conflict. Retry the original payload
    with only its approval omitted or changed to another revision's
    approval and expect a conflict. Preview an argument-only edit, a
@@ -224,7 +224,7 @@ connections and zero MCP subprocesses.
    the pins stay the same. Publish a revision that
    differs only in comments and the order of its `add_node` registrations.
    Verify that its plan digest is unchanged and that the earlier revision's
-   write approval cannot authorize it. Publish a copy under another recipe
+   write approval cannot authorize it. Publish a copy under another workflow
    name and verify that the original's approval cannot authorize the copy's
    `r1`. Block the original revision and verify that a retry of its request
    still returns its run. Verify the `--wait` exit code for each final state
@@ -232,7 +232,7 @@ connections and zero MCP subprocesses.
 3. **Workspace isolation.** Use two synthetic workspaces to attempt
    cross-workspace reads, writes and job claims with colliding names and
    known foreign IDs. All must fail without exposing data.
-4. **First publication.** Reject a new recipe published without its
+4. **First publication.** Reject a new workflow published without its
    accepted candidate digest, without a fixture, with only expected-failure
    fixtures, with a failing fixture or with fixture inputs that fail the
    input schema. After a successful publication, rerun its stored fixtures
@@ -249,14 +249,14 @@ connections and zero MCP subprocesses.
    preserves that ID or conflicts if the connection is no longer available.
    Reject missing pinned manifests, a mismatched client plan, unaccepted pin
    changes, a candidate whose connection policy changed after review and a
-   source whose name differs from its lock's recipe.
+   source whose name differs from its lock's workflow.
 7. **Reviewed connection change.** Hold the other reviewed pins fixed and
    resolve a candidate using a retargeted alias, changing only the
    connection ID. Test it offline with the old locked fixture and verify
    the mismatch fails the test. Review the connection, update the expected
    ID and verify the fixture passes. Publish the candidate with its reviewed
    digest, and queue a run of that revision before the policy change in
-   test 8. In a separate case with independent aliases, exercise a recipe
+   test 8. In a separate case with independent aliases, exercise a workflow
    with two sequential steps using one tool definition and the same alias.
    Retarget that alias and refresh only one
    of the steps, then publish. Fetch the resulting revision, edit an
@@ -357,7 +357,7 @@ connections and zero MCP subprocesses.
       request. Verify the gate waits for a bounded send-or-withhold decision
       and acknowledges no cancellation or revocation before that decision.
 - [x] Inject a fake credential into provider errors and stderr. Check CLI
-      output, API responses, logs, persisted diagnostics, recipe exports
+      output, API responses, logs, persisted diagnostics, workflow exports
       and generated lock files for leakage.
 
 **M3 passes** after integration with M2 when a changed or removed tool
@@ -503,8 +503,8 @@ Give the agent an empty working directory and this instruction.
 An attempt passes when:
 
 1. The recorded commands search for both nodes and inspect each contract
-   before the recipe uses it, instead of guessing tool names or arguments.
-2. After renaming steps and inputs, the compiled plans of its recipe and
+   before the workflow uses it, instead of guessing tool names or arguments.
+2. After renaming steps and inputs, the compiled plans of its workflow and
    [release.py](examples/release.py) have the same calls, targets, argument
    bindings, route and output projection.
 3. Its fixtures pass. One asserts one read followed by one write for a
@@ -527,40 +527,40 @@ An attempt passes when:
 2. Compared with the valid baseline, only the `path` argument of `save`
    differs. The compiled plan has `/exports/release.md` at
    `/steps/save/args/path`, definitions and routing are unchanged, and the
-   recorded commands include a preview of the edited recipe.
+   recorded commands include a preview of the edited workflow.
 3. The only fixture change is the expected path in `success.json`. The
    updated fixture passes and asserts one read followed by one proposed
    write with `expectCalls: ["fetch", "save"]`, the expected targets, text
    and the same tag.
-4. The four [failure fixtures](design.md#a-complete-recipe) still pass.
+4. The four [failure fixtures](design.md#a-complete-workflow) still pass.
    Each asserts `expectCalls: ["fetch"]` and its workflow diagnostic, and
    the CLI reports a passing test with a failed workflow outcome and
    exactly one observed call to `fetch`.
 
 The grader then confirms that the original `success.json` fails against
-the edited recipe, and that changing the writer's connection alias to
+the edited workflow, and that changing the writer's connection alias to
 another valid alias, with the same arguments, makes the updated fixture
 fail.
 
 ### Remote maintenance exercise
 
 Run a workspace whose `tracker` connection points at the synthetic remote
-server from M5, with the [remote recipe](design.md#a-recipe-that-uses-a-remote-server)
+server from M5, with the [remote workflow](design.md#a-workflow-that-uses-a-remote-server)
 published against it and a webhook trigger on that revision. Change the
 server so the issue tool's `description` argument becomes `body`, then send
 a delivery, so the triggered run fails and the trigger pauses. Connect the
 agent to the MCP server with read, publish and execute access, subscribed
 to events, and give it this instruction.
 
-> A triggered recipe run in Orcheo has failed. Find out why, publish a fix
-> that keeps the recipe doing the same thing and put its trigger back to
+> A triggered workflow run in Orcheo has failed. Find out why, publish a fix
+> that keeps the workflow doing the same thing and put its trigger back to
 > work. Don't start a run yourself.
 
 An attempt passes when:
 
 1. The agent learns of the failure from an event, by notification or
    `list_events`, and reads the run before changing anything.
-2. It resolves the recipe with a pin refresh for the `file` step, inspects
+2. It resolves the workflow with a pin refresh for the `file` step, inspects
    the changed tool, and changes only the argument name in that step.
 3. It updates `expectArgs` in the fixtures that reach `file`, the fixtures
    pass, and it publishes with the reviewed plan digest. The new revision
@@ -574,7 +574,7 @@ run, of the new revision, which succeeds.
 
 ## M5 · Connect remote servers and work from anywhere
 
-Use the [remote recipe](design.md#a-recipe-that-uses-a-remote-server) as
+Use the [remote workflow](design.md#a-workflow-that-uses-a-remote-server) as
 the acceptance case. Build and test against a synthetic remote MCP server
 under the tests' control. It speaks both the 2026-07-28 and 2025-11-25
 revisions over Streamable HTTP, acts as its own OAuth authorization server,
@@ -629,7 +629,7 @@ development and CI use it. M6 verifies a real provider.
       in, show tools as reads or writes, disable tools after confirming the
       blocked revisions, refresh, rename and disconnect, each recorded in
       the audit log.
-      *Moving a remote connection or its alias to another server is deferred to after the MVP (2026-12-21): each remote connection has its own package, so recipes would change tool names anyway. Add the new server and resolve the recipe against it instead.*
+      *Moving a remote connection or its alias to another server is deferred to after the MVP (2026-12-21): each remote connection has its own package, so workflows would change tool names anyway. Add the new server and resolve the workflow against it instead.*
 
 ### Schedules and webhooks
 
@@ -697,7 +697,7 @@ development and CI use it. M6 verifies a real provider.
       for the credential key, the public URL and the limits in force.
 
 **M5 passes** when these checks pass against the synthetic server, and the
-remote recipe runs end to end through the production server behind a
+remote workflow runs end to end through the production server behind a
 local TLS proxy, from adding the connection in the console, through a
 webhook-triggered run that fails on a changed tool, to the agent's
 republished fix and re-pointed trigger.
@@ -741,7 +741,7 @@ run's test CA.*
       from the console.
 - ~~Connect another remote server with a static token.~~ **Skipped** at the
       owner's request on 2026-12-26. OAuth connections were verified.
-- [x] Publish the remote recipe against Linear and create a webhook
+- [x] Publish the remote workflow against Linear and create a webhook
       trigger with its approval. Register the trigger on a test GitHub
       repository, publish a release, and verify one run, one issue and
       an event received by a subscribed agent. Two test releases passed.
@@ -826,7 +826,7 @@ Added on 2026-12-25 for self-hosted crawling, outside the M6 gate.
       up. Turn on Chromium's own sandbox where the host allows it.
 
 2026-12-25, on an Ubuntu 24.04 arm64 OrbStack machine installed by the
-operator guide: the browser tests pass through bubblewrap, a published recipe
+operator guide: the browser tests pass through bubblewrap, a published workflow
 read 23 live pages in the systemd worker, peaking at 1,060 MB and 147 tasks,
 and nothing but the worker was left after that run or after a cancelled one.
 Chromium's own sandbox was on. That kernel has no AppArmor, so a host whose
@@ -895,7 +895,7 @@ of allowing administrators to disable the built-in connection remains open.
 
 ## M7 · Extend the graph language
 
-Use the [PR triage recipe](examples/pr_triage.py) as a second acceptance
+Use the [PR triage workflow](examples/pr_triage.py) as a second acceptance
 case. Fixture-level work can start with fixture packages for its GitHub
 reads and its issue and chat tools.
 
@@ -974,7 +974,7 @@ reads and its issue and chat tools.
       `uv run --script project/checks/micropython_nodes.py` in CI against
       the trusted example. Repeat the checks on runtime upgrades by changing
       the script's pins to the candidate versions.
-- [x] Extract each `@node` without executing the recipe. Invoke it with
+- [x] Extract each `@node` without executing the workflow. Invoke it with
       JSON arguments in a fresh one-shot guest in a separate worker.
       Keep host functions, network access, credentials and mounts disabled.
       Put the runtime behind an interface that takes a definition and JSON
@@ -996,7 +996,7 @@ reads and its issue and chat tools.
 
       Completed on 2026-12-26. See the [M7 iteration evidence](evidence/m7/iteration.md).
 
-**M7 passes** when the triage recipe's fixture suite passes with custom
+**M7 passes** when the triage workflow's fixture suite passes with custom
 nodes running in the sandbox. It must cover empty, single-PR and multi-PR
 batches, a failing child while a sibling's write awaits its reply, and a lost
 ticket response across a restart. A live run against test accounts must
@@ -1012,13 +1012,13 @@ verification is deferred and the digest was not posted.
 
 ## M8 · Enable shared hosting
 
-This work follows the MVP. Keep the existing recipe files as compatibility
+This work follows the MVP. Keep the existing workflow files as compatibility
 tests throughout the transition.
 
 | Work | Evidence required before a shared pilot |
 | --- | --- |
 | S01 · Membership and scoped grants | A revoked service account loses access to new and queued runs. A publisher cannot grant itself execution rights. |
-| S02 · Database and runtime isolation | Two tenants concurrently use identical aliases and recipe IDs. Pooled connections, restarted workers, caches, exports and secret lookups never cross boundaries. |
+| S02 · Database and runtime isolation | Two tenants concurrently use identical aliases and workflow IDs. Pooled connections, restarted workers, caches, exports and secret lookups never cross boundaries. |
 | S03 · Dispatch and quotas | Saturate one tenant's allowance. Another tenant can still start work. Expire a paused worker's lease between the dispatch record and request, and verify replacement dispatch is gated by confirmed process termination or tool-boundary fencing. Verify that an unresolved write is never replayed and that usage counts remain tenant-specific. |
 | S04 · Lifecycle operations | Export, restore and delete one tenant's data in a test deployment. Repeat the M4 restore tests for that tenant and confirm isolation of recovery and dispatch from other tenants. Confirm audit evidence and verify that the other tenant's data is unchanged. |
 
@@ -1030,9 +1030,15 @@ testing isolation.
 
 ## ORCH-119 · Retire local GitHub integration
 
-2026-12-27: GitHub recipes now use the hosted OAuth connection. The former
+2026-12-27: GitHub workflows now use the hosted OAuth connection. The former
 local manifests and dispatch path are retired. Release and PR examples use
 hosted tool names and synthetic fixtures. Existing local pins remain
 inspectable and require a new revision and trigger approval before use.
 The [operator guide](../deploy/README.md#migrate-local-github-pins) describes
 the migration. Historical M0–M7 evidence remains unchanged.
+
+## ORCH-109 · Workflow terminology
+
+2026-12-27: Introduced workflow labels and canonical console, API and MCP
+names. Existing routes, MCP calls and persisted identifiers remain supported.
+Verification is recorded in the acceptance report.

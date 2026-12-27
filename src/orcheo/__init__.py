@@ -1,7 +1,8 @@
-"""Names recognized by the static recipe compiler.
+"""Names recognized by the static workflow compiler.
 
-Check recipes with the CLI; publish and run them in the console or through an agent. These declarations are importable for
-editor tooling, and intentionally cannot build or execute a host Python graph.
+Check workflows with the CLI and publish and run them in the console or through
+an agent. These declarations are importable for editor tooling and intentionally
+cannot build or execute a host Python graph.
 """
 
 __version__ = "0.1.0"
@@ -10,7 +11,7 @@ END = "__end__"
 
 
 def _declaration(*args, **kwargs):
-    raise RuntimeError("Compile this recipe with the orcheo CLI.")
+    raise RuntimeError("Compile this workflow with the orcheo CLI.")
 
 
 tool = _declaration
@@ -23,7 +24,7 @@ item = _declaration
 
 class _State:
     def __getattr__(self, _name):
-        raise RuntimeError("Compile this recipe with the orcheo CLI.")
+        raise RuntimeError("Compile this workflow with the orcheo CLI.")
 
 
 state = _State()

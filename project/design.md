@@ -19,18 +19,18 @@ Grant tokens also have no automatic expiry, so operators must rotate or remove
 them when access changes. Email and OAuth sessions retain their documented
 expiration and revocation behavior.
 
-Orcheo uses **LangGraph as its graph engine**. A recipe is a single Python
+Orcheo uses **LangGraph as its graph engine**. A workflow is a single Python
 file using a small dialect of the [LangGraph Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api).
 An author defines operations, binds their arguments in `add_node`, then wires
 them with `add_edge` and `add_conditional_edges`. Edges determine execution
 order. A data reference never adds an edge.
 
-The recipe imports names from `orcheo`. The compiler reads the declarations
+The workflow imports names from `orcheo`. The compiler reads the declarations
 from the Python abstract syntax tree (AST). Only the trusted backend constructs
 and runs a native LangGraph `StateGraph`. The two APIs differ where Orcheo
 provides tool discovery, state generation and static checks.
 
-## A complete recipe
+## A complete workflow
 
 In [release.py](examples/release.py), the operator binds `source` to a
 read-only GitHub connection and `docs` to a confined export directory.
@@ -137,7 +137,7 @@ The hosted result may omit the body or contain a null or blank value.
 Missing bindings and invalid file content fail before the writer is dispatched.
 All of these cases leave the file untouched.
 
-### A recipe that uses a remote server
+### A workflow that uses a remote server
 
 A remote tool is written the same way. Here the operator has connected
 Linear's hosted MCP server under the alias `tracker`. The Linear tool name
@@ -212,7 +212,7 @@ Multiple nodes can use one definition with different argument bindings.
   Python keywords, so `state.<name>` always parses. Renaming a Python tool
   variable leaves node IDs and routing intact. Exactly one `compile`
   declaration assigns the named root to `workflow`. Its literal `name`,
-  made of lowercase letters, digits and hyphens, is the recipe ID within
+  made of lowercase letters, digits and hyphens, is the workflow ID within
   the workspace. Other compiled graphs are local subgraphs that can be
   referenced by later declarations in the same file.
 - A step call passes each argument as a keyword under the tool's own name.
@@ -264,7 +264,7 @@ pagination, head checks and result normalization for the hosted server.
 Disabling an upstream tool also disables its aliases. Other remote endpoints
 and token connections do not receive these aliases.
 
-The [PR triage recipe](examples/pr_triage.py) uses the curated GitHub reads
+The [PR triage workflow](examples/pr_triage.py) uses the curated GitHub reads
 and the Linear tool verified in M6. Its Slack binding remains a placeholder.
 The [offline harness](checks/m7_triage.py) substitutes a synthetic
 notification tool. This
@@ -350,7 +350,7 @@ Never replay a partial batch automatically.
 ### Python sandbox for custom nodes
 
 Run each `@node` in a fresh [`micropython-wasm` WASI instance](https://github.com/simonw/micropython-wasm#api).
-LangGraph, recipe compilation and MCP clients stay on the host. Functions
+LangGraph, workflow compilation and MCP clients stay on the host. Functions
 target the [MicroPython language subset](https://docs.micropython.org/en/latest/genrst/index.html).
 Keep the single-file authoring syntax in [pr_triage.py](examples/pr_triage.py).
 
@@ -392,7 +392,7 @@ responses, so it cannot enforce the guest output budget.
 `micropython-wasm` is an experimental alpha release, and its README says it
 is not a complete security boundary by itself. Keep it behind an Orcheo
 interface that takes a definition and JSON arguments and returns a JSON
-result, so the runtime can be replaced without changing recipes.
+result, so the runtime can be replaced without changing workflows.
 
 The runner limits guest memory to 16 MiB and fuel to 20 million units.
 The worker has a three-second CPU limit, a five-second parent deadline,
@@ -408,10 +408,10 @@ callbacks or filesystem preopens are available.
 
 1. **Parse.** Read the Python AST. Accept the Orcheo import, documented
    declarations, literal bindings and supported builder calls. Never import
-   the recipe, evaluate module expressions or execute recipe code to build
+   the workflow, evaluate module expressions or execute workflow code to build
    a graph. Reject arbitrary calls. Treat future `@node` bodies as opaque.
 2. **Resolve.** Look up literal tool names in a local catalog snapshot.
-   For a new recipe, an omitted version selects the single recommended
+   For a new workflow, an omitted version selects the single recommended
    version and an omitted connection alias defaults to the server name,
    such as `filesystem`. A remote tool resolves against the tool list of the
    connection its alias names, taken from the workspace's catalog snapshot.
@@ -492,7 +492,7 @@ integrations remain implementation work.
 
 People publish, run and manage triggers and users in the web console, and
 agents use the [MCP tools](#mcp-server). The CLI sets up and administers a
-service, serves MCP over stdio and checks recipes offline. It has no commands
+service, serves MCP over stdio and checks workflows offline. It has no commands
 to publish, run or manage triggers (decided 2026-12-25), so a new feature needs
 only the console and MCP, and nobody has to reach the host to use it.
 
@@ -536,14 +536,14 @@ contracts its steps use, so reviewing and editing a revision stays offline.
 
 Each MVP fixture declares its workflow `inputs`, the exact ordered
 `expectCalls` and either `expectOutputs` or `expectFailure`. The inputs must
-satisfy the recipe's input schema, or the test fails before the graph
+satisfy the workflow's input schema, or the test fails before the graph
 starts. Each MCP step fixture also declares
 `expectTarget` with the qualified tool name, exact package version (absent
 for a remote tool) and connection alias after applying defaults, as well
 as `expectArgs` with the exact resolved arguments.
 When testing with a lock file, require the additional `connectionId` field
 inside `expectTarget` and compare it with the step's pinned connection ID.
-For a standalone recipe the connection is unresolved and the field is
+For a standalone workflow the connection is unresolved and the field is
 absent. Take expected IDs from connections the author or operator has
 reviewed. Never fill them automatically from the plan under test.
 
@@ -621,14 +621,14 @@ byte offsets for columns, so the compiler converts the columns.
 Publishing and running use the private service, through the console or the
 MCP tools, which call the same API routes. Every publication starts from a
 lock that the service resolves, so connections are reviewed before any
-revision exists. In the console, **New recipe** takes the source and **Check
-recipe** resolves it (`POST /recipes/resolve`, which reads the recipe's name
-from the source). For an existing recipe, `POST /recipes/{id}/resolve` takes
+revision exists. In the console, **New workflow** takes the source and **Check
+workflow** resolves it (`POST /workflows/resolve`, which reads the workflow's name
+from the source). For an existing workflow, `POST /workflows/{id}/resolve` takes
 the revision it builds on.
 
 Resolve returns a candidate lock, its plan digest and the pins it adds or
 changes. The versioned lock distinguishes candidate and published revision
-locks. It carries the workspace and recipe IDs, base or revision ID, source
+locks. It carries the workspace and workflow IDs, base or revision ID, source
 and plan digests, compiled IR, compiler and backend versions, exact catalog
 manifests and their digests, and pins indexed by step path with the literal
 tool selector, connection ID and policy version. Include only public package
@@ -653,28 +653,28 @@ starting fixture from the candidate, to be corrected. For example, if the approv
 ```
 
 Use each step's own reviewed ID, then publish the candidate with its fixtures
-(`POST /recipes/{id}/revisions`).
+(`POST /workflows/{id}/revisions`).
 
 Publication requires the exact candidate digest as `accepted` whenever it adds
-or changes pins, which includes every pin of a new recipe. The console sends
+or changes pins, which includes every pin of a new workflow. The console sends
 it once the person accepts the listed pins.
 Every publication needs at least one fixture that ends successfully, and
 the successful fixtures together must reach every write step. Expected
 failures, such as the invalid release bodies, are further evidence that
 later upgrades must preserve. The service validates each fixture's inputs
-against the recipe's input schema, reruns every fixture, rejects the
+against the workflow's input schema, reruns every fixture, rejects the
 publication if any fails and stores each fixture with its inputs. Later
 checks rerun them from the revision record alone.
 
 A run of a published revision starts with its preview
-(`POST /recipes/{id}/revisions/{revision}/preview`), which returns the calls
+(`POST /workflows/{id}/revisions/{revision}/preview`), which returns the calls
 with their resolved arguments, the write set and the revision's write
-approval. The approval combines the workspace, recipe and revision IDs with
+approval. The approval combines the workspace, workflow and revision IDs with
 the plan digest. A run that authorizes writes passes it to `POST /runs` with
-the write set, and the service checks that it names the workspace, recipe and
+the write set, and the service checks that it names the workspace, workflow and
 revision being run and that revision's plan digest. An approval prepared for
 one revision therefore cannot authorize another, even when a comment-only
-edit, reordered registrations or a copy under another recipe name leaves the
+edit, reordered registrations or a copy under another workflow name leaves the
 plan digest unchanged. The approval names the revision, not its inputs, so one
 approval serves every run of that revision. Submission returns a run ID
 immediately; the console and `get_run` follow the run to its final state.
@@ -686,7 +686,7 @@ Reuse the exact key for retries, and generate a new one only for a deliberate
 new submission. See [backup and restore](#backup-and-restore).
 
 To review a published revision offline, download its source, lock and fixtures
-from its console page (`GET /recipes/{id}/revisions/{revision}?text=1` returns
+from its console page (`GET /workflows/{id}/revisions/{revision}?text=1` returns
 the lock and fixtures as the service wrote them). Keep the lock beside the
 source, named `review.lock.json` for `review.py`, and the fixtures in one
 directory.
@@ -696,13 +696,13 @@ orcheo preview review.py --lock review.lock.json --input input.json --json
 orcheo test review.py --lock review.lock.json --fixture review.fixtures --json
 ```
 
-Preview reports an approval only from a published revision lock whose recipe
+Preview reports an approval only from a published revision lock whose workflow
 name, exact source digest (including comments and registration order) and plan
 digest all match the reviewed file, and it is the same approval the service
 gives. Candidate locks and edited copies do not yield one, even with an
 unchanged plan digest.
 
-The recipe remains a single Python file. The lock file provides the saved
+The workflow remains a single Python file. The lock file provides the saved
 resolution context for offline review and editing. With unchanged source,
 preview uses the saved IR and fixture execution uses the pinned plan. With
 edited source, the compiler matches each step by its stable graph-qualified
@@ -719,7 +719,7 @@ source alone against the bundled catalog, with fixtures that omit
 `connectionId`. Verify the saved plan and manifest digests before using the
 lock. Fail with a diagnostic if a required pinned manifest is unavailable,
 the IR version is unsupported or the lock is inconsistent. A new standalone
-recipe without a lock uses the bundled catalog.
+workflow without a lock uses the bundled catalog.
 
 A filename change requires just this edit.
 
@@ -735,9 +735,9 @@ An argument-only edit keeps every pin, so it needs no accepted digest. Any
 run that authorizes its writes still needs a write approval for the new
 revision.
 Publishing an edit requires the expected base and a lock associated
-with that recipe and base. The source's `name` must match the lock's
-recipe, so a renamed source fails with a conflict and is published as a
-new recipe, with the base `new`. The client sends its resolved pins and
+with that workflow and base. The source's `name` must match the lock's
+workflow, so a renamed source fails with a conflict and is published as a
+new workflow, with the base `new`. The client sends its resolved pins and
 execution plan digest. The service uses the authoritative base revision,
 verifies the requested pins against its catalog and connection records,
 recompiles the source in that context and compares the resulting digest.
@@ -756,7 +756,7 @@ steps using the same selector pinned to their original values.
 `refreshPolicies` adopts the current policy version of each pinned connection
 and changes nothing else. The console offers these as keeping the revision's
 pins, taking each connection's current policy, or taking current tool versions
-and policies; agents pass them to `resolve_recipe`. Resolve returns the
+and policies; agents pass them to `resolve_workflow`. Resolve returns the
 candidate plan digest and the differences from the base, including any changed
 versions, connection IDs and policies. Review those differences and update
 the fixtures' expected targets and arguments to match before publishing.
@@ -767,17 +767,35 @@ rejects any intervening change that makes the candidate invalid. A freshly
 resolved candidate with a changed policy version must also require
 acceptance of its new digest.
 
+### Workflow terminology and compatibility
+
+The console and MCP descriptions call a published graph a workflow.
+The `/workflows` API routes and `#/workflows` console routes are canonical
+aliases for the existing `/recipes` and `#/recipes` routes. Both use the same
+handlers, authorization checks and response shapes. MCP lists
+`validate_workflow`, `preview_workflow`, `test_workflow`, `list_workflows`,
+`resolve_workflow` and `publish_workflow`. The corresponding legacy
+`*_recipe` and `list_recipes` names are also listed as deprecated and remain
+callable with identical schemas and permission checks.
+
+The `recipe` field, lock signatures, diagnostic codes, database tables and
+CLI JSON retain their existing names for compatibility. Source filenames
+are independent of the workflow ID. CLI diagnostics use the supplied path.
+MCP and service diagnostics use `workflow.py` for newly synthesized locations.
+Existing signed locks retain their original source maps. Existing revisions
+and approvals require no migration.
+
 ### MCP server
 
 Both transports advertise the read-only `orcheo://dialect` resource in
 `resources/list` and link to it in discovery and initialization instructions.
 `resources/read` returns the packaged Markdown reference, including the
 supported primitives, differences from LangGraph, constraints and runnable
-recipe and fixture examples. It is available without workspace permissions or
+workflow and fixture examples. It is available without workspace permissions or
 an API call. The resource is static and cannot be subscribed to; event
 discovery, reads and subscriptions still require read access.
-The `validate_recipe` and `test_recipe` tool descriptions also include a
-paired recipe and fixture. Their selectors and expected targets must agree,
+The `validate_workflow` and `test_workflow` tool descriptions also include a
+paired workflow and fixture. Their selectors and expected targets must agree,
 and the examples are exercised together through the stdio transport.
 
 The MCP server offers the same steps to agents as MCP tools, for clients that
@@ -800,17 +818,17 @@ call as it does for any client. It has two transports:
 | Tools | Equivalent |
 | --- | --- |
 | `search_nodes`, `show_node` | `orcheo nodes search`, `orcheo nodes show`, including the workspace's remote tools when the server can reach the API |
-| `validate_recipe`, `preview_recipe`, `test_recipe` | `orcheo validate`, `orcheo preview`, `orcheo test` |
+| `validate_workflow`, `preview_workflow`, `test_workflow` | `orcheo validate`, `orcheo preview`, `orcheo test` |
 | `workspace_status`, `list_connections` | `GET /workspace`, `GET /connections` |
-| `list_recipes`, `list_revisions`, `get_revision`, `preview_revision` | `GET /recipes`, `GET /recipes/{id}/revisions`, `GET /recipes/{id}/revisions/{revision}`, its `POST .../preview` |
+| `list_workflows`, `list_revisions`, `get_revision`, `preview_revision` | `GET /workflows`, `GET /workflows/{id}/revisions`, `GET /workflows/{id}/revisions/{revision}`, its `POST .../preview` |
 | `list_runs`, `get_run`, `cancel_run` | `GET /runs`, `GET /runs/{id}` with an optional wait of up to 60 seconds, `POST /runs/{id}/cancel` |
 | `list_events` | `GET /events` with an optional wait of up to 60 seconds |
 | `list_triggers`, `create_schedule`, `update_trigger`, `delete_trigger` | `GET /triggers`, `POST /triggers`, `PATCH /triggers/{id}` (including pause, resume and pointing at another revision with its approval), `DELETE /triggers/{id}` |
-| `resolve_recipe`, `publish_recipe` | `POST /recipes/{id}/resolve`, `POST /recipes/{id}/revisions` |
+| `resolve_workflow`, `publish_workflow` | `POST /workflows/{id}/resolve`, `POST /workflows/{id}/revisions` |
 | `new_request_key`, `submit_run` | `GET /workspace/epoch`, `POST /runs` |
 | `pause_execution`, `resume_execution`, `check_runtime` | `orcheo workspace pause`, `orcheo workspace resume`, `orcheo runtime check` |
 
-Tools exchange content instead of paths. Recipe source and fixtures travel
+Tools exchange content instead of paths. Workflow source and fixtures travel
 in the arguments. A lock returned by resolve, get or publish becomes a handle
 derived from its digest, which later calls accept in place of the lock file
 for as long as the server runs. The complete lock is accepted too, but at
@@ -835,25 +853,25 @@ when its client closes stdin.
 
 #### Notifications
 
-Agents maintain recipes by reacting to failed runs, so Orcheo tells them
+Agents maintain workflows by reacting to failed runs, so Orcheo tells them
 when runs end. Whenever a run reaches a final state, the transaction that
 records the state also inserts a `run.finished` event. It holds a
-never-reused sequence number, the restore epoch, the time, the recipe,
+never-reused sequence number, the restore epoch, the time, the workflow,
 revision and run IDs, the trigger that started the run if any, the final
 state and, for a run that did not succeed, the step and safe diagnostic
 code, such as `TOOL_CONTRACT_CHANGED`, `SIGN_IN_REQUIRED` or
 `WRITE_OUTCOME_UNKNOWN`. When a [trigger](#schedules-and-webhooks) pauses,
 the same transaction inserts a `trigger.paused` event with the trigger,
-recipe and revision IDs, the run that caused the pause if any, and the
+workflow and revision IDs, the run that caused the pause if any, and the
 reason as its code. The code tells an agent whether
-it can repair the recipe itself or must ask a person, for example to sign
+it can repair the workflow itself or must ask a person, for example to sign
 in again or to reconcile a write. Events never hold inputs, outputs,
 arguments, provider text or credentials. Their only author-chosen text is
-the recipe ID and step name, both lowercase identifiers, so they carry
+the workflow ID and step name, both lowercase identifiers, so they carry
 nothing that could instruct an agent. They are kept for 30 days.
 
 `GET /events` returns events after a cursor, oldest first, to callers with
-read access, optionally filtered by recipe and waiting up to 60 seconds for
+read access, optionally filtered by workflow and waiting up to 60 seconds for
 the next one. Without a cursor it returns the most recent page, and
 `after=latest` returns no events with the cursor of the newest, so a client
 can start from now. A cursor combines the restore epoch and a sequence number. A
@@ -936,7 +954,7 @@ flowchart LR
 
 Bind the service to loopback. Operator-issued credentials grant
 read, publish, execute or administer access independently. Keep credentials
-outside recipes and command arguments. An editing agent can work offline or
+outside workflows and command arguments. An editing agent can work offline or
 receive read and publish access alone, and never needs administer access.
 The server checks authorization on every operation, before it does the work
 a request asks for, such as compiling a source, checking a lock or checking a
@@ -951,17 +969,17 @@ loopback port in `ORCHEO_PORT`, 8745 by default, which `orcheo serve` binds.
 | `GET /connections` | List accessible aliases, connection IDs, package IDs, capabilities and, for a remote connection, its URL and whether it needs sign-in. Omit credential references, sign-in tokens and launch settings. |
 | `GET /packages` | Return the workspace's catalog: the curated and registered packages, the generated package of each remote connection and the recommended versions, as `nodes search`, `nodes show` and `packages snapshot` use them. |
 | `GET /events`, `GET /events/stream` | With read access, return workspace events after a cursor, or stream them, as [notifications](#notifications) describes. |
-| `POST /recipes/{id}/resolve` | Check publish access and prepare a candidate lock and plan digest against the expected base, including `new`. Refresh every selector, named steps or only policy versions on request. Before resolving a remote step, fetch the connection's current tool list from its server, so an agent can adopt a changed tool without an administrator. Return the proposed pin changes for review. |
-| `POST /recipes/{id}/revisions` | Check base revision and that the source's name matches the recipe, recompile source, compare the resolved plan digest and verify the requested pins against current connection records. Require the accepted digest when pins are added or changed, including every pin of a new recipe. Require at least one successful fixture, with the successful fixtures together reaching every write step. Validate each fixture's inputs, run every fixture, reject the publication if any fails and store each fixture with its inputs. Return revision ID, plan digest and write set. |
-| `GET /recipes/{id}/revisions` | List revision IDs, parents, timestamps and authors, newest first. |
-| `GET /recipes/{id}/revisions/{revision}` | Return source, the stored fixtures with their inputs and the pinned resolution context for offline review, including the IR and safe connection summaries. |
-| `GET /recipes` | List each recipe with its head revision, revision count, head author and time, step count, write set and most recent run. |
-| `POST /recipes/{id}/revisions/{revision}/preview` | Preview a published revision from its stored source and lock as `orcheo preview` would, with optional inputs. Return the calls with resolved arguments, the write set and the revision's approval, whether it is the recipe head and whether it is currently executable or what blocks it. |
+| `POST /workflows/{id}/resolve` | Check publish access and prepare a candidate lock and plan digest against the expected base, including `new`. Refresh every selector, named steps or only policy versions on request. Before resolving a remote step, fetch the connection's current tool list from its server, so an agent can adopt a changed tool without an administrator. Return the proposed pin changes for review. |
+| `POST /workflows/{id}/revisions` | Check base revision and that the source's name matches the workflow, recompile source, compare the resolved plan digest and verify the requested pins against current connection records. Require the accepted digest when pins are added or changed, including every pin of a new workflow. Require at least one successful fixture, with the successful fixtures together reaching every write step. Validate each fixture's inputs, run every fixture, reject the publication if any fails and store each fixture with its inputs. Return revision ID, plan digest and write set. |
+| `GET /workflows/{id}/revisions` | List revision IDs, parents, timestamps and authors, newest first. |
+| `GET /workflows/{id}/revisions/{revision}` | Return source, the stored fixtures with their inputs and the pinned resolution context for offline review, including the IR and safe connection summaries. |
+| `GET /workflows` | List each workflow with its head revision, revision count, head author and time, step count, write set and most recent run. |
+| `POST /workflows/{id}/revisions/{revision}/preview` | Preview a published revision from its stored source and lock as `orcheo preview` would, with optional inputs. Return the calls with resolved arguments, the write set and the revision's approval, whether it is the workflow head and whether it is currently executable or what blocks it. |
 | `GET /workspace/epoch` | With execute access and verified, unpaused history, return the current restore epoch for creating request keys. |
 | `GET /workspace` | Return the caller's actor and permissions and whether execution is paused and history verified. While history is unverified, only administer access may read it, as a snapshot. |
-| `POST /runs` | With verified, unpaused history, look up the complete request key before checking revision executability. An identical request returns its run after an access check, even if the revision has since been blocked, and a different payload conflicts. Otherwise check the epoch encoded in the key, check that the write approval names the workspace, recipe and revision being run and that revision's plan digest, and check that the revision is executable with compatibility evidence for the active runtime and server builds. Authorize inputs and the exact write set, then durably enqueue. |
+| `POST /runs` | With verified, unpaused history, look up the complete request key before checking revision executability. An identical request returns its run after an access check, even if the revision has since been blocked, and a different payload conflicts. Otherwise check the epoch encoded in the key, check that the write approval names the workspace, workflow and revision being run and that revision's plan digest, and check that the revision is executable with compatibility evidence for the active runtime and server builds. Authorize inputs and the exact write set, then durably enqueue. |
 | `GET /runs/{id}` | Return state, step history, safe diagnostics and authorized named outputs. Each settled step records whether its call began sending, so a step that failed before dispatch reads as not sent. When the run did not succeed, list completed and unresolved writes first. |
-| `GET /runs` | List safe run summaries newest first, without inputs or outputs, optionally filtered by recipe and state. Page with `limit` (1 to 200, default 50) and `before`, the last run ID of the previous page. While history is unverified, only administer access may read it, as a snapshot. |
+| `GET /runs` | List safe run summaries newest first, without inputs or outputs, optionally filtered by workflow and state. Page with `limit` (1 to 200, default 50) and `before`, the last run ID of the previous page. While history is unverified, only administer access may read it, as a snapshot. |
 | `POST /runs/{id}/cancel` | Cancel a queued run, or durably record the cancellation of a running run under the same lock used for dispatch and transport send. Acknowledgment guarantees that no new request will be sent for the run. Calls already sent still settle and record their outcomes. |
 | `GET /triggers`, `POST /triggers`, `PATCH /triggers/{id}`, `DELETE /triggers/{id}` | List triggers with read access. Create, update, pause, resume and delete them with execute access, as [schedules and webhooks](#schedules-and-webhooks) describes. Creating a trigger or pointing it at a revision checks the approval as `POST /runs` does. The caller becomes its owner, as they do when changing its inputs, schedule or webhook mapping. `GET /triggers/{id}?text=1` also returns the fixed inputs and the conditions as JSON text, for a form that sends them back. |
 | `POST /triggers/{id}/secret`, `POST /triggers/{id}/map`, `GET /triggers/{id}/firings` | Rotate a webhook secret and return it once, to a first-party sign-in only; the caller becomes the trigger's owner. Show the inputs and condition results a sample delivery would produce. List firings, newest first. |
@@ -975,7 +993,7 @@ access token, which it keeps in the browser tab's session storage and renews
 before it expires, and shows only the controls the grant allows. A tab holds a
 browser lock for its session, so a duplicate of it, which copies the single-use
 refresh token, drops the copy and asks for its own sign-in. It hosts the
-consent page for agents and lists and disconnects connected agents. It inspects recipes, revisions,
+consent page for agents and lists and disconnects connected agents. It inspects workflows, revisions,
 runs, the catalog and connections. It submits runs after their write steps
 are authorized, cancels runs, pauses and resumes execution and runs the
 compatibility check. With execute access it creates schedule and webhook
@@ -987,8 +1005,8 @@ signs in to them or replaces their access tokens, refreshes their tool lists
 and disables tools or connections, as [remote servers](#remote-servers)
 describes, and adds and
 changes users (their email address and permissions) on the Workspace page.
-With publish access it checks a recipe, shows the pins to accept, edits
-fixtures and publishes a new recipe or revision. A revision's page downloads
+With publish access it checks a workflow, shows the pins to accept, edits
+fixtures and publishes a new workflow or revision. A revision's page downloads
 its source, lock and fixtures. Connections files, package registration, server
 approval, loss acknowledgment and setting an actor's token to a chosen value
 remain CLI operations.
@@ -1181,7 +1199,7 @@ operation.
 
 | Operation | Command | Rules |
 | --- | --- | --- |
-| Change connections | `orcheo connections apply connections.toml --dry-run` | Create connections, change secret handles, retarget aliases, enable or disable connections and issue policy versions from a reviewed file that holds no secrets. The dry run lists each change and the recipe heads and revisions it would block, with an impact digest. Applying a change that blocks anything requires `--accept-impact` with that digest, and the service rejects it if the impact has changed since. |
+| Change connections | `orcheo connections apply connections.toml --dry-run` | Create connections, change secret handles, retarget aliases, enable or disable connections and issue policy versions from a reviewed file that holds no secrets. The dry run lists each change and the workflow heads and revisions it would block, with an impact digest. Applying a change that blocks anything requires `--accept-impact` with that digest, and the service rejects it if the impact has changed since. |
 | Manage remote connections | Console Connections page | Add a remote connection, sign in or sign in again, replace its access token, refresh its tool list, disable tools, rename its alias, or disable or disconnect it, as [signing in to remote servers](#signing-in-to-remote-servers) describes. Each change that issues a policy version or blocks revisions shows the same impact list and requires confirming it, as the dry run does. Refreshing the tool list changes no pin. `connections apply` can also declare remote connections without credentials, which then need a sign-in in the console: an entry with `kind = "remote"`, a new connection ID, an unused alias and package name, `url`, `auth` (`oauth`, or `token` for a static token), `enabled` and optionally `disabledTools`. Applying it contacts no server, so the connection lists no tools until someone signs in or enters its token there. An entry that matches an existing remote connection changes nothing, and any other entry for one is refused with `REMOTE_CONNECTION_IN_CONSOLE`. |
 | Remove a connection | Console Connections page | Take a remote or local connection out of the workspace for good, as [removing a connection](#removing-a-connection) describes. It is always allowed: the console first lists the published revisions that will never run again and the triggers on them, and the request must accept that impact. |
 | Approve a server build | `orcheo servers approve <profile> --build <digest>` | The digest must be the one the profiles the API read when it started produce, or the approval is refused with `SERVER_BUILD_MISMATCH`, or with `SERVER_PROFILE_MISSING` for a profile it lacks. Requires passing package contract tests with the active runtime against the candidate build and, for a profile that verifies once per process, a recorded fixed-list finding for that build. Rerun affected revisions' stored fixtures and report any that would be blocked before activation. |
@@ -1210,10 +1228,10 @@ blocked revisions, the triggers on them and an impact digest, and applies with
 - fails every later use of a pinned step with `CONNECTION_REMOVED`, before
   anything is sent: queued runs, running runs at their next step, new runs,
   resolving from a revision that carries the pin and trigger firings, which
-  pause their trigger. A recipe runs again once it is resolved with
+  pause their trigger. A workflow runs again once it is resolved with
   `refresh_steps` against a current connection and published;
 - leaves those revisions out of `orcheo runtime check`, which has nothing to
-  test for them. `orcheo doctor` still warns about a recipe whose head
+  test for them. `orcheo doctor` still warns about a workflow whose head
   revision is one.
 
 A removed connection can't be enabled, signed in to or renamed, and a
@@ -1221,7 +1239,7 @@ connections file that still lists its ID is refused with `CONNECTION_REMOVED`,
 so delete the entry after removing a connection that a file declares.
 
 Cancelling a run needs execute access, not administer access. Listing runs and
-recipes needs read access.
+workflows needs read access.
 
 Administrators can also review access and past administrative actions.
 `GET /grants` (`orcheo grants list`) lists each actor's permissions, email
@@ -1266,7 +1284,7 @@ history against the state volume, that volume's independence and
 permissions, that the payload key matches the newest published lock and run
 inputs, each server profile's command, artifacts, mounts and export
 directories, each enabled connection's approved build and credential, the
-API port and which recipe heads can run now. It reads only: it takes no
+API port and which workflow heads can run now. It reads only: it takes no
 lock, writes no state, runs no migration and never repairs or pauses
 history, so it is safe beside running services. It sends no credential to
 whatever holds the port. Each check passes, warns, fails or is skipped; a
@@ -1312,7 +1330,7 @@ not certify GitHub's branch protection rules.
    fingerprint of each upstream contract for drift checks. The curated
    descriptions and examples contain no customer data. A changed schema,
    decoder or bundled restriction needs a new package version. Adopting
-   the change requires a new reviewed recipe revision. A new server build
+   the change requires a new reviewed workflow revision. A new server build
    with unchanged contracts keeps the package version, as described in
    [upgrades and patches](#upgrades-and-patches).
 3. **Connect.** An operator maps an alias to an approved server profile,
@@ -1320,7 +1338,7 @@ not certify GitHub's branch protection rules.
    separate [stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio)
    process per connection per run, with fixed arguments,
    minimal filesystem access and no inherited application secrets. Never
-   accept launch commands, endpoints or secret values from recipe fields.
+   accept launch commands, endpoints or secret values from workflow fields.
    Confine each server with a sandbox that the worker starts as a child,
    such as bubblewrap or nsjail, so the server stays inside the worker's
    execution group. A container started through a daemon, as with
@@ -1413,7 +1431,7 @@ than a surprise after one.
    beyond four times their own size the schemas of one listing also share
    8 MiB between them.
    Past that, the package keeps only the argument names, and of an output
-   schema its `type`, and the live schema still checks each call. The inlined copy checks literals as a recipe
+   schema its `type`, and the live schema still checks each call. The inlined copy checks literals as a workflow
    compiles and results as they arrive, so a part it can't keep may make it
    accept more, never refuse more. A `$ref` and the keywords beside it both
    apply, and the copy loses neither: the target's keywords stay where they
@@ -1506,10 +1524,10 @@ latest snapshot; earlier snapshots stay only in the locks that pinned them.
 A step pins its tool's fingerprint, not the snapshot, so a refresh that
 adds or changes other tools blocks nothing, and a revision keeps running
 until a tool it calls changes. An agent adopts a changed tool by resolving
-the recipe with a pin refresh, which lists the server's tools again,
+the workflow with a pin refresh, which lists the server's tools again,
 updating its fixtures and publishing with the new plan digest. The MCP
 server keeps the catalog for at most 30 seconds and reads it again after
-every resolve, so `show_node` and `validate_recipe` then describe the
+every resolve, so `show_node` and `validate_workflow` then describe the
 listing the refresh recorded. The
 connection's policy version, not its tool snapshot, records what an
 administrator restricted.
@@ -1551,7 +1569,7 @@ built-in connection resolves against
 the bundled manifest. A package `browser` that an earlier release registered is
 never recommended, and one at the bundled server's version is ignored, which
 `orcheo doctor` reports with `PACKAGE_NAME_IN_USE`. Its other versions resolve
-when a recipe names one, so revisions that pinned them keep running after a
+when a workflow names one, so revisions that pinned them keep running after a
 passing `orcheo runtime check`, which blocks those that pinned the ignored one.
 A connection to such a package has its contract tests run only for the
 revisions that pin it, so `orcheo servers approve` approves no build for it
@@ -1561,6 +1579,10 @@ what an earlier release froze for such a package doesn't stop the bundled
 tools from being published. Publishing also leaves the bundled manifest in the
 runtime. It does not insert it into the shared table of registered packages,
 where a later runtime could mistake it for a conflicting registration.
+The full manifest, including descriptions, contributes to its digest. Catalog
+and console displays can use current workflow terminology while the stored
+1.1.0 manifest retains its original wording and digest. Changing the manifest
+itself requires a new package version.
 
 An earlier release also let a remote connection take the package `browser`.
 Its listing is recommended only while the connection has the alias too. Under
@@ -1574,7 +1596,7 @@ it again gives it a package name of its own.
 | `read_pages` | `urls`, 1 to 20; optional `wait_for` selector | `title`, visible `text`, `links`, `meta`, `jsonld` and `truncated` |
 | `run_script` | `urls`; a literal `script`, one JavaScript expression, normally a function, run in each page; optional `arg` and `wait_for` | `value`, what it returned, as `JSON.stringify` writes it |
 
-The tools are general on purpose: what a site needs is in the recipe, as the
+The tools are general on purpose: what a site needs is in the workflow, as the
 script, not in the server. Both are classified as writes because URLs and
 script arguments can carry private run data to public hosts. Each result also
 carries `url`,
@@ -1632,7 +1654,7 @@ unit's processes. The unit sets `OOMPolicy=continue`, so that systemd doesn't
 then stop the whole worker, and a page whose process ends fails alone while
 the others are still read. The unit's part hasn't been tried on Linux.
 
-Pages are untrusted, and so are the addresses a recipe passes in. What a page
+Pages are untrusted, and so are the addresses a workflow passes in. What a page
 may send is enforced below its JavaScript, so that a page or a script can't
 step around it.
 
@@ -1672,7 +1694,7 @@ step around it.
   Treat both tools' results as untrusted data.
 
 Both tools require the revision's write approval before a run is accepted.
-A recipe can put an earlier step's result into an address, which the site
+A workflow can put an earlier step's result into an address, which the site
 receives. A script given `arg` can send it in a `GET` to any public host,
 whatever `urls` says, and so can a hostile page that the script runs in.
 Review the addresses, scripts and data sources before approving the write set.
@@ -1714,7 +1736,7 @@ historical provider verification on 2026-12-18. See the
 | [Filesystem](https://github.com/modelcontextprotocol/servers/blob/main/src/filesystem/README.md) `write_file` | Require a literal `path` directly under `/exports` and a nonblank `content` string. May overwrite a file. Return text confirmation. | Allow only approved extensions. Mount only the dedicated export volume as writable. Launch with fixed directories that client roots cannot replace. |
 
 Existing local GitHub pins remain readable in their stored locks. They cannot
-dispatch. Resolve the updated recipe against a hosted connection and publish
+dispatch. Resolve the updated workflow against a hosted connection and publish
 a new revision with new fixtures and write approval. The operator guide covers
 repointing triggers.
 
@@ -1739,11 +1761,11 @@ embedded in it, so build exports as plain Markdown or review them first.
 ### Schedules and webhooks
 
 A trigger starts runs of one revision without a person submitting them.
-It exists so that a reviewed recipe keeps working unattended, so it carries
+It exists so that a reviewed workflow keeps working unattended, so it carries
 the same authorization a manual run does and pauses instead of repeating a
 failure.
 
-- **One revision.** A trigger names a recipe, one of its revisions, fixed
+- **One revision.** A trigger names a workflow, one of its revisions, fixed
   inputs and the write approval that the revision's preview reports, which
   authorizes exactly the revision's write set. Publishing a new revision
   never moves it. Pointing it at another revision takes that revision's
@@ -1774,7 +1796,7 @@ failure.
   with an optional prefix such as GitHub's `sha256=`, or the secret as a
   bearer token. Comparison is constant-time. Inputs come from JSON pointers
   into the delivery, such as `/repository/name`, merged with the fixed
-  inputs, and must satisfy the recipe's input schema. Optional equality
+  inputs, and must satisfy the workflow's input schema. Optional equality
   conditions, such as `/action` equal to `"published"`, select which
   deliveries run; others are acknowledged with `202` and recorded as not
   matching. A delivery ID is read from a named header, such as
@@ -1801,7 +1823,7 @@ failure.
   when its next due time can't be worked out, such as for a time zone the
   host no longer has (`INVALID_SCHEDULE`), which leaves other schedules
   firing, and when a loss is acknowledged. Pausing by hand records no event.
-  A run that a person cancels doesn't pause it. Pausing stops a broken recipe
+  A run that a person cancels doesn't pause it. Pausing stops a broken workflow
   from failing on every firing, and it keeps a write whose outcome is unknown
   from being repeated before someone reconciles it. Resuming, and pointing
   the trigger at another revision, which also resumes it, need execute
@@ -1830,8 +1852,8 @@ none; records are kept 30 days.
 Webhook inputs come from whoever can make the sender emit a delivery, such
 as anyone able to publish a release in the repository, and the stored
 approval covers whatever values arrive. Take destinations and other
-consequential arguments from fixed inputs or recipe literals, and map only
-fields that select what the recipe reads. **Preview delivery** in the
+consequential arguments from fixed inputs or workflow literals, and map only
+fields that select what the workflow reads. **Preview delivery** in the
 console (`POST /triggers/{id}/map`) shows the inputs and condition results a sample delivery would
 produce, without starting a run.
 
@@ -1848,13 +1870,13 @@ documents stand for actual identifiers returned by the service.
 
 | Record | Data and invariants |
 | --- | --- |
-| Connection | Stable connection ID, server profile and approved build, grant, secret handle, policy version and enabled state. An active alias names one connection in the workspace. Credential rotation preserves the connection ID. Changing reviewed connection restrictions requires a new, never-reused policy version for that connection. Retargeting points the alias at another connection ID. Retain the old connection record for referenced revisions. A remote connection holds its URL, package name and sign-in state instead of a server profile and build, and its disabled tools are its policy. Its package belongs to it alone, so its alias isn't retargeted: moving to another server means adding that server and resolving the recipe against its tools. `connections apply` refuses to give a local connection a remote connection's alias or package name. A removed connection keeps its record, marked removed, with no alias and no credentials. |
+| Connection | Stable connection ID, server profile and approved build, grant, secret handle, policy version and enabled state. An active alias names one connection in the workspace. Credential rotation preserves the connection ID. Changing reviewed connection restrictions requires a new, never-reused policy version for that connection. Retargeting points the alias at another connection ID. Retain the old connection record for referenced revisions. A remote connection holds its URL, package name and sign-in state instead of a server profile and build, and its disabled tools are its policy. Its package belongs to it alone, so its alias isn't retargeted: moving to another server means adding that server and resolving the workflow against its tools. `connections apply` refuses to give a local connection a remote connection's alias or package name. A removed connection keeps its record, marked removed, with no alias and no credentials. |
 | Remote tool snapshot | Connection ID, never-reused snapshot ID, time and each listed tool's name, schemas, annotations and fingerprint. Immutable. The newest is the connection's generated package; retain older ones while a revision's lock refers to them. |
 | Sign-in | Connection ID, kind (OAuth or static token), encrypted tokens, expiry, OAuth client registration and authorization server, and the time of the last refresh or failure. Kept outside the fenced history and never returned by any operation. |
-| Event | Workspace ID, restore epoch, never-reused sequence number, time, kind, recipe, revision and run IDs, any trigger ID, final state or pause reason, and any failed step and safe diagnostic code. Inserted in the transaction that records the run's final state or the trigger's pause, and deleted after 30 days. |
-| Trigger | ID, recipe, revision, write approval and write set, owner, kind, fixed inputs, active or paused with reason, and either a cron expression, timezone and next due time, or a verification scheme, header names, encrypted secret, delivery ID header, input pointers, conditions and queue limit. |
+| Event | Workspace ID, restore epoch, never-reused sequence number, time, kind, workflow, revision and run IDs, any trigger ID, final state or pause reason, and any failed step and safe diagnostic code. Inserted in the transaction that records the run's final state or the trigger's pause, and deleted after 30 days. |
+| Trigger | ID, workflow, revision, write approval and write set, owner, kind, fixed inputs, active or paused with reason, and either a cron expression, timezone and next due time, or a verification scheme, header names, encrypted secret, delivery ID header, input pointers, conditions and queue limit. |
 | Firing | Trigger ID, due time or delivery ID, receipt time, and the run started or the reason none was: skipped, not matching, rejected input, refused or paused. Unique per trigger and due time or delivery ID, so re-pointing a trigger or changing its owner cannot start a second run for the same delivery. Kept 30 days. |
-| Recipe and revisions | Head pointer plus immutable source and source digest, compiled IR and plan digest, parent revision, compiler and backend versions, tool selector resolutions indexed by step path, retained package manifests and digests, each step's connection ID and policy version, safe connection summaries, stored fixtures with their inputs, author and time. Compatibility evidence records the tested runtime and server build combinations. |
+| Workflow and revisions | Head pointer plus immutable source and source digest, compiled IR and plan digest, parent revision, compiler and backend versions, tool selector resolutions indexed by step path, retained package manifests and digests, each step's connection ID and policy version, safe connection summaries, stored fixtures with their inputs, author and time. Compatibility evidence records the tested runtime and server build combinations. |
 | Run | ID, revision, write approval, actor, any trigger and firing, request key and the restore epoch in which it was accepted, payload digest, authorized write set, protected inputs and named results, runtime ID and server builds used, state and timestamps. |
 | Step run | Run ID, step ID, node, order, dispatch state, timestamps, safe error code and diagnostic path. Unique per run and step in the MVP. |
 | History head | Workspace ID, restore epoch, consecutive transaction number and unique transaction ID. Updated atomically with every workspace mutation and verified against the external state before use. |
@@ -1868,7 +1890,7 @@ traces, diagnostics and inspection to use distinct invocation paths. For
 parallel fixture execution, assert exact invocation identities and required
 precedence without assuming a total order among concurrent calls.
 
-Advance the recipe head and insert a revision in one transaction using the
+Advance the workflow head and insert a revision in one transaction using the
 expected base, checking the reviewed pin set and plan digest in the same
 transaction. Retain the source text separately from the compiled plan so
 agents can fetch it without reformatting. Retain immutable package manifests
@@ -1880,7 +1902,7 @@ Otherwise, re-running an older revision uses current credentials and access
 grants with its pinned contracts and connection IDs.
 
 Deduplicate submissions with a unique `(workspace_id, actor_id, request_key)`.
-Hash the recipe ID, revision ID, canonical inputs, sorted write set and
+Hash the workflow ID, revision ID, canonical inputs, sorted write set and
 normalized write approval (including explicit absence). Reject malformed
 approvals before comparing digests.
 When repeated writes are supported, include their graph-qualified paths and
@@ -1967,10 +1989,10 @@ every revision.
   fixture evidence alone unless a check found that it doesn't start.
 - Before resuming after an upgrade, `orcheo doctor` reports a connection
   whose installed server artifacts differ from its approved build as
-  `SERVER_BUILD_MISMATCH`, and lists the recipe heads still missing
+  `SERVER_BUILD_MISMATCH`, and lists the workflow heads still missing
   evidence for the installed runtime and builds.
 - A connection policy change blocks revisions pinned to the previous policy
-  version. Its dry run lists the recipe heads and revisions it would block,
+  version. Its dry run lists the workflow heads and revisions it would block,
   and applying it requires that list's impact digest, as
   [administration](#administration) describes. To restore a blocked
   revision, resolve its source with `--refresh-policies`, review the new
@@ -2068,7 +2090,7 @@ acquires the lock, recovers interrupted runs and begins taking queued work.
 
 | Observation | Run outcome | Recovery |
 | --- | --- | --- |
-| Validation or access fails before dispatch, including at claim | `failed` | Repair the input, grant, binding or recipe, then submit a new run. |
+| Validation or access fails before dispatch, including at claim | `failed` | Repair the input, grant, binding or workflow, then submit a new run. |
 | A read fails, times out or returns invalid data | `failed` | Inspect the failing step. No subsequent write occurs. |
 | A write returns an error that its package contract lists as having no effect | `failed` | Repair the cause. Nothing was written. |
 | A custom node traps, exceeds a budget or returns invalid data | `failed` | Destroy the guest and block dependent steps. Preserve prior write records. |
@@ -2320,7 +2342,7 @@ While a client's socket takes no more, the API looks every
 connection if it hasn't, so a slow client that keeps reading gets all of its
 reply.
 
-**Costly checks.** A remote server writes its tools' schemas and a recipe's
+**Costly checks.** A remote server writes its tools' schemas and a workflow's
 author writes input patterns, and either can be small and take hours or
 gigabytes to check a value against. A regular expression can't be interrupted
 and holds the interpreter, so such a check runs in a child process that is
@@ -2334,7 +2356,7 @@ surface as an error, and a check that ran out of memory could otherwise pass a
 value that doesn't fit.
 
 - A process runs at most two checks at once. Checks of values that a caller is
-  only trying out (`validate_recipe`, `preview_recipe`, `test_recipe`, a
+  only trying out (`validate_workflow`, `preview_workflow`, `test_workflow`, a
   revision preview and a test delivery) hold at most one of them, so runs,
   deliveries and publications keep the other. Those checks take at most 30
   seconds for one request and wait a second for a place; others wait as long
@@ -2385,10 +2407,10 @@ production host.
 ## From one workspace to shared SaaS
 
 The MVP obtains workspace identity from deployment configuration. Neither
-the recipe nor a request body can choose a tenant. Test the same repositories
+the workflow nor a request body can choose a tenant. Test the same repositories
 and service methods with two workspace contexts before shipping the MVP.
 
-For hosted operation keep the recipe and node contracts unchanged. Introduce
+For hosted operation keep the workflow and node contracts unchanged. Introduce
 the following controls before accepting a second independent customer.
 
 | Boundary | Hosted design |
@@ -2399,7 +2421,7 @@ the following controls before accepting a second independent customer.
 | Execution | Use isolated runtimes, scoped secret access, restricted egress and tenant-specific volumes. Never share a local server process or a writable mount across tenants. Disable packages lacking a safe hosted profile. |
 | Operations | Partition caches, logs, artifacts and usage records by workspace. Audit access and policy changes. Enforce retention and support isolated export, deletion and recovery. Scope the restore pause, history head, pending reservation and loss acknowledgment to each affected workspace. |
 
-The same connection alias can exist in many workspaces. Moving a recipe
+The same connection alias can exist in many workspaces. Moving a workflow
 requires the receiving workspace to bind its own connections and publish
 its own revision. No run history, provider credentials or permissions travel
 with the file.
@@ -2412,16 +2434,16 @@ records, in events, as a trigger's pause reason and in `orcheo doctor`
 checks. This list holds every code. Add a new code here in the same change
 that introduces it.
 
-### Recipe source and compilation
+### Workflow source and compilation
 
 | Code | Meaning |
 | --- | --- |
 | `SYNTAX_ERROR` | The source isn't valid Python. |
-| `UNSUPPORTED_SYNTAX` | A statement or expression is outside the recipe dialect. |
-| `UNSUPPORTED_IMPORT` | The source imports something a recipe can't, or renames an import. |
+| `UNSUPPORTED_SYNTAX` | A statement or expression is outside the workflow dialect. |
+| `UNSUPPORTED_IMPORT` | The source imports something a workflow can't, or renames an import. |
 | `MISSING_ORCHEO_IMPORT` | The source uses an Orcheo name that it doesn't import. |
 | `INVALID_ROOT` | The statement that compiles the workflow is missing or malformed. |
-| `INVALID_RECIPE_NAME` | The recipe name isn't valid. |
+| `INVALID_RECIPE_NAME` | The workflow name isn't valid. |
 | `INVALID_IDENTIFIER` | A step or other name isn't a lowercase identifier. |
 | `DUPLICATE_DECLARATION` | A name is declared twice. |
 | `DUPLICATE_STEP` | A step name is used twice, or is also an input's name. |
@@ -2430,7 +2452,7 @@ that introduces it.
 | `EXPECTED_LITERAL_STRING` | A place that needs a string literal holds something else. |
 | `EXPECTED_MAPPING` | A place that needs a dictionary literal holds something else. |
 | `INVALID_LITERAL` | A literal value can't be represented in JSON. |
-| `UNSUPPORTED_INPUT_TYPE` | An input declares a type that recipes don't support. |
+| `UNSUPPORTED_INPUT_TYPE` | An input declares a type that workflows don't support. |
 | `INVALID_INPUT_CONSTRAINT` | An input constraint isn't a literal or doesn't fit the input's type. |
 | `UNSUPPORTED_GRAPH_SHAPE` | The graph has an unsupported shape, such as a join that can wait for a skipped step or competing incoming triggers. |
 | `UNKNOWN_ENDPOINT` | An edge names a step that doesn't exist. |
@@ -2442,7 +2464,7 @@ that introduces it.
 | `MISSING_ARGUMENT` | A step omits an argument that its tool requires. |
 | `INVALID_ARGUMENT_TYPE` | An argument's type can never be one the tool accepts. |
 | `INVALID_ARGUMENT_VALUE` | An argument breaks the tool's input schema, found at compilation or just before the call. |
-| `LITERAL_ARGUMENT_REQUIRED` | An argument that must be written in the recipe is read from state. |
+| `LITERAL_ARGUMENT_REQUIRED` | An argument that must be written in the workflow is read from state. |
 | `INVALID_STATE_PATH` | A state path has an invalid part or reads into a value that has no fields. |
 | `UNKNOWN_STATE_PATH` | A state path reads a field that the value's schema rules out. |
 | `UNAVAILABLE_STATE_VALUE` | A step reads a value that nothing has produced by then. |
@@ -2453,14 +2475,14 @@ that introduces it.
 | Code | Meaning |
 | --- | --- |
 | `STALE_BASE` | A newer revision was published since the base given. |
-| `REVISION_NOT_FOUND` | The recipe has no such revision. |
+| `REVISION_NOT_FOUND` | The workflow has no such revision. |
 | `EXACT_REVISION_REQUIRED` | A revision wasn't named as `recipe@revision`. |
 | `LOCK_REQUIRED` | The command needs a lock and none was given. |
 | `INVALID_LOCK` | The lock is malformed or inconsistent. |
 | `UNKNOWN_LOCK` | The MCP server no longer holds the lock that a handle names. |
 | `LOCK_NOT_ISSUED_BY_SERVICE` | The lock's signature doesn't match, so it was changed or made elsewhere. |
 | `LOCK_BASE_MISMATCH` | The lock belongs to another base revision. |
-| `LOCK_RECIPE_MISMATCH` | The lock or publication names another recipe than the source does. |
+| `LOCK_RECIPE_MISMATCH` | The lock or publication names another workflow than the source does. |
 | `PLAN_DIGEST_MISMATCH` | The source doesn't compile to the plan the digest names. |
 | `PIN_RESOLUTION_REQUIRED` | A step's tool selector is new or changed, so its pin must be resolved. |
 | `PIN_MANIFEST_MISMATCH` | A pinned package manifest differs from the one in the catalog. |
@@ -2600,13 +2622,13 @@ that introduces it.
 | `NODE_INVALID_RESULT` | The isolated custom node did not return a valid JSON envelope. |
 | `MISSING_STATE_VALUE` | A value read from state isn't there. |
 | `PAYLOAD_LIMIT` | A source, request, message, payload or preview exceeds the size limit. |
-| `SCHEMA_CHECK_LIMIT` | Checking a value against a remote tool's schema or a recipe's input pattern didn't finish within its time and memory limits. |
+| `SCHEMA_CHECK_LIMIT` | Checking a value against a remote tool's schema or a workflow's input pattern didn't finish within its time and memory limits. |
 
 ### Runs and dispatch
 
 | Code | Meaning |
 | --- | --- |
-| `INVALID_INPUT` | The inputs don't fit the recipe's input schema. |
+| `INVALID_INPUT` | The inputs don't fit the workflow's input schema. |
 | `INVALID_REQUEST_KEY` | The request key doesn't have the required form. |
 | `REQUEST_KEY_CONFLICT` | The request key was used for a different request. |
 | `REQUEST_EPOCH_LOST` | The request key is from an earlier restore epoch. |

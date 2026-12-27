@@ -211,6 +211,34 @@ def work(service):
         assert worker.run_once()
 
 
+def test_synthetic_filenames_and_legacy_signed_lock(tmp_path):
+    service, _, _ = environment(tmp_path)
+    broken = "workflow = ("
+    with pytest.raises(Diagnostic) as error:
+        service.resolve(TOKEN, RECIPE, broken, "new")
+    assert error.value.data["code"] == "SYNTAX_ERROR"
+    assert error.value.data["source"]["file"] == "workflow.py"
+
+    candidate = service.resolve(TOKEN, RECIPE, SOURCE, "new")
+    lock = candidate["lock"]
+    assert all(site["file"] == "workflow.py" for site in lock["sourceMap"].values())
+    with pytest.raises(Diagnostic) as error:
+        service.publish(TOKEN, RECIPE, broken, "new", lock, None, {}, candidate["planDigest"])
+    assert error.value.data["code"] == "SYNTAX_ERROR"
+    assert error.value.data["source"]["file"] == "workflow.py"
+
+    # Simulate a lock issued before the filename change. Its signed source map
+    # remains intact and its original plan can still be published.
+    for site in lock["sourceMap"].values():
+        site["file"] = "recipe.py"
+    lock["serviceSignature"] = service.sign_lock(lock)
+    compiled = compile_locked(SOURCE, "workflow.py", lock)
+    assert compiled.digest == candidate["planDigest"]
+    assert compiled.source_map == lock["sourceMap"]
+    published = publish(service, lock=lock)
+    assert published["lock"]["planDigest"] == candidate["planDigest"]
+
+
 def test_publish_edit_run_and_deduplication(tmp_path):
     service, _, exports = environment(tmp_path)
     with pytest.raises(Diagnostic, match="PIN_ACCEPTANCE_REQUIRED"):

@@ -314,7 +314,7 @@ function outputs(run) {
   else if (run.recoveryStatus) body = emptyState({ icon: "shield", title: "Hidden while history is unverified" });
   else if (run.state === "succeeded") body = emptyState({ title: "No outputs returned" });
   else body = emptyState({ icon: "info", title: "No outputs", body: "Named outputs are returned only after a run succeeds." });
-  return card({ title: "Outputs", subtitle: "Only the recipe's named outputs. Raw tool payloads are never shown.", body });
+  return card({ title: "Outputs", subtitle: "Only the workflow's named outputs. Raw tool payloads are never shown.", body });
 }
 
 function diagnostics(run) {
@@ -335,7 +335,7 @@ function summary(run) {
     title: "Summary",
     body: kv([
       ["Run ID", idValue(run.id, { full: true })],
-      ["Recipe", recipeRef(run.recipe, run.revision)],
+      ["Workflow", recipeRef(run.recipe, run.revision)],
       ["State", h("span", { class: "inline-meta" }, statePill(run.state), run.cancelRequested ? badge("cancel requested", "warning") : null)],
       ["Submitted", formatDateTime(run.created)],
       ["Started", run.started ? formatDateTime(run.started) : null],

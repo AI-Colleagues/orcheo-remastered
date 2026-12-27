@@ -38,7 +38,7 @@ const open = async (recipe = "notes") => {
   await dom.settle();
   return leave;
 };
-const source = () => dom.one((node) => node.getAttribute("aria-label") === "Recipe source", "recipe source");
+const source = () => dom.one((node) => node.getAttribute("aria-label") === "Workflow source", "recipe source");
 const edit = (value) => dom.type(source(), value);
 const publishDisabled = () => dom.buttons("Publish revision")[0].disabled;
 const spinners = () => dom.all((node) => node.className === "spinner").length;
@@ -58,7 +58,7 @@ def test_an_unchanged_draft_is_read_again_once_the_head_moves(tmp_path):
         await open();
         const shown = source().value;
         edit(shown + "# mine\\n");
-        await dom.press("Check recipe");
+        await dom.press("Check workflow");
         await dom.press("Publish revision");
         report({ shown, sent });
         """,
@@ -80,7 +80,7 @@ def test_an_edited_draft_keeps_the_revision_it_was_built_on(tmp_path):
         await open();
         const shown = source().value;
         const warned = dom.text().includes("head changed since you started");
-        await dom.press("Check recipe");
+        await dom.press("Check workflow");
         const refused = dom.text().includes("Someone published a newer revision");
         const blocked = publishDisabled();
         const checkedOn = [...sent.resolve];
@@ -138,13 +138,13 @@ def test_an_edit_during_a_check_ends_the_checking_state(tmp_path):
           return answer(body);
         };
         await open();
-        await dom.press("Check recipe");
+        await dom.press("Check workflow");
         const during = spinners();
         edit("# changed while it was checked\\n");
         const afterEdit = spinners();
         release();
         await dom.settle();
-        report({ during, afterEdit, after: spinners(), says: dom.text().includes("The recipe changed"), blocked: publishDisabled() });
+        report({ during, afterEdit, after: spinners(), says: dom.text().includes("The workflow changed"), blocked: publishDisabled() });
         """,
     )
     assert result == {
@@ -168,7 +168,7 @@ def test_edits_made_while_publishing_are_not_lost(tmp_path):
         };
         const leave = await open();
         edit("# published\\n");
-        await dom.press("Check recipe");
+        await dom.press("Check workflow");
         await dom.press("Publish revision");
         edit("# published\\n# and then some\\n");
         release();
@@ -190,7 +190,7 @@ def test_a_published_draft_is_not_offered_again(tmp_path):
         """
         const leave = await open();
         edit("# published\\n");
-        await dom.press("Check recipe");
+        await dom.press("Check workflow");
         await dom.press("Publish revision");
         leave();
         moveHead("# r3\\n");
@@ -208,12 +208,12 @@ def test_a_new_recipe_continued_as_a_revision_builds_on_the_head_it_was_told_of(
         const named = '# mine\\nworkflow = graph.compile(name="notes")\\n';
         const leave = await open(null);
         edit(named);
-        await dom.press("Check recipe");
+        await dom.press("Check workflow");
         await dom.press("Continue as a revision of notes");
         leave();
         await open();
         const shown = source().value;
-        await dom.press("Check recipe");
+        await dom.press("Check workflow");
         report({ shown: shown === named, sent: sent.resolve, warned: dom.text().includes("head changed since you started") });
         """,
     )
@@ -229,7 +229,7 @@ def test_continuing_as_a_revision_asks_before_replacing_another_draft(tmp_path):
         leave();
         leave = await open(null);
         edit('workflow = graph.compile(name="notes")\\n');
-        await dom.press("Check recipe");
+        await dom.press("Check workflow");
         await dom.press("Continue as a revision of notes");
         const asked = dom.all((node) => node.tagName === "DIALOG").length;
         await dom.press("Cancel", dom.all((node) => node.tagName === "DIALOG")[0]);
@@ -248,7 +248,7 @@ def test_fixture_results_read_the_fixtures_that_were_sent(tmp_path):
         let refuse;
         api.publish = () => new Promise((_, reject) => (refuse = reject));
         await open();
-        await dom.press("Check recipe");
+        await dom.press("Check workflow");
         await dom.press("Publish revision");
         dom.type(dom.one((node) => node.getAttribute("aria-label") === "Fixture success.json", "fixture"), "{ unfinished");
         const failed = { file: "success.json", ok: false, workflowDiagnostics: [], diagnostics: [], observedCalls: [], workflowOutcome: "failed" };
@@ -273,7 +273,7 @@ def test_later_edits_are_offered_under_the_published_recipe(tmp_path):
         };
         const leave = await open(null);
         edit("# first\\n");
-        await dom.press("Check recipe");
+        await dom.press("Check workflow");
         await dom.press("Add a starting fixture");
         await dom.press("Publish revision");
         edit("# first, continued\\n");

@@ -81,8 +81,8 @@ def run_agent(args, directory, exercise):
     prompt += (
         "\n\nUse the installed orcheo CLI on PATH, its help and local catalog, and the files "
         "in this clean working directory. Work offline and use at most 40 tool calls. Do not inspect other working directories, installed source code, previous runs, or host skills. "
-        "Follow the CLI's offline authoring workflow: validate existing recipes before edits, use catalog search followed by single-contract inspection for affected tools even when their selectors are already present, and verify changes with preview and fixture tests. "
-        "Keep the completed recipe in "
+        "Follow the CLI's offline authoring workflow: validate existing workflows before edits, use catalog search followed by single-contract inspection for affected tools even when their selectors are already present, and verify changes with preview and fixture tests. "
+        "Keep the completed workflow in "
         + ("recipe.py" if exercise == "authoring" else "release.py")
         + " and test JSON fixtures in fixtures/. Leave final files in this directory."
     )
@@ -238,7 +238,7 @@ def discovery(commands, tools):
                 )
                 for index, item in enumerate(commands)
             ):
-                reports.append(f"Recipe used {tool} before inspection")
+                reports.append(f"Workflow used {tool} before inspection")
     return reports
 
 
@@ -571,7 +571,7 @@ def main():
         "effort": args.effort,
         "harness": harness,
         "graderSha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-        "workflowGuidance": "Validate existing recipes, search then inspect affected tools, preview and test changes.",
+        "workflowGuidance": "Validate existing workflows, search then inspect affected tools, preview and test changes.",
         "usageLimitBlocked": quota_blocked,
         "budget": BUDGET,
         "attempts": args.attempts,

@@ -28,14 +28,14 @@ from .core import (
 from .runtime import test_fixtures
 
 
-RECIPE_HELP = """Recipe shape (replace the illustrative tool selector using nodes search/show):
+WORKFLOW_HELP = """Workflow shape (replace the illustrative tool selector using nodes search/show):
   from orcheo import END, START, Input, StateGraph, state, tool
   operation = tool("package.tool_name", version="1.0.0", connection="alias")
   graph = StateGraph(inputs={"value": Input(str, min_length=1)})
   graph.add_node("read", operation(value=state.value))
   graph.add_edge(START, "read")
   graph.add_edge("read", END)
-  workflow = graph.compile(name="my-recipe", output={"result": state.read})
+  workflow = graph.compile(name="my-workflow", output={"result": state.read})
 
 Use literal JSON values and state.<input-or-step>.<field> references as arguments.
 Write an argument Python can't take as a keyword, such as reply-to or from, as
@@ -101,21 +101,21 @@ def source_options(parser, *, fixtures=False, inputs=False):
 def parser():
     root = Parser(
         prog="orcheo",
-        description="Check MCP workflow recipes offline and administer an Orcheo service.",
+        description="Check MCP workflows offline and administer an Orcheo service.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Offline authoring workflow:
   orcheo nodes search <keyword> --json          Discover candidate tools
   orcheo nodes show <qualified-tool> --json    Inspect a specific contract and example
-  orcheo validate recipe.py --json             Check an existing recipe before editing
-  orcheo preview recipe.py --json              Show the planned calls
-  orcheo test recipe.py --fixture fixtures --json
-For fixture syntax use orcheo test --help; for recipe syntax use orcheo validate --help.
+  orcheo validate workflow.py --json             Check an existing workflow before editing
+  orcheo preview workflow.py --json              Show the planned calls
+  orcheo test workflow.py --fixture fixtures --json
+For fixture syntax use orcheo test --help; for workflow syntax use orcheo validate --help.
 These commands work with the bundled catalog in a clean directory, with no server.
 With ORCHEO_TOKEN and the API running, nodes also covers the workspace's remote
 tools.
 
 Publishing, running and triggers are in the web console and the MCP tools. This
-CLI checks recipes offline and administers a service.
+CLI checks workflows offline and administers a service.
 
 On a service host, orcheo doctor --json checks prerequisites before starting
 or after upgrading.
@@ -153,7 +153,7 @@ AI agents can use the same authoring and operating steps as MCP tools:
         offline = sub(commands, name, "Offline " + name)
         offline.formatter_class = argparse.RawDescriptionHelpFormatter
         source_options(offline, fixtures=name == "test", inputs=name == "preview")
-        offline.epilog = RECIPE_HELP if name != "test" else FIXTURE_HELP
+        offline.epilog = WORKFLOW_HELP if name != "test" else FIXTURE_HELP
     connections = sub(
         commands, "connections", "Review or configure connections"
     ).add_subparsers(dest="operation", required=True)

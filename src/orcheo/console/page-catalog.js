@@ -7,13 +7,21 @@ const POLICIES = {
   approved_extensions: "Each destination's file extension must be allowed by the connection policy.",
 };
 
+// Published manifests remain unchanged because their full content is pinned.
+function displaySummary(entry) {
+  if (entry.tool === "browser.run_script" && entry.version === "1.1.0") {
+    return entry.contract.summary.replace("literal in the recipe;", "literal in the workflow;");
+  }
+  return entry.contract.summary;
+}
+
 export function mount(root, ctx) {
   ctx.setTitle("Catalog");
   const body = h("div", null, loading());
   root.append(
     pageHeader({
       title: "Catalog",
-      subtitle: "Curated MCP tools that recipes can use. Package versions are immutable, and recommended versions resolve unpinned selectors.",
+      subtitle: "Curated MCP tools that workflows can use. Package versions are immutable, and recommended versions resolve unpinned selectors.",
     }),
     body,
   );
@@ -45,7 +53,7 @@ export function mount(root, ctx) {
 
     const renderList = () => {
       const terms = search.value.toLowerCase().match(/[a-z0-9]+/g) ?? [];
-      const matches = all.filter((entry) => terms.every((term) => `${entry.tool} ${entry.contract.summary}`.toLowerCase().includes(term)));
+      const matches = all.filter((entry) => terms.every((term) => `${entry.tool} ${entry.contract.summary} ${displaySummary(entry)}`.toLowerCase().includes(term)));
       replace(
         list,
         matches.length
@@ -72,7 +80,7 @@ export function mount(root, ctx) {
                   },
                   h("span", { class: "catalog-item-name mono" }, entry.tool),
                   h("span", { class: "catalog-item-meta" }, effectBadge(entry.contract.effect), h("span", { class: "muted mono" }, `v${entry.version}`), entry.recommended ? null : badge("not recommended", "neutral")),
-                  h("span", { class: "catalog-item-summary" }, entry.contract.summary),
+                  h("span", { class: "catalog-item-summary" }, displaySummary(entry)),
                 ),
               ),
             )
@@ -86,7 +94,7 @@ export function mount(root, ctx) {
         detail,
         card({
           title: h("span", { class: "mono" }, selected.tool),
-          subtitle: contract.summary,
+          subtitle: displaySummary(selected),
           actions: [effectBadge(contract.effect), selected.recommended ? badge("recommended", "accent") : badge(`v${selected.version}`, "neutral")],
           body: kv([
             ["Package", h("code", null, `${selected.package}@${selected.version}`)],

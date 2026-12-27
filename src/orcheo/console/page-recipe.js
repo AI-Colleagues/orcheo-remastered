@@ -63,8 +63,8 @@ export function mount(root, ctx) {
       if (!history.length) {
         replace(
           root,
-          pageHeader({ title: recipe, back: { href: "#/recipes", label: "Recipes" } }),
-          card({ body: emptyState({ icon: "recipes", title: "Recipe not found", body: "No revision of this recipe has been published in this workspace." }) }),
+          pageHeader({ title: recipe, back: { href: "#/workflows", label: "Workflows" } }),
+          card({ body: emptyState({ icon: "recipes", title: "Workflow not found", body: "No revision of this workflow has been published in this workspace." }) }),
         );
         return;
       }
@@ -74,7 +74,7 @@ export function mount(root, ctx) {
       render(history, head, record);
     } catch (error) {
       if (!ctx.alive()) return;
-      replace(root, pageHeader({ title: recipe, back: { href: "#/recipes", label: "Recipes" } }), errorCallout(error, { retry: load }));
+      replace(root, pageHeader({ title: recipe, back: { href: "#/workflows", label: "Workflows" } }), errorCallout(error, { retry: load }));
     }
   }
 
@@ -119,7 +119,7 @@ export function mount(root, ctx) {
 
     async function changesTab(current) {
       if (current.parent === "new") {
-        replace(panel, card({ body: emptyState({ icon: "commit", title: "First revision", body: "This revision created the recipe, so there is no parent to compare with." }) }));
+        replace(panel, card({ body: emptyState({ icon: "commit", title: "First revision", body: "This revision created the workflow, so there is no parent to compare with." }) }));
         return;
       }
       replace(panel, card({ body: loading("Loading the parent revision…") }));
@@ -141,9 +141,9 @@ export function mount(root, ctx) {
     replace(
       root,
       pageHeader({
-        eyebrow: "Recipe",
+        eyebrow: "Workflow",
         title: recipe,
-        back: { href: "#/recipes", label: "Recipes" },
+        back: { href: "#/workflows", label: "Workflows" },
         subtitle: [
           "Head ",
           h("a", { class: "mono", href: href.revision(recipe, head), title: head }, shortId(head)),
@@ -162,7 +162,7 @@ export function mount(root, ctx) {
             "div",
             { class: "revision-heading" },
             h("h2", { class: "section-title" }, "Revision ", h("span", { class: "mono" }, shortId(record.revision, 12))),
-            isHead ? badge("head", "accent", "The recipe's current revision") : badge("earlier revision", "neutral", "Still runnable while its pins remain valid"),
+            isHead ? badge("head", "accent", "The workflow's current revision") : badge("earlier revision", "neutral", "Still runnable while its pins remain valid"),
             h("span", { class: "muted" }, "published ", timeAgo(record.created), record.author ? ` by ${record.author}` : ""),
           ),
           tabList,
@@ -209,7 +209,7 @@ export function mount(root, ctx) {
         title: "Summary",
         body: kv([
           ["Revision", idValue(record.revision, { full: true })],
-          ["Parent", record.parent === "new" ? h("span", { class: "muted" }, "None, this revision created the recipe") : idValue(record.parent, { href: href.revision(recipe, record.parent) })],
+          ["Parent", record.parent === "new" ? h("span", { class: "muted" }, "None, this revision created the workflow") : idValue(record.parent, { href: href.revision(recipe, record.parent) })],
           ["Published", [formatDateTime(record.created), record.author ? h("span", { class: "muted" }, ` by ${record.author}`) : null]],
           ["Plan digest", idValue(lock.planDigest, { length: 16 })],
           ["Source digest", idValue(lock.sourceDigest, { length: 16 })],
@@ -236,7 +236,7 @@ export function mount(root, ctx) {
             ),
           )
         : null,
-      card({ title: "Inputs", body: schemaTable(plan.inputs, { empty: "This recipe takes no inputs." }) }),
+      card({ title: "Inputs", body: schemaTable(plan.inputs, { empty: "This workflow takes no inputs." }) }),
       card({ title: "Route", subtitle: "Steps run in this order. Write steps change external state and need explicit authorization for every run.", body: routeFlow(plan) }),
     ];
   }
@@ -246,7 +246,7 @@ export function mount(root, ctx) {
 
   function sourceTab(record) {
     return card({
-      title: "recipe.py",
+      title: "workflow.py",
       subtitle: "The exact source stored with this revision. With its lock file beside it, orcheo validate, preview and test check it offline.",
       actions: [
         copyButton(record.source, "Copy source"),

@@ -6,6 +6,13 @@ import re
 from .core import Diagnostic, digest, parse_json, conflict
 
 
+def display_summary(package, version, name, summary):
+    # Keep the published manifest unchanged: its full content is pinned.
+    if (package, version, name) == ("browser", "1.1.0", "run_script"):
+        return summary.replace("literal in the recipe;", "literal in the workflow;")
+    return summary
+
+
 class Catalog:
     def __init__(self, manifests=None, recommended=None):
         if manifests is None:
@@ -43,6 +50,8 @@ class Catalog:
             "version": manifest["version"],
             "manifestDigest": digest(manifest),
             **definition,
+            "summary": display_summary(manifest["package"], manifest["version"],
+                                       qualified.partition(".")[2], definition["summary"]),
         }
 
     def search(self, query, limit=20):
@@ -53,12 +62,13 @@ class Catalog:
                 continue
             for name, tool in sorted(manifest["tools"].items()):
                 qualified = f"{package}.{name}"
-                haystack = f"{qualified} {tool['summary']}".casefold()
+                summary = display_summary(package, version, name, tool["summary"])
+                haystack = f"{qualified} {tool['summary']} {summary}".casefold()
                 if all(term in haystack for term in terms):
                     match = {
                         "tool": qualified,
                         "version": version,
-                        "summary": tool["summary"],
+                        "summary": summary,
                         "effect": tool["effect"],
                     }
                     if manifest.get("kind") == "remote":

@@ -1,4 +1,4 @@
-# Orcheo recipe dialect
+# Orcheo workflow dialect
 
 Read this resource with `resources/read` at `orcheo://dialect`. It applies
 to both MCP transports and requires no workspace access. Use `search_nodes`
@@ -9,11 +9,11 @@ version in their selector; a lock pins their contract and connection.
 
 ## Structure and primitives
 
-A recipe is one Python source file. Import only from `orcheo`, without
+A workflow is one Python source file. Import only from `orcheo`, without
 aliases. Declare tools and optional typed `@node` functions, declare a
 `StateGraph`, add nodes and edges, then assign the root as
-`workflow = graph.compile(name="recipe-id", output=...)`. The name is a
-lowercase recipe ID of at most 64 letters, digits and hyphens, starting with
+`workflow = graph.compile(name="workflow-id", output=...)`. The name is a
+lowercase workflow ID of at most 64 letters, digits and hyphens, starting with
 a letter or digit. The compiler parses the file; it never imports or runs
 it as host Python. Only custom node bodies execute, in a bounded MicroPython
 sandbox during fixture tests or runs.
@@ -64,7 +64,7 @@ sandbox during fixture tests or runs.
 This is a static dialect, not the LangGraph Python API. There is no
 arbitrary Python execution, mutable shared state, loops, reducers,
 callable routers, general `Send` or dynamic graph construction in a
-recipe. Graphs must be acyclic; each step runs at most once per graph
+workflow. Graphs must be acyclic; each step runs at most once per graph
 invocation. A list-source join must not wait on a possibly skipped
 predecessor. Only the named output projection is returned. Orcheo generates
 private LangGraph state keys and adapts each step to a partial update;
@@ -90,9 +90,9 @@ graph.add_edge("save", END)
 workflow = graph.compile(name="release-notes", output={"tag": state.fetch.tag_name})
 ```
 
-Pass source to `validate_recipe`; use its input schema and write set.
-`preview_recipe` with inputs shows calls and destinations. Test with
-`test_recipe` using a named fixture object such as
+Pass source to `validate_workflow`; use its input schema and write set.
+`preview_workflow` with inputs shows calls and destinations. Test with
+`test_workflow` using a named fixture object such as
 `{"success.json": <fixture>}`, where the fixture is:
 
 ```json
@@ -162,19 +162,19 @@ workflow = graph.compile(name="classify-values", output=state.rows)
 
 ## Validate, edit and run
 
-Use `validate_recipe` before previewing or testing. Diagnostics include
+Use `validate_workflow` before previewing or testing. Diagnostics include
 codes and, when available, a source location, step, path and repair hint.
 Fix unknown tools or arguments using `show_node`; fix unavailable state
 references by checking edges and branch paths. Fixture mismatches report
 the target, arguments, calls or outputs to correct. Tests use synthetic
 responses and never contact providers.
 
-To publish, call `resolve_recipe` with base "new" or the current revision,
+To publish, call `resolve_workflow` with base "new" or the current revision,
 review the pins and plan digest, then test with the returned lock and
 publish with that lock and the reviewed digest. To edit, start with
 `get_revision` source and lock; retain unchanged pins and update the
 fixtures. A stale base requires fetching the new head and reapplying the
-edit. Publishing does not run the recipe.
+edit. Publishing does not run the workflow.
 
 For a published revision, call `preview_revision` with inputs. Show the
 user the write steps and destinations and obtain authorization before

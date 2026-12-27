@@ -62,8 +62,8 @@ def test_stdio_client_authors_and_edits_from_discovered_guide(tmp_path):
             assert len(blocks) == 1, (name, blocks)
             return textwrap.dedent(blocks[0])
 
-        guided_source = displayed_example("validate_recipe")
-        guided_fixture = json.loads(displayed_example("test_recipe"))
+        guided_source = displayed_example("validate_workflow")
+        guided_fixture = json.loads(displayed_example("test_workflow"))
         for step in guided_fixture["steps"].values():
             target = step["expectTarget"]
             contract = client.call("show_node", tool=target["tool"])

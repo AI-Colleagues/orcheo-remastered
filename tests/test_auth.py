@@ -1080,7 +1080,7 @@ def test_agent_authorizes_with_oauth(api):
     # The agent sees only what the approved scope allows.
     status, listed, _ = client.mcp(agent, "tools/list")
     names = {tool["name"] for tool in listed["result"]["tools"]}
-    assert "list_recipes" in names and "workspace_status" in names
+    assert {"list_workflows", "list_recipes", "workspace_status"} <= names
     assert "submit_run" not in names and "pause_execution" not in names
     status, called, _ = client.mcp(
         agent, "tools/call", {"name": "workspace_status", "arguments": {}}

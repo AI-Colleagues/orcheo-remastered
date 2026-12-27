@@ -334,23 +334,23 @@ export const api = {
   updateRemote: (id, change, options) => request("PATCH", `/connections/${segment(id)}`, { ...options, body: change }),
   disconnectRemote: (id, body, options) => request("POST", `/connections/${segment(id)}/disconnect`, { ...options, body }),
   removeConnection: (id, body, options) => request("POST", `/connections/${segment(id)}/remove`, { ...options, body }),
-  recipes: (options) => request("GET", "/recipes", options),
+  recipes: (options) => request("GET", "/workflows", options),
   history: (recipe, options) =>
-    request("GET", `/recipes/${segment(recipe)}/revisions`, options),
+    request("GET", `/workflows/${segment(recipe)}/revisions`, options),
   revision: (recipe, revision, options) =>
-    request("GET", `/recipes/${segment(recipe)}/revisions/${segment(revision)}`, options),
+    request("GET", `/workflows/${segment(recipe)}/revisions/${segment(revision)}`, options),
   // A revision with its lock and fixtures as text too, for editing and saving:
   // this page's own JSON would write 1.0 back as 1.
   revisionText: (recipe, revision, options) =>
-    request("GET", `/recipes/${segment(recipe)}/revisions/${segment(revision)}?text=1`, options),
+    request("GET", `/workflows/${segment(recipe)}/revisions/${segment(revision)}?text=1`, options),
   // Without a recipe name, the server reads it from the source. The lock
   // comes back as text too, to publish exactly what was signed.
   resolve: (body, { recipe, ...options } = {}) =>
-    request("POST", recipe ? `/recipes/${segment(recipe)}/resolve` : "/recipes/resolve", { timeout: 2 * 60_000, ...options, body: { ...body, lockText: true } }),
+    request("POST", recipe ? `/workflows/${segment(recipe)}/resolve` : "/workflows/resolve", { timeout: 2 * 60_000, ...options, body: { ...body, lockText: true } }),
   publish: (recipe, body, options) =>
-    request("POST", `/recipes/${segment(recipe)}/revisions`, { timeout: 2 * 60_000, ...options, body }),
+    request("POST", `/workflows/${segment(recipe)}/revisions`, { timeout: 2 * 60_000, ...options, body }),
   preview: (recipe, revision, inputs, options) =>
-    request("POST", `/recipes/${segment(recipe)}/revisions/${segment(revision)}/preview`, {
+    request("POST", `/workflows/${segment(recipe)}/revisions/${segment(revision)}/preview`, {
       ...options,
       body: inputs === undefined ? {} : { inputs },
     }),

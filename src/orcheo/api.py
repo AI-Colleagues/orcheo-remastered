@@ -278,6 +278,7 @@ def _apply_connections(call):
     )
 
 
+@API("GET", "/workflows")
 @API("GET", "/recipes")
 def _recipes(call):
     return call.service.recipes(call.token)
@@ -300,16 +301,18 @@ def resolve_recipe(call, recipe):
     return result
 
 
+@API("POST", "/workflows/resolve")
 @API("POST", "/recipes/resolve")
 def _resolve_named(call):
     # For a caller that holds a recipe's source but hasn't read its name.
     call.service.authorize_ahead(call.token, "publish")
     source = call.body["source"]
     if not isinstance(source, str):
-        raise ValueError("Expected the recipe source as text")
+        raise ValueError("Expected the workflow source as text")
     return resolve_recipe(call, declared_name(source))
 
 
+@API("POST", "/workflows/{recipe}/resolve")
 @API("POST", "/recipes/{recipe}/resolve")
 def _resolve(call):
     return resolve_recipe(call, call["recipe"])
@@ -330,11 +333,13 @@ def fixture_values(fixtures):
     return values
 
 
+@API("GET", "/workflows/{recipe}/revisions")
 @API("GET", "/recipes/{recipe}/revisions")
 def _history(call):
     return call.service.history(call.token, call["recipe"])
 
 
+@API("POST", "/workflows/{recipe}/revisions")
 @API("POST", "/recipes/{recipe}/revisions")
 def _publish(call):
     body = call.body
@@ -351,6 +356,7 @@ def _publish(call):
     )
 
 
+@API("GET", "/workflows/{recipe}/revisions/{revision}")
 @API("GET", "/recipes/{recipe}/revisions/{revision}")
 def _revision(call):
     query = query_params(call.query, {"text"})
@@ -366,6 +372,7 @@ def _revision(call):
     return result
 
 
+@API("POST", "/workflows/{recipe}/revisions/{revision}/preview")
 @API("POST", "/recipes/{recipe}/revisions/{revision}/preview")
 def _preview_revision(call):
     return call.service.preview_revision(

@@ -64,7 +64,7 @@ const MESSAGES = {
   INVALID_WRITE_APPROVAL: ["Invalid write approval"],
   INVALID_WRITE_SET: ["Invalid write set"],
   LAST_ADMINISTRATOR: ["An administrator with a token must remain", "Keep administer and a token on this actor, or first create a token for another administrator."],
-  LOCK_RECIPE_MISMATCH: ["The recipe has another name", "A new revision keeps the recipe's name in compile(...)."],
+  LOCK_RECIPE_MISMATCH: ["The workflow has another name", "A new revision keeps the workflow's name in compile(...)."],
   MCP_CALL_TIMEOUT: ["The MCP server didn't reply in time"],
   MCP_CONNECT_FAILED: ["Couldn't reach the MCP server", "Check the address, and that the server is running."],
   MCP_CONTRACT_DRIFT: ["The server's tool contract changed", "The MCP server's tool schema no longer matches the reviewed contract, so the call was blocked."],
@@ -84,7 +84,7 @@ const MESSAGES = {
   PIN_ACCEPTANCE_REQUIRED: ["Accept the pins first", "The publication adds or changes pins."],
   TRIGGER_DELETED: ["Trigger deleted", "The run's trigger was deleted while the run was queued, so nothing was sent."],
   PAYLOAD_LIMIT: ["Payload too large"],
-  SCHEMA_CHECK_LIMIT: ["The check takes too long", "Checking a value against a tool's schema or a recipe's input pattern didn't finish within its limits, so it was refused."],
+  SCHEMA_CHECK_LIMIT: ["The check takes too long", "Checking a value against a tool's schema or a workflow's input pattern didn't finish within its limits, so it was refused."],
   ALIAS_IN_USE: ["That alias is taken", "Another connection already uses this alias. Choose another."],
   AUTHORIZATION_SERVER_UNAVAILABLE: ["The sign-in server couldn't be read", "Orcheo couldn't get the authorization server's metadata. Try again shortly."],
   CLIENT_REGISTRATION_FAILED: ["Registration with the provider failed", "The provider refused to register Orcheo, or its answer couldn't be used. Try again, or check the provider's settings."],
@@ -114,7 +114,7 @@ const MESSAGES = {
   SIGN_IN_STATE_MISMATCH: ["This sign-in belongs to another session", "Finish it in the browser tab that started it, or start it again here."],
   TOKEN_NOT_OFFERED: ["This connection uses no access token", "Only a connection added with an access token can have it replaced."],
   TOKEN_REQUIRED: ["The server needs an access token", "It requires authorization but publishes no sign-in metadata. Add it with an access token."],
-  TOOL_CONTRACT_CHANGED: ["The remote tool changed", "Its schema or read-only hint changed since the revision pinned it, so the call wasn't sent. Resolve the recipe with refreshed pins and publish."],
+  TOOL_CONTRACT_CHANGED: ["The remote tool changed", "Its schema or read-only hint changed since the revision pinned it, so the call wasn't sent. Resolve the workflow with refreshed pins and publish."],
   PIN_CONFLICT: ["The revision's pins no longer match its connection", "The connection was disabled or its reviewed policy changed. Re-enable the connection or publish a revision against the current policy."],
   PREVIOUS_RUN_UNFINISHED: ["Previous run unfinished", "The schedule skipped this time because its last run was still queued or running."],
   QUEUE_FULL: ["Too many unfinished runs", "The webhook already has as many queued runs as its limit allows."],
@@ -147,7 +147,7 @@ const MESSAGES = {
   WORKSPACE_NOT_INITIALIZED: ["Workspace not initialized", "Initialize it on the host with `orcheo init`."],
   WORKSPACE_PAUSED: ["Execution is paused", "An administrator must resume execution before runs can be submitted or dispatched."],
   WORKSPACE_PAUSE_REQUIRED: ["Pause execution first", "Compatibility checks run only while execution is paused."],
-  WRITE_APPROVAL_REQUIRED: ["Write approval doesn't match", "The approval must name this workspace, recipe, revision and plan digest."],
+  WRITE_APPROVAL_REQUIRED: ["Write approval doesn't match", "The approval must name this workspace, workflow, revision and plan digest."],
   WRITE_OUTCOME_UNKNOWN: ["Write outcome unknown", "The write may or may not have taken effect. Inspect the destination and reconcile it manually."],
   WRITE_SET_NOT_AUTHORIZED: ["Authorize every write step", "A run must authorize the revision's complete write set."],
 };
@@ -180,8 +180,8 @@ export const AUDIT_ACTIONS = {
 };
 
 export const PERMISSIONS = {
-  read: "Inspect recipes, revisions, runs, the catalog and connections",
-  publish: "Resolve and publish recipe revisions",
+  read: "Inspect workflows, revisions, runs, the catalog and connections",
+  publish: "Resolve and publish workflow revisions",
   execute: "Submit and cancel runs",
   administer: "Pause or resume execution, check compatibility, and change connections and grants",
 };

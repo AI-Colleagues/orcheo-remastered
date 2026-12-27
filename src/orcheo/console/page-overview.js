@@ -15,7 +15,7 @@ export function mount(root, ctx) {
     pageHeader({ title: "Overview", subtitle: h("span", null, "Workspace ", h("code", null, ctx.status.workspace)), actions: refresh }),
     stats,
     attention,
-    h("div", { class: "grid-2" }, card({ title: "Recent runs", actions: h("a", { href: "#/runs" }, "All runs"), body: recent }), card({ title: "Recipes", actions: h("a", { href: "#/recipes" }, "All recipes"), body: recipes })),
+    h("div", { class: "grid-2" }, card({ title: "Recent runs", actions: h("a", { href: "#/runs" }, "All runs"), body: recent }), card({ title: "Workflows", actions: h("a", { href: "#/workflows" }, "All workflows"), body: recipes })),
   );
 
   async function load() {
@@ -45,9 +45,9 @@ export function mount(root, ctx) {
     const items = [stat("Execution", execution[0], execution[1], "#/workspace", execution[2])];
     if (recipeList.status === "fulfilled") {
       const revisions = recipeList.value.reduce((sum, item) => sum + item.revisions, 0);
-      items.push(stat("Recipes", String(recipeList.value.length), plural(revisions, "published revision"), "#/recipes"));
+      items.push(stat("Workflows", String(recipeList.value.length), plural(revisions, "published revision"), "#/workflows"));
     } else {
-      items.push(stat("Recipes", "—", "Unavailable", "#/recipes"));
+      items.push(stat("Workflows", "—", "Unavailable", "#/workflows"));
     }
     if (runPage.status === "fulfilled") {
       const runs = runPage.value.runs;
@@ -124,15 +124,15 @@ export function mount(root, ctx) {
     replace(
       recipes,
       table({
-        caption: "Recipes",
+        caption: "Workflows",
         columns: [
-          { label: "Recipe", render: (item) => h("a", { class: "strong", href: href.recipe(item.recipe) }, item.recipe) },
+          { label: "Workflow", render: (item) => h("a", { class: "strong", href: href.recipe(item.recipe) }, item.recipe) },
           { label: "Head", render: (item) => h("a", { class: "mono", href: href.revision(item.recipe, item.head), title: item.head }, shortId(item.head)) },
           { label: "Last run", render: (item) => (item.lastRun ? h("a", { href: href.run(item.lastRun.id), class: "plain-link" }, statePill(item.lastRun.state)) : h("span", { class: "muted" }, "Never run")) },
           { label: "Updated", render: (item) => timeAgo(item.updated) },
         ],
         rows: recipeList.value.slice(0, 8),
-        empty: emptyState({ icon: "recipes", title: "No recipes yet", body: "Publish a reviewed recipe from the Recipes page." }),
+        empty: emptyState({ icon: "recipes", title: "No workflows yet", body: "Publish a reviewed workflow from the Workflows page." }),
       }),
     );
   }

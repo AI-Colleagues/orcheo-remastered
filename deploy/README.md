@@ -12,7 +12,7 @@ An unverified history must be recovered before the backfill can proceed.
 The worker permits eight concurrent tool calls by default. Set
 `ORCHEO_TOOL_CONCURRENCY` to an integer from 1 to 100 in the workspace
 environment to change the limit. Collection concurrency is set in each
-recipe. Review the graph-qualified write paths and their invocation limits
+workflow. Review the graph-qualified write paths and their invocation limits
 when authorizing a batch run.
 
 ## Installation
@@ -117,7 +117,7 @@ the browser is installed, whether the browser starts in that sandbox, the
 configuration, PostgreSQL's version, encoding and durability settings, the
 schema and workspace, history against the state volume and that volume's
 independence, whether the payload key matches stored data, the server profiles
-and connections, the API port and which recipe heads can run. It changes
+and connections, the API port and which workflow heads can run. It changes
 nothing, so it is safe beside running services. A failed check names its
 diagnostic code with a hint, and any failure exits with code `1`. Run it again
 after every upgrade or restore.
@@ -300,7 +300,7 @@ threads until it returns. At most half of `ORCHEO_API_THREADS` wait at once,
 and for each actor as many as `ORCHEO_MAX_STREAMS_PER_ACTOR`, up to 7; others
 get `429` with `STREAM_LIMIT`.
 
-A recipe's input pattern, like a [remote tool's schema](#remote-mcp-servers),
+A workflow's input pattern, like a [remote tool's schema](#remote-mcp-servers),
 can take hours or gigabytes to check a value against. Such checks run in child
 processes, at most two at once, each killed after five seconds and limited to
 256 MiB of address space, which leaves room for both within the API unit's
@@ -406,6 +406,9 @@ with `orcheo packages apply manifest.json --recommend`. A custom manifest
 includes an `upstreamFingerprint` for each tool. The first published use of
 the bundled version freezes its reviewed upstream fingerprint in the catalog.
 Connection IDs remain stable across credential rotation and build patches.
+Manifest descriptions also contribute to the pinned digest. Catalog displays
+may use newer wording while the published manifest keeps its original text;
+existing browser 1.1.0 pins need no refresh for the terminology change.
 
 The API reads the profile file only when it starts. Restart it once the file
 is filled in, and again after any later change to it, before the commands
@@ -442,7 +445,7 @@ systemctl enable --now orcheo-worker@default
 
 Review any blocked revisions and provide `--accept-impact <impact-digest>`
 when an applied connection change blocks existing revisions. To change only
-policies in a recipe, choose **New revision** on its console page and take each
+policies in a workflow, choose **New revision** on its console page and take each
 connection's current policy. An agent can export reviewed public package metadata
 with `orcheo packages snapshot --out catalog.json` and set `ORCHEO_CATALOG`
 to that snapshot for local search and compilation.
@@ -452,7 +455,7 @@ to that snapshot for local search and compilation.
 Existing revisions and run records retain their original locks for inspection.
 Local GitHub connections and pins can no longer dispatch. Pausing execution
 first gives you time to review affected triggers and queued runs. Inspect each
-recipe head and its triggers, then follow [Remote MCP servers](#remote-mcp-servers)
+workflow head and its triggers, then follow [Remote MCP servers](#remote-mcp-servers)
 to register the GitHub App and add the hosted OAuth connection with package
 `github_oauth`. Use a free alias such as `hosted-source` while the old
 local `source` alias still exists. Review the app's repository access and
@@ -463,12 +466,12 @@ required upstream tools have a true read-only hint and the required schema.
 1. Choose **New revision from this one**. Change
    `github.get_latest_release` to `github_oauth.get_latest_release` and remove
    the local `version` argument. Change each GitHub selector's
-   `connection="source"` to `connection="hosted-source"`. For PR recipes
+   `connection="source"` to `connection="hosted-source"`. For PR workflows
    change the three local reads
    to `github_oauth.triage_list_pull_requests`,
    `github_oauth.triage_get_checks` and `github_oauth.triage_get_reviews`.
    Confirm the aliases appear in the hosted catalog.
-2. Check the recipe and review the new connection and plan digest. Update
+2. Check the workflow and review the new connection and plan digest. Update
    each affected fixture's `expectTarget.tool`, `connection` and
    `connectionId` to match the reviewed pin, and remove the local GitHub
    `version` from the target. Leave other connections unchanged. Keep the
@@ -489,16 +492,27 @@ integration. Remove them from the workspace environment once no other service
 uses them. The hosted OAuth client uses the separate settings described under
 [Remote MCP servers](#remote-mcp-servers).
 
-## Review and publish the release recipe
+## Workflow terminology
 
-People publish and run recipes in the [web console](#web-console), and agents
-with the [MCP tools](#ai-agents); the CLI only checks recipes offline. Copy the
-[example recipe](../project/examples/release.py) and its
+The console now labels published graphs as workflows. Existing
+`#/recipes` bookmarks and API `/recipes` routes continue to work alongside
+`#/workflows` and `/workflows`. Existing MCP tool calls such as
+`publish_recipe` remain supported. Stored revisions, locks and approvals
+keep their `recipe` fields and need no migration.
+MCP and service diagnostics name source locations `workflow.py` when no
+filename was supplied. CLI diagnostics show the path you supplied. Existing
+signed locks retain their original source maps.
+
+## Review and publish the release workflow
+
+People publish and run workflows in the [web console](#web-console), and agents
+with the [MCP tools](#ai-agents); the CLI only checks workflows offline. Copy the
+[example workflow](../project/examples/release.py) and its
 [fixtures](../project/examples/fixtures) to the computer you use the console
 from. Retain the example fixture inputs as synthetic data.
 
-1. Signed in with publish access, open **Recipes** and choose **New recipe**.
-   Open `release.py`, choose **Check recipe**, review the plan and the pins it
+1. Signed in with publish access, open **Workflows** and choose **New workflow**.
+   Open `release.py`, choose **Check workflow**, review the plan and the pins it
    resolved, and accept them.
 2. Copy the reviewed source and docs connection IDs from your connection review
    into the corresponding `expectTarget.connectionId` fields of the fixtures.
@@ -525,7 +539,7 @@ content in an MDX or other executable documentation build.
 
 To edit the destination, choose **New revision from this one**, update only the
 `path` argument and the corresponding successful fixture expectation, check
-the recipe and publish. Argument-only changes preserve the existing pins.
+the workflow and publish. Argument-only changes preserve the existing pins.
 Approve the new revision separately. Older revisions retain their original
 source, route, targets and destination.
 
@@ -556,7 +570,7 @@ API. A duplicate of a tab signed in by email asks you to sign in again, so
 that each tab has its own session. The console shows only the controls the
 token's permissions allow, and the API enforces the same permissions.
 Administrators also add and change users and read the audit log on the
-Workspace page. Give people who only inspect recipes and runs a read-only grant.
+Workspace page. Give people who only inspect workflows and runs a read-only grant.
 
 ```sh
 orcheo grants apply viewer --permission read --token-env VIEWER_TOKEN
@@ -645,9 +659,11 @@ run `orcheo mcp` with a token, as the [README](../README.md#mcp-server)
 describes.
 
 Both transports expose the read-only `orcheo://dialect` resource. Agents
-can read it without workspace permissions for recipe syntax, graph rules and
+can read it without workspace permissions for workflow syntax, graph rules and
 examples, then use `search_nodes` and `show_node` to inspect available tools.
-Workspace events still require read access.
+Workspace events still require read access. MCP discovery lists the preferred
+workflow tool names and their deprecated recipe aliases. Each alias has the
+same permissions and behavior as its workflow counterpart.
 
 With OAuth, the API is also the authorization server. A client discovers it
 from the `401` answer at `/mcp`, registers itself, and sends a person to the
@@ -663,7 +679,7 @@ Approve only clients you are connecting yourself, since a client names itself.
 `orcheo mcp` reaches the API at `ORCHEO_URL`, like the CLI, so run it on the
 host or through the same SSH tunnel or proxy. Give each agent its own grant
 with only the permissions its job needs.
-An authoring agent needs read and publish. An agent that also runs recipes
+An authoring agent needs read and publish. An agent that also runs workflows
 needs execute, and each of its runs that writes still needs the approval for
 that exact revision. Grant administer only to an agent you trust to pause
 execution and run compatibility checks.
@@ -682,11 +698,11 @@ current permissions on each request.
 ### Notifications
 
 When a run reaches a final state, or a trigger pauses itself, Orcheo records
-an event in the same transaction: the recipe, revision, run and trigger IDs,
+an event in the same transaction: the workflow, revision, run and trigger IDs,
 the state, and for a run that didn't succeed the failed step and its
 diagnostic code. Events never hold inputs, outputs or credentials, reach only
 callers with read access, and are kept for 30 days. An agent maintaining
-recipes reacts to them:
+workflows reacts to them:
 
 - Over HTTP, a client that speaks MCP 2026-07-28 subscribes to the resource
   `orcheo://events` with `subscriptions/listen` and is notified within five
@@ -721,21 +737,21 @@ calls the browser can run, one published since included. Fix the problem, then
 run the check again.
 
 The name `browser` is now Orcheo's. A connection of yours that already has the
-alias keeps it, and recipes can't call the bundled server while it does. To
+alias keeps it, and workflows can't call the bundled server while it does. To
 free the name, rename a remote connection in the console, or remove a local
-one. Recipes then reach a renamed connection by naming its new alias with
+one. Workflows then reach a renamed connection by naming its new alias with
 `connection=`. If its package is `browser` too, `orcheo nodes search` and
 offline validation list Orcheo's tools under that package and not the
 connection's own; remove it and add it again to give it another package name.
 
-Recipes reach a package `browser` of yours only by naming its version, and
+Workflows reach a package `browser` of yours only by naming its version, and
 revisions that pinned one keep running after `orcheo runtime check`. Where its
 version is the bundled one's, `1.0.0`, it is ignored: the check blocks the
 revisions that pinned it, and `orcheo doctor` warns with `PACKAGE_NAME_IN_USE`.
 Register it under another name, add a connection to it and publish those
-recipes again.
+workflows again.
 
-Recipes call `browser.read_pages` for a page's title, text, links, meta tags
+Workflows call `browser.read_pages` for a page's title, text, links, meta tags
 and JSON-LD, and `browser.run_script` to run a literal script in each page and
 return what it returns. `orcheo nodes show browser.run_script --json` gives the
 arguments. A page too long for its 500 kB result is cut by `read_pages`, which
@@ -779,7 +795,7 @@ records a successful isolated cgroup OOM drill.
 
 ## Remote MCP servers
 
-Recipes can call the tools of remote MCP servers, such as Linear, Gmail or
+Workflows can call the tools of remote MCP servers, such as Linear, Gmail or
 Supabase, that speak Streamable HTTP. Remote connections are added, signed
 in to and changed in the console's Connections page; agents can find and
 use their tools but can't change them. One can also be declared from the
@@ -814,7 +830,7 @@ register. Without one, its sign-in fails with
 1. In your account's or organization's developer settings, create a GitHub
    App. Set its callback URL to
    `https://orcheo.example.com/connections/oauth/callback`, turn the webhook
-   off, and give it only the repository permissions your recipes need:
+   off, and give it only the repository permissions your workflows need:
    read-only **Contents** is enough to read releases. Keep user tokens
    expiring, which is the default.
 2. Install the app on the repositories Orcheo may reach.
@@ -833,7 +849,7 @@ the required methods and pagination parameters, and both tools must declare
 a true read-only hint. When available, the catalog
 also lists `github_oauth.triage_list_pull_requests`,
 `github_oauth.triage_get_checks` and `github_oauth.triage_get_reviews`.
-Use the [OAuth triage recipe](../project/examples/pr_triage_oauth.py) with
+Use the [OAuth triage workflow](../project/examples/pr_triage_oauth.py) with
 an authorized Linear connection named `tracker`. No personal access token
 is needed. Disable `github_oauth.list_pull_requests` or
 `github_oauth.pull_request_read` to disable the corresponding aliases too.
@@ -845,10 +861,10 @@ Then add the server, or sign in to a connection declared with
 `auth = "token"` stays so, and switching means adding another under a new
 package name.
 
-Name the server's package, which recipes call as `package.tool`, and its
+Name the server's package, which workflows call as `package.tool`, and its
 alias. Every tool the server lists is available; uncheck any you don't want
 used. A tool is a write unless the server marks it read-only, and a run of a
-recipe that uses it needs a write approval.
+workflow that uses it needs a write approval.
 
 Remote connections can also be declared in the file that
 [`orcheo connections apply`](#curate-server-builds) reads, for example to
@@ -869,7 +885,7 @@ enabled = true
 `disabledTools = ["linear.delete_comment"]` is optional. The file holds no
 credential, and applying it contacts no server. Afterwards, on the
 Connections page, choose **Sign in** for an OAuth connection, or **Replace
-token** to enter a token. Until then the connection lists no tools, recipes
+token** to enter a token. Until then the connection lists no tools, workflows
 can't be resolved against it and `orcheo doctor` reports `SIGN_IN_REQUIRED`.
 The console makes every later change: applying the same entry again changes
 nothing, and a different one is refused with `REMOTE_CONNECTION_IN_CONSOLE`,
@@ -887,12 +903,12 @@ in a `Left out tool` warning; the server's provider has to correct it.
 create_issue = tool("linear.create_issue")
 ```
 
-Remote tools take no `version`. Resolving a recipe pins each step to the
+Remote tools take no `version`. Resolving a workflow pins each step to the
 server's tool list as Orcheo last read it. Validation, publication, fixture
 tests and runtime checks use that stored list and never contact the server.
 Before each call, Orcheo checks that the tool's schema and read-only hint
 still match the pin. If the server changed them, the step fails with
-`TOOL_CONTRACT_CHANGED` before anything is sent; resolve the recipe again,
+`TOOL_CONTRACT_CHANGED` before anything is sent; resolve the workflow again,
 refreshing that step's pin, and publish. A change to a tool the run doesn't
 use doesn't stop it. **List again** on the connection shows which published
 steps a change affects.
@@ -933,9 +949,9 @@ remote or local. It is always allowed and can't be undone. First it lists the
 published revisions that will never run again and the triggers on them, which
 pause when they next fire. It then deletes the connection's sign-in or token,
 after revoking a sign-in at the provider, and frees its alias and package
-name. Past runs and revisions stay readable. To run an affected recipe again,
+name. Past runs and revisions stay readable. To run an affected workflow again,
 resolve it with `refresh_steps` against another connection and publish.
-`orcheo doctor` warns while a recipe's head revision still uses a removed
+`orcheo doctor` warns while a workflow's head revision still uses a removed
 connection. For a connection that a connections file declares, delete its
 entry too, or the next `orcheo connections apply` is refused.
 
@@ -972,7 +988,7 @@ as GitHub sends, or with the secret as a bearer token. The console generates
 the secret and shows it once, with the payload URL
 `https://orcheo.example.com/hooks/<trigger>`.
 
-A webhook takes recipe inputs from JSON pointers into each delivery, merged
+A webhook takes workflow inputs from JSON pointers into each delivery, merged
 with its fixed inputs; take destinations and other consequential values from
 fixed inputs, since anyone who can make the sender emit a delivery chooses
 the mapped values. Conditions select which deliveries run. **Preview
@@ -1084,7 +1100,7 @@ reports blocked revisions. Retain identical contract fingerprints for
 compatible patches. Before you resume, `orcheo doctor` reports a connection
 whose installed artifacts differ from its approved build as
 `SERVER_BUILD_MISMATCH`, a payload key that doesn't match stored data and the
-recipe heads that still can't run with the installed runtime and builds.
+workflow heads that still can't run with the installed runtime and builds.
 
 A new build may need a newer database schema, which step 4 applies. Schema 6
 keeps sign-ins and agent connections, so nobody has to sign in again.

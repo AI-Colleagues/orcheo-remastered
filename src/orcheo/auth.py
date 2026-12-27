@@ -542,7 +542,9 @@ class Auth:
               AND (email IS NULL OR %s::text[] IS NULL
                 OR split_part(email, '@', 2) = ANY(%s::text[]))
               AND epoch=(SELECT head->>'epoch' FROM workspaces WHERE workspace_id=%s)
-            RETURNING id, COALESCE(access_scopes, scopes) AS scopes
+            RETURNING id, COALESCE(access_scopes, scopes) AS scopes,
+                GREATEST(0, CEIL(EXTRACT(EPOCH FROM access_expires - clock_timestamp())))::int
+                    AS access_seconds
             """,
             (
                 token_hash(access),
@@ -724,11 +726,11 @@ class Auth:
         return self.tokens(access, refresh)
 
     @staticmethod
-    def tokens(access, refresh):
+    def tokens(access, refresh, expires_in=ACCESS_SECONDS):
         return {
             "accessToken": access,
             "refreshToken": refresh,
-            "expiresIn": ACCESS_SECONDS,
+            "expiresIn": expires_in,
         }
 
     def refresh(self, body, ip):
@@ -740,7 +742,8 @@ class Auth:
             rotated = self.rotate(conn, token)
         if rotated is None:
             raise conflict("ACCESS_DENIED")
-        return self.tokens(*rotated[1:])
+        row, access, refresh = rotated
+        return self.tokens(access, refresh, min(ACCESS_SECONDS, row["access_seconds"]))
 
     def logout(self, token):
         if not token:

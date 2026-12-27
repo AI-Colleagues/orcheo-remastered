@@ -637,6 +637,7 @@ def test_console_session_has_an_absolute_deadline(api, days):
     with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
         client.call("GET", "/workspace", token=session["accessToken"])
     renewed = client.call("POST", "/auth/refresh", {"refreshToken": session["refreshToken"]})
+    assert 0 < renewed["expiresIn"] <= 10
     with auth.db() as conn:
         row = conn.execute(
             "SELECT expires, access_expires FROM auth_sessions WHERE workspace_id=%s",

@@ -339,7 +339,7 @@ class Compiler:
     def __init__(
         self,
         source,
-        filename="recipe.py",
+        filename="workflow.py",
         catalog=None,
         resolve_pin: Callable | None = None,
     ):
@@ -1290,12 +1290,12 @@ class Compiler:
 
 def declared_name(source):
     """The recipe name a source compiles to, found without a catalog."""
-    compiler = Compiler(source, "recipe.py")
+    compiler = Compiler(source, "workflow.py")
     compiler.parse()
     return compiler.root[0]
 
 
-def compile_source(source, filename="recipe.py", catalog=None, resolve_pin=None):
+def compile_source(source, filename="workflow.py", catalog=None, resolve_pin=None):
     return Compiler(source, filename, catalog, resolve_pin).compile()
 
 

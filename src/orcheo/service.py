@@ -516,7 +516,7 @@ class Service:
             except Diagnostic as exc:
                 readiness = {"executable": False, "blocked": exc.data}
             head = self.head(conn, recipe)
-        compiled = compile_locked(record["source"], "recipe.py", record["lock"])
+        compiled = compile_locked(record["source"], "workflow.py", record["lock"])
         # The caller chooses the inputs matched against the recipe's patterns.
         with caller_checks():
             previewed = preview(compiled, inputs, record["lock"])
@@ -642,7 +642,7 @@ class Service:
             return
         self.authorize_ahead(token, "publish")
         try:
-            compiler = Compiler(source, "recipe.py")
+            compiler = Compiler(source, "workflow.py")
             compiler.parse()
         except Diagnostic:
             return
@@ -792,7 +792,7 @@ class Service:
             != base
         ):
             raise conflict("LOCK_BASE_MISMATCH")
-        result = compile_locked(source, "recipe.py", lock)
+        result = compile_locked(source, "workflow.py", lock)
         if result.recipe != recipe or result.digest != client_digest:
             raise conflict("PLAN_DIGEST_MISMATCH")
         # Always reparse the submitted source, even if its hash matches the lock.

@@ -728,7 +728,7 @@ def list_connections(server, args, cancelled):
 )
 def resolve_workflow(server, args, cancelled):
     source = server.checked(args["source"])
-    compiler = Compiler(source, "recipe.py")
+    compiler = Compiler(source, "workflow.py")
     compiler.parse()
     recipe = compiler.root[0]
     try:
@@ -1258,8 +1258,8 @@ class Server:
     def compile(self, source, lock):
         source = self.checked(source)
         if lock is not None:
-            return compile_locked(source, "recipe.py", lock)
-        return compile_source(source, "recipe.py", self.catalog())
+            return compile_locked(source, "workflow.py", lock)
+        return compile_source(source, "workflow.py", self.catalog())
 
     def lock(self, value):
         if not isinstance(value, str):

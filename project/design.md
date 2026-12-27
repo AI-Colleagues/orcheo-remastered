@@ -780,8 +780,10 @@ callable with identical schemas and permission checks.
 
 The `recipe` field, lock signatures, diagnostic codes, database tables and
 CLI JSON retain their existing names for compatibility. Source filenames
-are independent of the workflow ID. Existing revisions and approvals
-require no migration.
+are independent of the workflow ID. CLI diagnostics use the supplied path.
+MCP and service diagnostics use `workflow.py` for newly synthesized locations.
+Existing signed locks retain their original source maps. Existing revisions
+and approvals require no migration.
 
 ### MCP server
 

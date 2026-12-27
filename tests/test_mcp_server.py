@@ -118,6 +118,13 @@ def problem(server, name, arguments=None):
     return detail
 
 
+def test_workflow_diagnostics_use_synthetic_workflow_filename(offline):
+    for name in ("validate_workflow", "validate_recipe", "preview_workflow"):
+        detail = problem(offline, name, {"source": "workflow = ("})
+        assert detail["code"] == "SYNTAX_ERROR"
+        assert detail["source"]["file"] == "workflow.py"
+
+
 def names(server, meta=True):
     return [
         tool["name"] for tool in ask(server, "tools/list", meta=meta)["result"]["tools"]

@@ -499,6 +499,9 @@ The console now labels published graphs as workflows. Existing
 `#/workflows` and `/workflows`. Existing MCP tool calls such as
 `publish_recipe` remain supported. Stored revisions, locks and approvals
 keep their `recipe` fields and need no migration.
+MCP and service diagnostics name source locations `workflow.py` when no
+filename was supplied. CLI diagnostics show the path you supplied. Existing
+signed locks retain their original source maps.
 
 ## Review and publish the release workflow
 

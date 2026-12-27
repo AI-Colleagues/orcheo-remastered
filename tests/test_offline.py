@@ -35,6 +35,17 @@ def cli(*args):
     return result.returncode, json.loads(result.stdout)
 
 
+@pytest.mark.parametrize("filename", ["recipe.py", "my-workflow.py"])
+def test_cli_diagnostics_preserve_the_supplied_filename(tmp_path, filename):
+    path = tmp_path / filename
+    path.write_text("workflow = (")
+    code, response = cli("validate", path)
+    assert code == 2
+    [diagnostic] = response["diagnostics"]
+    assert diagnostic["code"] == "SYNTAX_ERROR"
+    assert diagnostic["source"]["file"] == str(path)
+
+
 @pytest.mark.parametrize("attempt", range(10))
 def test_documented_editing_exercise(tmp_path, attempt):
     assert (

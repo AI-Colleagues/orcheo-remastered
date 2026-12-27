@@ -117,7 +117,7 @@ def profile(tmp_path, **changes):
     mounts = tmp_path / "mounts"
     mounts.mkdir(exist_ok=True)
     value = {
-        "package": "github",
+        "package": "sample",
         "command": [sys.executable, str(FAKE)],
         "artifacts": [str(FAKE)],
         "readOnlyPaths": [str(mounts)],
@@ -292,7 +292,7 @@ def test_doctor_reads_a_workspace_without_changing_it(tmp_path, monkeypatch):
     assert checks["payload key"]["detail"] == {"matched": ["revision", "run"]}
     assert checks["history"]["detail"] == {"paused": False}
     # The test profiles are synthetic, which a production worker refuses.
-    assert checks["profile github"]["code"] == "SYNTHETIC_PROFILE"
+    assert checks["profile sample"]["code"] == "SYNTHETIC_PROFILE"
     assert checks["connection source"]["status"] == "pass"
     assert checks["connection docs"]["status"] == "pass"
     # Evidence was recorded for the test runtime, not this installation's.
@@ -317,7 +317,7 @@ def test_doctor_reads_a_workspace_without_changing_it(tmp_path, monkeypatch):
     extra = tmp_path / "patched.py"
     extra.write_text("# patched\n")
     changed = json.loads(profiles.read_text())
-    changed["profiles"]["github"]["artifacts"].append(str(extra))
+    changed["profiles"]["sample"]["artifacts"].append(str(extra))
     patched = tmp_path / "patched.json"
     patched.write_text(json.dumps(changed))
     checks = by_name(
@@ -327,9 +327,9 @@ def test_doctor_reads_a_workspace_without_changing_it(tmp_path, monkeypatch):
     assert mismatch["code"] == "SERVER_BUILD_MISMATCH"
     assert mismatch["detail"] == {
         "approved": connections[0]["build"],
-        "installed": build_digest(changed["profiles"]["github"]),
+        "installed": build_digest(changed["profiles"]["sample"]),
     }
-    assert "orcheo servers approve github --build" in mismatch["hint"]
+    assert "orcheo servers approve sample --build" in mismatch["hint"]
 
     # A workspace name that doesn't exist lists the ones that do.
     checks = by_name(

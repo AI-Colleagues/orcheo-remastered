@@ -13,7 +13,6 @@ from jsonschema import Draft202012Validator
 
 from .core import Diagnostic, MAX_BYTES, canonical, digest, parse_json
 from .schemas import first_error
-from . import github_pr
 
 PROTOCOL = "2025-11-25"
 
@@ -162,7 +161,7 @@ def launch(profile, binding, *, testing=False, synthetic=False):
     if os.uname().sysname != "Linux" or profile.get("synthetic"):
         raise Diagnostic("LINUX_SANDBOX_REQUIRED", exit_code=3)
     confined = sandbox(
-        profile.get("readOnlyPaths", []), network=binding["package"] == "github"
+        profile.get("readOnlyPaths", []), network=profile.get("network") is True and binding["package"] != "filesystem"
     )
     if binding["package"] == "filesystem":
         mount = profile.get("testExportDirectory" if testing else "exportDirectory")
@@ -359,7 +358,7 @@ class StdioSession:
             self.drain()
             tools = self.enumerate_tools()
         for qualified, expected_hash in expected.items():
-            name = github_pr.upstream_name(qualified)
+            name = qualified.partition(".")[2]
             if name not in tools or fingerprint(tools[name]) != expected_hash:
                 raise Diagnostic("MCP_CONTRACT_DRIFT")
         self.drain()
@@ -374,14 +373,10 @@ class StdioSession:
 
     def validate_call(self, qualified, args):
         self.drain()
-        name = github_pr.upstream_name(qualified)
+        name = qualified.partition(".")[2]
         if qualified not in self.expected:
             raise Diagnostic("MCP_TOOL_NOT_VERIFIED")
-        method = "get" if qualified == "github.get_checks" else None
-        if first_error(
-            github_pr.request_args(qualified, args, method=method),
-            self.schemas[name]["inputSchema"],
-        ) is not None:
+        if first_error(args, self.schemas[name]["inputSchema"]) is not None:
             raise Diagnostic("MCP_INVALID_ARGUMENT")
 
     def begin_call(self, qualified, args):
@@ -389,20 +384,16 @@ class StdioSession:
         return self.send_call(qualified, args)
 
     def send_call(self, qualified, args):
-        method = "get" if qualified == "github.get_checks" else None
         return self.begin(
             "tools/call",
-            {
-                "name": github_pr.upstream_name(qualified),
-                "arguments": github_pr.request_args(qualified, args, method=method),
-            },
+            {"name": qualified.partition(".")[2], "arguments": args},
         )
 
     def read_reply(self, id, qualified):
         reply = self.reply(id)
         if reply.get("isError"):
             raise Diagnostic("MCP_TOOL_ERROR")
-        name = github_pr.upstream_name(qualified)
+        name = qualified.partition(".")[2]
         schema = self.schemas[name].get("outputSchema")
         if schema is not None and (
             "structuredContent" not in reply
@@ -411,38 +402,8 @@ class StdioSession:
             raise Diagnostic("MCP_INVALID_RESULT")
         return reply
 
-    def github_page(self, qualified, args, page, method):
-        self.drain()
-        name = github_pr.upstream_name(qualified)
-        if qualified not in self.expected:
-            raise Diagnostic("MCP_TOOL_NOT_VERIFIED")
-        raw = github_pr.request_args(qualified, args, page, method)
-        if first_error(raw, self.schemas[name]["inputSchema"]) is not None:
-            raise Diagnostic("MCP_INVALID_ARGUMENT")
-        return self.begin("tools/call", {"name": name, "arguments": raw})
-
     def call_result(self, id, qualified, contract, *, args=None, next_page=None):
-        reply = self.read_reply(id, qualified)
-        if qualified in github_pr.UPSTREAM:
-            def unpack(raw):
-                value = decode_result({"decoder": "json"}, raw)
-                if isinstance(value, str):
-                    try:
-                        value = parse_json(value)
-                    except ValueError:
-                        raise Diagnostic("MCP_INVALID_RESULT") from None
-                return value
-
-            def fetch(page, method):
-                request = (
-                    next_page(page, method)
-                    if next_page
-                    else self.github_page(qualified, args, page, method)
-                )
-                return unpack(self.read_reply(request, qualified))
-
-            return github_pr.normalize(qualified, unpack(reply), fetch)
-        return decode_result(contract, reply)
+        return decode_result(contract, self.read_reply(id, qualified))
 
     def close(self):
         if self.closed:

@@ -4,9 +4,7 @@ import pytest
 
 from orcheo import github_pr
 from orcheo.catalog import Catalog
-from orcheo.compatibility import binding_contracts
 from orcheo.core import Diagnostic
-from orcheo.runtime import check_arguments, check_result
 
 SHA = "a" * 40
 HEAD = {"head": {"sha": SHA}}
@@ -21,45 +19,22 @@ def status(state="pending", count=0, sha=SHA):
     return {"state": state, "total_count": count, "sha": sha, "statuses": []}
 
 
-def test_catalog_keeps_old_version_and_exposes_fixed_read_contracts():
+def test_only_hosted_aliases_expose_curated_contracts():
     catalog = Catalog()
-    assert (
-        catalog.resolve("github.get_latest_release", "1.0.0")[0]["version"] == "1.0.0"
-    )
-    for name in github_pr.UPSTREAM:
-        _, contract = catalog.resolve(name)
+    with pytest.raises(Diagnostic, match="UNKNOWN_TOOL"):
+        catalog.resolve("github.get_latest_release")
+    from project.examples.make_github_catalog import example_tools
+
+    contracts = github_pr.oauth_contracts(example_tools())
+    assert set(contracts) == {"triage_list_pull_requests", "triage_get_checks", "triage_get_reviews"}
+    for contract in contracts.values():
         assert contract["effect"] == "read"
         assert len(contract["upstreamFingerprint"]) == 64
-        args = {"owner": "acme", "repo": "widget"}
-        if name != "github.list_pull_requests":
-            args["number"] = 7
-        check_arguments(contract, args, "test")
-        with pytest.raises(Diagnostic):
-            check_arguments(contract, {**args, "method": "merge"}, "test")
-        assert github_pr.upstream_name(name) in (
-            "list_pull_requests",
-            "pull_request_read",
-        )
-    assert (
-        github_pr.request_args("github.get_checks", args)["method"] == "get_check_runs"
-    )
-    assert github_pr.request_args("github.get_reviews", args)["method"] == "get_reviews"
+    args = {"owner": "acme", "repo": "widget", "number": 7}
+    assert github_pr.request_args("get_checks", args)["method"] == "get_check_runs"
+    assert github_pr.request_args("get_reviews", args)["method"] == "get_reviews"
     with pytest.raises(Diagnostic):
-        github_pr.request_args("github.get_reviews", args, method="merge")
-
-
-def test_runtime_check_finds_new_contract_with_old_recommendation():
-    catalog = Catalog(recommended={"github": "1.0.0"})
-    fingerprint = Catalog().resolve("github.get_checks")[1]["upstreamFingerprint"]
-    [(manifest, contract)] = binding_contracts(
-        catalog, "github.get_checks", fingerprint
-    )
-    assert manifest["version"] == "1.1.0"
-    assert contract["upstreamFingerprint"] == fingerprint
-    assert [
-        m["version"]
-        for m, _ in binding_contracts(catalog, "github.get_latest_release", "a" * 64)
-    ] == ["1.0.0", "1.1.0"]
+        github_pr.request_args("get_reviews", args, method="merge")
 
 
 def test_checks_collect_all_pages_and_use_combined_status():
@@ -76,13 +51,12 @@ def test_checks_collect_all_pages_and_use_combined_status():
         return {"total_count": 101, "check_runs": [check(100)]}
 
     result = github_pr.normalize(
-        "github.get_checks",
+        "get_checks",
         HEAD,
         fetch,
     )
     assert calls == [(1, "get_check_runs"), (2, None), (1, "get_status"), (1, "get")]
     assert result["failed"] and not result["passed"]
-    check_result(Catalog().resolve("github.get_checks")[1], result, "test")
 
 
 @pytest.mark.parametrize(
@@ -109,7 +83,7 @@ def test_check_verdicts(rows, combined, failed, passed):
         return HEAD if method == "get" else combined
 
     result = github_pr.normalize(
-        "github.get_checks",
+        "get_checks",
         HEAD,
         fetch,
     )
@@ -119,7 +93,7 @@ def test_check_verdicts(rows, combined, failed, passed):
 def test_rejects_mixed_heads_and_incomplete_pages():
     with pytest.raises(Diagnostic, match="MCP_INVALID_RESULT"):
         github_pr.normalize(
-            "github.get_checks",
+            "get_checks",
             HEAD,
             lambda page, method: {
                 "get_check_runs": {"total_count": 1, "check_runs": [check(1)]},
@@ -129,7 +103,7 @@ def test_rejects_mixed_heads_and_incomplete_pages():
         )
     with pytest.raises(Diagnostic, match="MCP_INVALID_RESULT"):
         github_pr.normalize(
-            "github.get_checks",
+            "get_checks",
             HEAD,
             lambda *_: {"total_count": 2, "check_runs": [check(1)]},
         )
@@ -153,7 +127,7 @@ def test_reviews_use_latest_decision_per_reviewer():
         review(4, 2, "DISMISSED", "2026-01-03T00:00:00Z"),
         {"id": 5, "state": "COMMENTED"},
     ]
-    assert github_pr.normalize("github.get_reviews", rows, None) == {
+    assert github_pr.normalize("get_reviews", rows, None) == {
         "approved": False,
         "changes_requested": True,
     }
@@ -161,9 +135,8 @@ def test_reviews_use_latest_decision_per_reviewer():
 
 def test_list_returns_only_reviewed_fields():
     result = github_pr.normalize(
-        "github.list_pull_requests",
+        "list_pull_requests",
         [{"number": 7, "title": "Fix", "body": "unreviewed"}],
         None,
     )
     assert result == {"items": [{"number": 7, "title": "Fix"}]}
-    check_result(Catalog().resolve("github.list_pull_requests")[1], result, "test")

@@ -24,6 +24,7 @@ def cli(*args):
     result = subprocess.run(
         [sys.executable, "-m", "orcheo.cli", *map(str, args), "--json"],
         capture_output=True,
+        env={**os.environ, "ORCHEO_CATALOG": str(ROOT / "project/examples/github-catalog.json")},
         check=False,
     )
     return result.returncode, json.loads(result.stdout)
@@ -33,7 +34,7 @@ def cli(*args):
 def test_documented_editing_exercise(tmp_path, attempt):
     assert (
         cli("nodes", "search", "release")[1]["data"][0]["tool"]
-        == "github.get_latest_release"
+        == "github_oauth.get_latest_release"
     )
     assert cli("nodes", "show", "filesystem.write_file")[1]["data"]["effect"] == "write"
     path = tmp_path / "recipe.py"
@@ -210,7 +211,7 @@ def test_scripted_authoring_exercise(tmp_path, attempt):
         cli("nodes", "search", "write_file")[1]["data"][0]["tool"]
         == "filesystem.write_file"
     )
-    assert cli("nodes", "show", "github.get_latest_release")[0] == 0
+    assert cli("nodes", "show", "github_oauth.get_latest_release")[0] == 0
     assert cli("nodes", "show", "filesystem.write_file")[0] == 0
     path = tmp_path / "workflow.py"
     path.write_text(SOURCE)

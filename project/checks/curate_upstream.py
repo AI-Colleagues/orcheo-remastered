@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hashlib
 import json
 import subprocess
 import tomllib
@@ -92,7 +91,7 @@ async def probe_client_roots(command, env):
             await proc.wait()
 
 
-def inspect(profile, package, probe_release=None):
+def inspect(profile, package):
     build = build_digest(profile)
     binding = {"package": package, "build": build}
     command, env = launch(profile, binding, testing=True)
@@ -119,54 +118,6 @@ def inspect(profile, package, probe_release=None):
             "fingerprint": selected[f"{package}.{tool_name}"],
             "sameExecutionGroup": True,
         }
-        if package == "github" and probe_release is not None:
-            contract = Catalog().resolve("github.get_latest_release")[1]
-            requests = {
-                "success": {"owner": "github", "repo": "github-mcp-server"},
-                "noNotes": {"owner": "github", "repo": "orcheo-empty-notes-probe"},
-                "missingRepo": {"owner": "github", "repo": "orcheo-missing-probe"},
-            }
-            replies = {}
-            for name, args in requests.items():
-                session.prepare(selected)
-                reply = session.reply(
-                    session.begin_call("github.get_latest_release", args)
-                )
-                replies[name] = reply
-            value = decode_result(contract, replies["success"])
-            expected = json.loads(probe_release.read_text())
-            assert value == {"tag_name": expected["tag_name"], "body": expected["body"]}
-            assert decode_result(contract, replies["noNotes"]) == {
-                "tag_name": "v0.0.0-no-notes"
-            }
-            assert replies["missingRepo"].get("isError")
-            # Public release text can be lengthy; preserve its digest and
-            # raw legacy envelope shape while substituting the body content.
-            raw = json.loads(replies["success"]["content"][0]["text"])
-            data["rawPublicResultFields"] = sorted(raw)
-            raw = {
-                "tag_name": raw["tag_name"],
-                "body": {
-                    "sha256": hashlib.sha256(value["body"].encode()).hexdigest(),
-                    "bytes": len(value["body"].encode()),
-                },
-            }
-            empty = json.loads(replies["noNotes"]["content"][0]["text"])
-            assert "body" not in empty or empty["body"] is None
-            replies["noNotes"] = {
-                "content": [
-                    {
-                        "type": "text",
-                        "text": json.dumps({"tag_name": empty["tag_name"]}),
-                    }
-                ]
-            }
-            data["rawReplies"] = {
-                "success": {"content": [{"type": "text", "text": json.dumps(raw)}]},
-                "noNotes": replies["noNotes"],
-                "missingRepo": replies["missingRepo"],
-            }
-            data["publicReleaseTag"] = value["tag_name"]
         if package == "filesystem":
             path = Path(profile["testExportDirectory"]) / "m0-curation.md"
             path.write_bytes(b"old content")
@@ -229,14 +180,13 @@ console.log(JSON.stringify({networkInterfaces:Object.keys(os.networkInterfaces()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profiles", type=Path, required=True)
-    parser.add_argument("--package", choices=["filesystem", "github"], required=True)
-    parser.add_argument("--probe-release", type=Path)
+    parser.add_argument("--package", choices=["filesystem"], required=True)
     args = parser.parse_args()
     with args.profiles.open("rb") as file:
         profile = tomllib.load(file)["profiles"][args.package]
     print(
         json.dumps(
-            inspect(profile, args.package, args.probe_release),
+            inspect(profile, args.package),
             indent=2,
             ensure_ascii=False,
         )

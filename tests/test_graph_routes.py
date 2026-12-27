@@ -10,7 +10,7 @@ from orcheo.runtime import Executor, execute
 
 HEADER = """
 from orcheo import END, START, StateGraph, state, tool
-read = tool("github.get_latest_release", version="1.0.0", connection="source")
+read = tool("sample.get_latest_release", version="1.0.0", connection="source")
 graph = StateGraph(inputs={"owner": str, "repo": str})
 """
 END = '\nworkflow = graph.compile(name="routes", output=state.a.tag_name)\n'

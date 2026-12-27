@@ -3,7 +3,7 @@ from pathlib import Path
 
 from orcheo.catalog import Catalog
 from orcheo.compiler import compile_source
-from orcheo.core import digest
+from orcheo.core import digest, read_json
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -22,7 +22,8 @@ def compile_triage(source=None):
     # graph's notification boundary and cannot send a message.
     source = source.replace("slack.post_message", "notifications.post_message")
     string = {"type": "string"}
-    manifests = list(Catalog().manifests.values()) + [
+    snapshot = read_json(ROOT / "project/examples/github-catalog.json")
+    manifests = snapshot["manifests"] + [
         {"package": "linear", "version": "fixture", "kind": "remote", "tools": {
             "CreateIssue": contract("Synthetic Linear issue", {
                 "title": string, "description": string, "team": {"type": "object"},
@@ -34,7 +35,7 @@ def compile_triage(source=None):
             }, {"type": "object"}),
         }},
     ]
-    catalog = Catalog(manifests, {"github": "1.1.0", "linear": "fixture",
+    catalog = Catalog(manifests, {**snapshot["recommended"], "linear": "fixture",
                                  "notifications": "fixture"})
 
     def pin(step, selector):

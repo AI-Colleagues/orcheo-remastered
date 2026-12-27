@@ -12,7 +12,7 @@ from orcheo.worker import LiveExecutor, Worker, authorize_reservation
 from test_service import TOKEN, compatibility, environment, work
 
 SOURCE = """from orcheo import StateGraph, START, END, each, item, state, tool
-read = tool("github.get_latest_release", version="1.0.0", connection="source")
+read = tool("sample.get_latest_release", version="1.0.0", connection="source")
 write = tool("filesystem.write_file", version="1.0.0", connection="docs")
 child = StateGraph(inputs={"repo": str})
 child.add_node("fetch", read(owner="acme", repo=state.repo))
@@ -113,7 +113,7 @@ def test_worker_settles_siblings_and_never_replays(tmp_path, monkeypatch, failur
         "inputs": {"repos": ["widget"]},
         "steps": {
             invocation_key(("rows", 0, "fetch")): {
-                "expectTarget": target(child["fetch"], "github.get_latest_release"),
+                "expectTarget": target(child["fetch"], "sample.get_latest_release"),
                 "expectArgs": {"owner": "acme", "repo": "widget"},
                 "returns": {"tag_name": "v2.1.0", "body": "widget"},
             },
@@ -151,7 +151,7 @@ def test_worker_settles_siblings_and_never_replays(tmp_path, monkeypatch, failur
             return args
 
         def call_result(self, args, tool, _contract):
-            if tool == "github.get_latest_release":
+            if tool == "sample.get_latest_release":
                 if failure == "sibling" and args["repo"] == "empty":
                     assert started.wait(10)
                     failed.set()
@@ -196,7 +196,7 @@ def test_worker_settles_siblings_and_never_replays(tmp_path, monkeypatch, failur
     else:
         assert by_path[("rows", 0, "ticket")]["state"] == "succeeded"
         assert result["state"] == "failed"
-        assert sum(tool == "github.get_latest_release" for tool, _ in sent) == 2
+        assert sum(tool == "sample.get_latest_release" for tool, _ in sent) == 2
     assert not any(args.get("path") == "/exports/digest.md" for _, args in sent)
     previous = list(sent)
     worker = Worker(service, synthetic=True)

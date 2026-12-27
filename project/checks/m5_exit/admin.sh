@@ -15,16 +15,17 @@ step() {
   uv run orcheo "$@" --json | tr -d '\n' >> "$out"
   printf '}\n' >> "$out"
 }
+uv run orcheo packages apply tests/data/sample.json --recommend --json > "$M5/sample-package.json"
 id=$(uv run orcheo connections new-id --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["id"])')
 python3 - "$M5" "$id" <<'EOF'
 import json, sys
 run, cid = sys.argv[1], sys.argv[2]
 d = json.load(open(f"{run}/discover.json"))["data"]
 config = {"connections": [{
-    "id": cid, "alias": "source", "package": "github", "profile": "github",
+    "id": cid, "alias": "source", "package": "sample", "profile": "sample",
     "build": d["build"], "enabled": True,
-    "allowedTools": ["github.get_latest_release"],
-    "contracts": {"github.get_latest_release": d["tools"][0]["fingerprint"]},
+    "allowedTools": ["sample.get_latest_release"],
+    "contracts": {"sample.get_latest_release": d["tools"][0]["fingerprint"]},
     "policy": {"repositories": ["acme/widget"]},
 }]}
 json.dump(config, open(f"{run}/connections.json", "w"), indent=2)

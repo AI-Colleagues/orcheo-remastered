@@ -57,7 +57,7 @@ def forget_verdicts():
 
 def recipe(inputs, output='{"o": state.one}'):
     return f"""from orcheo import END, START, Input, StateGraph, state, tool
-read = tool("github.get_latest_release")
+read = tool("sample.get_latest_release")
 graph = StateGraph(inputs={{{inputs}}})
 graph.add_node("one", read(owner="a", repo="b"))
 graph.add_edge(START, "one")
@@ -195,7 +195,7 @@ def test_a_size_check_does_not_build_the_value():
 
 def run_recipe(inputs, output, value, expected):
     """Test a one-step recipe on a fixture that gives it `value` as `q`."""
-    manifest = Catalog().resolve("github.get_latest_release")[0]
+    manifest = Catalog().resolve("sample.get_latest_release")[0]
     compiled = compile_source(
         recipe(inputs, output),
         resolve_pin=lambda step, selector: {
@@ -210,7 +210,7 @@ def run_recipe(inputs, output, value, expected):
         "steps": {
             "one": {
                 "expectTarget": {
-                    "tool": "github.get_latest_release",
+                    "tool": "sample.get_latest_release",
                     "version": manifest["version"],
                     "connection": "github",
                     "connectionId": "c",
@@ -260,7 +260,7 @@ def test_a_preview_that_repeats_a_large_input_too_often_is_refused():
         )
     )
     compiled = compile_source(f"""from orcheo import END, START, StateGraph, state, tool
-read = tool("github.get_latest_release")
+read = tool("sample.get_latest_release")
 graph = StateGraph(inputs={{"q": str}})
 {nodes}
 {edges}

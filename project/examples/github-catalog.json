@@ -1,0 +1,566 @@
+{
+  "manifests": [
+    {
+      "package": "browser",
+      "version": "1.1.0",
+      "tools": {
+        "read_pages": {
+          "summary": "Open up to 20 public web pages in a headless browser and return each one's text, links, metadata and JSON-LD. A page that fails has ok false and an error.",
+          "effect": "write",
+          "arguments": {
+            "type": "object",
+            "properties": {
+              "urls": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2000
+                },
+                "minItems": 1,
+                "maxItems": 20
+              },
+              "wait_for": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500
+              }
+            },
+            "required": [
+              "urls"
+            ],
+            "additionalProperties": false
+          },
+          "result": {
+            "type": "object",
+            "properties": {
+              "pages": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string"
+                    },
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "error": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "detail": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "status": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "final_url": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "title": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "text": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "links": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "url": {
+                            "type": "string"
+                          },
+                          "text": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "url",
+                          "text"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "meta": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "string"
+                      }
+                    },
+                    "jsonld": {
+                      "type": "array"
+                    },
+                    "truncated": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "url",
+                    "ok",
+                    "error",
+                    "detail",
+                    "status",
+                    "final_url",
+                    "title",
+                    "text",
+                    "links",
+                    "meta",
+                    "jsonld",
+                    "truncated"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "pages"
+            ],
+            "additionalProperties": false
+          },
+          "example": "read_pages = tool(\"browser.read_pages\")\ngraph.add_node(\"read\", read_pages(urls=[state.url]))",
+          "decoder": "json",
+          "policy": "public_web",
+          "upstreamFingerprint": "7987cfc3ab6ca3003742aea33ba86df45ea62e16b7574b55a4876cf3bb9cee7b"
+        },
+        "run_script": {
+          "summary": "Open up to 20 public web pages in a headless browser, run a JavaScript function on each and return its JSON value. The script is a literal in the recipe; arg can come from state.",
+          "effect": "write",
+          "arguments": {
+            "type": "object",
+            "properties": {
+              "urls": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2000
+                },
+                "minItems": 1,
+                "maxItems": 20
+              },
+              "script": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 20000,
+                "x-literal": true
+              },
+              "arg": {},
+              "wait_for": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500
+              }
+            },
+            "required": [
+              "urls",
+              "script"
+            ],
+            "additionalProperties": false
+          },
+          "result": {
+            "type": "object",
+            "properties": {
+              "pages": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "url": {
+                      "type": "string"
+                    },
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "error": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "detail": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "status": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "final_url": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "value": {}
+                  },
+                  "required": [
+                    "url",
+                    "ok",
+                    "error",
+                    "detail",
+                    "status",
+                    "final_url",
+                    "value"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "pages"
+            ],
+            "additionalProperties": false
+          },
+          "example": "run_script = tool(\"browser.run_script\")\ngraph.add_node(\"headings\", run_script(urls=[state.url], script=\"(level) => [...document.querySelectorAll(level)].map((e) => e.innerText)\", arg=\"h2\"))",
+          "decoder": "json",
+          "policy": "public_web",
+          "upstreamFingerprint": "a42f1ad1439d1fac77065b2a04872393e8287199b7a896f0a4a43b8e64c01828"
+        }
+      }
+    },
+    {
+      "package": "filesystem",
+      "version": "1.0.0",
+      "tools": {
+        "write_file": {
+          "summary": "Create or overwrite a text file directly inside /exports.",
+          "effect": "write",
+          "arguments": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string",
+                "pattern": "^/exports/[^/\\\\]+$",
+                "x-export-path": true,
+                "x-literal": true
+              },
+              "content": {
+                "type": "string",
+                "minLength": 1,
+                "x-nonblank": true
+              }
+            },
+            "required": [
+              "path",
+              "content"
+            ],
+            "additionalProperties": false
+          },
+          "result": {
+            "type": "string"
+          },
+          "decoder": "text",
+          "policy": "approved_extensions",
+          "example": "write_file = tool(\"filesystem.write_file\", version=\"1.0.0\", connection=\"docs\")\ngraph.add_node(\"save\", write_file(path=\"/exports/latest.md\", content=state.fetch.body))"
+        }
+      }
+    },
+    {
+      "package": "github_oauth",
+      "kind": "remote",
+      "tools": {
+        "get_latest_release": {
+          "summary": "get_latest_release",
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "effect": "read",
+          "arguments": {
+            "type": "object",
+            "properties": {
+              "owner": {
+                "type": "string"
+              },
+              "repo": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "owner",
+              "repo"
+            ]
+          },
+          "result": {},
+          "decoder": "remote",
+          "policy": "remote",
+          "upstreamFingerprint": "a1397de94b406bdd30381858185582f28780f15153f076cfeca5e21332cbb7f6",
+          "example": "get_latest_release = tool(\"github_oauth.get_latest_release\", connection=\"source\")"
+        },
+        "list_pull_requests": {
+          "summary": "list_pull_requests",
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "effect": "read",
+          "arguments": {
+            "type": "object",
+            "properties": {
+              "owner": {
+                "type": "string"
+              },
+              "repo": {
+                "type": "string"
+              },
+              "state": {
+                "type": "string"
+              },
+              "page": {
+                "type": "number"
+              },
+              "perPage": {
+                "type": "number"
+              },
+              "fields": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "owner",
+              "repo"
+            ]
+          },
+          "result": {},
+          "decoder": "remote",
+          "policy": "remote",
+          "upstreamFingerprint": "210b302cab4d404b81318cae095cb18ad21232b8ac06905d66372be5f3c9b655",
+          "example": "list_pull_requests = tool(\"github_oauth.list_pull_requests\", connection=\"source\")"
+        },
+        "pull_request_read": {
+          "summary": "pull_request_read",
+          "annotations": {
+            "readOnlyHint": true
+          },
+          "effect": "read",
+          "arguments": {
+            "type": "object",
+            "properties": {
+              "owner": {
+                "type": "string"
+              },
+              "repo": {
+                "type": "string"
+              },
+              "pullNumber": {
+                "type": "number"
+              },
+              "page": {
+                "type": "number"
+              },
+              "perPage": {
+                "type": "number"
+              },
+              "method": {
+                "type": "string",
+                "enum": [
+                  "get",
+                  "get_check_runs",
+                  "get_status",
+                  "get_reviews"
+                ]
+              }
+            },
+            "required": [
+              "owner",
+              "repo",
+              "pullNumber",
+              "method"
+            ]
+          },
+          "result": {},
+          "decoder": "remote",
+          "policy": "remote",
+          "upstreamFingerprint": "d6c316e8c4db767e541cd655caf178b2c42144b9218243b742cc2fdd2a5fb8d8",
+          "example": "pull_request_read = tool(\"github_oauth.pull_request_read\", connection=\"source\")"
+        },
+        "triage_list_pull_requests": {
+          "summary": "List all open pull requests in an approved repository.",
+          "effect": "read",
+          "arguments": {
+            "type": "object",
+            "properties": {
+              "owner": {
+                "type": "string",
+                "minLength": 1
+              },
+              "repo": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "owner",
+              "repo"
+            ],
+            "additionalProperties": false
+          },
+          "result": {
+            "type": "object",
+            "properties": {
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "number": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "title": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "number",
+                    "title"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "items"
+            ],
+            "additionalProperties": false
+          },
+          "decoder": "remote",
+          "policy": "remote",
+          "upstreamFingerprint": "210b302cab4d404b81318cae095cb18ad21232b8ac06905d66372be5f3c9b655",
+          "example": "tool(\"github_oauth.triage_list_pull_requests\", connection=\"source\")",
+          "adapter": "github_pr"
+        },
+        "triage_get_checks": {
+          "summary": "Get the combined check runs and commit status verdict for a pull request.",
+          "effect": "read",
+          "arguments": {
+            "type": "object",
+            "properties": {
+              "owner": {
+                "type": "string",
+                "minLength": 1
+              },
+              "repo": {
+                "type": "string",
+                "minLength": 1
+              },
+              "number": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "owner",
+              "repo",
+              "number"
+            ],
+            "additionalProperties": false
+          },
+          "result": {
+            "type": "object",
+            "properties": {
+              "failed": {
+                "type": "boolean"
+              },
+              "passed": {
+                "type": "boolean"
+              },
+              "summary": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "failed",
+              "passed",
+              "summary"
+            ],
+            "additionalProperties": false
+          },
+          "decoder": "remote",
+          "policy": "remote",
+          "upstreamFingerprint": "d6c316e8c4db767e541cd655caf178b2c42144b9218243b742cc2fdd2a5fb8d8",
+          "example": "tool(\"github_oauth.triage_get_checks\", connection=\"source\")",
+          "adapter": "github_pr"
+        },
+        "triage_get_reviews": {
+          "summary": "Get the latest review verdicts for a pull request.",
+          "effect": "read",
+          "arguments": {
+            "type": "object",
+            "properties": {
+              "owner": {
+                "type": "string",
+                "minLength": 1
+              },
+              "repo": {
+                "type": "string",
+                "minLength": 1
+              },
+              "number": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "owner",
+              "repo",
+              "number"
+            ],
+            "additionalProperties": false
+          },
+          "result": {
+            "type": "object",
+            "properties": {
+              "approved": {
+                "type": "boolean"
+              },
+              "changes_requested": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "approved",
+              "changes_requested"
+            ],
+            "additionalProperties": false
+          },
+          "decoder": "remote",
+          "policy": "remote",
+          "upstreamFingerprint": "d6c316e8c4db767e541cd655caf178b2c42144b9218243b742cc2fdd2a5fb8d8",
+          "example": "tool(\"github_oauth.triage_get_reviews\", connection=\"source\")",
+          "adapter": "github_pr"
+        }
+      },
+      "version": "remote-d4cf9d313a984704"
+    }
+  ],
+  "recommended": {
+    "browser": "1.1.0",
+    "filesystem": "1.0.0",
+    "github_oauth": "remote-d4cf9d313a984704"
+  }
+}

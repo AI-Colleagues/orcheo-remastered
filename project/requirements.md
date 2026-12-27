@@ -81,7 +81,7 @@ on the host.
 | Capability | MVP | Later |
 | --- | --- | --- |
 | Authoring | Single-file Python dialect of the LangGraph Graph API, AST compiler, CLI, MCP server and offline tests | Editor integrations |
-| Integrations | Curated GitHub and Filesystem packages and the bundled browser server, which reads public web pages, run on the host, and any remote MCP server reached over HTTPS with OAuth or a token, using the tools and read-only hints that server publishes | Reviewed restrictions for popular remote servers, moving a remote connection or its alias to another server, and local servers added without curation |
+| Integrations | The curated Filesystem package and the bundled browser server, which reads public web pages, run on the host, and any remote MCP server reached over HTTPS with OAuth or a token, using the tools and read-only hints that server publishes | Reviewed restrictions for popular remote servers, moving a remote connection or its alias to another server, and local servers added without curation |
 | Execution | Manual, scheduled and webhook-triggered runs of sequential graphs of MCP calls | Branches, parallel joins, bounded iteration, custom nodes in `micropython-wasm`, and other trigger sources |
 | Operations | Revision history, run inspection and cancellation through the web console and MCP server, and notifications of run outcomes to agents | Notifications to people by email or chat, and richer recovery tools |
 | Hosting | One private workspace on a Linux host, served over public HTTPS behind a TLS reverse proxy with Orcheo's own sign-in | Shared SaaS with identity, tenant isolation and quotas |
@@ -175,13 +175,11 @@ only when an agent passes the [authoring and editing exercises](plan.md#agent-ex
 using the shipped interface and an operator can demonstrate the live workflow,
 including a recipe that uses a remote server, on the production host.
 
-For the local GitHub integration verified in M0–M4, the project owner
-accepted the route-scoped public-release gateway as sufficient evidence on
-2026-12-18. The verification used the actual upstream MCP binaries, public
-GitHub release data, a synthetic restricted credential, and a disposable
-Filesystem export volume. The [acceptance report](acceptance.md) records
-that decision. Production deployments review the credentials and
-repositories for their own connections.
+GitHub uses the hosted MCP server through an OAuth connection. The former
+local GitHub integration was verified in M0–M4 and accepted on 2026-12-18.
+The [acceptance report](acceptance.md) records that historical evidence.
+Existing local GitHub pins require migration as described in the
+[operator guide](../deploy/README.md#migrate-local-github-pins).
 
 ## Graph extensions after the MVP
 

@@ -1026,3 +1026,13 @@ Migrate the private workspace into an explicitly owned tenant and repeat the
 live example before admitting a second customer. Use pilot feedback to rank
 additional packages, triggers and a run console. None is a dependency for
 testing isolation.
+
+
+## ORCH-119 · Retire local GitHub integration
+
+2026-12-27: GitHub recipes now use the hosted OAuth connection. The former
+local manifests and dispatch path are retired. Release and PR examples use
+hosted tool names and synthetic fixtures. Existing local pins remain
+inspectable and require a new revision and trigger approval before use.
+The [operator guide](../deploy/README.md#migrate-local-github-pins) describes
+the migration. Historical M0–M7 evidence remains unchanged.

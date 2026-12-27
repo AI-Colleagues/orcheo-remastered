@@ -1,7 +1,7 @@
 from orcheo import END, START, Input, StateGraph, state, tool
 
 # Definitions
-read_release = tool("github.get_latest_release", version="1.0.0", connection="source")
+read_release = tool("github_oauth.get_latest_release", connection="source")
 write_file = tool("filesystem.write_file", version="1.0.0", connection="docs")
 
 # Inputs and nodes

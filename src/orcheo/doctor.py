@@ -950,6 +950,15 @@ def check_connections(report, env, profiles, conn, workspace):
                     remote=record["package"],
                 )
             continue
+        if record.get("package") == "github":
+            report.add(
+                name,
+                "fail",
+                "SERVER_PROFILE_UNAVAILABLE",
+                "Local GitHub support was retired. Migrate the recipe to a "
+                "hosted GitHub connection as described in the operator guide.",
+            )
+            continue
         if unset or profiles is None:
             # Reported once, by the profiles check.
             local.append(row["alias"] or record.get("alias") or record["id"])

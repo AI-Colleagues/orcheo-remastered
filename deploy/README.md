@@ -359,22 +359,17 @@ dispatch lock.
 
 ## Curate server builds
 
-The bundled packages define normalized contracts for selected tools.
-The curated upstream builds are
-[GitHub MCP Server v2.4.1](https://github.com/github/github-mcp-server/releases/tag/v2.4.1)
-and [Filesystem MCP Server 2.5.0](https://www.npmjs.com/package/@modelcontextprotocol/server-filesystem/v/2.5.0).
-The [Linux curation evidence](../project/evidence/upstream/builds.json) records the verified arm64 artifact digests, protocol profiles and schema fingerprints. Verify the actual installation's artifacts before use.
-Use the official release artifacts, retain their upstream checksums and verify
-the actual installed Linux files. Install the Filesystem dependencies with the committed [npm lock](filesystem-server/package-lock.json), using Node.js 24.12.0 or the verified compatible 24.13.0 patch. Copy the package files into the server artifact directory, then run `npm ci --ignore-scripts --no-audit --no-fund`. Include Node, all dependencies
-and the server in its artifact list. Avoid commands that install packages or
+The bundled Filesystem package defines a normalized contract for
+[Filesystem MCP Server 2.5.0](https://www.npmjs.com/package/@modelcontextprotocol/server-filesystem/v/2.5.0).
+The [Linux curation evidence](../project/evidence/upstream/builds.json) records
+the historically verified arm64 artifact digests and schema fingerprints.
+Install and verify the actual Linux artifacts before use. Install the
+Filesystem dependencies with the committed [npm lock](filesystem-server/package-lock.json),
+using Node.js 24.12.0 or the verified compatible 24.13.0 patch. Copy the
+package files into the server artifact directory, then run
+`npm ci --ignore-scripts --no-audit --no-fund`. Include Node and all
+dependencies in the artifact list. Avoid commands that install packages or
 start containers through a daemon when the worker runs.
-
-The [M4 verification gate](../project/acceptance.md) is closed; the MVP release is pending. The
-project owner accepted the verification of these upstream binaries with
-authentic public release data through a route-scoped synthetic-credential
-gateway and a disposable export volume. For each production installation,
-review the actual read-only GitHub credential and permitted repositories,
-then verify the configured connections and compatibility evidence.
 
 Copy and adapt [profiles.example.toml](profiles.example.toml). The current
 adapter negotiates the 2025-11-25 MCP legacy stdio profile and handles direct
@@ -383,43 +378,27 @@ server does not advertise notifications. Repeated pagination is retried once;
 inconsistent or changed contracts block dispatch. The client never advertises
 roots or interactive request capabilities.
 
-GitHub package 1.1.0 also offers `list_pull_requests`, `get_checks` and
-`get_reviews`. To enable them on a local GitHub connection, launch the
-profile with `--tools get_latest_release,list_pull_requests,pull_request_read`.
-Add the three curated names to the connection's `allowedTools` and map them
-in `contracts` to the fingerprints shown in
-`orcheo nodes show github.<name> --json` and the
-[curation evidence](../project/evidence/m7/README.md). Both `get_checks`
-and `get_reviews` use the upstream `pull_request_read` fingerprint.
-Configure a successful and a failing `contractTests` case for each enabled
-tool using a controlled test repository. Pause execution, apply the
-connection changes, restart the API if the profile changed, and run the
-runtime check before resuming.
+The worker launches local tools as children using bubblewrap with a new PID
+namespace, a minimal environment and reviewed read-only filesystem mounts.
+The Filesystem process has no network and receives only the dedicated export
+volume as a writable host mount. Other reviewed local profiles may explicitly
+set `network = true` to share the host network. The bundled browser has its own
+network restrictions. The profile's test export directory must be disjoint
+from the production export directory.
 
-The worker launches tools as children using bubblewrap with a new PID namespace,
-a minimal environment, and reviewed read-only filesystem mounts. The Filesystem
-process has no network and receives only the dedicated export volume as a
-writable host mount. The GitHub process uses a read-only, repository-restricted
-credential. Review its network and CA configuration. The profile's test export
-directory must be disjoint from the production export directory.
-
-With execution paused and test credentials configured, inspect each candidate.
+With execution paused, inspect the candidate:
 
 ```sh
-orcheo servers discover github --json
 orcheo servers discover filesystem --json
 ```
 
 Record the exact build digest, tool schemas, fingerprints and protocol
-capabilities. Inspect the GitHub tool's text or structured result and compare
-its normalized tag/body to a frozen test release. Capture sanitized raw
-success and failure replies separately from recipe fixtures. Configure both success and failure
-contract test expectations in the profile. For Filesystem, check that test
-writes produce the expected bytes in the disposable directory. Verify denied
-paths and client roots behavior from the selected build inside the sandbox.
-The writer's errors are treated conservatively as unknown outcomes after
-dispatch, including tool-reported failures. Interrupted in-place overwrites
-may damage the destination file.
+capabilities. Configure successful and failing contract tests in the profile.
+For Filesystem, check that test writes produce the expected bytes in the
+disposable directory. Verify denied paths and client roots behavior from the
+selected build inside the sandbox. The writer's errors are treated
+conservatively as unknown outcomes after dispatch, including tool-reported
+failures. Interrupted in-place overwrites may damage the destination file.
 
 A different normalized schema, decoder or upstream schema fingerprint requires
 a new immutable package version. Operators can register a reviewed manifest
@@ -467,6 +446,33 @@ policies in a recipe, choose **New revision** on its console page and take each
 connection's current policy. An agent can export reviewed public package metadata
 with `orcheo packages snapshot --out catalog.json` and set `ORCHEO_CATALOG`
 to that snapshot for local search and compilation.
+
+### Migrate local GitHub pins
+
+Existing revisions and run records retain their original locks for inspection.
+Local GitHub connections and pins can no longer dispatch. Pausing execution
+first gives you time to review affected triggers and queued runs. Inspect each
+recipe head and its triggers, then follow [Remote MCP servers](#remote-mcp-servers)
+to register the GitHub App and add the hosted OAuth connection with package
+`github_oauth` and alias `source`. Review the app's repository access and
+read permissions. The hosted provider's read-only hints determine whether a
+tool requires write approval.
+
+1. Choose **New revision from this one**. Change
+   `github.get_latest_release` to `github_oauth.get_latest_release` and remove
+   the local `version` argument. For PR recipes change the three local reads
+   to `github_oauth.triage_list_pull_requests`,
+   `github_oauth.triage_get_checks` and `github_oauth.triage_get_reviews`.
+   Confirm the aliases appear in the hosted catalog.
+2. Check the recipe, review the new connection and plan digest, and update
+   every fixture's expected target and connection ID. Keep the missing and
+   blank body cases for release exports. Publish the new revision after its
+   fixtures pass.
+3. Repoint each trigger to the new revision with its new write approval.
+   Review or cancel queued runs of the old revision before resuming execution.
+   Remove the old local connection after reviewing its impact, and remove
+   the retired profile and credential reference from the operator's configuration.
+   Old revisions and run records remain readable.
 
 ## Review and publish the release recipe
 
@@ -788,6 +794,8 @@ register. Without one, its sign-in fails with
 3. Generate a client secret, set `ORCHEO_GITHUB_CLIENT_ID` and
    `ORCHEO_GITHUB_CLIENT_SECRET` in the environment file, and restart the API
    and worker.
+
+For release exports, use the same hosted connection with read-only **Contents**.
 
 For OAuth PR triage, give the app read access to **Pull requests**,
 **Checks** and **Commit statuses**, and install it on the intended

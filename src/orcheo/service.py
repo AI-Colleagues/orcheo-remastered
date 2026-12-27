@@ -265,6 +265,10 @@ class Service:
         catalog = Catalog()
         for row in stored:
             manifest = row["manifest"]
+            # Older releases stored the retired local GitHub manifests here.
+            # Historical locks carry their own manifests for offline inspection.
+            if manifest["package"] == "github" and manifest["version"] in ("1.0.0", "1.1.0"):
+                continue
             # The bundled server's own manifest stands, whatever an earlier
             # release let a package register as; `doctor` reports that.
             if (
@@ -537,6 +541,8 @@ class Service:
         binding = self.connection(conn, connection_id)
         if is_remote(binding):
             return self.remote_pin(conn, catalog, selector, alias, binding)
+        if binding.get("package") == "github":
+            raise conflict("PIN_CONFLICT", connectionId=binding["id"])
         manifest, contract = catalog.resolve(selector["tool"], selector.get("version"))
         if bundled.is_builtin(binding) and (
             manifest["version"] != bundled.VERSION or contract["effect"] != "write"
@@ -617,6 +623,8 @@ class Service:
             ):
                 raise conflict("PIN_CONFLICT", connectionId=binding["id"])
             return binding
+        if binding.get("package") == "github":
+            raise conflict("PIN_CONFLICT", connectionId=binding["id"])
         if (
             binding["policyVersion"] != pin["policyVersion"]
             or binding["package"] != step["tool"].partition(".")[0]
@@ -1644,17 +1652,6 @@ class Service:
                     r"[0-9a-f]{64}", item["build"]
                 ):
                     raise Diagnostic("INVALID_CONNECTION_CONFIG")
-                if item["package"] == "github":
-                    if (
-                        set(item["policy"]) != {"repositories"}
-                        or not isinstance(item["policy"]["repositories"], list)
-                        or not all(
-                            isinstance(value, str)
-                            and re.fullmatch(r"[^/]+/[^/]+", value)
-                            for value in item["policy"]["repositories"]
-                        )
-                    ):
-                        raise Diagnostic("INVALID_CONNECTION_POLICY")
                 if item["package"] == "filesystem":
                     if (
                         item.get("credentialRef")
@@ -1696,6 +1693,8 @@ class Service:
                 if old and is_remote(old):
                     raise conflict("REMOTE_CONNECTION_IN_CONSOLE", connection=id)
                 # Nor can a new connection take its package's name.
+                if item["package"] == "github":
+                    raise conflict("SERVER_PROFILE_UNAVAILABLE")
                 if old is None and item["package"] == bundled.NAME:
                     raise conflict("PACKAGE_NAME_IN_USE", package=item["package"])
                 # A remote connection's alias and package belong to it alone,

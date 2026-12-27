@@ -14,7 +14,7 @@ pytestmark = pytest.mark.skipif(
 
 SOURCE = """
 from orcheo import END, START, StateGraph, state, tool
-read = tool("github.get_latest_release", version="1.0.0", connection="source")
+read = tool("sample.get_latest_release", version="1.0.0", connection="source")
 write = tool("filesystem.write_file", version="1.0.0", connection="docs")
 graph = StateGraph(inputs={"owner": str, "repo": str})
 graph.add_node("a", read(owner=state.owner, repo=state.repo))
@@ -52,7 +52,7 @@ def test_joined_reads_publish_and_run_before_write(tmp_path):
             step: {
                 **read,
                 "expectTarget": target(
-                    step, "github.get_latest_release", "1.0.0", "source"
+                    step, "sample.get_latest_release", "1.0.0", "source"
                 ),
             }
             for step in ("a", "b")

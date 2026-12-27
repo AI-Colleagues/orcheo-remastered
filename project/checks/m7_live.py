@@ -32,14 +32,8 @@ def publish(service, token, state_file):
         "rows": rows,
         "digest": "\n".join(f"#{r['number']} — {r['status']}" for r in rows),
     }
-    names = {
-        "github.list_pull_requests": "github_oauth.triage_list_pull_requests",
-        "github.get_checks": "github_oauth.triage_get_checks",
-        "github.get_reviews": "github_oauth.triage_get_reviews",
-    }
     for step in fixture["steps"].values():
         target = step["expectTarget"]
-        target["tool"] = names.get(target["tool"], target["tool"])
         target.pop("version", None)
         target["connectionId"] = connections[target["connection"]]
     result = service.publish(

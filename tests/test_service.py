@@ -27,7 +27,10 @@ from orcheo.worker import Worker
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "project/examples/release.py"
-SOURCE = EXAMPLE.read_text()
+SOURCE = EXAMPLE.read_text().replace(
+    'tool("github_oauth.get_latest_release", connection=',
+    'tool("sample.get_latest_release", version="1.0.0", connection=',
+)
 TOKEN = "operator-token-for-isolated-tests"
 RECIPE = "release-notes"
 INPUTS = {"owner": "acme", "repo": "widget"}
@@ -38,8 +41,8 @@ pytestmark = pytest.mark.skipif(
 
 
 def tool_schema(package):
-    name = "get_latest_release" if package == "github" else "write_file"
-    keys = ["owner", "repo"] if package == "github" else ["path", "content"]
+    name = "get_latest_release" if package == "sample" else "write_file"
+    keys = ["owner", "repo"] if package == "sample" else ["path", "content"]
     return {
         "name": name,
         "inputSchema": {
@@ -69,22 +72,22 @@ def environment(tmp_path, *, mode="normal", external_dir=None, key=None):
     tests.mkdir()
     profiles = {}
     connections = []
-    for package, alias in [("github", "source"), ("filesystem", "docs")]:
+    for package, alias in [("sample", "source"), ("filesystem", "docs")]:
         schema = tool_schema(package)
         qualified = f"{package}.{schema['name']}"
         args = (
             INPUTS
-            if package == "github"
+            if package == "sample"
             else {"path": "/exports/test.md", "content": "contract"}
         )
         expected = (
             {"tag_name": "v2.1.0", "body": "Improved search."}
-            if package == "github"
+            if package == "sample"
             else "File written"
         )
         denied = (
             {"owner": "acme", "repo": "missing"}
-            if package == "github"
+            if package == "sample"
             else {"path": "/exports/deny.md", "content": "contract"}
         )
         profile = {
@@ -116,7 +119,7 @@ def environment(tmp_path, *, mode="normal", external_dir=None, key=None):
                 "allowedTools": [qualified],
                 "contracts": {qualified: fingerprint(schema)},
                 "policy": {"repositories": ["acme/widget", "acme/empty"]}
-                if package == "github"
+                if package == "sample"
                 else {"extensions": [".md"]},
                 "enabled": True,
             }
@@ -135,6 +138,9 @@ def fixtures(lock):
     }
     for fixture in result.values():
         for step, value in fixture["steps"].items():
+            target = value["expectTarget"]
+            if target["tool"] == "github_oauth.get_latest_release":
+                target.update(tool="sample.get_latest_release", version="1.0.0")
             value["expectTarget"]["connectionId"] = lock["plan"]["steps"][step]["pin"][
                 "connectionId"
             ]
@@ -907,7 +913,7 @@ def test_raw_contract_regression_blocks_candidate_runtime(tmp_path):
     published = publish(service)
     compatibility(service)
     service.runtime = "regressed-runtime"
-    service.profiles["github"]["contractTests"]["github.get_latest_release"][0][
+    service.profiles["sample"]["contractTests"]["sample.get_latest_release"][0][
         "expect"
     ]["tag_name"] = "wrong"
     service.storage.pause(

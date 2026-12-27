@@ -17,14 +17,21 @@ from the repository.
 
 ```sh
 uv sync --locked
+export ORCHEO_CATALOG="$PWD/project/examples/github-catalog.json"
 uv run orcheo nodes search release --json
-uv run orcheo nodes show github.get_latest_release --json
+uv run orcheo nodes show github_oauth.get_latest_release --json
 uv run orcheo nodes show filesystem.write_file --json
 uv run orcheo schema project/examples/release.py --json
 uv run orcheo validate project/examples/release.py --json
 uv run orcheo preview project/examples/release.py --json
 uv run orcheo test project/examples/release.py --fixture project/examples/fixtures --json
 ```
+
+The included catalog is synthetic and supports offline examples. For a real
+workspace, connect GitHub as described in the [operator guide](deploy/README.md#remote-servers)
+and export its catalog with `orcheo packages snapshot --out catalog.json`. Set
+`ORCHEO_CATALOG` to that file for offline checks. Unset it to use the bundled
+catalog again.
 
 All commands return one versioned JSON object. The recipe is parsed as an AST
 and cannot issue host Python calls. A fixture supplies all tool responses and
@@ -160,10 +167,7 @@ history fencing and controlled stdio MCP server failure modes. The PostgreSQL
 tests create distinct synthetic workspaces, with disposable export directories.
 They require a test database and are skipped if `ORCHEO_TEST_DSN` is absent.
 
-The final Linux acceptance installation verified both upstream MCP binaries,
-a public-release workflow through a scoped synthetic gateway, actual
-systemd/cgroup recovery, physical PostgreSQL restoration, and both independent
-agent exercises. The project owner accepted the public-release gateway as
-sufficient GitHub integration evidence for the MVP on 2026-12-18. Follow the
-[operator guide](deploy/README.md) to review credentials and repository
-permissions for each production installation.
+The historical Linux acceptance installation verified the former local GitHub
+integration and the Filesystem server. GitHub now uses the hosted MCP
+connection. See the [operator guide](deploy/README.md#migrate-local-github-pins)
+for existing revisions and triggers.

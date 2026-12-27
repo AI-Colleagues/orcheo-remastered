@@ -1,10 +1,10 @@
-"""Verify the curated GitHub PR reads with the sequential recipe dialect."""
+"""Verify the hosted GitHub OAuth PR reads with the sequential recipe dialect."""
 
 from orcheo import END, START, Input, StateGraph, state, tool
 
-list_pulls = tool("github.list_pull_requests", version="1.1.0", connection="source")
-get_checks = tool("github.get_checks", version="1.1.0", connection="source")
-get_reviews = tool("github.get_reviews", version="1.1.0", connection="source")
+list_pulls = tool("github_oauth.triage_list_pull_requests", connection="source")
+get_checks = tool("github_oauth.triage_get_checks", connection="source")
+get_reviews = tool("github_oauth.triage_get_reviews", connection="source")
 
 graph = StateGraph(
     inputs={

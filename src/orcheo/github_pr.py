@@ -11,14 +11,14 @@ from .core import Diagnostic, exceeds
 PAGE_SIZE = 100
 MAX_PAGES = 100
 UPSTREAM = {
-    "github.list_pull_requests": "list_pull_requests",
-    "github.get_checks": "pull_request_read",
-    "github.get_reviews": "pull_request_read",
+    "list_pull_requests": "list_pull_requests",
+    "get_checks": "pull_request_read",
+    "get_reviews": "pull_request_read",
 }
 OAUTH_TOOLS = {
-    "github_oauth.triage_list_pull_requests": "github.list_pull_requests",
-    "github_oauth.triage_get_checks": "github.get_checks",
-    "github_oauth.triage_get_reviews": "github.get_reviews",
+    "github_oauth.triage_list_pull_requests": "list_pull_requests",
+    "github_oauth.triage_get_checks": "get_checks",
+    "github_oauth.triage_get_reviews": "get_reviews",
 }
 
 
@@ -44,7 +44,8 @@ def oauth_disabled(record, tool):
 
 def oauth_contracts(tools):
     """Build read-only aliases from the hosted server's actual listing."""
-    from .catalog import Catalog
+    from importlib.resources import files
+    from .core import parse_json
     from .remote import fingerprint
 
     required = {
@@ -65,10 +66,10 @@ def oauth_contracts(tools):
         or not {"get", "get_check_runs", "get_status", "get_reviews"} <= set(methods)
     ):
         return {}
-    catalog = Catalog()
+    templates = parse_json(files("orcheo").joinpath("contracts/github-pr.json").read_bytes())
     result = {}
     for alias, original in OAUTH_TOOLS.items():
-        contract = deepcopy(catalog.resolve(original, "1.1.0")[1])
+        contract = deepcopy(templates[original])
         contract.update(
             adapter="github_pr",
             decoder="remote",
@@ -85,7 +86,7 @@ def upstream_name(tool):
 
 
 def request_args(tool, args, page=1, method=None):
-    if tool == "github.list_pull_requests":
+    if tool == "list_pull_requests":
         return {
             **args,
             "state": "open",
@@ -93,10 +94,10 @@ def request_args(tool, args, page=1, method=None):
             "perPage": PAGE_SIZE,
             "fields": ["number", "title"],
         }
-    if tool in ("github.get_checks", "github.get_reviews"):
-        fixed = "get_check_runs" if tool == "github.get_checks" else "get_reviews"
+    if tool in ("get_checks", "get_reviews"):
+        fixed = "get_check_runs" if tool == "get_checks" else "get_reviews"
         if method is not None and not (
-            tool == "github.get_checks"
+            tool == "get_checks"
             and method in ("get", "get_check_runs", "get_status")
         ):
             raise Diagnostic("MCP_INVALID_ARGUMENT")
@@ -131,7 +132,7 @@ class OAuthSession:
         original = OAUTH_TOOLS.get(tool)
         if not original:
             return args
-        method = "get" if original == "github.get_checks" else None
+        method = "get" if original == "get_checks" else None
         return request_args(original, args, method=method)
 
     def prepare(self, expected, arguments=None):
@@ -214,14 +215,14 @@ def pages(first, fetch, key, identity):
 
 
 def normalize(tool, first, fetch):
-    if tool == "github.list_pull_requests":
+    if tool == "list_pull_requests":
         rows = pages(first, fetch, None, "number")
         if any(not isinstance(row.get("title"), str) for row in rows):
             invalid()
         return {
             "items": [{"number": row["number"], "title": row["title"]} for row in rows]
         }
-    if tool == "github.get_reviews":
+    if tool == "get_reviews":
         rows = pages(first, fetch, None, "id")
         latest = {}
         for row in rows:
@@ -246,7 +247,7 @@ def normalize(tool, first, fetch):
             "approved": "APPROVED" in states,
             "changes_requested": "CHANGES_REQUESTED" in states,
         }
-    if tool == "github.get_checks":
+    if tool == "get_checks":
         # The upstream check-run decoder omits head_sha. Read the PR head
         # before and after collecting checks and compare the combined status.
         def head(pr):

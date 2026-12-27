@@ -185,13 +185,8 @@ def test_oauth_triage_runs_through_worker(tmp_path, monkeypatch):
         rows = fixture["expectOutputs"]
         fixture["expectOutputs"] = {
             "rows": rows, "digest": "\n".join(f"#{row['number']} — {row['status']}" for row in rows)}
-        names = {"github.list_pull_requests": "github_oauth.triage_list_pull_requests",
-                 "github.get_checks": "github_oauth.triage_get_checks",
-                 "github.get_reviews": "github_oauth.triage_get_reviews"}
         for step in fixture["steps"].values():
             target = step["expectTarget"]
-            if target["tool"] in names:
-                target["tool"] = names[target["tool"]]
             target.pop("version", None)
             target["connectionId"] = first["id"] if target["connection"] == "source" else second["id"]
         published = service.publish(TOKEN, recipe, text, "new", lock, candidate["planDigest"],

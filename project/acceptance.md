@@ -136,7 +136,7 @@ uv run python project/checks/m5_exit/scenario.py
 
 The proxy listens on port 8443, the API on 8745, the synthetic server on
 9300 and its control endpoint on 9301. `--synthetic` lets the runtime check
-and the worker start the controlled GitHub test server without the Linux
+and the worker start the controlled synthetic local test server without the Linux
 sandbox. It doesn't change remote calls.
 
 ## Requirements traceability
@@ -239,3 +239,12 @@ The [Linux browser checks](evidence/browser-linux-2026-12-27.md) cover
 production doctor, sandbox refusal, request filtering, worker cleanup, OOM
 recovery and the API runtime check. A cold kernel-boot measurement remains
 open after the OrbStack machine restart probe.
+
+
+## ORCH-119 · Hosted GitHub migration
+
+The former local GitHub acceptance results above are historical. The hosted
+connection uses the provider's current tool listing and OAuth permissions.
+Synthetic catalog and fixture checks cover the migrated release and PR examples.
+Live GitHub access, production migration and deployment require separate
+verification on an authorized workspace.

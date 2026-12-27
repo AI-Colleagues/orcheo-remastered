@@ -20,5 +20,5 @@ step() {
 # These read the database directly, before the API runs.
 step migrate migrate
 step init init --actor operator
-uv run orcheo servers discover github --synthetic --json > "$M5/discover.json"
+uv run orcheo servers discover sample --synthetic --json > "$M5/discover.json"
 echo ready

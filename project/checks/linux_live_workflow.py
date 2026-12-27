@@ -1,8 +1,7 @@
-"""Exercise the installed private service with reviewed upstream MCP profiles.
+"""Exercise the installed private service with a hosted GitHub connection and a reviewed Filesystem profile.
 
 Run in the disposable Linux acceptance installation as an operator able to
-start/stop the worker. The public-release gateway uses a synthetic scoped
-credential; this does not need a user's GitHub credential.
+start/stop the worker. Configure the hosted GitHub OAuth connection as source before running.
 """
 
 from __future__ import annotations
@@ -61,41 +60,22 @@ def main():
         subprocess.run(["systemctl", operation, args.worker], check=True, timeout=25)
 
     bindings = []
-    for package, alias, qualified, policy, fingerprint in [
-        (
-            "github",
-            "source",
-            "github.get_latest_release",
-            {
-                "repositories": [
-                    "github/github-mcp-server",
-                    "github/orcheo-empty-notes-probe",
-                ]
-            },
-            "b68e75cc8ec9ab1ddb3878fc67fb9e6e6aed11050861d6e2c20673e9764447cd",
-        ),
-        (
-            "filesystem",
-            "docs",
-            "filesystem.write_file",
-            {"extensions": [".md"]},
-            "77f3f31bffac75418b8642b245c14d7a9f16341d920622e8a4c41f2c2c6fdf3f",
-        ),
-    ]:
-        connection = {
-            "id": cli("connections", "new-id")["id"],
-            "alias": alias,
-            "package": package,
-            "profile": package,
-            "build": cli("build-digest", package)["build"],
-            "allowedTools": [qualified],
-            "contracts": {qualified: fingerprint},
-            "policy": policy,
-            "enabled": True,
-        }
-        if package == "github":
-            connection["credentialRef"] = "ORCHEO_GITHUB_TOKEN"
-        bindings.append(connection)
+    connections = cli("connections", "list")
+    source = next((c for c in connections if c["alias"] == "source"), None)
+    if not source or source.get("kind") != "remote" or source["package"] != "github_oauth":
+        raise RuntimeError("Configure the hosted github_oauth source connection first")
+    qualified = "filesystem.write_file"
+    bindings.append({
+        "id": cli("connections", "new-id")["id"],
+        "alias": "docs",
+        "package": "filesystem",
+        "profile": "filesystem",
+        "build": cli("build-digest", "filesystem")["build"],
+        "allowedTools": [qualified],
+        "contracts": {qualified: "77f3f31bffac75418b8642b245c14d7a9f16341d920622e8a4c41f2c2c6fdf3f"},
+        "policy": {"extensions": [".md"]},
+        "enabled": True,
+    })
     config = args.workdir / "connections.json"
     config.write_text(json.dumps({"connections": bindings}))
     cli("connections", "apply", config, "--dry-run")
@@ -110,7 +90,7 @@ def main():
     shutil.copytree(ROOT / "project/examples/fixtures", fixtures)
     lock = args.workdir / "candidate.lock.json"
     candidate = resolve("release-notes", recipe, "new", lock)
-    ids = {binding["alias"]: binding["id"] for binding in bindings}
+    ids = {binding["alias"]: binding["id"] for binding in [source, *bindings]}
     for path in fixtures.glob("*.json"):
         fixture = json.loads(path.read_text())
         for step in fixture["steps"].values():

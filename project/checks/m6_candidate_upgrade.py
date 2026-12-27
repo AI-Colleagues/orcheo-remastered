@@ -275,9 +275,9 @@ Worker(local_service(),synthetic=True).serve(stop=stop)
                     "normal",
                 ]
                 test = [sys.executable, str(artifact), package, str(tests), "normal"]
-                if package == "github":
+                if package == "sample":
                     cases = {
-                        "github.get_latest_release": [
+                        "sample.get_latest_release": [
                             {
                                 "args": {"owner": "acme", "repo": "widget"},
                                 "expect": {
@@ -319,7 +319,7 @@ Worker(local_service(),synthetic=True).serve(stop=stop)
 
             prof = {
                 "profiles": {
-                    "github": profile("github", fake),
+                    "sample": profile("sample", fake),
                     "filesystem": profile("filesystem", fake),
                 }
             }
@@ -369,13 +369,14 @@ except Exception as e:
             if init.returncode:
                 raise RuntimeError("initialization " + init.stdout.strip())
             start_api()
+            cli("packages", "apply", "/opt/orcheo/tests/data/sample.json", "--recommend")
             bindings = []
             for package, alias, tool, policy in [
                 (
-                    "github",
+                    "sample",
                     "source",
-                    "github.get_latest_release",
-                    {"repositories": ["acme/widget"]},
+                    "sample.get_latest_release",
+                    {},
                 ),
                 (
                     "filesystem",
@@ -405,7 +406,10 @@ except Exception as e:
             assert initial["contractTestsPassed"]
             resume()
             stage = "publish and run two revisions"
-            source = Path("/opt/orcheo/project/examples/release.py").read_text()
+            source = Path("/opt/orcheo/project/examples/release.py").read_text().replace(
+                'tool("github_oauth.get_latest_release", connection=',
+                'tool("sample.get_latest_release", version="1.0.0", connection=',
+            )
 
             def fixtures(path):
                 result = {}
@@ -415,6 +419,8 @@ except Exception as e:
                     value = json.loads(file.read_text())
                     for step in value.get("steps", {}).values():
                         target = step.get("expectTarget")
+                        if target and target["tool"] == "github_oauth.get_latest_release":
+                            target.update(tool="sample.get_latest_release", version="1.0.0")
                         if target and target.get("connection"):
                             target["connectionId"] = next(
                                 b["id"]

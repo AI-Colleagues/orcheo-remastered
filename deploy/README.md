@@ -483,6 +483,12 @@ required upstream tools have a true read-only hint and the required schema.
    the retired profile and credential reference from the operator's configuration.
    Old revisions and run records remain readable.
 
+The former local profile used `GITHUB_PERSONAL_ACCESS_TOKEN` and
+`ORCHEO_GITHUB_TEST_TOKEN`. These legacy settings are ignored by the hosted
+integration. Remove them from the workspace environment once no other service
+uses them. The hosted OAuth client uses the separate settings described under
+[Remote MCP servers](#remote-mcp-servers).
+
 ## Review and publish the release recipe
 
 People publish and run recipes in the [web console](#web-console), and agents

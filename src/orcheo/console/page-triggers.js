@@ -328,7 +328,7 @@ function webhookFields(current) {
       field("Verification", scheme),
       hmacFields,
       field("Delivery ID header", deliveryHeader, "Each delivery ID starts at most one run. Leave empty to identify deliveries by the digest of their body."),
-      field("Inputs from the delivery", pointers, "Input name to JSON pointer. Map only fields that select what the recipe reads; take destinations from fixed inputs."),
+      field("Inputs from the delivery", pointers, "Input name to JSON pointer. Map only fields that select what the workflow reads; take destinations from fixed inputs."),
       field("Conditions", conditions, "JSON pointer to the value it must equal. Other deliveries are acknowledged and recorded as not matching."),
       field("Queue limit", queueLimit, "Runs that may wait behind the running one. Leave empty for the most allowed."),
     ),
@@ -650,7 +650,7 @@ function revisionLister(ctx, select, feedback, current) {
 }
 
 function creatorCard(ctx, close, created) {
-  const recipe = h("select", { class: "select" }, h("option", { value: "" }, "Choose a recipe"));
+  const recipe = h("select", { class: "select" }, h("option", { value: "" }, "Choose a workflow"));
   const revision = h("select", { class: "select", disabled: true });
   const inputs = inputsFields({});
   const kind = h("select", { class: "select" }, h("option", { value: "schedule" }, "Schedule"), h("option", { value: "webhook" }, "Webhook"));
@@ -696,7 +696,7 @@ function creatorCard(ctx, close, created) {
   next.addEventListener("click", async () => {
     let body;
     try {
-      if (!recipe.value || !revision.value) throw new Error("Choose a recipe and revision");
+      if (!recipe.value || !revision.value) throw new Error("Choose a workflow and revision");
       body = payload();
     } catch (error) {
       replace(review, callout("danger", error.message));
@@ -731,7 +731,7 @@ function creatorCard(ctx, close, created) {
     body: h(
       "div",
       { class: "input-form" },
-      field("Recipe", recipe),
+      field("Workflow", recipe),
       field("Revision", revision),
       listing,
       inputs.nodes,

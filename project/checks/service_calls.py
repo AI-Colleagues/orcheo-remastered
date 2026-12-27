@@ -54,7 +54,7 @@ def resolve(name, recipe_file, base, lock_file):
     """Resolve a candidate lock and write it to `lock_file`."""
     result = api(
         "POST",
-        f"/recipes/{name}/resolve",
+        f"/workflows/{name}/resolve",
         {"source": Path(recipe_file).read_text(), "base": base},
     )
     write_json(lock_file, result.pop("lock"))
@@ -62,14 +62,14 @@ def resolve(name, recipe_file, base, lock_file):
 
 
 def publish(recipe_file, base, fixtures_dir, *, lock_file=None, accepted=None):
-    """Publish with the lock in `lock_file`, or the one beside the recipe, and
-    write the published lock beside the recipe."""
+    """Publish with the lock in `lock_file`, or the one beside the workflow, and
+    write the published lock beside the workflow."""
     source = Path(recipe_file).read_text()
     lock = read_json(lock_file or companion(recipe_file))
     compiled = compile_locked(source, str(recipe_file), lock)
     result = api(
         "POST",
-        f"/recipes/{compiled.recipe}/revisions",
+        f"/workflows/{compiled.recipe}/revisions",
         {
             "source": source,
             "base": base,

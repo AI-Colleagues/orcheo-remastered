@@ -13,7 +13,7 @@ export function mount(root, ctx) {
   root.append(
     pageHeader({
       title: "Catalog",
-      subtitle: "Curated MCP tools that recipes can use. Package versions are immutable, and recommended versions resolve unpinned selectors.",
+      subtitle: "Curated MCP tools that workflows can use. Package versions are immutable, and recommended versions resolve unpinned selectors.",
     }),
     body,
   );

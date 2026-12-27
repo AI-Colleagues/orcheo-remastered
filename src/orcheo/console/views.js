@@ -21,10 +21,10 @@ import {
 const enc = encodeURIComponent;
 
 export const href = {
-  recipe: (recipe) => `#/recipes/${enc(recipe)}`,
-  revision: (recipe, revision, tab) => `#/recipes/${enc(recipe)}/revisions/${enc(revision)}${tab ? `?tab=${enc(tab)}` : ""}`,
-  publish: (recipe, from) => (recipe ? `#/recipes/${enc(recipe)}/publish${from ? `?from=${enc(from)}` : ""}` : "#/publish"),
-  launch: (recipe, revision, from) => `#/recipes/${enc(recipe)}/revisions/${enc(revision)}/run${from ? `?from=${enc(from)}` : ""}`,
+  recipe: (recipe) => `#/workflows/${enc(recipe)}`,
+  revision: (recipe, revision, tab) => `#/workflows/${enc(recipe)}/revisions/${enc(revision)}${tab ? `?tab=${enc(tab)}` : ""}`,
+  publish: (recipe, from) => (recipe ? `#/workflows/${enc(recipe)}/publish${from ? `?from=${enc(from)}` : ""}` : "#/publish"),
+  launch: (recipe, revision, from) => `#/workflows/${enc(recipe)}/revisions/${enc(revision)}/run${from ? `?from=${enc(from)}` : ""}`,
   run: (id) => `#/runs/${enc(id)}`,
   runs: (filters = {}) => {
     const search = new URLSearchParams(Object.entries(filters).filter(([, value]) => value)).toString();
@@ -76,7 +76,7 @@ export function runsTable(runs, { showRecipe = true, empty } = {}) {
     },
     showRecipe
       ? {
-          label: "Recipe",
+          label: "Workflow",
           render: (run) => recipeRef(run.recipe, run.revision),
         }
       : {

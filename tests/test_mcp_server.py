@@ -51,13 +51,13 @@ SERVER_INFO = "io.modelcontextprotocol/serverInfo"
 OFFLINE = [
     "search_nodes",
     "show_node",
-    "validate_recipe",
-    "preview_recipe",
-    "test_recipe",
+    "validate_workflow",
+    "preview_workflow",
+    "test_workflow",
 ]
 READ = [
     "workspace_status",
-    "list_recipes",
+    "list_workflows",
     "list_revisions",
     "get_revision",
     "preview_revision",
@@ -651,3 +651,17 @@ def test_agent_publishes_runs_and_administers(tmp_path, monkeypatch):
         instance.shutdown()
         instance.server_close()
         thread.join(timeout=2)
+
+
+def test_workflow_names_and_legacy_calls_share_results_and_permissions(offline):
+    listed = [entry["name"] for entry in ask(offline, "tools/list")["result"]["tools"]]
+    for current, legacy, args in (
+        ("validate_workflow", "validate_recipe", {"source": SOURCE}),
+        ("preview_workflow", "preview_recipe", {"source": SOURCE}),
+        ("test_workflow", "test_recipe", {"source": SOURCE, "fixtures": FIXTURES}),
+    ):
+        assert current in listed and legacy not in listed
+        assert data(offline, current, args) == data(offline, legacy, args)
+    for name in ("resolve_workflow", "resolve_recipe", "publish_workflow", "publish_recipe",
+                 "list_workflows", "list_recipes"):
+        assert ask(offline, "tools/call", {"name": name})["error"]["code"] == -32602

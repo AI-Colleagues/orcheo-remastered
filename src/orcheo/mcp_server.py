@@ -3,7 +3,7 @@
 Agents connect over stdio with newline-delimited JSON-RPC. Clients of the
 2026-07-28 revision send stateless requests that name their protocol version
 in `_meta`. Older clients open with `initialize`, which selects their revision
-for the life of the process. Offline tools compile, preview and test recipes
+for the life of the process. Offline tools compile, preview and test workflows
 as `orcheo validate`, `preview` and `test` do. Every other tool calls the
 private API with the token in ORCHEO_TOKEN, as the CLI does, so the API
 enforces that token's permissions. The server has no database access, writes
@@ -67,8 +67,8 @@ DIALECT_URI = "orcheo://dialect"
 DIALECT_RESOURCE = {
     "uri": DIALECT_URI,
     "name": "dialect",
-    "title": "Orcheo recipe dialect",
-    "description": "Recipe structure, primitives, routing rules and runnable examples.",
+    "title": "Orcheo workflow dialect",
+    "description": "Workflow structure, primitives, routing rules and runnable examples.",
     "mimeType": "text/markdown",
 }
 DIALECT_GUIDE = files("orcheo").joinpath("dialect.md").read_text(encoding="utf-8")
@@ -84,17 +84,17 @@ EVENTS_RESOURCE = {
 }
 
 INSTRUCTIONS = """\
-Orcheo runs reviewed, versioned workflows ("recipes") of MCP tool calls. A
-recipe is one Python file in a static LangGraph dialect. Read the
+Orcheo runs reviewed, versioned workflows of MCP tool calls. A
+workflow is one Python file in a static LangGraph dialect. Read the
 orcheo://dialect resource with resources/read for the structure, primitives,
-constraints and examples. Orcheo parses the recipe; custom nodes run only
+constraints and examples. Orcheo parses the workflow; custom nodes run only
 in a bounded MicroPython sandbox.
 
-Author offline with search_nodes and show_node, then validate_recipe,
-preview_recipe and test_recipe with fixtures. To publish a new recipe, call
-resolve_recipe with base "new", review the pin changes, test again with the
-returned lock, then call publish_recipe with that lock and the reviewed plan
-digest. To change a published recipe, start from get_revision and publish with
+Author offline with search_nodes and show_node, then validate_workflow,
+preview_workflow and test_workflow with fixtures. To publish a new workflow, call
+resolve_workflow with base "new", review the pin changes, test again with the
+returned lock, then call publish_workflow with that lock and the reviewed plan
+digest. To change a published workflow, start from get_revision and publish with
 base set to that revision and its lock.
 
 To run a revision, call preview_revision with the inputs and show the user its
@@ -116,7 +116,7 @@ For the full dialect, graph rules and runnable examples, read
 orcheo://dialect with resources/read. The release example needs the hosted
 GitHub tool in the workspace catalog or an offline catalog snapshot.
 
-A recipe is one Python file:
+A workflow is one Python file:
 
     from orcheo import END, START, Input, StateGraph, state, tool
     release = tool("github_oauth.get_latest_release", connection="source")
@@ -155,8 +155,8 @@ under test."""
 HINTS = {
     "ITEM_LIMIT": "Reduce the number of items or nested collections. Each collection allows at most 100 items and a run allows 10,000 child invocations.",
     "INVALID_CUSTOM_NODE": "Use a typed @node function with supported expressions and no external names.",
-    "NODE_RUNTIME_MISMATCH": "Ask the operator to install the pinned runtime and resolve the recipe again.",
-    "NODE_LIMIT": "Reduce the computation or output size and test the recipe again.",
+    "NODE_RUNTIME_MISMATCH": "Ask the operator to install the pinned runtime and resolve the workflow again.",
+    "NODE_LIMIT": "Reduce the computation or output size and test the workflow again.",
     "NODE_FAILED": "Check the custom function with a fixture and correct its computation.",
     "NODE_INVALID_RESULT": "Return a JSON-compatible value matching the function's annotation.",
     "ACCESS_DENIED": "The token's grant doesn't allow this operation. workspace_status lists its permissions.",
@@ -165,8 +165,8 @@ HINTS = {
     "HISTORY_UNVERIFIED": "The workspace history can't be verified, for example after a database restore. An operator must recover it on the host.",
     "HISTORY_STATE_UNREADABLE": "The workspace's state file can't be read. An operator must fix its ownership, permissions or disk on the host.",
     "STALE_BASE": "Another revision was published since your base. Fetch the head with get_revision, reapply the change and publish with that base.",
-    "PIN_ACCEPTANCE_REQUIRED": "This publication adds or changes pins. Review the pin changes from resolve_recipe, then pass its planDigest as accept_plan_digest.",
-    "PIN_RESOLUTION_REQUIRED": "A step's tool selector changed, so its pins must be resolved. Call resolve_recipe and use the lock it returns.",
+    "PIN_ACCEPTANCE_REQUIRED": "This publication adds or changes pins. Review the pin changes from resolve_workflow, then pass its planDigest as accept_plan_digest.",
+    "PIN_RESOLUTION_REQUIRED": "A step's tool selector changed, so its pins must be resolved. Call resolve_workflow and use the lock it returns.",
     "UNKNOWN_REFRESH_STEP": "refresh_steps names a step that the base revision's lock doesn't have. Name steps from that lock, as get_revision lists them, or pass [\"*\"] to refresh every pin. A new step is resolved without being named.",
     "INVALID_FIXTURE_NAME": "Name each fixture with letters, digits, dots, hyphens and underscores only, ending in .json, such as success.json.",
     "BROWSER_NOT_INSTALLED": "Ask the operator to run orcheo browser install on the service host, then run again.",
@@ -174,9 +174,9 @@ HINTS = {
     "BUILTIN_CONNECTION": "The browser connection ships with Orcheo and can't be removed or renamed.",
     "CONNECTION_REMOVED": "A connection this revision uses was removed, for good. Resolve again with refresh_steps against a current connection from list_connections, then review and publish a new revision.",
     "PIN_CONFLICT": "A connection this revision uses changed or was disabled. Resolve with refresh_policies or refreshed pins, then review and publish a new revision.",
-    "LOCK_BASE_MISMATCH": "The lock doesn't belong to this recipe and base. Use the lock from get_revision for the base revision, or resolve against the base.",
-    "LOCK_NOT_ISSUED_BY_SERVICE": "Pass a lock exactly as resolve_recipe, get_revision or publish_recipe returned it.",
-    "UNKNOWN_LOCK": "Lock handles are kept only for a while in this server's memory. Fetch the lock again with get_revision or resolve_recipe.",
+    "LOCK_BASE_MISMATCH": "The lock doesn't belong to this workflow and base. Use the lock from get_revision for the base revision, or resolve against the base.",
+    "LOCK_NOT_ISSUED_BY_SERVICE": "Pass a lock exactly as resolve_workflow, get_revision or publish_workflow returned it.",
+    "UNKNOWN_LOCK": "Lock handles are kept only for a while in this server's memory. Fetch the lock again with get_revision or resolve_workflow.",
     "PUBLICATION_FIXTURES_FAILED": "Every fixture must pass, at least one must succeed, and the successful ones together must reach every write step.",
     "WRITE_APPROVAL_REQUIRED": "Pass the approval object from preview_revision for this exact revision.",
     "WRITE_SET_NOT_AUTHORIZED": "List exactly the revision's write steps in writes, as expected shows.",
@@ -191,8 +191,8 @@ HINTS = {
     "TRIGGER_NOT_FOUND": "Call list_triggers for the workspace's trigger IDs.",
     "WEBHOOK_REQUIRES_CONSOLE": "Webhooks and their secrets are managed in the console. Agents can create schedules and pause, resume, re-point or delete any trigger.",
     "INVALID_SCHEDULE": "Use a five-field cron expression and an IANA timezone, as reason explains.",
-    "TOOL_CONTRACT_CHANGED": "The remote server changed this tool's schema or read-only hint since the revision pinned it, so the step wasn't sent. Resolve with refresh_steps naming the step, update the recipe if its arguments changed, review the new plan and publish.",
-    "SCHEMA_CHECK_LIMIT": "Checking a value didn't finish within its limits. For an input, simplify its pattern in the recipe. For an argument or a result, the schema is the remote server's: use another tool, or ask an administrator about the server.",
+    "TOOL_CONTRACT_CHANGED": "The remote server changed this tool's schema or read-only hint since the revision pinned it, so the step wasn't sent. Resolve with refresh_steps naming the step, update the workflow if its arguments changed, review the new plan and publish.",
+    "SCHEMA_CHECK_LIMIT": "Checking a value didn't finish within its limits. For an input, simplify its pattern in the workflow. For an argument or a result, the schema is the remote server's: use another tool, or ask an administrator about the server.",
     "SERVICE_BUSY": "Too many schema checks or connections are in progress. Try again in a few seconds.",
     "SIGN_IN_REQUIRED": "The remote connection's sign-in or access token is missing, expired or was refused. An administrator must sign in again, or replace the token, on the console's Connections page; the revision needs no change.",
     "MCP_UNAUTHORIZED": "The remote server answered 401. An administrator must check the connection on the console's Connections page. A write that was already sent may have happened: check the provider before retrying.",
@@ -300,6 +300,16 @@ class Tool:
 
 
 TOOLS = {}
+# Older MCP clients may continue calling these names. Only the workflow names
+# are advertised in tools/list.
+LEGACY_TOOLS = {
+    "validate_recipe": "validate_workflow",
+    "preview_recipe": "preview_workflow",
+    "test_recipe": "test_workflow",
+    "list_recipes": "list_workflows",
+    "resolve_recipe": "resolve_workflow",
+    "publish_recipe": "publish_workflow",
+}
 READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
 
 
@@ -338,10 +348,10 @@ def tool(
 SOURCE = {
     "type": "string",
     "minLength": 1,
-    "description": "The complete recipe file as Python source text. It is parsed, never executed.",
+    "description": "The complete workflow file as Python source text. It is parsed, never executed.",
 }
 LOCK = {
-    "description": "A lock handle (lock_...) from resolve_recipe, get_revision or publish_recipe, or a complete lock object such as a .lock.json file downloaded from the console.",
+    "description": "A lock handle (lock_...) from resolve_workflow, get_revision or publish_workflow, or a complete lock object such as a .lock.json file downloaded from the console.",
     "anyOf": [
         {"type": "string", "pattern": "^lock_[0-9a-f]{16}$"},
         {"type": "object"},
@@ -349,7 +359,7 @@ LOCK = {
 }
 INPUTS = {
     "type": "object",
-    "description": "Recipe input values keyed by input name. validate_recipe reports the input schema.",
+    "description": "Workflow input values keyed by input name. validate_workflow reports the input schema.",
 }
 FIXTURES = {
     "type": "object",
@@ -361,7 +371,7 @@ FIXTURES = {
 RECIPE = {
     "type": "string",
     "minLength": 1,
-    "description": "Recipe ID: the name the recipe passes to graph.compile.",
+    "description": "Workflow ID: the name the workflow passes to graph.compile.",
 }
 REVISION = {
     "type": "string",
@@ -371,7 +381,7 @@ REVISION = {
 BASE = {
     "type": "string",
     "minLength": 1,
-    "description": 'The revision the change is based on: "new" for a new recipe, otherwise the recipe\'s current head revision ID.',
+    "description": 'The revision the change is based on: "new" for a new workflow, otherwise the workflow\'s current head revision ID.',
 }
 RUN = {"type": "string", "minLength": 1, "description": "Run ID (run_...)."}
 
@@ -380,7 +390,7 @@ RUN = {"type": "string", "minLength": 1, "description": "Run ID (run_...)."}
     "search_nodes",
     "Search tools",
     None,
-    "Search the curated MCP tools that recipe steps can call, by keyword or "
+    "Search the curated MCP tools that workflow steps can call, by keyword or "
     "qualified name (for example release or filesystem.write_file). Returns "
     "short matches; inspect one with show_node. With a token, searches the "
     "workspace's catalog, including the tools of its remote servers (marked "
@@ -424,17 +434,17 @@ def show_node(server, args, cancelled):
 
 
 @tool(
-    "validate_recipe",
-    "Validate recipe",
+    "validate_workflow",
+    "Validate workflow",
     None,
-    "Compile a recipe statically and report its ID, plan digest, input schema, "
+    "Compile a workflow statically and report its ID, plan digest, input schema, "
     "write steps and warnings. An error names a stable code, the step, the "
     "source location and a correction. Pass a lock to compile against pinned "
     "bindings.\n\n" + RECIPE_GUIDE,
     {"source": SOURCE, "lock": LOCK},
     ["source"],
 )
-def validate_recipe(server, args, cancelled):
+def validate_workflow(server, args, cancelled):
     compiled = server.compile(args["source"], server.lock(args.get("lock")))
     return {
         "recipe": compiled.recipe,
@@ -446,17 +456,17 @@ def validate_recipe(server, args, cancelled):
 
 
 @tool(
-    "preview_recipe",
-    "Preview recipe",
+    "preview_workflow",
+    "Preview workflow",
     None,
-    "Show the calls a recipe makes in route order, with arguments resolved "
+    "Show the calls a workflow makes in route order, with arguments resolved "
     "from inputs, its plan, write set and source map. Without inputs, "
     "arguments stay symbolic. With a published lock from get_revision, the "
     "result also carries that revision's write approval.",
     {"source": SOURCE, "lock": LOCK, "inputs": INPUTS},
     ["source"],
 )
-def preview_recipe(server, args, cancelled):
+def preview_workflow(server, args, cancelled):
     lock = server.lock(args.get("lock"))
     compiled = server.compile(args["source"], lock)
     return {
@@ -466,17 +476,17 @@ def preview_recipe(server, args, cancelled):
 
 
 @tool(
-    "test_recipe",
-    "Test recipe",
+    "test_workflow",
+    "Test workflow",
     None,
-    "Run fixtures against a recipe offline. No servers start and no live calls "
+    "Run fixtures against a workflow offline. No servers start and no live calls "
     "occur. Publishing requires every fixture to pass, at least one successful "
     "fixture, and successful fixtures that together reach every write step.\n\n"
     + FIXTURE_GUIDE,
     {"source": SOURCE, "fixtures": FIXTURES, "lock": LOCK},
     ["source", "fixtures"],
 )
-def test_recipe(server, args, cancelled):
+def test_workflow(server, args, cancelled):
     compiled = server.compile(args["source"], server.lock(args.get("lock")))
     results = asyncio.run(
         test_fixtures(compiled.plan, compiled.manifests, args["fixtures"])
@@ -496,13 +506,13 @@ def workspace_status(server, args, cancelled):
 
 
 @tool(
-    "list_recipes",
-    "List recipes",
+    "list_workflows",
+    "List workflows",
     "read",
-    "List the workspace's recipes with their head revision, revision count, "
+    "List the workspace's workflows with their head revision, revision count, "
     "step count, write steps and most recent run.",
 )
-def list_recipes(server, args, cancelled):
+def list_workflows(server, args, cancelled):
     return {"recipes": server.api("GET", "/recipes")}
 
 
@@ -510,7 +520,7 @@ def list_recipes(server, args, cancelled):
     "list_revisions",
     "List revisions",
     "read",
-    "List a recipe's immutable revisions, newest first, with their parents, "
+    "List a workflow's immutable revisions, newest first, with their parents, "
     "authors and times.",
     {"recipe": RECIPE},
     ["recipe"],
@@ -525,7 +535,7 @@ def list_revisions(server, args, cancelled):
     "Get revision",
     "read",
     "Fetch a published revision: its source, stored fixtures and a lock handle "
-    "with each step's pins. To change the recipe, edit this source and test "
+    "with each step's pins. To change the workflow, edit this source and test "
     "and publish it with this lock and base set to this revision. "
     "Argument-only edits keep their pins.",
     {"recipe": RECIPE, "revision": REVISION},
@@ -556,7 +566,7 @@ def get_revision(server, args, cancelled):
     "read",
     "Preview a published revision with optional inputs: its calls with "
     "resolved arguments, write set and write approval, whether it is the "
-    "recipe's head and whether it can run now. Show the user its write steps "
+    "workflow's head and whether it can run now. Show the user its write steps "
     "and destinations before submit_run.",
     {"recipe": RECIPE, "revision": REVISION, "inputs": INPUTS},
     ["recipe", "revision"],
@@ -573,7 +583,7 @@ def preview_revision(server, args, cancelled):
     "List runs",
     "read",
     "List runs newest first, without inputs or outputs, optionally filtered by "
-    "recipe and state. For the next page, pass the previous result's next as "
+    "workflow and state. For the next page, pass the previous result's next as "
     "before.",
     {
         "recipe": RECIPE,
@@ -635,7 +645,7 @@ def get_run(server, args, cancelled):
     "List events",
     "read",
     "List workspace events: runs that reached a final state and triggers "
-    "that paused. Each names the recipe, revision, run and trigger, the "
+    "that paused. Each names the workflow, revision, run and trigger, the "
     "final state and, when a run didn't succeed, the step and diagnostic "
     "code. Pass the cursor from the previous call to get later events, "
     "oldest first; without one, get the most recent events. Set "
@@ -692,10 +702,10 @@ def list_connections(server, args, cancelled):
 
 
 @tool(
-    "resolve_recipe",
+    "resolve_workflow",
     "Resolve pins",
     "publish",
-    "Resolve a recipe's tool selectors on the server to pinned package "
+    "Resolve a workflow's tool selectors on the server to pinned package "
     "versions, connections and policy versions, against base. Returns a "
     "candidate lock handle, its plan digest and the pin changes to review. "
     "Steps whose selectors are unchanged keep their pins unless refreshed.",
@@ -716,7 +726,7 @@ def list_connections(server, args, cancelled):
     },
     ["source", "base"],
 )
-def resolve_recipe(server, args, cancelled):
+def resolve_workflow(server, args, cancelled):
     source = server.checked(args["source"])
     compiler = Compiler(source, "recipe.py")
     compiler.parse()
@@ -748,13 +758,13 @@ def resolve_recipe(server, args, cancelled):
 
 
 @tool(
-    "publish_recipe",
+    "publish_workflow",
     "Publish revision",
     "publish",
-    "Publish the recipe as a new immutable revision. The server recompiles it, "
+    "Publish the workflow as a new immutable revision. The server recompiles it, "
     "checks that base is still the head, verifies the lock's pins and runs "
-    "every fixture. When pins are added or changed, as for every new recipe, "
-    "pass the plan digest you reviewed from resolve_recipe as "
+    "every fixture. When pins are added or changed, as for every new workflow, "
+    "pass the plan digest you reviewed from resolve_workflow as "
     "accept_plan_digest. Returns the revision, plan digest, write set and the "
     "published lock's handle.",
     {
@@ -765,13 +775,13 @@ def resolve_recipe(server, args, cancelled):
         "accept_plan_digest": {
             "type": "string",
             "pattern": "^[0-9a-f]{64}$",
-            "description": "The reviewed plan digest from resolve_recipe.",
+            "description": "The reviewed plan digest from resolve_workflow.",
         },
     },
     ["source", "base", "lock", "fixtures"],
     changes(destructive=False, idempotent=False),
 )
-def publish_recipe(server, args, cancelled):
+def publish_workflow(server, args, cancelled):
     lock = server.lock(args["lock"])
     compiled = server.compile(args["source"], lock)
     result = server.api(
@@ -809,7 +819,7 @@ def new_request_key(server, args, cancelled):
     "Queue a run of a published revision. Only call this after the user has "
     "reviewed the inputs and authorized the write steps that preview_revision "
     "listed. List those steps in writes and pass the preview's approval; both "
-    "are required for any recipe that writes. Writes aren't undone "
+    "are required for any workflow that writes. Writes aren't undone "
     "automatically. Retrying with the same key and arguments returns the same "
     "run.",
     {
@@ -826,7 +836,7 @@ def new_request_key(server, args, cancelled):
                  "required": ["path", "limit"], "additionalProperties": False},
             ]},
             "uniqueItems": True,
-            "description": "The revision's write steps, exactly as preview_revision lists them in writeSet. Empty for a recipe that only reads.",
+            "description": "The revision's write steps, exactly as preview_revision lists them in writeSet. Empty for a workflow that only reads.",
         },
         "approval": {
             "type": "object",
@@ -957,7 +967,7 @@ def create_schedule(server, args, cancelled):
     "update_trigger",
     "Update trigger",
     "execute",
-    "Pause or resume a trigger, point it at another revision of its recipe "
+    "Pause or resume a trigger, point it at another revision of its workflow "
     "with that revision's approval, or change its fixed inputs or a "
     "schedule's cron and timezone. Pointing it at a revision resumes it. "
     "Doing that, or changing its inputs, cron or timezone, makes you its "
@@ -1137,12 +1147,12 @@ def channel_message(event):
     """A Claude Code channel notification for an event: IDs and codes only."""
     if event.get("type") == "trigger.paused":
         content = (
-            f"Trigger {event['trigger']} for recipe {event['recipe']} "
+            f"Trigger {event['trigger']} for workflow {event['recipe']} "
             f"(revision {event['revision']}) paused with {event.get('code')}."
         )
     else:
         content = (
-            f"Run {event['run']} of recipe {event['recipe']} "
+            f"Run {event['run']} of workflow {event['recipe']} "
             f"(revision {event['revision']}) ended {event['state']}"
         )
         if event.get("code"):
@@ -1471,7 +1481,7 @@ class Server:
             raise ProtocolError(
                 INVALID_PARAMS, "tools/call needs a tool name and an arguments object"
             )
-        entry = TOOLS.get(name)
+        entry = TOOLS.get(LEGACY_TOOLS.get(name, name))
         if entry is None or entry not in self.visible():
             raise ProtocolError(INVALID_PARAMS, f"Unknown tool: {name}")
         problem = best_match(entry.validator.iter_errors(arguments))

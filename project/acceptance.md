@@ -40,11 +40,11 @@ sandbox had network access disabled. The fixed budget was 40 tool calls;
 the largest observed counts were 8 for authoring and 14 for editing.
 
 The original exercise task instructions were preserved. The final harness
-provides generic CLI workflow guidance (validate an existing recipe, search
+provides generic CLI workflow guidance (validate an existing workflow, search
 the catalog, inspect the matching contract, preview, and test). It supplies
 none of the answers or expected tool argument values. This made the
 documented discovery sequence explicit. The initial independent editing
-trials repaired the recipe correctly but frequently skipped the required
+trials repaired the workflow correctly but frequently skipped the required
 catalog search because the qualified tool name already appeared in source.
 The exploratory and intermediate gate summaries are retained for regression
 review. The CLI now also exposes structured catalog repair commands in
@@ -98,7 +98,7 @@ only the infrastructure-interrupted trials.
 
 ## M5 exit run
 
-On 2026-12-21 the remote recipe ran end to end through `orcheo serve`
+On 2026-12-21 the remote workflow ran end to end through `orcheo serve`
 behind a local TLS proxy on macOS. It started with adding the connection
 through the console's API, then ran through a webhook-triggered run that
 failed on a changed tool, to the agent's republished fix and re-pointed
@@ -114,7 +114,7 @@ setup, every step and what it found.
 | Secrets | **Passed** | The provider's tokens appear nowhere in the evidence, the 23 tables, the state files or the logs |
 | Console in a browser | **Passed on loopback** | The browser couldn't trust the run's CA, so the console's pages and its add-and-sign-in form were checked on the server's loopback port ([screenshot](evidence/m5-exit/console-tools.jpg)) |
 
-The run found one bug, now fixed: right after `resolve_recipe` recorded a
+The run found one bug, now fixed: right after `resolve_workflow` recorded a
 changed tool, the MCP server kept serving its cached catalog for up to 30
 seconds.
 
@@ -148,7 +148,7 @@ sandbox. It doesn't change remote calls.
 | R03–R05 | Sequential route, registration-order independence, JSON value preservation, generated native graph names, source-location diagnostics, structured repair commands and rejection of unsupported syntax. |
 | R06 | Five original fixtures, changed-target assertions, observed calls on failure and exact authoring/editing artifacts across the final independent gate. |
 | R07 | Revision publication and base conflicts, fixture coverage, targeted binding refresh, policy changes, pin preservation, stored fixture evidence, compatible upstream patch checks and candidate regressions. |
-| R08 | Explicit write set and revision-specific approvals, cross-recipe approval rejection, duplicate submission payload conflicts, complete request keys and wait exit codes. |
+| R08 | Explicit write set and revision-specific approvals, cross-workflow approval rejection, duplicate submission payload conflicts, complete request keys and wait exit codes. |
 | R09 | Verified tool schemas, legacy notification handling, repeated verification, actual changed-schema rejection, absent release suppression, approved destination restrictions, roots confinement, disabled or revoked access. |
 | R10 | Conservative lost/error write handling, cancel/send race, actual cgroup supervisor takeover with a surviving upstream process, physical PostgreSQL base backups and retained-WAL replay, exact pending and divergent histories, interrupted file replacement and loss acknowledgments, actual VM snapshot and new volume, and old epoch rejection from a fresh CLI. |
 | R11 | Safe provider diagnostics and run evidence, selected outputs, encrypted payload expiry with deduplication preserved. The retained evidence was scanned for the synthetic provider/test secrets and common credential prefixes. |
@@ -243,7 +243,7 @@ open after the OrbStack machine restart probe.
 ## MCP dialect discovery
 
 On 2026-12-27, a synthetic stdio client read the dialect resource, inspected
-tool contracts, validated and previewed the release recipe, tested its
+tool contracts, validated and previewed the release workflow, tested its
 fixture, and changed the export filename and matching fixture. It also
 validated and tested the documented child graph with branching and iteration.
 An in-process HTTP server check verified that dialect reads need no workspace
@@ -256,7 +256,7 @@ restore drill was used. Run the checks as described in the README; database
 and platform dependent tests require their documented prerequisites.
 
 The stdio discovery test also retrieves the examples from the actual
-`validate_recipe` and `test_recipe` tool descriptions, checks their versions
+`validate_workflow` and `test_workflow` tool descriptions, checks their versions
 against `show_node`, and validates and runs the fixture together. The
 2026-12-27 synthetic rerun passed 574 tests with 260 skipped.
 
@@ -267,3 +267,15 @@ connection uses the provider's current tool listing and OAuth permissions.
 Synthetic catalog and fixture checks cover the migrated release and PR examples.
 Live GitHub access, production migration and deployment require separate
 verification on an authorized workspace.
+
+## ORCH-109 · Workflow terminology
+
+On 2026-12-27 the LangGraph semantics check passed all 9 tests and
+`ruff check --select F,E9 src tests` passed. The isolated suite without a
+database passed 608 tests, skipped 267 and deselected the environment-example
+shell test to avoid reading environment files. The skips include database
+tests, Chromium tests and opt-in physical restore drills.
+
+The new checks exercise canonical and legacy MCP calls, permission filtering
+and identical API route handlers. Existing signed locks and stored records
+retain their original fields.

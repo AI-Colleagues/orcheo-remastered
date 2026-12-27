@@ -1,7 +1,7 @@
 # Orcheo
 
-Orcheo compiles a single Python recipe into a reviewed, versioned plan and
-executes its selected MCP tools using LangGraph. The first recipe exports
+Orcheo compiles a single Python workflow into a reviewed, versioned plan and
+executes its selected MCP tools using LangGraph. The first workflow exports
 GitHub release notes to a confined filesystem directory.
 
 The [product requirements](project/requirements.md),
@@ -33,7 +33,7 @@ and export its catalog with `orcheo packages snapshot --out catalog.json`. Set
 `ORCHEO_CATALOG` to that file for offline checks. Unset it to use the bundled
 catalog again.
 
-All commands return one versioned JSON object. The recipe is parsed as an AST
+All commands return one versioned JSON object. The workflow is parsed as an AST
 and cannot issue host Python calls. A fixture supplies all tool responses and
 the exact expected tool targets and arguments. Fixture execution uses the same
 native LangGraph adapter as live execution.
@@ -44,15 +44,15 @@ and 3 for an access or version conflict.
 
 ## Who uses what
 
-People publish recipes, run them and manage triggers and users in the web
+People publish workflows, run them and manage triggers and users in the web
 console; AI agents do their work through the MCP tools. The `orcheo` command
-sets up and administers a service, serves MCP over stdio, and checks recipes
+sets up and administers a service, serves MCP over stdio, and checks workflows
 offline as above. It has no commands to publish, run or manage triggers.
 
 ## Private deployment
 
 See the [operator guide](deploy/README.md) for installing the API and worker
-on Linux, curating MCP server artifacts and connections, publishing a recipe,
+on Linux, curating MCP server artifacts and connections, publishing a workflow,
 approving a write, and recovering interrupted execution. The API listens on
 loopback and accepts a bearer token tied to a grant. Offline authoring needs
 neither the API nor a database. On the service host, `orcheo doctor --json`
@@ -75,10 +75,10 @@ uv run orcheo grants apply ada --permission read --permission publish --permissi
 ```
 
 Email sign-in needs a mail server (see the
-[operator guide](deploy/README.md#sign-in-by-email)). The console shows recipes and their revisions
+[operator guide](deploy/README.md#sign-in-by-email)). The console shows workflows and their revisions
 (plan, source, changes, fixtures and pins), runs and their step outcomes, the
 tool catalog, connections and workspace status. Depending on your grant it
-also publishes recipes, reviews and submits runs, authorizes their write
+also publishes workflows, reviews and submits runs, authorizes their write
 steps, cancels runs, manages schedules and webhooks, pauses and resumes
 execution and runs the compatibility check. The Workspace page lists and
 disconnects agents connected with OAuth, and lets administrators add and
@@ -132,17 +132,17 @@ checks every call:
 
 | Permission | Tools |
 | --- | --- |
-| None | `search_nodes`, `show_node`, `validate_recipe`, `preview_recipe`, `test_recipe` |
+| None | `search_nodes`, `show_node`, `validate_workflow`, `preview_workflow`, `test_workflow` |
 | Any grant | `workspace_status` |
-| read | `list_recipes`, `list_revisions`, `get_revision`, `preview_revision`, `list_runs`, `get_run`, `list_connections` |
-| publish | `resolve_recipe`, `publish_recipe` |
+| read | `list_workflows`, `list_revisions`, `get_revision`, `preview_revision`, `list_runs`, `get_run`, `list_connections` |
+| publish | `resolve_workflow`, `publish_workflow` |
 | execute | `new_request_key`, `submit_run`, `cancel_run` |
 | administer | `pause_execution`, `resume_execution`, `check_runtime` |
 
-Read the `orcheo://dialect` MCP resource for the recipe language, graph rules
+Read the `orcheo://dialect` MCP resource for the workflow language, graph rules
 and runnable examples. It is available without workspace permissions.
 
-Tools take recipe source and fixtures as arguments and never read or write
+Tools take workflow source and fixtures as arguments and never read or write
 files. A lock comes back as a handle such as `lock_3f2a9c0d1e4b5a67`, which
 later calls accept while the server keeps it in memory. Publishing new pins needs
 the reviewed plan digest. A run that writes needs its write steps and the
@@ -152,6 +152,17 @@ connections, approve server builds, acknowledge a loss or install the service.
 The server implements MCP
 2026-07-28 and accepts `initialize` from clients of earlier revisions back to
 2024-11-05.
+
+### Compatibility
+
+Workflow is the product term for a versioned Python source file and its
+published revisions. Existing API clients may continue using `/recipes`,
+the `recipe` request and response fields, and the original MCP tool names
+such as `validate_recipe` and `publish_recipe`. The console also accepts
+existing `#/recipes` bookmarks. New API clients can use the equivalent
+`/workflows` routes. MCP discovery advertises the workflow tool names.
+Signed locks, approvals, stored records and JSON output retain their existing
+field names. A Python source file can have any filename.
 
 ## Acceptance checks
 

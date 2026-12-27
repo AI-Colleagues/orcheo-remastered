@@ -1,4 +1,4 @@
-"""Verify the hosted GitHub OAuth PR reads with the sequential recipe dialect."""
+"""Verify the hosted GitHub OAuth PR reads with the sequential workflow dialect."""
 
 from orcheo import END, START, Input, StateGraph, state, tool
 

@@ -222,7 +222,7 @@ export function mount(root, ctx) {
           { class: "muted" },
           consent
             ? "An AI agent asked to use this workspace on your behalf. Sign in to review its request."
-            : "Review recipes, run approved revisions and inspect what happened.",
+            : "Review workflows, run approved revisions and inspect what happened.",
         ),
         notice ? callout("info", notice) : null,
         getToken() ? callout("info", "You're already signed in in this tab.", h("p", null, h("a", { href: "#/" }, "Go to the overview"))) : null,

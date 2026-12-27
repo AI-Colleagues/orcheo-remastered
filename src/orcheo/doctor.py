@@ -909,7 +909,7 @@ def check_connections(report, env, profiles, conn, workspace):
                 "PACKAGE_NAME_IN_USE",
                 "This registered package is ignored: the bundled browser server "
                 "has its name and version. Register it under another name, add "
-                "a connection to it and publish its recipes again.",
+                "a connection to it and publish its workflows again.",
             )
     rows = conn.execute(
         "SELECT a.alias, c.record FROM connections c LEFT JOIN aliases a "
@@ -956,7 +956,7 @@ def check_connections(report, env, profiles, conn, workspace):
                 name,
                 "fail",
                 "SERVER_PROFILE_UNAVAILABLE",
-                "Local GitHub support was retired. Migrate the recipe to a "
+                "Local GitHub support was retired. Migrate the workflow to a "
                 "hosted GitHub connection as described in the operator guide.",
             )
             continue

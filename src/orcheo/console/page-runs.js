@@ -18,7 +18,7 @@ export function mount(root, ctx) {
     recipe: ctx.query.get("recipe") ?? "",
     state: STATES.some(([value]) => value === ctx.query.get("state")) ? ctx.query.get("state") : "",
   };
-  const recipeSelect = h("select", { id: "filter-recipe", class: "select" }, h("option", { value: "" }, "All recipes"));
+  const recipeSelect = h("select", { id: "filter-recipe", class: "select" }, h("option", { value: "" }, "All workflows"));
   if (filters.recipe) recipeSelect.append(h("option", { value: filters.recipe, selected: true }, filters.recipe));
   const stateSelect = h(
     "select",
@@ -55,7 +55,7 @@ export function mount(root, ctx) {
         h(
           "div",
           { class: "filters" },
-          h("div", { class: "filter" }, h("label", { class: "label", for: "filter-recipe" }, "Recipe"), recipeSelect),
+          h("div", { class: "filter" }, h("label", { class: "label", for: "filter-recipe" }, "Workflow"), recipeSelect),
           h("div", { class: "filter" }, h("label", { class: "label", for: "filter-state" }, "State"), stateSelect),
         ),
         body,
@@ -124,7 +124,7 @@ export function mount(root, ctx) {
         empty: emptyState({
           icon: "runs",
           title: filtered ? "No runs match these filters" : "No runs yet",
-          body: filtered ? "Try another recipe or state." : "Open a recipe revision and choose Run to submit one.",
+          body: filtered ? "Try another workflow or state." : "Open a workflow revision and choose Run to submit one.",
         }),
       }),
     );

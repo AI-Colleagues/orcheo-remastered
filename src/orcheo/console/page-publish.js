@@ -47,7 +47,7 @@ graph.add_node("read", read(value=state.value))
 graph.add_edge(START, "read")
 graph.add_edge("read", END)
 
-workflow = graph.compile(name="my-recipe", output={"result": state.read})
+workflow = graph.compile(name="my-workflow", output={"result": state.read})
 `;
 
 const PIN_MODES = [
@@ -59,12 +59,12 @@ const PIN_MODES = [
 export function mount(root, ctx) {
   const recipe = ctx.params.recipe ?? null;
   const from = ctx.query.get("from");
-  ctx.setTitle(recipe ? `New revision of ${recipe}` : "New recipe");
+  ctx.setTitle(recipe ? `New revision of ${recipe}` : "New workflow");
   const header = pageHeader({
-    eyebrow: recipe ? "Recipe" : null,
-    title: recipe ? `New revision of ${recipe}` : "New recipe",
-    back: recipe ? { href: href.recipe(recipe), label: recipe } : { href: "#/recipes", label: "Recipes" },
-    subtitle: "Check the plan the recipe compiles to, then publish it with fixtures that show what it does. Neither step calls a tool.",
+    eyebrow: recipe ? "Workflow" : null,
+    title: recipe ? `New revision of ${recipe}` : "New workflow",
+    back: recipe ? { href: href.recipe(recipe), label: recipe } : { href: "#/workflows", label: "Workflows" },
+    subtitle: "Check the plan the workflow compiles to, then publish it with fixtures that show what it does. Neither step calls a tool.",
   });
   if (!ctx.can("publish")) {
     root.append(header, callout("warning", "Publishing needs the publish permission", h("p", null, "Ask an administrator of this workspace.")));
@@ -107,7 +107,7 @@ export function mount(root, ctx) {
     // Counts edits, so a reply for text that has since changed is never shown.
     let edits = 0;
 
-    const source = h("textarea", { class: "input mono code-editor", rows: 22, spellcheck: "false", placeholder: EXAMPLE, "aria-label": "Recipe source" });
+    const source = h("textarea", { class: "input mono code-editor", rows: 22, spellcheck: "false", placeholder: EXAMPLE, "aria-label": "Workflow source" });
     source.value = draft.source;
     const pins = h("select", { class: "select" }, PIN_MODES.map(([value, label]) => h("option", { value }, label)));
     pins.value = draft.pins;
@@ -118,7 +118,7 @@ export function mount(root, ctx) {
     const notice = h("div", { "aria-live": "polite" });
     const pinsField = h("div", { class: "field" }, h("label", { class: "label", for: (pins.id = uid("pins")) }, "Tool versions and policies"), pins);
     const catalogHint = h("p", { class: "hint" }, "Look up tools and their arguments in the ", h("a", { href: "#/catalog" }, "catalog"), ". Each connection's name is its alias.");
-    const check = button("Check recipe", { kind: "primary", onClick: runCheck });
+    const check = button("Check workflow", { kind: "primary", onClick: runCheck });
     const publishButton = button("Publish revision", { kind: "primary", iconName: "commit", onClick: publish, disabled: true });
     const addStarting = button("Add a starting fixture", { onClick: addFixture, disabled: true });
 
@@ -131,7 +131,7 @@ export function mount(root, ctx) {
       edits += 1;
       draft.source = source.value;
       draft.pins = pins.value;
-      if (checked || checking) replace(review, callout("info", "The recipe changed", h("p", null, "Check it again before publishing.")));
+      if (checked || checking) replace(review, callout("info", "The workflow changed", h("p", null, "Check it again before publishing.")));
       checked = null;
       checking = false;
       accepted = false;
@@ -158,7 +158,7 @@ export function mount(root, ctx) {
     function headMoved() {
       return callout(
         "warning",
-        "The recipe's head changed since you started this draft",
+        "The workflow's head changed since you started this draft",
         h("p", null, "Your text is unchanged and still builds on ", revisionLink(draft.base, "what you started from"), ". Compare it with ", revisionLink(head, "the new head"), " before building on that."),
         button("Build on the new head", {
           size: "sm",
@@ -174,7 +174,7 @@ export function mount(root, ctx) {
       if (contents(draft) !== draft.loaded) {
         const confirmed = await confirmDialog({
           title: "Discard this draft?",
-          body: h("p", null, "Its unpublished recipe text and fixtures are lost."),
+          body: h("p", null, "Its unpublished workflow text and fixtures are lost."),
           confirmLabel: "Discard",
           tone: "danger",
         });
@@ -186,7 +186,7 @@ export function mount(root, ctx) {
 
     async function runCheck() {
       if (!source.value.trim()) {
-        replace(review, callout("danger", "Write or paste a recipe first"));
+        replace(review, callout("danger", "Write or paste a workflow first"));
         return;
       }
       changed();
@@ -248,7 +248,7 @@ export function mount(root, ctx) {
       const name = /\bname\s*=\s*["']([a-z0-9][a-z0-9-]*)["']/.exec(source.value)?.[1];
       return callout(
         "warning",
-        "A recipe with this name already exists",
+        "A workflow with this name already exists",
         h("p", null, "Change the name in compile(...), or publish this as a new revision of it."),
         name ? button(`Continue as a revision of ${name}`, { size: "sm", onClick: () => continueAs(name, current) }) : null,
       );
@@ -283,17 +283,17 @@ export function mount(root, ctx) {
       return [
         card({
           title: "Plan",
-          subtitle: "What this recipe compiles to against the workspace's connections and tools.",
+          subtitle: "What this workflow compiles to against the workspace's connections and tools.",
           body: [
             kv([
-              ["Recipe", h("code", null, lock.recipe)],
-              ["Builds on", base === "new" ? h("span", { class: "muted" }, "Nothing, this creates the recipe") : idValue(base, { href: href.revision(lock.recipe, base) })],
+              ["Workflow", h("code", null, lock.recipe)],
+              ["Builds on", base === "new" ? h("span", { class: "muted" }, "Nothing, this creates the workflow") : idValue(base, { href: href.revision(lock.recipe, base) })],
               ["Plan digest", idValue(result.planDigest, { length: 16 })],
               ["Write steps", writeSetChips(writeSet(plan))],
             ]),
             notes.length ? callout("info", "Compiler notes", h("ul", { class: "plain-list" }, notes.map((note) => h("li", null, diagnosticLine(note), describe(note.code).hint ? h("p", { class: "hint" }, describe(note.code).hint) : null)))) : null,
             h("h3", { class: "section-title" }, "Inputs"),
-            schemaTable(plan.inputs, { empty: "This recipe takes no inputs." }),
+            schemaTable(plan.inputs, { empty: "This workflow takes no inputs." }),
             h("h3", { class: "section-title" }, "Route"),
             routeFlow(plan),
           ],
@@ -336,7 +336,7 @@ export function mount(root, ctx) {
         fixtureList,
         draft.fixtures.length
           ? draft.fixtures.map(fixtureEditor)
-          : h("p", { class: "muted" }, "No fixtures yet. Check the recipe, then add a starting fixture and correct it."),
+          : h("p", { class: "muted" }, "No fixtures yet. Check the workflow, then add a starting fixture and correct it."),
       );
     }
 
@@ -387,7 +387,7 @@ export function mount(root, ctx) {
       replace(
         fixtureNote,
         /[:,[]-?\d+\.0[,}\]]/.test(checked.lockText)
-          ? callout("warning", "This recipe has a decimal such as 1.0", h("p", null, "A starting fixture writes it as 1, which doesn't match. Put the .0 back where a fixture asserts it."))
+          ? callout("warning", "This workflow has a decimal such as 1.0", h("p", null, "A starting fixture writes it as 1, which doesn't match. Put the .0 back where a fixture asserts it."))
           : callout("info", "Read every value before publishing", h("p", null, "The sample values are placeholders. Change them to what each call should really receive and return.")),
       );
     }
@@ -526,7 +526,7 @@ export function mount(root, ctx) {
       root,
       header,
       card({
-        title: "Recipe",
+        title: "Workflow",
         body: h(
           "div",
           { class: "input-form input-form-wide" },

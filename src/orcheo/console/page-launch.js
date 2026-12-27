@@ -75,7 +75,7 @@ export function mount(root, ctx) {
       "form",
       { class: "input-form", novalidate: true },
       previous && fields.length ? h("p", { class: "hint" }, "Filled in from run ", h("a", { class: "mono", href: href.run(from) }, shortId(from, 12)), ". Review them before running again.") : null,
-      fields.length ? fields.map((field) => field.element) : h("p", { class: "muted" }, "This recipe takes no inputs."),
+      fields.length ? fields.map((field) => field.element) : h("p", { class: "muted" }, "This workflow takes no inputs."),
       formFeedback,
       h("div", { class: "form-actions" }, reviewButton),
     );

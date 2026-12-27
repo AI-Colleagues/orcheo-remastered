@@ -306,10 +306,10 @@ def main():
     )
     names = [t["name"] for t in agent.send("tools/list", {})["tools"]]
     note("agent tools touching connections", tools=[n for n in names if "connection" in n or "remote" in n])
-    validated = agent.tool("validate_recipe", source=SOURCE)
-    resolved = agent.tool("resolve_recipe", source=SOURCE, base="new")
+    validated = agent.tool("validate_workflow", source=SOURCE)
+    resolved = agent.tool("resolve_workflow", source=SOURCE, base="new")
     published = agent.tool(
-        "publish_recipe",
+        "publish_workflow",
         source=SOURCE,
         base="new",
         lock=resolved["lock"],
@@ -400,21 +400,21 @@ def main():
     head = published["revision"]
     failed_step = next(s for s in run2["steps"] if s["step"] == "file")
     try:
-        agent.tool("resolve_recipe", source=SOURCE, base=head, refresh_steps=[failed_step["step"]])
+        agent.tool("resolve_workflow", source=SOURCE, base=head, refresh_steps=[failed_step["step"]])
         raise AssertionError("the unchanged recipe resolved")
     except AgentError as error:
         [detail] = error.args[0]["diagnostics"]
     shown = agent.tool("show_node", tool="linear.create_issue")
-    validated = agent.tool("validate_recipe", source=FIXED)
+    validated = agent.tool("validate_workflow", source=FIXED)
     note(
         "agent learned the change",
         resolveUnchanged={k: detail.get(k) for k in ("code", "path", "expected", "missing")},
         showNode={"version": shown["version"], "required": shown["arguments"]["required"]},
         validateFix=validated.get("ok", True),
     )
-    refreshed = agent.tool("resolve_recipe", source=FIXED, base=head, refresh_steps=["file"])
+    refreshed = agent.tool("resolve_workflow", source=FIXED, base=head, refresh_steps=["file"])
     republished = agent.tool(
-        "publish_recipe",
+        "publish_workflow",
         source=FIXED,
         base=head,
         lock=refreshed["lock"],

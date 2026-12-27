@@ -252,3 +252,22 @@ def test_each_diagnostic_has_one_console_message():
         "MCP_HTTP_ERROR",
         "MCP_INVALID_TOOL_LIST",
     } <= set(codes)
+
+
+def test_workflow_api_routes_share_legacy_handlers():
+    from orcheo.api import API
+
+    for method, suffix in (
+        ("GET", ""),
+        ("POST", "/resolve"),
+        ("POST", "/example/resolve"),
+        ("GET", "/example/revisions"),
+        ("POST", "/example/revisions"),
+        ("GET", "/example/revisions/r_1"),
+        ("POST", "/example/revisions/r_1/preview"),
+    ):
+        current, current_params, current_query = API.find(method, "/workflows" + suffix)
+        legacy, legacy_params, legacy_query = API.find(method, "/recipes" + suffix)
+        assert current is legacy
+        assert current_params == legacy_params
+        assert current_query == legacy_query

@@ -3,13 +3,13 @@ import { button, card, emptyState, errorCallout, h, loading, pageHeader, plural,
 import { href, writeSetChips } from "./views.js";
 
 export function mount(root, ctx) {
-  ctx.setTitle("Recipes");
+  ctx.setTitle("Workflows");
   const body = h("div", null, loading());
   root.append(
     pageHeader({
-      title: "Recipes",
-      subtitle: "Published recipes, their head revisions and latest runs.",
-      actions: ctx.can("publish") ? button("New recipe", { kind: "primary", href: href.publish() }) : null,
+      title: "Workflows",
+      subtitle: "Published workflows, their head revisions and latest runs.",
+      actions: ctx.can("publish") ? button("New workflow", { kind: "primary", href: href.publish() }) : null,
     }),
     card({ body }),
   );
@@ -27,7 +27,7 @@ export function mount(root, ctx) {
 
   function render(recipes) {
     const columns = [
-      { label: "Recipe", render: (item) => h("a", { class: "strong", href: href.recipe(item.recipe) }, item.recipe) },
+      { label: "Workflow", render: (item) => h("a", { class: "strong", href: href.recipe(item.recipe) }, item.recipe) },
       {
         label: "Head revision",
         render: (item) =>
@@ -57,13 +57,13 @@ export function mount(root, ctx) {
       });
     }
     return table({
-      caption: "Recipes",
+      caption: "Workflows",
       columns,
       rows: recipes,
       empty: emptyState({
         icon: "recipes",
-        title: "No recipes published yet",
-        body: ctx.can("publish") ? "Choose New recipe to write one, check its plan and publish it." : "Someone with publish access can add one here, or an agent can.",
+        title: "No workflows published yet",
+        body: ctx.can("publish") ? "Choose New workflow to write one, check its plan and publish it." : "Someone with publish access can add one here, or an agent can.",
       }),
     });
   }

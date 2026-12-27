@@ -10,7 +10,7 @@ END = "__end__"
 
 
 def _declaration(*args, **kwargs):
-    raise RuntimeError("Compile this recipe with the orcheo CLI.")
+    raise RuntimeError("Compile this workflow with the orcheo CLI.")
 
 
 tool = _declaration
@@ -23,7 +23,7 @@ item = _declaration
 
 class _State:
     def __getattr__(self, _name):
-        raise RuntimeError("Compile this recipe with the orcheo CLI.")
+        raise RuntimeError("Compile this workflow with the orcheo CLI.")
 
 
 state = _State()

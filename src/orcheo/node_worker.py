@@ -25,7 +25,7 @@ def main():
     threading.Thread(target=watch_memory, daemon=True).start()
     code = sys.stdin.buffer.read(4 * 1024 * 1024 + 1)
     if len(code) > 4 * 1024 * 1024:
-        return 73
+        os._exit(73)
     try:
         from wasmtime import Config, Engine, ExitTrap, Func, FuncType, Linker, Module, Store, Trap, TrapCode, ValType, WasiConfig
         from .nodes import MAX_OUTPUT, provenance
@@ -77,25 +77,29 @@ def main():
             instance = linker.instantiate(store, module)
             start = instance.exports(store).get("_start")
             if not isinstance(start, Func):
-                return 74
+                os._exit(74)
             start(store)
         except Trap as exc:
             if exc.trap_code in (TrapCode.OUT_OF_FUEL, TrapCode.INTERRUPT):
-                return 73
-            return 74
+                os._exit(73)
+            os._exit(74)
         except ExitTrap as exc:
             if exc.code:
-                return 74
+                os._exit(74)
         finally:
             timer.cancel()
             timer.join()
         if stderr:
-            return 74
+            os._exit(74)
         sys.stdout.buffer.write(stdout)
-        return 0
+        sys.stdout.buffer.flush()
+        # Wasmtime's WASI output callbacks can run on Tokio threads. Exit
+        # while the engine and Python interpreter are still alive, avoiding
+        # callback races during interpreter shutdown in this one-shot process.
+        os._exit(0)
     except Exception:
         # Never pass guest output, source or host exception text to the caller.
-        return 74
+        os._exit(74)
 
 
 if __name__ == "__main__":

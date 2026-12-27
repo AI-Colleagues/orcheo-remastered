@@ -1,5 +1,6 @@
 import ast
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -44,6 +45,19 @@ def test_parent_deadline_terminates_guest(monkeypatch):
     with pytest.raises(Diagnostic) as exc:
         nodes.guest("print('private')")
     assert exc.value.data == {"code": "NODE_LIMIT"}
+
+
+def test_concurrent_guest_processes_exit_cleanly():
+    def run(index):
+        if index % 2:
+            with pytest.raises(Diagnostic) as exc:
+                guest("raise Exception('private')")
+            assert exc.value.data == {"code": "NODE_FAILED"}
+        else:
+            assert guest(f"print({index})") == f"{index}\n"
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(run, range(16)))
 
 
 def test_custom_nodes_run_in_fixtures_and_cannot_be_stubbed():

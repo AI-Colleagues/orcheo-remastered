@@ -1,4 +1,4 @@
-"""Proposed graph syntax. The Slack tool name and fields need a live listing."""
+"""Review pull requests and file tickets. The Slack binding remains a placeholder."""
 
 from orcheo import END, START, StateGraph, each, item, node, state, tool
 

@@ -52,6 +52,8 @@ const MESSAGES = {
   NODE_LIMIT: ["Custom node limit reached", "Reduce the computation or output size."],
   NODE_FAILED: ["Custom node failed", "The isolated computation failed."],
   NODE_INVALID_RESULT: ["Invalid custom node output", "The isolated computation did not return valid JSON."],
+  INVALID_WRITE_LIMIT: ["Invalid write limit", "Review the write paths and their invocation limits."],
+  ITEM_LIMIT: ["Too many items", "Reduce the number of items in the collection."],
   INVALID_PERMISSIONS: ["That name or permission isn't valid"],
   INVALID_REQUEST: ["The server rejected the request as malformed"],
   INVALID_REQUEST_KEY: ["Invalid request key", "Request keys have the form <epoch>:<32 hex characters>."],

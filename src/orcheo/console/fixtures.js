@@ -11,6 +11,7 @@ const entries = (expr) => Object.entries(expr.$object ?? expr);
 // An argument or output expression with its state references filled in,
 // or undefined when a value it needs is missing.
 export function evaluate(expr, state) {
+  if (expr && typeof expr === "object" && expr.$item === true) return state.$item;
   if (isReference(expr)) {
     let value = state;
     for (const part of expr.$state) {
@@ -32,7 +33,11 @@ export function evaluate(expr, state) {
 }
 
 function contractOf(lock, step) {
-  const { tool, pin } = lock.plan.steps[step];
+  return contractFor(lock, lock.plan.steps[step]);
+}
+
+function contractFor(lock, definition) {
+  const { tool, pin } = definition;
   const dot = tool.indexOf(".");
   const manifest = lock.manifests.find((item) => item.package === tool.slice(0, dot) && item.version === pin.version);
   return manifest?.tools?.[tool.slice(dot + 1)];
@@ -118,15 +123,54 @@ function sampleResult(schema, paths) {
 export function fixtureSkeleton(lock) {
   const { plan } = lock;
   const inputs = Object.fromEntries(Object.entries(plan.inputs.properties ?? {}).map(([name, schema]) => [name, sample(schema, name)]));
-  const state = { ...inputs };
   const steps = {};
-  for (const name of plan.route) {
-    const args = evaluate(plan.steps[name].args, state) ?? {};
-    const returns = sampleResult(contractOf(lock, name)?.result, pathsRead(plan, name));
-    state[name] = returns;
-    steps[name] = { expectTarget: targetFor(lock, name), expectArgs: args, returns };
+  const calls = [];
+  function simulate(current, values, prefix = []) {
+    const state = { ...values };
+    const done = new Set(["__start__"]);
+    const enabled = new Set();
+    function advance() {
+      for (const edge of current.graph?.edges ?? []) {
+        const from = Array.isArray(edge.from) ? edge.from : [edge.from];
+        if (from.every((name) => done.has(name))) enabled.add(edge.to);
+      }
+      for (const branch of current.graph?.branches ?? []) {
+        if (!done.has(branch.from)) continue;
+        const equal = JSON.stringify(evaluate(branch.test.left, state)) === JSON.stringify(branch.test.right);
+        enabled.add((branch.test.op === "eq" ? equal : !equal) ? branch.true : branch.false);
+      }
+    }
+    advance();
+    for (const name of current.route) {
+      if (current.graph && !enabled.has(name)) continue;
+      const step = current.steps[name];
+      if (step.each) {
+        const items = evaluate(step.each.over, state) ?? [];
+        state[name] = Array.isArray(items) ? items.map((item, index) => {
+          const bound = Object.fromEntries(Object.entries(step.each.inputs).map(([key, expr]) => [key, evaluate(expr, { ...state, $item: item })]));
+          return simulate(step.each.plan, bound, [...prefix, name, index]);
+        }) : [];
+      } else {
+        const args = evaluate(step.args, state) ?? {};
+        const returns = sampleResult(contractFor(lock, step)?.result, pathsRead(current, name));
+        state[name] = returns;
+        if (!step.custom) {
+          const path = [...prefix, name];
+          const key = path.length === 1 ? name : JSON.stringify(path);
+          const target = { tool: step.tool, connection: step.pin.connection };
+          if (contractFor(lock, step)?.decoder !== "remote") target.version = step.pin.version;
+          if ("connectionId" in step.pin) target.connectionId = step.pin.connectionId;
+          steps[key] = { expectTarget: target, expectArgs: args, returns };
+          calls.push(key);
+        }
+      }
+      done.add(name);
+      advance();
+    }
+    return evaluate(current.output, state);
   }
-  return { inputs, steps, expectCalls: [...plan.route], expectOutputs: evaluate(plan.output, state) ?? {} };
+  const outputs = simulate(plan, inputs);
+  return { inputs, steps, expectCalls: calls, expectOutputs: outputs ?? {} };
 }
 
 // What the recipe would return, given every result a fixture supplies.

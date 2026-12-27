@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, TypedDict
+import operator
+from typing import Annotated, Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Send
 from langsmith import tracing_context
 
 from .catalog import Catalog
@@ -13,6 +15,9 @@ from .compiler import (
     END as GRAPH_END,
     START as GRAPH_START,
     children,
+    invocation_key,
+    MAX_ITEMS,
+    MAX_INVOCATIONS,
     reference,
     server_validator,
     validate_inputs,
@@ -82,7 +87,7 @@ def check_result(contract, result, step):
 
 class Executor:
     def stop(self):
-        pass
+        self._halted = True
 
     async def invoke(self, step, definition, contract, args):
         raise NotImplementedError
@@ -93,13 +98,15 @@ class Executor:
         return await asyncio.to_thread(invoke, definition["custom"], args)
 
 
-async def execute(plan, manifests, inputs, executor):
+async def execute(plan, manifests, inputs, executor, *, tool_concurrency=8, _prefix=(), _tools=None, _count=None):
     if plan["version"] != IR_VERSION:
         raise Diagnostic("UNSUPPORTED_IR")
     validate_inputs(inputs, plan["inputs"])
     if exceeds(inputs):
         raise Diagnostic("PAYLOAD_LIMIT")
     catalog = Catalog(manifests)
+    tools = _tools if _tools is not None else asyncio.Semaphore(tool_concurrency)
+    count = _count if _count is not None else [0]
     names = {
         name: f"i{index}"
         for index, name in enumerate(sorted(plan["inputs"]["properties"]), 1)
@@ -113,25 +120,86 @@ async def execute(plan, manifests, inputs, executor):
 
     def node_for(step):
         definition = plan["steps"][step]
+        if "each" in definition:
+            config = definition["each"]
+
+            async def collect(native):
+                state = {name: native[key] for name, key in names.items() if key in native}
+                key = invocation_key((*_prefix, step))
+                items = resolve_value(config["over"], state, key, f"/steps/{key}/over")
+                if not isinstance(items, list):
+                    raise Diagnostic("INVALID_ARGUMENT_VALUE", step=key)
+                if len(items) > MAX_ITEMS:
+                    raise Diagnostic("ITEM_LIMIT", step=key)
+                count[0] += len(items)
+                if count[0] > MAX_INVOCATIONS:
+                    raise Diagnostic("ITEM_LIMIT", step=key)
+                if not items:
+                    return {names[step]: []}
+                slots = asyncio.Semaphore(config["concurrency"])
+
+                class MapState(TypedDict, total=False):
+                    rows: Annotated[list, operator.add]
+                    index: int
+                    item: Any
+
+                def dispatch(_):
+                    return [Send("child", {"index": i, "item": item}) for i, item in enumerate(items)]
+
+                async def child(packet):
+                    async with slots:
+                        def bind(expr):
+                            if expr == {"$item": True}:
+                                return packet["item"]
+                            if reference(expr):
+                                return resolve_value(expr, state, step, f"/steps/{step}/inputs")
+                            if isinstance(expr, dict):
+                                return {k: bind(v) for k, v in children(expr)}
+                            if isinstance(expr, list):
+                                return [bind(v) for v in expr]
+                            return expr
+
+                        child_inputs = {k: bind(v) for k, v in config["inputs"].items()}
+                        result = await execute(config["plan"], manifests, child_inputs, executor,
+                                               _prefix=(*_prefix, step, packet["index"]), _tools=tools, _count=count)
+                        return {"rows": [(packet["index"], result)]}
+
+                mapping = StateGraph(MapState)
+                mapping.add_node("child", child)
+                mapping.add_conditional_edges(START, dispatch)
+                mapping.add_edge("child", END)
+                mapped = await mapping.compile().ainvoke({}, config={"recursion_limit": 5})
+                return {names[step]: [value for _, value in sorted(mapped["rows"])]}
+
+            return collect
         _, contract = catalog.resolve(definition["tool"], definition["pin"]["version"])
 
         async def invoke(native):
+            path = (*_prefix, step)
+            key = invocation_key(path)
             state = {name: native[key] for name, key in names.items() if key in native}
             args = {
                 key: resolve_value(
-                    value, state, step, f"/steps/{step}/args/{pointer(key)}"
+                    value, state, invocation_key(path), f"/steps/{invocation_key(path)}/args/{pointer(key)}"
                 )
                 for key, value in definition["args"].items()
             }
-            check_arguments(contract, args, step)
-            task = asyncio.create_task(
-                executor.invoke_custom(step, definition, args)
-                if "custom" in definition else executor.invoke(step, definition, contract, args)
-            )
+            check_arguments(contract, args, key)
+            invocation = {**definition, "_invocation": list(path)}
+
+            async def call():
+                async with tools:
+                    if getattr(executor, "_halted", False):
+                        raise Diagnostic("RUN_CANCELLED", step=key)
+                    if "custom" in definition:
+                        return await executor.invoke_custom(key, invocation, args)
+                    return await executor.invoke(key, invocation, contract, args)
+
+            task = asyncio.create_task(call())
             tasks.add(task)
             try:
                 result = await asyncio.shield(task)
-                check_result(contract, result, step)
+                check_result(contract, result, key)
                 return {names[step]: result}
             finally:
                 if task.done():
@@ -139,8 +207,17 @@ async def execute(plan, manifests, inputs, executor):
 
         return invoke
 
+    def guarded(fn):
+        async def run(native):
+            try:
+                return await fn(native)
+            except BaseException:
+                executor.stop()
+                raise
+        return run
+
     for step in plan["route"]:
-        graph.add_node(names[step], node_for(step))
+        graph.add_node(names[step], guarded(node_for(step)))
     if "graph" not in plan:
         previous = START
         for step in plan["route"]:
@@ -279,7 +356,10 @@ async def test_fixture(plan, manifests, fixture):
             raise
         workflow_diagnostics.append(exc.data)
         outcome = "failed"
-    if runner.calls != fixture["expectCalls"]:
+    nested = any(key.startswith("[") for key in (*runner.calls, *fixture["expectCalls"]))
+    calls_match = (sorted(runner.calls) == sorted(fixture["expectCalls"])
+                   if nested else runner.calls == fixture["expectCalls"])
+    if not calls_match:
         assertion_diagnostics.append({"code": "FIXTURE_CALLS_MISMATCH"})
     if runner.consumed != set(fixture["steps"]):
         assertion_diagnostics.append({"code": "FIXTURE_UNUSED_STEPS"})

@@ -24,7 +24,7 @@ import {
   toast,
   uid,
 } from "./ui.js";
-import { href, routeFlow } from "./views.js";
+import { href, routeFlow, writeLabel, writePath } from "./views.js";
 
 const MISSING = Symbol("missing");
 // Errors after which the request may or may not have reached the service.
@@ -183,7 +183,7 @@ export function mount(root, ctx) {
       const writes = preview.writeSet;
       const calls = Object.fromEntries(preview.calls.map((call) => [call.step, call]));
       const checks = writes.map((step) => {
-        const call = calls[step];
+        const call = calls[writePath(step)];
         const id = uid(`authorize-${step}`);
         const box = h("input", { type: "checkbox", id, class: "checkbox" });
         const literal = Object.entries(call.args).filter(([, value]) => !(value && typeof value === "object"));
@@ -196,7 +196,7 @@ export function mount(root, ctx) {
             h(
               "label",
               { for: id },
-              h("span", { class: "authorize-title" }, "Authorize ", h("code", null, step), " to call ", h("code", null, call.tool), " via ", h("code", null, call.pin?.connection ?? "default")),
+              h("span", { class: "authorize-title" }, "Authorize ", h("code", null, writeLabel(step)), " to call ", h("code", null, call.tool), " via ", h("code", null, call.pin?.connection ?? "default")),
               literal.length
                 ? h("span", { class: "authorize-detail" }, literal.map(([name, value], index) => [index ? " · " : "", h("span", { class: "muted" }, `${name} `), expressionView(value)]))
                 : null,

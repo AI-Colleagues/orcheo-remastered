@@ -442,6 +442,7 @@ def local_service():
                 os.environ.get("ORCHEO_PAYLOAD_RETENTION_SECONDS", "604800")
             ),
             run_timeout=int(os.environ.get("ORCHEO_RUN_TIMEOUT_SECONDS", "600")),
+            tool_concurrency=int(os.environ.get("ORCHEO_TOOL_CONCURRENCY", "8")),
             credential_key=os.environ.get("ORCHEO_CREDENTIAL_KEY") or None,
             public_url=os.environ.get("ORCHEO_PUBLIC_URL") or None,
             oauth_clients=configured_clients(os.environ),
@@ -626,7 +627,7 @@ def command(args):
     service = local_service()
     if name == "migrate":
         service.storage.migrate()
-        return {"schemaVersion": 6}, [], 0
+        return {"schemaVersion": 7}, [], 0
     if name == "init":
         from .service import check_grant_token, token_hash
 

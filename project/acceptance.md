@@ -227,3 +227,10 @@ binary with synthetic and public snapshot data. The [graph route checks](evidenc
 cover forks, joins and restricted conditions. The full local suite with a
 disposable PostgreSQL 17 database passed 724 tests with 74 skipped on
 2026-12-26. These changes have not been deployed to production.
+
+## M7 verification
+
+The [M7 iteration evidence](evidence/m7/iteration.md) records the offline
+triage, sandbox and PostgreSQL worker checks. The live test-account run
+remains pending. Slack curation and live notification verification were
+excluded by the owner on 2026-12-26.

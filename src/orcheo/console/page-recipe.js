@@ -29,7 +29,7 @@ import {
   tabs,
   timeAgo,
 } from "./ui.js";
-import { href, policySummary, routeFlow, signInKind, writeSetChips } from "./views.js";
+import { flatSteps, href, policySummary, routeFlow, signInKind, writeSet, writeSetChips } from "./views.js";
 
 const TABS = ["plan", "source", "changes", "fixtures", "pins"];
 const PIN_FIELDS = [
@@ -40,10 +40,6 @@ const PIN_FIELDS = [
   ["contractFingerprint", "Contract fingerprint"],
   ["manifestDigest", "Manifest digest"],
 ];
-
-function writeSet(plan) {
-  return plan.route.filter((step) => plan.steps[step].effect === "write");
-}
 
 export function mount(root, ctx) {
   const recipe = ctx.params.recipe;
@@ -290,7 +286,7 @@ export function mount(root, ctx) {
 
   function pinsTab(record) {
     const lock = record.lock;
-    const steps = lock.plan.route.map((name) => ({ name, ...lock.plan.steps[name] }));
+    const steps = flatSteps(lock.plan);
     return [
       card({
         title: "Step pins",
@@ -354,13 +350,13 @@ function remoteTools(item) {
 }
 
 function planChanges(before, after) {
-  const a = before.lock.plan;
-  const b = after.lock.plan;
-  const names = [...new Set([...Object.keys(a.steps), ...Object.keys(b.steps)])].sort();
+  const a = Object.fromEntries(flatSteps(before.lock.plan).map((step) => [step.name, step]));
+  const b = Object.fromEntries(flatSteps(after.lock.plan).map((step) => [step.name, step]));
+  const names = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();
   const rows = [];
   for (const name of names) {
-    const old = a.steps[name];
-    const next = b.steps[name];
+    const old = a[name];
+    const next = b[name];
     if (!old) {
       rows.push({ step: name, change: "Step added", after: h("code", null, next.tool) });
       continue;

@@ -28,7 +28,7 @@ from jsonschema.exceptions import best_match
 from . import __version__
 from .catalog import Catalog
 from .cli import api, api_url, local_catalog
-from .compiler import Compiler, compile_locked, compile_source, preview, write_set
+from .compiler import Compiler, compile_locked, compile_source, flat_steps, preview, write_set
 from .core import MAX_BYTES, Diagnostic, digest, new_id, parse_json
 from .runtime import test_fixtures
 from .schemas import caller_checks
@@ -238,17 +238,17 @@ def failure(detail):
 def pins(lock):
     """Summarize each step's pin in route order for review."""
     plan = lock["plan"]
+    steps = flat_steps(plan)
     return {
         step: {
-            "tool": plan["steps"][step]["tool"],
-            "effect": plan["steps"][step]["effect"],
+            "tool": steps[step]["tool"],
+            "effect": steps[step]["effect"],
             **{
-                key: plan["steps"][step]["pin"].get(key)
+                key: steps[step]["pin"].get(key)
                 for key in ("version", "connection", "connectionId", "policyVersion")
             },
         }
-        for step in plan["route"]
-        if step in plan["steps"]
+        for step in steps
     }
 
 
@@ -801,7 +801,13 @@ def new_request_key(server, args, cancelled):
         "inputs": INPUTS,
         "writes": {
             "type": "array",
-            "items": {"type": "string", "minLength": 1},
+            "items": {"oneOf": [
+                {"type": "string", "minLength": 1},
+                {"type": "object", "properties": {
+                    "path": {"type": "array", "items": {"type": "string"}, "minItems": 2},
+                    "limit": {"type": "integer", "minimum": 1}},
+                 "required": ["path", "limit"], "additionalProperties": False},
+            ]},
             "uniqueItems": True,
             "description": "The revision's write steps, exactly as preview_revision lists them in writeSet. Empty for a recipe that only reads.",
         },

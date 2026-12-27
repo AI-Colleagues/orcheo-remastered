@@ -258,18 +258,6 @@ def test_adapter_generated_node_names_ignore_ir_channel_names():
             "3 positional arguments",
         ),
         (
-            SOURCE.replace("state, tool", "state, tool, node"),
-            "UNSUPPORTED_IMPORT",
-            "node",
-            "Custom @node functions are planned",
-        ),
-        (
-            (ROOT / "project/examples/pr_triage.py").read_text(),
-            "UNSUPPORTED_IMPORT",
-            "each",
-            "Iterating with each and item is planned",
-        ),
-        (
             SOURCE.replace("state, tool", "state as s, tool"),
             "UNSUPPORTED_IMPORT",
             "state",

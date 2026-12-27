@@ -18,5 +18,7 @@ fingerprint. The server requires confidential OAuth with an app client ID
 and secret, so confirm the deployed Orcheo connection supports that setup
 before attempting sign-in.
 
-No issue or message was sent during this curation. The M7 task remains open
-until the Slack contract and the issue and message fixtures are verified.
+The Linear call is covered by the [M7 offline fixtures](iteration.md), using
+the contract verified in M6. Slack curation and live notification verification
+are deferred at the owner's request on 2026-12-26. No issue or message was sent
+during this curation.

@@ -73,3 +73,57 @@ def test_trusted_example_nodes():
         "number": 4, "checks": {"failed": True}, "reviews": {}
     }) == {"number": 4, "status": "ci_failed"}
     assert invoke(functions["render"], {"rows": [{"number": 4, "status": "ready"}]}) == "#4 — ready"
+
+
+def test_malformed_guest_output_is_rejected(monkeypatch):
+    from orcheo import nodes
+
+    function = spec("@node\ndef f(x: int) -> int:\n    return x")
+    for output in ("private traceback", '{"result": 1}\nextra', '{"other": 1}'):
+        monkeypatch.setattr(nodes, "guest", lambda _code: output)
+        with pytest.raises(Diagnostic) as exc:
+            nodes.invoke(function, {"x": 1})
+        assert exc.value.data == {"code": "NODE_INVALID_RESULT"}
+
+
+def test_stored_node_cannot_bypass_ast_validation():
+    from orcheo.core import digest
+
+    function = spec("@node\ndef f(x: int) -> int:\n    return x")
+    function["source"] = "def f(x):\n    import os\n    return x"
+    function["digest"] = digest({k: v for k, v in function.items() if k != "digest"})
+    with pytest.raises(Diagnostic) as exc:
+        invoke(function, {"x": 1})
+    assert exc.value.data["code"] == "INVALID_CUSTOM_NODE"
+
+
+@pytest.mark.parametrize("body,code", [
+    ("return 1 / 0", "NODE_FAILED"),
+    ("while True: pass", "NODE_LIMIT"),
+    ("return 1", "INVALID_NODE_RESULT"),
+])
+def test_failed_custom_node_blocks_dependent_write(body, code):
+    from orcheo.runtime import Executor, execute
+
+    source = f"""from orcheo import StateGraph, START, END, node, state, tool
+@node
+def compute() -> str:
+    {body}
+write = tool("filesystem.write_file", version="1.0.0")
+graph = StateGraph()
+graph.add_node("bad", compute())
+graph.add_node("save", write(path="/exports/x.md", content=state.bad))
+graph.add_edge(START, "bad")
+graph.add_edge("bad", "save")
+graph.add_edge("save", END)
+workflow = graph.compile(name="bad-node", output=state.save)
+"""
+    compiled = compile_source(source)
+
+    class NoWrites(Executor):
+        async def invoke(self, *_):
+            pytest.fail("A dependent write was dispatched")
+
+    with pytest.raises(Diagnostic) as exc:
+        asyncio.run(execute(compiled.plan, compiled.manifests, {}, NoWrites()))
+    assert exc.value.data["code"] == code

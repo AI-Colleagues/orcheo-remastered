@@ -261,10 +261,10 @@ that depends on parallel reads. State comparisons use canonical JSON values.
 
 ### Branches, joins and iteration
 
-The [PR triage recipe](examples/pr_triage.py) illustrates the next stage.
-Its provider contracts are illustrative. The current GitHub server, for
-example, reads check runs and reviews through methods of one
-`pull_request_read` tool, which [M7](plan.md#graph-extensions) adapts. This
+The [PR triage recipe](examples/pr_triage.py) uses the curated GitHub reads
+and the Linear tool verified in M6. Its Slack binding remains a placeholder.
+The [offline harness](checks/m7_triage.py) substitutes a synthetic
+notification tool. This
 is the entire routing block for a single PR.
 
 ```python
@@ -302,6 +302,12 @@ list that exceeds the configured item limit before starting any child.
 A separate workspace limit controls tool calls. LangGraph's inherited
 concurrency setting can also constrain parallel steps inside the child.
 
+The current bounds are 100 items per collection, 10,000 child invocations
+per run, five nested collections and 100 expanded graph steps. The worker's
+tool-call limit defaults to eight and is configured with
+`ORCHEO_TOOL_CONCURRENCY`. Each child has its own state and independent
+transport sessions. Indexed `Send` tasks collect results in input order.
+
 Use the path of step IDs through the graph as the stable write authorization
 identity, expressed as a JSON array. For example, `["rows", "ticket"]`
 identifies the conditional ticket step. Each step invocation also records the
@@ -321,6 +327,12 @@ Exceeding the limit fails before the next write request. A root-level MVP
 write set such as `["save"]` has a limit of one for each step it names. Reject a second dispatch reservation for the same invocation
 path before sending any request, even if its graph-qualified write path
 still has unused approved invocations.
+
+Root writes retain their string IDs. Repeated writes are authorized with
+objects such as `{"path":["rows","ticket"],"limit":5}`. The request digest
+includes the chosen limits. Run records expose each invocation's path,
+including its zero-based collection indices. Schema migration 7 backfills
+the path of existing root records under the workspace history fence.
 
 When any child fails, immediately close the run's in-memory dispatch gate
 and recheck it before each transport send, using the synchronization
@@ -342,7 +354,7 @@ Keep the single-file authoring syntax in [pr_triage.py](examples/pr_triage.py).
 1. Extract the function definition without its decorator using the AST.
    Only the function reaches the guest, so validation rejects references
    to names other than its parameters, locals and MicroPython builtins, and
-   imports outside an allowlist. Compile it with the pinned MicroPython
+   imports and unsupported syntax. Compile it with the pinned MicroPython
    runtime without calling it, so unsupported syntax fails before
    publication. Record its typed signature and source hash in the plan,
    and its runtime versions and WASI artifact digest as provenance.
@@ -377,6 +389,13 @@ responses, so it cannot enforce the guest output budget.
 is not a complete security boundary by itself. Keep it behind an Orcheo
 interface that takes a definition and JSON arguments and returns a JSON
 result, so the runtime can be replaced without changing recipes.
+
+The runner limits guest memory to 16 MiB and fuel to 20 million units.
+The worker has a three-second CPU limit, a five-second parent deadline,
+a 1.5-second epoch deadline and a 64 KiB combined stream budget. Linux
+also limits address space to 1 GiB. A worker watchdog stops processes
+whose peak resident memory exceeds 512 MiB on either platform. No host
+callbacks or filesystem preopens are available.
 
 ### Compilation and execution
 
@@ -2532,6 +2551,8 @@ that introduces it.
 | `MCP_INVALID_RESULT` | A local tool's reply doesn't have the expected shape. |
 | `UNKNOWN_DECODER` | A package names a result decoder that this build lacks. |
 | `INVALID_NODE_RESULT` | A tool's result breaks its result schema. |
+| `INVALID_WRITE_LIMIT` | A write authorization has an invalid path or invocation limit. |
+| `ITEM_LIMIT` | A collection exceeds the maximum number of items. |
 | `INVALID_CUSTOM_NODE` | A custom function uses unsupported syntax or names. |
 | `NODE_RUNTIME_MISMATCH` | The custom node or its runtime differs from its pinned digest. |
 | `NODE_LIMIT` | The isolated custom node exceeded a resource limit. |

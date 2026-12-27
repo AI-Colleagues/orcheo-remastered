@@ -1,0 +1,29 @@
+{
+  "inputs": {
+    "owner": "acme",
+    "repo": "widget",
+    "team": "ORCH",
+    "channel": "engineering"
+  },
+  "steps": {
+    "pulls": {
+      "expectTarget": {
+        "tool": "github.list_pull_requests",
+        "connection": "source",
+        "connectionId": "fixture_github",
+        "version": "1.1.0"
+      },
+      "expectArgs": {
+        "owner": "acme",
+        "repo": "widget"
+      },
+      "returns": {
+        "items": []
+      }
+    }
+  },
+  "expectCalls": [
+    "pulls"
+  ],
+  "expectOutputs": []
+}

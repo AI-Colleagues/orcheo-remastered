@@ -1,5 +1,20 @@
 # Private MVP operator guide
 
+## Upgrade to schema 7
+
+Stop the API and worker for each workspace before installing this build.
+With that workspace's environment loaded, run `orcheo migrate --json` as
+the service account. Migration 7 backfills invocation paths in run history
+under the workspace history fence. Run it once for every workspace sharing
+the database, then run `orcheo doctor --json` and restart the services.
+An unverified history must be recovered before the backfill can proceed.
+
+The worker permits eight concurrent tool calls by default. Set
+`ORCHEO_TOOL_CONCURRENCY` to an integer from 1 to 100 in the workspace
+environment to change the limit. Collection concurrency is set in each
+recipe. Review the graph-qualified write paths and their invocation limits
+when authorizing a batch run.
+
 ## Installation
 
 Follow these steps once per workspace. Run each local `orcheo` command as the

@@ -4,6 +4,7 @@ import os
 import resource
 import sys
 import threading
+import time
 
 
 def main():
@@ -14,6 +15,14 @@ def main():
     # bounded by the store on every platform.
     if sys.platform != "darwin":
         resource.setrlimit(resource.RLIMIT_AS, (1024**3, 1024**3))
+    def watch_memory():
+        while True:
+            maximum = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            if maximum * (1 if sys.platform == "darwin" else 1024) > 512 * 1024**2:
+                os._exit(73)
+            time.sleep(0.025)
+
+    threading.Thread(target=watch_memory, daemon=True).start()
     code = sys.stdin.buffer.read(4 * 1024 * 1024 + 1)
     if len(code) > 4 * 1024 * 1024:
         return 73

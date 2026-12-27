@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 from . import bundled
+from .compiler import flat_steps
 from .core import Diagnostic, canonical, conflict, digest
 from .mcp import StdioSession, build_digest, launch
 from .runtime import check_arguments, check_result, test_fixtures
@@ -199,7 +200,7 @@ def runtime_check(
                         service, binding, step, contract, synthetic=synthetic
                     )
         for record in records:
-            steps = record["lock"]["plan"]["steps"]
+            steps = flat_steps(record["lock"]["plan"])
             if any(
                 bindings.get(step["pin"]["connectionId"], {}).get("removed")
                 for step in steps.values()
@@ -220,6 +221,8 @@ def runtime_check(
             keys = []
             builds = {}
             for step in steps.values():
+                if "custom" in step:
+                    continue
                 pin = step["pin"]
                 binding = selected.get(pin["connectionId"])
                 if binding and binding.get("kind") == "remote":

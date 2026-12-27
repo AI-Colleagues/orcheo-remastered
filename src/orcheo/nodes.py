@@ -8,6 +8,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import signal
 import subprocess
 import sys
 from functools import lru_cache
@@ -69,6 +70,12 @@ def annotation(node):
     if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "list":
         return {"type": "array", "items": annotation(node.slice)}
     invalid()
+
+
+@lru_cache(maxsize=256)
+def validate_guest_source(source):
+    # Compile in the guest without calling the function.
+    guest(source + "\nprint('null')\n")
 
 
 def definition(fn):
@@ -145,8 +152,7 @@ def definition(fn):
         "runtime": provenance(),
     }
     spec["digest"] = digest(spec)
-    # Compile in the guest without calling the function.
-    guest(source + "\nprint('null')\n")
+    validate_guest_source(source)
     return spec
 
 
@@ -169,7 +175,7 @@ def guest(code):
             raise Diagnostic("NODE_LIMIT") from None
     except OSError:
         raise Diagnostic("NODE_FAILED") from None
-    if proc.returncode == 73 or len(out) > MAX_OUTPUT:
+    if proc.returncode in (73, -signal.SIGXCPU) or len(out) > MAX_OUTPUT:
         raise Diagnostic("NODE_LIMIT")
     if proc.returncode != 0:
         raise Diagnostic("NODE_FAILED")
@@ -182,6 +188,7 @@ def guest(code):
 def invoke(spec, args):
     if spec["runtime"] != provenance() or digest({k: v for k, v in spec.items() if k != "digest"}) != spec["digest"]:
         raise Diagnostic("NODE_RUNTIME_MISMATCH")
+    validate_spec(canonical(spec))
     if exceeds(args):
         raise Diagnostic("NODE_LIMIT")
     payload = json.dumps(args, ensure_ascii=True, allow_nan=False)
@@ -198,3 +205,33 @@ def invoke(spec, args):
     except (ValueError, TypeError, RecursionError):
         raise Diagnostic("NODE_INVALID_RESULT") from None
     return value["result"]
+
+
+@lru_cache(maxsize=256)
+def validate_spec(encoded):
+    """Revalidate a stored definition before giving it to the guest."""
+    spec = json.loads(encoded)
+    inverse = {value: key for key, value in TYPES.items()}
+
+    def type_ast(schema):
+        if schema.get("type") == "array" and "items" in schema:
+            return ast.Subscript(value=ast.Name(id="list", ctx=ast.Load()),
+                                 slice=type_ast(schema["items"]), ctx=ast.Load())
+        name = inverse.get(schema.get("type"))
+        if not name:
+            invalid()
+        return ast.Name(id=name, ctx=ast.Load())
+
+    try:
+        body = ast.parse(spec["source"]).body
+        if len(body) != 1 or not isinstance(body[0], ast.FunctionDef):
+            invalid()
+        fn = body[0]
+        fn.decorator_list = [ast.Name(id="node", ctx=ast.Load())]
+        for arg in fn.args.args:
+            arg.annotation = type_ast(spec["arguments"]["properties"][arg.arg])
+        fn.returns = type_ast(spec["result"])
+        if definition(fn) != spec:
+            invalid()
+    except (SyntaxError, KeyError, TypeError, ValueError):
+        invalid()

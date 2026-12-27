@@ -27,7 +27,7 @@ import {
   toast,
   uid,
 } from "./ui.js";
-import { href, routeFlow, writeSetChips } from "./views.js";
+import { href, routeFlow, writePath, writeSet, writeSetChips } from "./views.js";
 
 // Unpublished work, so that looking something up in the catalog doesn't lose
 // it. Held in this page's memory only, for the actor who wrote it. A draft
@@ -55,8 +55,6 @@ const PIN_MODES = [
   ["policies", "Take each connection's current policy"],
   ["all", "Take current tool versions and policies"],
 ];
-
-const writeSet = (plan) => plan.route.filter((name) => plan.steps[name].effect === "write");
 
 export function mount(root, ctx) {
   const recipe = ctx.params.recipe ?? null;
@@ -477,8 +475,9 @@ export function mount(root, ctx) {
 
     function fixtureResults(lock, fixtures, results) {
       const passing = results.filter((item) => item.ok && item.workflowOutcome === "succeeded");
-      const reached = new Set(passing.flatMap((item) => item.observedCalls));
-      const missed = writeSet(lock.plan).filter((step) => !reached.has(step));
+      const reached = new Set(passing.flatMap((item) => item.observedCalls).map((key) =>
+        key.startsWith("[") ? JSON.parse(key).filter((part) => typeof part === "string").join("/") : key));
+      const missed = writeSet(lock.plan).filter((step) => !reached.has(writePath(step)));
       return callout(
         "danger",
         "Nothing was published: the fixtures didn't pass",

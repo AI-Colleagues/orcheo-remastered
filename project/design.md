@@ -257,7 +257,8 @@ that depends on parallel reads. State comparisons use canonical JSON values.
 The [OAuth triage example](examples/pr_triage_oauth.py) uses a remote
 GitHub connection named `source`, with package `github_oauth`. For the
 GitHub-hosted OAuth endpoint, Orcheo adds read-only triage aliases to the
-listed package when the required upstream tools and parameters are present.
+listed package when the required upstream tools and parameters are present
+and both upstream tools declare a true read-only hint.
 The aliases pin the actual upstream fingerprints and apply the same bounded
 pagination, head checks and result normalization for the hosted server.
 Disabling an upstream tool also disables its aliases. Other remote endpoints
@@ -1256,6 +1257,12 @@ server's tools become nodes directly from the list the server publishes, as
 
 The hosted GitHub OAuth connection can add `triage_list_pull_requests`,
 `triage_get_checks` and `triage_get_reviews` to its generated package.
+All three aliases require the expected schemas and a true read-only hint on
+both `list_pull_requests` and `pull_request_read`. If either hint is missing
+or false, the aliases are omitted and the upstream tool retains its normal
+write classification.
+Dispatch also checks the live read-only hint for aliases in older stored
+snapshots, before sending a call.
 The latter two call `pull_request_read` with fixed
 `get_check_runs` and `get_reviews` methods. The checks read also calls
 `get_status` and uses its combined state, since the returned status list can

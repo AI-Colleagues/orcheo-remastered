@@ -46,14 +46,19 @@ def oauth_contracts(tools):
     """Build read-only aliases from the hosted server's actual listing."""
     from importlib.resources import files
     from .core import parse_json
-    from .remote import fingerprint
+    from .remote import fingerprint, read_only
 
     required = {
         "list_pull_requests": {"owner", "repo", "state", "page", "perPage", "fields"},
         "pull_request_read": {"owner", "repo", "pullNumber", "method", "page", "perPage"},
     }
     for name, fields in required.items():
-        schema = tools.get(name, {}).get("inputSchema", {})
+        tool = tools.get(name, {})
+        # Aliases dispatch to these tools while carrying a read effect. Never
+        # grant that effect when the actual listing classifies a tool as write.
+        if not read_only(tool):
+            return {}
+        schema = tool.get("inputSchema", {})
         if not fields <= schema.get("properties", {}).keys():
             return {}
     method_schema = tools["pull_request_read"]["inputSchema"]["properties"]["method"]
@@ -141,6 +146,15 @@ class OAuthSession:
             {self.raw_name(tool): self.raw_args(tool, args)
              for tool, args in (arguments or {}).items()},
         )
+        # Older stored snapshots may contain aliases created without checking
+        # the hint. Refuse them even if their upstream fingerprint still matches.
+        from .remote import read_only
+
+        for tool in expected:
+            if tool in OAUTH_TOOLS:
+                name = self.raw_name(tool).partition(".")[2]
+                if not read_only(self.session.tools.get(name, {})):
+                    raise Diagnostic("TOOL_CONTRACT_CHANGED", tool=tool)
 
     def validate_call(self, tool, args):
         self.session.validate_call(self.raw_name(tool), self.raw_args(tool, args))

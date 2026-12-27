@@ -454,22 +454,31 @@ Local GitHub connections and pins can no longer dispatch. Pausing execution
 first gives you time to review affected triggers and queued runs. Inspect each
 recipe head and its triggers, then follow [Remote MCP servers](#remote-mcp-servers)
 to register the GitHub App and add the hosted OAuth connection with package
-`github_oauth` and alias `source`. Review the app's repository access and
+`github_oauth`. Use a free alias such as `hosted-source` while the old
+local `source` alias still exists. Review the app's repository access and
 read permissions. The hosted provider's read-only hints determine whether a
-tool requires write approval.
+tool requires write approval. The PR triage aliases appear only when both
+required upstream tools have a true read-only hint and the required schema.
 
 1. Choose **New revision from this one**. Change
    `github.get_latest_release` to `github_oauth.get_latest_release` and remove
-   the local `version` argument. For PR recipes change the three local reads
+   the local `version` argument. Change each GitHub selector's
+   `connection="source"` to `connection="hosted-source"`. For PR recipes
+   change the three local reads
    to `github_oauth.triage_list_pull_requests`,
    `github_oauth.triage_get_checks` and `github_oauth.triage_get_reviews`.
    Confirm the aliases appear in the hosted catalog.
-2. Check the recipe, review the new connection and plan digest, and update
-   every fixture's expected target and connection ID. Keep the missing and
-   blank body cases for release exports. Publish the new revision after its
-   fixtures pass.
-3. Repoint each trigger to the new revision with its new write approval.
-   Review or cancel queued runs of the old revision before resuming execution.
+2. Check the recipe and review the new connection and plan digest. Update
+   each affected fixture's `expectTarget.tool`, `connection` and
+   `connectionId` to match the reviewed pin, and remove the local GitHub
+   `version` from the target. Leave other connections unchanged. Keep the
+   missing and blank body cases for release exports. Publish the new revision
+   after its fixtures pass.
+3. Review or cancel queued runs of the old revision. Check any unknown write
+   outcomes with the provider before retrying. Re-point each trigger to the
+   new revision and review its inputs and new write approval. Re-pointing
+   resumes a paused trigger and makes the caller its owner, so keep workspace
+   execution paused until the migration is reviewed. Resume execution when safe.
    Remove the old local connection after reviewing its impact, and remove
    the retired profile and credential reference from the operator's configuration.
    Old revisions and run records remain readable.
@@ -802,7 +811,8 @@ For OAuth PR triage, give the app read access to **Pull requests**,
 repositories. Add the remote server at `https://api.githubcopilot.com/mcp/`
 with package `github_oauth` and alias `source`, then sign in. The hosted
 listing must include `list_pull_requests` and `pull_request_read` with
-the required methods and pagination parameters. When available, the catalog
+the required methods and pagination parameters, and both tools must declare
+a true read-only hint. When available, the catalog
 also lists `github_oauth.triage_list_pull_requests`,
 `github_oauth.triage_get_checks` and `github_oauth.triage_get_reviews`.
 Use the [OAuth triage recipe](../project/examples/pr_triage_oauth.py) with

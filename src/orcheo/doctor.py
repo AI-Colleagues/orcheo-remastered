@@ -317,12 +317,13 @@ def check_public_access(report, env):
     """Report the address agents and browsers use and the request limits in
     force, as the API reads them from the environment, and whether it can read
     its email sign-in settings."""
-    from .auth import email_domains, mailer_from_env, public_origin
+    from .auth import console_session_seconds, email_domains, mailer_from_env, public_origin
     from .web import Limits
 
     try:
         limits = Limits.from_env(env).report()
         email_domains(env.get("ORCHEO_EMAIL_DOMAINS"))
+        console_session_seconds(env.get("ORCHEO_CONSOLE_SESSION_DAYS"))
         mailer_from_env(env)
     except Diagnostic as exc:
         return report.add(

@@ -377,14 +377,15 @@ Keep the single-file authoring syntax in [pr_triage.py](examples/pr_triage.py).
    Report a safe step error for unsupported code, traps and timeouts.
    Never retry the function in host Python.
 
-The [compatibility check](checks/micropython_nodes.py) uses the package
-defaults: a 16 MiB guest memory limit, 20 million units of Wasmtime fuel and
-a one-second timeout. These are test settings. For live runs, enforce worker
-CPU, memory and deadline limits externally and bound stdout and stderr
-**during capture**. `micropython_wasm.run()` collects both streams in memory
-without a limit, which suits the check but not live runs. Use a runner that
-stops capturing at the output budget, and keep the worker memory limit as a
-backstop. The [package security notes](https://github.com/simonw/micropython-wasm#security-notes)
+The [compatibility check](checks/micropython_nodes.py) uses a 16 MiB guest
+memory limit, 20 million units of Wasmtime fuel and a one-second epoch
+timeout. Its standalone runner starts the epoch after compiling the pinned
+WASI artifact and before instantiation. These are test settings. The check
+collects both streams in memory for trusted fixtures. For live runs, enforce
+worker CPU, memory and deadline limits externally and bound stdout and stderr
+**during capture**. Use a runner that stops capturing at the output budget,
+and keep the worker memory limit as a backstop.
+The [package security notes](https://github.com/simonw/micropython-wasm#security-notes)
 explain the host limits. The package's `host_result_bytes` controls callback
 responses, so it cannot enforce the guest output budget.
 
@@ -395,7 +396,10 @@ result, so the runtime can be replaced without changing recipes.
 
 The runner limits guest memory to 16 MiB and fuel to 20 million units.
 The worker has a three-second CPU limit, a five-second parent deadline,
-a 1.5-second epoch deadline and a 64 KiB combined stream budget. Linux
+a 1.5-second epoch deadline and a 64 KiB combined stream budget. Start the
+epoch deadline after compiling the WASM module and before instantiation so
+compilation under CPU contention does not consume the guest's time budget.
+The CPU and parent deadlines still cover compilation. Linux
 also limits address space to 1 GiB. A worker watchdog stops processes
 whose peak resident memory exceeds 512 MiB on either platform. No host
 callbacks or filesystem preopens are available.
@@ -1023,8 +1027,17 @@ existing database, and follow the same rules.
 - A session pairs a 15-minute access token with a refresh token that changes
   on every use. Replaying a used refresh token, however many renewals ago it
   was used, ends the session: the digests of used tokens are kept until the
-  session is removed. Console sessions last 12 hours and agent sessions 30
-  days.
+  session is removed. Console sessions have an absolute lifetime of 7 days by
+  default. `ORCHEO_CONSOLE_SESSION_DAYS` sets it to a whole number from 1 to 30;
+  an invalid value stops the API with `SERVICE_CONFIGURATION_REQUIRED` and is
+  reported by `orcheo doctor`. The setting applies to new sessions only.
+  Refresh never extends the original deadline, and access tokens expire after
+  15 minutes or at that deadline, whichever comes first. Agent sessions retain
+  their separate 30 day lifetime. The console renews tokens issued for more
+  than 60 seconds when they enter their last minute. For tokens issued for
+  60 seconds or less, and older stored sessions without a renewal time, it
+  waits for an access denial and then renews and retries once. This avoids
+  repeatedly rotating tokens near the session deadline.
 - A session belongs to an actor and acts with the grant's current
   permissions. It ends when it is signed out or disconnected, when the email
   or token it began with stops being the grant's, or when the restore epoch

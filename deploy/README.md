@@ -618,12 +618,19 @@ and per client address. Behind a reverse proxy, set `ORCHEO_TRUST_PROXY=1` so th
 use the `X-Forwarded-For` address the proxy adds. Never set it when clients can
 reach the API without the proxy.
 
-Signing in starts a session: an access token valid for 15 minutes, renewed by
-the console with a refresh token that changes on every use. A session ends
-after 12 hours, when you sign out, when the grant's email or token changes (a
+Signing in starts a session: an access token valid for up to 15 minutes, renewed
+by the console with a refresh token that changes on every use. The session ends
+after 7 days by default, when you sign out, when the grant's email or token changes (a
 token changed on the Workspace page ends only what the old token approved), or
 when history is recovered from a backup. It always acts with the grant's
 current permissions. The database stores only digests of codes and tokens.
+To change the absolute lifetime for new console sessions, set
+`ORCHEO_CONSOLE_SESSION_DAYS` in the workspace environment to a whole number
+from 1 to 30 and restart the API. Refreshing does not move the deadline;
+existing sessions keep their original deadline. An invalid setting stops the
+API and is reported by `orcheo doctor`. Agent sessions use a separate lifetime.
+Near the deadline, the console uses a short lived access token until the API
+refuses it, then attempts one renewal. Once the deadline passes, sign in again.
 
 ## AI agents
 

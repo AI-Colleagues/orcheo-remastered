@@ -1,0 +1,200 @@
+"""Static custom-node validation and bounded, isolated execution."""
+
+from __future__ import annotations
+
+import ast
+import copy
+import hashlib
+import importlib.metadata
+import json
+import os
+import subprocess
+import sys
+from functools import lru_cache
+from pathlib import Path
+
+from .core import Diagnostic, canonical, digest, exceeds
+
+MICROPYTHON_VERSION = "0.1a2"
+WASMTIME_VERSION = "51.0.0"
+WASM_SHA256 = "1c054a4d21d4a6589bc568821ebf562889988ddaaf8a17a2e2985a56cf228051"
+MAX_SOURCE = 64 * 1024
+MAX_OUTPUT = 64 * 1024
+WALL_SECONDS = 5
+BUILTINS = {
+    "abs", "all", "any", "bool", "dict", "enumerate", "float", "int", "len",
+    "list", "max", "min", "range", "reversed", "round", "sorted", "str", "sum",
+    "tuple", "zip",
+}
+METHODS = {"get", "items", "keys", "values", "join", "lower", "upper", "strip",
+           "startswith", "endswith", "split", "replace"}
+TYPES = {"str": "string", "int": "integer", "float": "number", "bool": "boolean",
+         "dict": "object", "list": "array"}
+SYNTAX = (
+    ast.Return, ast.Assign, ast.AugAssign, ast.If, ast.For, ast.While,
+    ast.Break, ast.Continue, ast.Pass, ast.Expr,
+    ast.Constant, ast.Name, ast.Load, ast.Store, ast.List, ast.Tuple, ast.Dict,
+    ast.Subscript, ast.Slice, ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare,
+    ast.IfExp, ast.Call, ast.keyword, ast.Attribute, ast.ListComp, ast.DictComp,
+    ast.GeneratorExp, ast.comprehension, ast.JoinedStr, ast.FormattedValue,
+    ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.USub,
+    ast.UAdd, ast.Not, ast.And, ast.Or, ast.Eq, ast.NotEq, ast.Lt, ast.LtE,
+    ast.Gt, ast.GtE, ast.In, ast.NotIn, ast.Is, ast.IsNot,
+)
+
+
+@lru_cache(maxsize=1)
+def provenance():
+    import micropython_wasm
+
+    path = Path(micropython_wasm.default_wasm_path())
+    versions = {
+        "micropython-wasm": importlib.metadata.version("micropython-wasm"),
+        "wasmtime": importlib.metadata.version("wasmtime"),
+        "wasmSha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+    if versions != {"micropython-wasm": MICROPYTHON_VERSION,
+                    "wasmtime": WASMTIME_VERSION, "wasmSha256": WASM_SHA256}:
+        raise Diagnostic("NODE_RUNTIME_MISMATCH")
+    return versions
+
+
+def invalid():
+    raise Diagnostic("INVALID_CUSTOM_NODE")
+
+
+def annotation(node):
+    if isinstance(node, ast.Name) and node.id in TYPES:
+        return {"type": TYPES[node.id]}
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "list":
+        return {"type": "array", "items": annotation(node.slice)}
+    invalid()
+
+
+def definition(fn):
+    """Validate a function AST without evaluating its annotations or body."""
+    if not isinstance(fn, ast.FunctionDef) or len(fn.decorator_list) != 1 or not (
+        isinstance(fn.decorator_list[0], ast.Name) and fn.decorator_list[0].id == "node"
+    ):
+        invalid()
+    args = fn.args
+    if (args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg
+            or args.defaults or args.kw_defaults
+            or fn.name.startswith("_") or fn.name in BUILTINS):
+        invalid()
+    params = {}
+    for arg in args.args:
+        if arg.arg.startswith("_") or arg.arg in params or arg.arg in BUILTINS:
+            invalid()
+        params[arg.arg] = annotation(arg.annotation)
+    result = annotation(fn.returns)
+    local = set(params)
+
+    def target(node):
+        if isinstance(node, ast.Name) and not node.id.startswith("_") and node.id not in BUILTINS:
+            local.add(node.id)
+        elif isinstance(node, (ast.Tuple, ast.List)):
+            for item in node.elts:
+                target(item)
+        else:
+            invalid()
+
+    for stmt in fn.body:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Assign):
+                for item in node.targets:
+                    target(item)
+            elif isinstance(node, ast.AugAssign):
+                target(node.target)
+            elif isinstance(node, (ast.For, ast.comprehension)):
+                target(node.target)
+    for stmt in fn.body:
+        for node in ast.walk(stmt):
+            if not isinstance(node, SYNTAX):
+                invalid()
+            if isinstance(node, ast.Name) and node.id not in local | BUILTINS:
+                invalid()
+            if isinstance(node, ast.Attribute) and node.attr not in METHODS:
+                invalid()
+            if isinstance(node, ast.Call):
+                if not (
+                    isinstance(node.func, ast.Name) and node.func.id in BUILTINS
+                    or isinstance(node.func, ast.Attribute) and node.func.attr in METHODS
+                ) or any(kw.arg is None for kw in node.keywords):
+                    invalid()
+            if isinstance(node, ast.comprehension) and node.is_async:
+                invalid()
+            if isinstance(node, ast.Constant) and type(node.value) not in (str, int, float, bool, type(None)):
+                invalid()
+            if isinstance(node, ast.FormattedValue) and node.format_spec is not None:
+                invalid()
+    clean = copy.deepcopy(fn)
+    clean.decorator_list = []
+    clean.returns = None
+    for arg in clean.args.args:
+        arg.annotation = None
+    source = ast.unparse(ast.fix_missing_locations(clean))
+    if len(source.encode()) > MAX_SOURCE:
+        invalid()
+    spec = {
+        "name": fn.name,
+        "source": source,
+        "arguments": {"type": "object", "properties": params, "required": list(params),
+                      "additionalProperties": False},
+        "result": result,
+        "runtime": provenance(),
+    }
+    spec["digest"] = digest(spec)
+    # Compile in the guest without calling the function.
+    guest(source + "\nprint('null')\n")
+    return spec
+
+
+def guest(code):
+    """Run one WASI instance in a disposable process with bounded streams."""
+    if len(code.encode()) > 4 * 1024 * 1024:
+        raise Diagnostic("NODE_LIMIT")
+    env = {"PATH": os.defpath, "LANG": "C.UTF-8"}
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-m", "orcheo.node_worker"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=env, close_fds=True,
+        )
+        try:
+            out, _ = proc.communicate(code.encode(), timeout=WALL_SECONDS)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise Diagnostic("NODE_LIMIT") from None
+    except OSError:
+        raise Diagnostic("NODE_FAILED") from None
+    if proc.returncode == 73 or len(out) > MAX_OUTPUT:
+        raise Diagnostic("NODE_LIMIT")
+    if proc.returncode != 0:
+        raise Diagnostic("NODE_FAILED")
+    try:
+        return out.decode("utf-8", "strict")
+    except UnicodeError:
+        raise Diagnostic("NODE_INVALID_RESULT") from None
+
+
+def invoke(spec, args):
+    if spec["runtime"] != provenance() or digest({k: v for k, v in spec.items() if k != "digest"}) != spec["digest"]:
+        raise Diagnostic("NODE_RUNTIME_MISMATCH")
+    if exceeds(args):
+        raise Diagnostic("NODE_LIMIT")
+    payload = json.dumps(args, ensure_ascii=True, allow_nan=False)
+    code = (
+        spec["source"] + "\nimport json\n"
+        + f"_value = {spec['name']}(**json.loads({payload!r}))\n"
+        + "print(json.dumps({'result': _value}))\n"
+    )
+    try:
+        value = json.loads(guest(code))
+        if not isinstance(value, dict) or set(value) != {"result"}:
+            raise ValueError
+        canonical(value)
+    except (ValueError, TypeError, RecursionError):
+        raise Diagnostic("NODE_INVALID_RESULT") from None
+    return value["result"]

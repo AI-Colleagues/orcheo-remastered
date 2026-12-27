@@ -2532,6 +2532,11 @@ that introduces it.
 | `MCP_INVALID_RESULT` | A local tool's reply doesn't have the expected shape. |
 | `UNKNOWN_DECODER` | A package names a result decoder that this build lacks. |
 | `INVALID_NODE_RESULT` | A tool's result breaks its result schema. |
+| `INVALID_CUSTOM_NODE` | A custom function uses unsupported syntax or names. |
+| `NODE_RUNTIME_MISMATCH` | The custom node or its runtime differs from its pinned digest. |
+| `NODE_LIMIT` | The isolated custom node exceeded a resource limit. |
+| `NODE_FAILED` | The isolated custom node failed or trapped. |
+| `NODE_INVALID_RESULT` | The isolated custom node did not return a valid JSON envelope. |
 | `MISSING_STATE_VALUE` | A value read from state isn't there. |
 | `PAYLOAD_LIMIT` | A source, request, message, payload or preview exceeds the size limit. |
 | `SCHEMA_CHECK_LIMIT` | Checking a value against a remote tool's schema or a recipe's input pattern didn't finish within its time and memory limits. |

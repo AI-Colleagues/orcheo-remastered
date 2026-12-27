@@ -644,6 +644,8 @@ class Service:
             aliases = self.aliases(conn)
             targets = set()
             for step, (selector, _, _) in compiler.nodes.items():
+                if "custom" in selector:
+                    continue
                 old = previous.get(step)
                 if (
                     old
@@ -692,7 +694,7 @@ class Service:
                     and step not in refresh
                 ):
                     pin = dict(old["pin"])
-                    if refresh_policies:
+                    if refresh_policies and "custom" not in selector:
                         connection = self.connection(conn, pin["connectionId"])
                         if connection.get("removed"):
                             raise conflict("CONNECTION_REMOVED", connectionId=connection["id"])
@@ -739,7 +741,7 @@ class Service:
                 step["pin"]["connectionId"]: safe_connection(
                     self.connection(conn, step["pin"]["connectionId"])
                 )
-                for step in plan["steps"].values()
+                for step in plan["steps"].values() if "custom" not in step
             },
             "diagnostics": compiled.diagnostics,
             "sourceMap": compiled.source_map,
@@ -829,6 +831,8 @@ class Service:
                     "PIN_ACCEPTANCE_REQUIRED", planDigest=authoritative.digest
                 )
             for step in plan_steps.values():
+                if "custom" in step:
+                    continue
                 if bundled.is_builtin(self.check_pin(conn, step)):
                     # The runtime ships its contract, so none is frozen.
                     continue
@@ -914,6 +918,7 @@ class Service:
                 self.check_pin(conn, step, allow_disabled=allow_disabled)
             )
             for step in record["lock"]["plan"]["steps"].values()
+            if "custom" not in step
         }
 
     def evidence_key(self, record, builds):
@@ -962,6 +967,8 @@ class Service:
         if not self.evidence(conn, "fixture", self.evidence_key(record, builds)):
             raise conflict("FIXTURE_EVIDENCE_REQUIRED")
         for step in record["lock"]["plan"]["steps"].values():
+            if "custom" in step:
+                continue
             binding = self.check_pin(conn, step)
             if is_remote(binding):
                 # A remote tool is checked live before every call.

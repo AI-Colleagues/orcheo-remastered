@@ -137,6 +137,11 @@ connection that list_connections shows for that alias, never from the lock
 under test."""
 
 HINTS = {
+    "INVALID_CUSTOM_NODE": "Use a typed @node function with supported expressions and no external names.",
+    "NODE_RUNTIME_MISMATCH": "Ask the operator to install the pinned runtime and resolve the recipe again.",
+    "NODE_LIMIT": "Reduce the computation or output size and test the recipe again.",
+    "NODE_FAILED": "Check the custom function with a fixture and correct its computation.",
+    "NODE_INVALID_RESULT": "Return a JSON-compatible value matching the function's annotation.",
     "ACCESS_DENIED": "The token's grant doesn't allow this operation. workspace_status lists its permissions.",
     "SERVICE_UNAVAILABLE": "The Orcheo API didn't answer, or something else answered for it. Check that it is running and that ORCHEO_URL, or ORCHEO_PORT without it, points to it.",
     "WORKSPACE_PAUSED": "Execution is paused. Until an administrator resumes it, new request keys and runs are refused and queued runs wait.",

@@ -51,7 +51,7 @@ CONSTRAINTS = {
     "max_items": "maxItems",
     "pattern": "pattern",
 }
-DIALECT = ["END", "Input", "START", "StateGraph", "state", "tool"]
+DIALECT = ["END", "Input", "START", "StateGraph", "node", "state", "tool"]
 PLANNED_GRAPH = (
     "Use add_edge for forks and list-source joins, or add_conditional_edges "
     "with a state comparison using == or != and both Boolean destinations."
@@ -101,7 +101,7 @@ HINTS = {
         "Input(<type>, <constraint>=<literal>, ...)."
     ),
 }
-PLANNED_IMPORTS = {"node": "custom_node", "each": "iteration", "item": "iteration"}
+PLANNED_IMPORTS = {"each": "iteration", "item": "iteration"}
 
 
 def server_validator(contract, side="arguments"):
@@ -267,6 +267,7 @@ class Compiler:
         self.catalog = catalog or Catalog()
         self.resolve_pin = resolve_pin
         self.definitions = {}
+        self.custom = {}
         self.inputs = {}
         self.nodes = {}
         self.edges = []
@@ -699,6 +700,15 @@ class Compiler:
                     self.imports.add(alias.name)
             elif isinstance(stmt, ast.Assign):
                 self.assignment(stmt)
+            elif isinstance(stmt, ast.FunctionDef):
+                from .nodes import definition
+
+                if self.graph or stmt.name in self.definitions or stmt.name in self.imports:
+                    self.fail("DUPLICATE_DECLARATION", stmt)
+                spec = definition(stmt)
+                selector = {"custom": stmt.name}
+                self.custom[stmt.name] = spec
+                self.definitions[stmt.name] = selector
             elif isinstance(stmt, ast.Expr):
                 self.builder(stmt)
             else:
@@ -716,7 +726,9 @@ class Compiler:
             raise Diagnostic(
                 "INVALID_ROOT", hint=f"A recipe has at most {MAX_STEPS} steps."
             )
-        required = {"StateGraph", "tool", "START", "END"}
+        required = {"StateGraph", "START", "END"}
+        if any("tool" in selector for selector in self.definitions.values()):
+            required.add("tool")
         for node in ast.walk(tree):
             if isinstance(node, ast.Name) and node.id in allowed:
                 required.add(node.id)
@@ -931,13 +943,27 @@ class Compiler:
             prior = self.available_at.get(step, set()) if self.available_at is not None else set(schemas)
             available.update({name: schemas[name] for name in prior})
             selector, args, node = self.nodes[step]
-            tool = selector["tool"]
-            pin = self.resolve_pin(step, selector) if self.resolve_pin else None
+            custom = self.custom.get(selector.get("custom"))
+            if custom:
+                tool = "custom." + custom["name"]
+                contract = {"summary": "Sandboxed custom node", "effect": "read",
+                            "arguments": custom["arguments"], "result": custom["result"],
+                            "decoder": "custom"}
+                manifest = {"package": "custom", "version": custom["digest"],
+                            "tools": {custom["name"]: contract}}
+                pin = {"version": custom["digest"], "manifestDigest": digest(manifest),
+                       "connection": "custom", "connectionId": "builtin_micropython",
+                       "policyVersion": "1", "contractFingerprint": custom["digest"]}
+            else:
+                tool = selector["tool"]
+                pin = self.resolve_pin(step, selector) if self.resolve_pin else None
             package = tool.partition(".")[0]
             recommended = self.catalog.manifests.get(
                 (package, self.catalog.recommended.get(package)), {}
             )
-            if pin is None and "version" in selector and recommended.get("kind") == "remote":
+            if custom:
+                pass
+            elif pin is None and "version" in selector and recommended.get("kind") == "remote":
                 manifest = recommended
             else:
                 manifest, contract = self.catalog.resolve(
@@ -1019,6 +1045,8 @@ class Compiler:
                 "effect": contract["effect"],
                 "args": bound,
             }
+            if custom:
+                steps[step]["custom"] = custom
             schemas[step] = contract["result"]
         for branch in self.branches:
             source = branch["from"]
@@ -1081,6 +1109,22 @@ def check_lock(lock):
         for step in plan["steps"].values():
             pin = step["pin"]
             manifest, contract = catalog.resolve(step["tool"], pin["version"])
+            if "custom" in step:
+                spec = step["custom"]
+                from .nodes import provenance
+                if (spec["runtime"] != provenance()
+                    or digest({k: v for k, v in spec.items() if k != "digest"}) != spec["digest"]
+                    or pin["contractFingerprint"] != spec["digest"]
+                    or step["selector"] != {"custom": spec["name"]}
+                    or step["tool"] != "custom." + spec["name"]
+                    or contract["arguments"] != spec["arguments"]
+                    or contract["result"] != spec["result"]
+                    or pin["connectionId"] != "builtin_micropython"
+                    or pin["connection"] != "custom" or pin["policyVersion"] != "1"):
+                    raise ValueError
+                if digest(manifest) != pin["manifestDigest"] or step["effect"] != "read":
+                    raise ValueError
+                continue
             if contract.get(
                 "upstreamFingerprint", pin.get("contractFingerprint")
             ) != pin.get("contractFingerprint"):

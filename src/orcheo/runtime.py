@@ -87,6 +87,11 @@ class Executor:
     async def invoke(self, step, definition, contract, args):
         raise NotImplementedError
 
+    async def invoke_custom(self, step, definition, args):
+        from .nodes import invoke
+
+        return await asyncio.to_thread(invoke, definition["custom"], args)
+
 
 async def execute(plan, manifests, inputs, executor):
     if plan["version"] != IR_VERSION:
@@ -120,7 +125,8 @@ async def execute(plan, manifests, inputs, executor):
             }
             check_arguments(contract, args, step)
             task = asyncio.create_task(
-                executor.invoke(step, definition, contract, args)
+                executor.invoke_custom(step, definition, args)
+                if "custom" in definition else executor.invoke(step, definition, contract, args)
             )
             tasks.add(task)
             try:

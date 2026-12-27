@@ -1,6 +1,8 @@
 """Safe summaries for synthetic fixture failures in acceptance tests."""
 
 from contextlib import contextmanager
+from contextvars import ContextVar
+from threading import Lock
 from unittest.mock import patch
 
 from orcheo.compiler import MAX_ITEMS, graph_path, invocation_key, invocation_path
@@ -22,6 +24,11 @@ GUEST_CODES = frozenset({
     "NODE_LIMIT", "NODE_FAILED", "NODE_INVALID_RESULT", "NODE_RUNTIME_MISMATCH",
     "INVALID_CUSTOM_NODE",
 })
+
+_capture = ContextVar("fixture_custom_failure_capture", default=None)
+_hook_lock = Lock()
+_hook_users = 0
+_hook_patch = None
 
 
 def graph_steps(plan, prefix=()):
@@ -68,22 +75,42 @@ def capture_custom_failures(plan):
     identity links the failure actually returned by the graph to its invocation,
     including when several iteration items run concurrently.
     """
+    global _hook_users, _hook_patch
     failures = {}
-    original = FixtureExecutor.invoke_custom
+    scope = {"plan": plan, "failures": failures, "active": True}
+    # Install one shared hook. Context variables keep independent threads and
+    # tasks from observing each other's failures; the last scope restores it.
+    with _hook_lock:
+        if not _hook_users:
+            original = FixtureExecutor.invoke_custom
 
-    async def invoke(executor, step, definition, args):
-        try:
-            return await original(executor, step, definition, args)
-        except Diagnostic as exc:
-            code = exc.data.get("code")
-            if isinstance(code, str) and code in GUEST_CODES:
-                known = safe_step(step, plan, custom_only=True)
-                if known is not None:
-                    failures[id(exc.data)] = (code, known)
-            raise
+            async def invoke(executor, step, definition, args):
+                current = _capture.get()
+                try:
+                    return await original(executor, step, definition, args)
+                except Diagnostic as exc:
+                    code = exc.data.get("code")
+                    if (current and current["active"] and isinstance(code, str)
+                            and code in GUEST_CODES):
+                        known = safe_step(step, current["plan"], custom_only=True)
+                        if known is not None:
+                            current["failures"][id(exc.data)] = (code, known)
+                    raise
 
-    with patch.object(FixtureExecutor, "invoke_custom", invoke):
+            _hook_patch = patch.object(FixtureExecutor, "invoke_custom", invoke)
+            _hook_patch.start()
+        _hook_users += 1
+    token = _capture.set(scope)
+    try:
         yield failures
+    finally:
+        scope["active"] = False
+        _capture.reset(token)
+        with _hook_lock:
+            _hook_users -= 1
+            if not _hook_users:
+                _hook_patch.stop()
+                _hook_patch = None
 
 
 def with_custom_steps(results, failures):

@@ -1,6 +1,8 @@
 """Exercise the safe failure messages used by synthetic acceptance checks."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 from fixture_assertions import (
@@ -89,6 +91,76 @@ def test_guest_capture_rejects_unknown_steps_and_codes(monkeypatch):
         with pytest.raises(Diagnostic):
             asyncio.run(FixtureExecutor({}).invoke_custom("guest", {}, {}))
     assert not failures
+
+
+def test_overlapping_capture_scopes_restore_and_attribute_independently(monkeypatch):
+    async def fail(*_args):
+        raise Diagnostic("NODE_LIMIT", payload="private")
+
+    monkeypatch.setattr(FixtureExecutor, "invoke_custom", fail)
+    original = FixtureExecutor.invoke_custom
+    plan = {"steps": dict(guest={"custom": {}})}
+    first_entered, second_entered, first_exited = Event(), Event(), Event()
+
+    def invoke():
+        with pytest.raises(Diagnostic) as raised:
+            asyncio.run(FixtureExecutor({}).invoke_custom("guest", {}, {}))
+        return raised.value.data
+
+    def first():
+        with capture_custom_failures(plan) as failures:
+            first_entered.set()
+            assert second_entered.wait(5)
+            diagnostic = invoke()
+        first_exited.set()
+        return failures, diagnostic
+
+    def second():
+        assert first_entered.wait(5)
+        with capture_custom_failures(plan) as failures:
+            second_entered.set()
+            assert first_exited.wait(5)
+            diagnostic = invoke()
+        return failures, diagnostic
+
+    with ThreadPoolExecutor(2) as pool:
+        a, b = pool.submit(first), pool.submit(second)
+        (first_failures, first_data), (second_failures, second_data) = a.result(), b.result()
+
+    assert FixtureExecutor.invoke_custom is original
+    assert first_failures == {id(first_data): ("NODE_LIMIT", "guest")}
+    assert second_failures == {id(second_data): ("NODE_LIMIT", "guest")}
+
+
+def test_overlapping_async_capture_scopes_are_isolated(monkeypatch):
+    async def fail(*_args):
+        raise Diagnostic("NODE_LIMIT")
+
+    monkeypatch.setattr(FixtureExecutor, "invoke_custom", fail)
+    original = FixtureExecutor.invoke_custom
+    plan = {"steps": dict(guest={"custom": {}})}
+
+    async def run():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def capture(first):
+            with capture_custom_failures(plan) as failures:
+                if first:
+                    entered.set()
+                    await release.wait()
+                else:
+                    await entered.wait()
+                    release.set()
+                with pytest.raises(Diagnostic) as raised:
+                    await FixtureExecutor({}).invoke_custom("guest", {}, {})
+            return failures, raised.value.data
+
+        return await asyncio.gather(capture(True), capture(False))
+
+    results = asyncio.run(run())
+    assert FixtureExecutor.invoke_custom is original
+    for failures, diagnostic in results:
+        assert failures == {id(diagnostic): ("NODE_LIMIT", "guest")}
 
 
 def test_summary_only_prints_known_codes_and_plan_steps():

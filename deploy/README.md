@@ -616,6 +616,11 @@ Agents connect to the MCP server at the API's `/mcp` endpoint with OAuth, or
 run `orcheo mcp` with a token, as the [README](../README.md#mcp-server)
 describes.
 
+Both transports expose the read-only `orcheo://dialect` resource. Agents
+can read it without workspace permissions for recipe syntax, graph rules and
+examples, then use `search_nodes` and `show_node` to inspect available tools.
+Workspace events still require read access.
+
 With OAuth, the API is also the authorization server. A client discovers it
 from the `401` answer at `/mcp`, registers itself, and sends a person to the
 console to sign in and approve it with some or all of their permissions. The

@@ -10,6 +10,35 @@ A synthetic adapter refactor and injected regressions exercise the upgrade
 mechanism. This does not install a newer LangGraph distribution.
 """
 
+import json
+
+
+def candidate_fixtures(directory, bindings, path):
+    """Adapt example fixtures to the synthetic candidate's local contracts."""
+    result = {}
+    for file in directory.glob("*.json"):
+        value = json.loads(file.read_text())
+        for step in value.get("steps", {}).values():
+            target = step.get("expectTarget")
+            if target and target["tool"] == "github_oauth.get_latest_release":
+                target.update(tool="sample.get_latest_release", version="1.0.0")
+                # The local sample validates a null body at fetch, before save.
+                if step["returns"].get("body", "") is None:
+                    value["expectFailure"] = {
+                        "code": "INVALID_NODE_RESULT",
+                        "step": "fetch",
+                        "path": "/steps/fetch/result/body",
+                    }
+            if target and target.get("connection"):
+                target["connectionId"] = next(
+                    b["id"] for b in bindings if b["alias"] == target["connection"]
+                )
+            args = step.get("expectArgs", {})
+            if args.get("path") == "/exports/latest.md":
+                args["path"] = path
+        result[file.name] = value
+    return result
+
 
 def main():
     import os
@@ -17,7 +46,6 @@ def main():
     if os.environ.get("ORCHEO_M6_CANDIDATE_DRILL") != "1":
         raise SystemExit("Set ORCHEO_M6_CANDIDATE_DRILL=1 to run the isolated drill.")
 
-    import json
     import os
     import shutil
     import socket
@@ -412,26 +440,9 @@ except Exception as e:
             )
 
             def fixtures(path):
-                result = {}
-                for file in Path("/opt/orcheo/project/examples/fixtures").glob(
-                    "*.json"
-                ):
-                    value = json.loads(file.read_text())
-                    for step in value.get("steps", {}).values():
-                        target = step.get("expectTarget")
-                        if target and target["tool"] == "github_oauth.get_latest_release":
-                            target.update(tool="sample.get_latest_release", version="1.0.0")
-                        if target and target.get("connection"):
-                            target["connectionId"] = next(
-                                b["id"]
-                                for b in bindings
-                                if b["alias"] == target["connection"]
-                            )
-                        args = step.get("expectArgs", {})
-                        if args.get("path") == "/exports/latest.md":
-                            args["path"] = path
-                    result[file.name] = value
-                return result
+                return candidate_fixtures(
+                    Path("/opt/orcheo/project/examples/fixtures"), bindings, path
+                )
 
             first, a1 = publish(source, "new", fixtures("/exports/latest.md"))
             second, a2 = publish(

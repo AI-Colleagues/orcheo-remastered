@@ -48,7 +48,7 @@ def test_reservations_reject_duplicate_and_wrong_path_and_exhaustion():
 
 
 @pytest.mark.skipif(not os.environ.get("ORCHEO_TEST_DSN"), reason="requires disposable PostgreSQL")
-def test_custom_node_publishes_and_runs_without_a_connection(tmp_path):
+def test_custom_node_publishes_and_runs_without_a_connection(tmp_path, monkeypatch):
     source = """from orcheo import StateGraph, START, END, node, state, tool
 @node
 def render(text: str) -> str:
@@ -83,6 +83,18 @@ workflow = graph.compile(name="custom-test", output=state.save)
     assert result["state"] == "succeeded"
     assert (exports / "custom.md").read_text() == "HELLO"
     assert next(step for step in result["steps"] if step["step"] == "render")["sent"] is False
+
+    from orcheo import nodes
+
+    monkeypatch.setattr(nodes, "invoke", lambda *_: 42)
+    key = service.epoch(TOKEN)["epoch"] + ":" + new_id()
+    run = service.submit(TOKEN, "custom-test", published["revision"], {"text": "hello"}, ["save"], reviewed, key)
+    work(service)
+    result = service.get_run(TOKEN, run["id"])
+    assert result["state"] == "failed"
+    step = next(step for step in result["steps"] if step["step"] == "render")
+    assert step["state"] == "failed"
+    assert step["diagnostic"]["code"] == "INVALID_NODE_RESULT"
 
 
 @pytest.mark.skipif(not os.environ.get("ORCHEO_TEST_DSN"), reason="requires disposable PostgreSQL")

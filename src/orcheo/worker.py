@@ -250,6 +250,7 @@ class LiveExecutor(Executor):
                 self.service.update_run(conn, run)
             try:
                 result = invoke(definition["custom"], args)
+                check_result({"result": definition["custom"]["result"]}, result, step)
             except Diagnostic as exc:
                 self.stop()
                 self.outcome(step, "failed", exc.data, sent=False)

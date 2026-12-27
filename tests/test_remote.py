@@ -29,7 +29,7 @@ from cryptography.x509.oid import NameOID
 
 from orcheo import remote, schemas
 from orcheo.catalog import Catalog
-from orcheo.compiler import approval, compile_locked, compile_source
+from orcheo.compiler import approval, compile_locked, compile_source, invocation_key
 from orcheo.core import Diagnostic, new_id
 from orcheo.doctor import Report, check_connections
 from orcheo.mcp_server import HINTS
@@ -1685,6 +1685,50 @@ def test_a_remote_recipe_resolves_publishes_and_runs(tmp_path):
         assert calls(server, "create_issue") == [
             {"name": "create_issue", "arguments": {"team": "eng", "title": "Fix it"}}
         ]
+
+
+@needs_database
+def test_remote_revision_scans_include_child_graphs(tmp_path):
+    source = """from orcheo import StateGraph, START, END, each, item, state, tool
+read = tool("tracker.get_issue", connection="tracker")
+child = StateGraph(inputs={"key": str})
+child.add_node("fetch", read(key=state.key))
+child.add_edge(START, "fetch")
+child.add_edge("fetch", END)
+sub = child.compile(output=state.fetch.title)
+graph = StateGraph(inputs={"keys": list[str]})
+graph.add_node("rows", each(sub, over=state.keys, inputs={"key": item}, concurrency=2))
+graph.add_edge(START, "rows")
+graph.add_edge("rows", END)
+workflow = graph.compile(name="nested-remote", output=state.rows)
+"""
+    service = workspace(tmp_path)
+    with RemoteServer() as server:
+        connection = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        connection_id = connection["id"]
+        candidate = service.resolve(TOKEN, "nested-remote", source, "new")
+        lock = candidate["lock"]
+        key = invocation_key(("rows", 0, "fetch"))
+        fixture = {"success.json": {
+            "inputs": {"keys": ["ENG-7"]},
+            "steps": {key: {
+                "expectTarget": {"tool": "tracker.get_issue", "connection": "tracker",
+                                 "connectionId": connection_id},
+                "expectArgs": {"key": "ENG-7"},
+                "returns": {"key": "ENG-7", "title": "Fix it"},
+            }},
+            "expectCalls": [key], "expectOutputs": ["Fix it"],
+        }}
+        published = service.publish(TOKEN, "nested-remote", source, "new", lock,
+                                    candidate["planDigest"], fixture, candidate["planDigest"])
+        with service.storage.transaction() as (conn, _, _):
+            pinned = service.remotes.pinned(conn, connection_id)
+        assert any(p["revision"] == published["revision"] for p in pinned)
+        tools = service.remotes.tools(TOKEN, connection_id)["tools"]
+        assert next(t for t in tools if t["tool"] == "tracker.get_issue")["revisions"]
+        server.change("get_issue", annotations={"readOnlyHint": False})
+        refreshed = service.remotes.refresh(TOKEN, connection_id)
+        assert any(a["step"] == "rows/fetch" for a in refreshed["affected"])
 
 
 @needs_database

@@ -30,6 +30,12 @@ from orcheo.mcp_server import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_item_limit_hint_explains_both_bounds():
+    assert all(text in HINTS["ITEM_LIMIT"] for text in ("100 items", "10,000", "Reduce"))
+
+
 EXAMPLE = ROOT / "project/examples/release.py"
 SOURCE = EXAMPLE.read_text()
 FIXTURES = {

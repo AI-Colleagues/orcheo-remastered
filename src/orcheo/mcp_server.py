@@ -137,6 +137,7 @@ connection that list_connections shows for that alias, never from the lock
 under test."""
 
 HINTS = {
+    "ITEM_LIMIT": "Reduce the number of items or nested collections. Each collection allows at most 100 items and a run allows 10,000 child invocations.",
     "INVALID_CUSTOM_NODE": "Use a typed @node function with supported expressions and no external names.",
     "NODE_RUNTIME_MISMATCH": "Ask the operator to install the pinned runtime and resolve the recipe again.",
     "NODE_LIMIT": "Reduce the computation or output size and test the recipe again.",

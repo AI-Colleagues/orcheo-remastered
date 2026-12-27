@@ -30,6 +30,7 @@ from psycopg.types.json import Jsonb
 
 from . import bundled
 from . import github_pr
+from .compiler import flat_steps
 from .core import Diagnostic, canonical, conflict, digest, new_id, parse_json
 from .remote import (
     DEFAULT_TIMEOUT,
@@ -652,7 +653,7 @@ class Remotes:
         """Revisions with a step pinned to this connection."""
         found = set()
         for record in self.service.revisions(conn):
-            for step in record["lock"]["plan"]["steps"].values():
+            for step in flat_steps(record["lock"]["plan"]).values():
                 if step["pin"]["connectionId"] == connection_id:
                     found.add(
                         (
@@ -834,7 +835,7 @@ class Remotes:
             used = {}
             for revision in self.pinned(conn, connection_id):
                 lock = self.service.revision(conn, revision["recipe"], revision["revision"])["lock"]
-                for step in lock["plan"]["steps"].values():
+                for step in flat_steps(lock["plan"]).values():
                     if step["pin"]["connectionId"] == connection_id:
                         used.setdefault(step["tool"], []).append(
                             {**revision, "fingerprint": step["pin"]["contractFingerprint"]}
@@ -1280,7 +1281,7 @@ class Remotes:
             affected = []
             for revision in self.pinned(conn, connection_id):
                 lock = self.service.revision(conn, revision["recipe"], revision["revision"])["lock"]
-                for name, step in sorted(lock["plan"]["steps"].items()):
+                for name, step in sorted(flat_steps(lock["plan"]).items()):
                     tool = step["tool"].partition(".")[2]
                     if step["pin"]["connectionId"] == connection_id and (
                         tool not in new

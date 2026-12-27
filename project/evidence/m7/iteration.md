@@ -1,9 +1,8 @@
 # M7 iteration and sandbox verification
 
 Verified locally on 2026-12-26 using Python 3.12 and disposable PostgreSQL 17.
-The full suite reported 746 passed and 74 skipped. The no-Slack example
-and strengthened queued-child test also passed in targeted runs. Physical
-restore drills were not enabled.
+The full suite reported 751 passed and 74 skipped. Physical restore drills
+were not enabled.
 
 ## Offline graph and fixture checks
 
@@ -30,7 +29,9 @@ two writes with one lost reply and a separate child failing while a sibling
 write is awaiting its reply. They check persisted invocation paths, the
 successful and unknown outcomes, no digest dispatch, and no replay after
 a new worker acquires ownership. Reservation tests cover the wrong path,
-duplicate invocation and exhausted limit. The migration test removes paths
+duplicate invocation and exhausted limit. A worker test also rejects a
+wrong-path approval and confirms that a one-write limit sends only one
+ticket request. The migration test removes paths
 from stored records, runs migration twice and checks the fenced backfill
 and idempotence. Another test publishes and runs a custom node through the
 worker without a connection.
@@ -40,6 +41,7 @@ worker without a connection.
 The [node tests](../../../tests/test_nodes.py) cover isolated state, output
 and fuel limits, unsupported syntax and imports, malformed output, traps
 and invalid result types. They verify failed nodes block dependent writes.
+The parent deadline is exercised separately from fuel exhaustion.
 The pinned standalone check is run in CI with
 `uv run --script project/checks/micropython_nodes.py`.
 

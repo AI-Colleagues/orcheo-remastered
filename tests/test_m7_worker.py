@@ -86,7 +86,7 @@ workflow = graph.compile(name="custom-test", output=state.save)
 
 
 @pytest.mark.skipif(not os.environ.get("ORCHEO_TEST_DSN"), reason="requires disposable PostgreSQL")
-@pytest.mark.parametrize("failure", ["lost", "sibling"])
+@pytest.mark.parametrize("failure", ["lost", "sibling", "limit"])
 def test_worker_settles_siblings_and_never_replays(tmp_path, monkeypatch, failure):
     service, _, _ = environment(tmp_path)
     resolved = service.resolve(TOKEN, "batch-test", SOURCE, "new")
@@ -149,7 +149,7 @@ def test_worker_settles_siblings_and_never_replays(tmp_path, monkeypatch, failur
                 both.wait(timeout=10)
                 if args["content"] == "empty":
                     raise Diagnostic("SERVICE_UNAVAILABLE")
-            else:
+            elif failure == "sibling":
                 assert failed.wait(10)
                 time.sleep(0.1)
             return "File written"
@@ -158,21 +158,31 @@ def test_worker_settles_siblings_and_never_replays(tmp_path, monkeypatch, failur
             pass
 
     monkeypatch.setattr(LiveExecutor, "prepare", lambda self, definition, args: Session())
-    writes = [{"path": ["rows", "ticket"], "limit": 2}, "notify"]
+    writes = [{"path": ["rows", "ticket"], "limit": 1 if failure == "limit" else 2}, "notify"]
     reviewed = approval(service.workspace, "batch-test", published["revision"], published["planDigest"])
     key = service.epoch(TOKEN)["epoch"] + ":" + new_id()
+    with pytest.raises(Diagnostic) as wrong_path:
+        service.submit(TOKEN, "batch-test", published["revision"], {"repos": ["widget", "empty"]},
+                       [{"path": ["other", "ticket"], "limit": 2}, "notify"], reviewed, key)
+    assert wrong_path.value.data["code"] == "WRITE_SET_NOT_AUTHORIZED"
+    assert not sent
     run = service.submit(TOKEN, "batch-test", published["revision"],
                          {"repos": ["widget", "empty"] + (["widget"] if failure == "sibling" else [])},
                          writes, reviewed, key)
     work(service)
     result = service.get_run(TOKEN, run["id"])
     by_path = {tuple(step["path"]): step for step in result["steps"]}
-    assert ("rows", 0, "ticket") in by_path
-    assert by_path[("rows", 0, "ticket")]["state"] == "succeeded"
-    if failure == "lost":
+    if failure == "limit":
+        tickets = [step for path, step in by_path.items() if path[-1] == "ticket" and step.get("sent")]
+        assert len(tickets) == 1 and tickets[0]["state"] == "succeeded"
+        assert result["state"] == "failed"
+        assert sum(tool == "filesystem.write_file" for tool, _ in sent) == 1
+    elif failure == "lost":
+        assert by_path[("rows", 0, "ticket")]["state"] == "succeeded"
         assert by_path[("rows", 1, "ticket")]["state"] == "unknown"
         assert result["state"] == "unknown"
     else:
+        assert by_path[("rows", 0, "ticket")]["state"] == "succeeded"
         assert result["state"] == "failed"
         assert sum(tool == "github.get_latest_release" for tool, _ in sent) == 2
     assert not any(args.get("path") == "/exports/digest.md" for _, args in sent)

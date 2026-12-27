@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from orcheo.compiler import compile_source, write_limits, write_set
+from orcheo.compiler import compile_source, preview, write_limits, write_set
 from orcheo.core import Diagnostic
 from orcheo.runtime import Executor, execute, test_fixtures as run_fixtures
 from project.checks.m7_triage import ROOT, compile_triage
@@ -63,6 +63,15 @@ def test_scopes_and_write_limits():
                 ["notify", "notify"]):
         with pytest.raises(Diagnostic):
             write_limits(bad)
+
+
+def test_preview_shows_conditional_write_path_and_bound():
+    compiled = compile_triage()
+    result = preview(compiled)
+    ticket = next(call for call in result["calls"] if call["step"] == "rows/ticket")
+    assert ticket["path"] == ["rows", "ticket"]
+    assert ticket["possibleInvocations"] == 100
+    assert {"path": ["rows", "ticket"], "limit": 100} in result["writeSet"]
 
 
 def test_item_and_tool_concurrency_and_order():

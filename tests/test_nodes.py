@@ -37,6 +37,15 @@ def test_isolated_guest_limits_and_no_shared_state():
     assert "private" not in str(exc.value.data)
 
 
+def test_parent_deadline_terminates_guest(monkeypatch):
+    from orcheo import nodes
+
+    monkeypatch.setattr(nodes, "WALL_SECONDS", 0.000001)
+    with pytest.raises(Diagnostic) as exc:
+        nodes.guest("print('private')")
+    assert exc.value.data == {"code": "NODE_LIMIT"}
+
+
 def test_custom_nodes_run_in_fixtures_and_cannot_be_stubbed():
     source = """from orcheo import StateGraph, START, END, node, state
 @node
@@ -101,8 +110,9 @@ def test_stored_node_cannot_bypass_ast_validation():
     ("return 1 / 0", "NODE_FAILED"),
     ("while True: pass", "NODE_LIMIT"),
     ("return 1", "INVALID_NODE_RESULT"),
+    ("return 'x'", "NODE_LIMIT"),
 ])
-def test_failed_custom_node_blocks_dependent_write(body, code):
+def test_failed_custom_node_blocks_dependent_write(body, code, monkeypatch):
     from orcheo.runtime import Executor, execute
 
     source = f"""from orcheo import StateGraph, START, END, node, state, tool
@@ -119,6 +129,9 @@ graph.add_edge("save", END)
 workflow = graph.compile(name="bad-node", output=state.save)
 """
     compiled = compile_source(source)
+    if body == "return 'x'":
+        from orcheo import nodes
+        monkeypatch.setattr(nodes, "WALL_SECONDS", 0.000001)
 
     class NoWrites(Executor):
         async def invoke(self, *_):

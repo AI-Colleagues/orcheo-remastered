@@ -943,8 +943,12 @@ class Remotes:
     def register(self, metadata, previous, server):
         redirect = self.callback_url()
         parts = urlsplit(self.public_url)
+        loopback = parts.hostname in ("localhost", "127.0.0.1", "::1")
+        # A remote authorization server cannot fetch a loopback metadata URL.
+        # Prefer dynamic registration when it is available for local deployments.
         if metadata.get("client_id_metadata_document_supported") is True and (
-            parts.scheme == "https" or parts.hostname in ("localhost", "127.0.0.1", "::1")
+            (parts.scheme == "https" and not loopback)
+            or (loopback and not isinstance(metadata.get("registration_endpoint"), str))
         ):
             return {"id": self.metadata_url(), "auth": "none", "kind": "metadata"}
         endpoint = metadata.get("registration_endpoint")

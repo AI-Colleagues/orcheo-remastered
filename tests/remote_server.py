@@ -152,6 +152,7 @@ class RemoteServer:
         self.refresh_counter = 0
         self.refresh_delay = 0
         self.metadata_document = False
+        self.also_register = False
         # A client registered by hand, as (id, secret), at a provider that
         # offers no way to register.
         self.hand_registered = None
@@ -338,6 +339,8 @@ class RemoteServer:
                         pass
                     elif outer.metadata_document:
                         metadata["client_id_metadata_document_supported"] = True
+                        if outer.also_register:
+                            metadata["registration_endpoint"] = outer.base + "/as/register"
                     else:
                         metadata["registration_endpoint"] = outer.base + "/as/register"
                     return self.reply(200, metadata)

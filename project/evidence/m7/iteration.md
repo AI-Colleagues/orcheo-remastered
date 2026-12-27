@@ -50,7 +50,7 @@ The parent deadline is exercised separately from fuel exhaustion.
 The pinned standalone check is run in CI with
 `uv run --script project/checks/micropython_nodes.py`.
 
-## Remaining live check
+## Live OAuth check
 
 On 2026-12-26 the owner authorized `AI-Colleagues/orcheo-test` and the
 Orcheo (`ORCH`) Linear team for the live run. The Linear connector listed
@@ -69,11 +69,33 @@ with synthetic OAuth providers for GitHub and Linear, including one failing
 PR, one ready PR, one issue and a returned digest. They also cover paginated
 reads and upstream tool restrictions. This is a simulated integration check.
 
-The live run remains pending. The isolated local test workspace has GitHub
-and Linear OAuth endpoints configured. Its GitHub App client must be
-registered for the test instance's callback and installed on the test
-repository before sign-in. See the [operator guide](../../../deploy/README.md#remote-mcp-servers).
-The test repository also needs open PRs with representative check results,
-including a failing check. Verify the resulting issue count and returned
-digest using the OAuth recipe.
-Slack remains excluded.
+On 2026-12-27 the isolated workspace signed in to GitHub and Linear using
+OAuth. The separate GitHub App was installed only on the test repository
+with read access to pull requests, checks, statuses and metadata. Linear
+access was restricted to the Orcheo team. Dynamic client registration was
+used for Linear because its server could not fetch the loopback client
+metadata document.
+
+The [test PR](https://github.com/AI-Colleagues/orcheo-test/pull/1) contains
+an intentionally failing workflow on a separate branch. It was not merged.
+The published OAuth recipe ran with a limit of one ticket. Run
+`run_3ec623360b9343c895ab864d6181f3ea` succeeded, classified PR 1 as
+`ci_failed`, and returned the single digest `#1 — ci_failed`.
+All six steps succeeded. Linear confirmed the one created issue,
+[ORCH-118](https://linear.app/ai-colleague/issue/ORCH-118/add-m7-triage-test-workflow-with-intentional-failure).
+No notification was posted because Slack was excluded.
+
+To reproduce, configure an isolated workspace with the `source` GitHub OAuth
+and `tracker` Linear OAuth connections and a single failing PR in the
+specified test repository. Load the workspace environment securely, then
+run the following from the repository root with a fresh state file.
+
+```sh
+uv run --locked python project/checks/m7_live.py publish --state-file /private/tmp/m7-state.json
+uv run --locked python project/checks/m7_live.py run --state-file /private/tmp/m7-state.json --execute
+uv run --locked python project/checks/m7_live.py status --state-file /private/tmp/m7-state.json
+```
+
+The run creates at most one issue. Retrying with the same state file reuses
+the request key. Use a fresh workspace for a new publication. The full suite
+after the loopback registration fix reported 755 passed and 74 skipped.

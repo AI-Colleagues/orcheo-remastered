@@ -766,9 +766,9 @@ To add a server, choose **Add remote server**, enter its URL and choose
   console tab that started the sign-in finishes it. Orcheo identifies itself
   with the client metadata document it serves at
   `https://orcheo.example.com/oauth/client-metadata.json`, or registers
-  dynamically when the provider doesn't accept metadata documents. Of the
-  providers that accept only clients registered by hand, GitHub is
-  supported, as below.
+  dynamically when the provider doesn't accept metadata documents. For a
+  loopback deployment, Orcheo also prefers dynamic registration when available.
+  GitHub is supported through a manually registered client, as below.
 - **Access token.** A server that requires authorization but publishes no
   OAuth metadata takes a token, which is encrypted and sent only to it.
 - **None.** The server is listed at once.

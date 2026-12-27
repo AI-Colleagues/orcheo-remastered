@@ -1089,7 +1089,9 @@ credential, as [administration](#administration) describes.
 - **OAuth.** Discover the authorization server's metadata and register in
   the way it supports: with a client ID metadata document served at
   `ORCHEO_PUBLIC_URL/oauth/client-metadata.json`, or by dynamic
-  registration. GitHub supports neither, so an operator registers a GitHub
+  registration. For loopback deployments, prefer dynamic registration when
+  available because a remote provider cannot fetch the local document.
+  GitHub supports neither, so an operator registers a GitHub
   App and sets `ORCHEO_GITHUB_CLIENT_ID` and `ORCHEO_GITHUB_CLIENT_SECRET`.
   That client is used only for a server at `https://api.githubcopilot.com`
   whose authorization server is `https://github.com/login/oauth`, and no

@@ -998,10 +998,11 @@ create exactly the expected tickets and post one digest.
 
 The offline gate passes with synthetic Linear and notification responses.
 The [OAuth triage adapter](examples/pr_triage_oauth.py) also passes a
-synthetic OAuth worker test. The live test-account run remains pending
-sign-in and representative PRs. See the [M7 evidence](evidence/m7/iteration.md).
+synthetic OAuth worker test. The live OAuth run on 2026-12-27 classified
+one failing test PR, created one Linear issue and returned one digest.
+See the [M7 evidence](evidence/m7/iteration.md).
 Slack is excluded by the owner's instruction, so live notification
-verification is deferred.
+verification is deferred and the digest was not posted.
 
 ## M8 · Enable shared hosting
 

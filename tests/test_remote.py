@@ -2093,14 +2093,15 @@ def scan(service, server, *texts):
 
 
 @needs_database
-@pytest.mark.parametrize("document", [False, True])
-def test_oauth_sign_in_binds_state_to_the_session_and_runs(tmp_path, document, caplog, capfd):
+@pytest.mark.parametrize("document,also_register", [(False, False), (True, False), (True, True)])
+def test_oauth_sign_in_binds_state_to_the_session_and_runs(tmp_path, document, also_register, caplog, capfd):
     import logging
 
     caplog.set_level(logging.DEBUG)
     service = workspace(tmp_path)
     with RemoteServer(auth="oauth") as server:
         server.metadata_document = document
+        server.also_register = also_register
         probed = service.remotes.probe(TOKEN, server.url)
         # Before sign-in the server's name is unknown, and an address proposes none.
         assert probed["signIn"] == "oauth" and probed["package"] is None
@@ -2116,7 +2117,7 @@ def test_oauth_sign_in_binds_state_to_the_session_and_runs(tmp_path, document, c
         assert query["resource"] == [server.url]
         assert query["code_challenge_method"] == ["S256"]
         assert query["redirect_uri"] == ["http://127.0.0.1:9/connections/oauth/callback"]
-        if document:
+        if document and not also_register:
             assert query["client_id"] == ["http://127.0.0.1:9/oauth/client-metadata.json"]
             assert server.clients == {}
         else:

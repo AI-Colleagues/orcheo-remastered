@@ -383,14 +383,15 @@ Keep the single-file authoring syntax in [pr_triage.py](examples/pr_triage.py).
    Report a safe step error for unsupported code, traps and timeouts.
    Never retry the function in host Python.
 
-The [compatibility check](checks/micropython_nodes.py) uses the package
-defaults: a 16 MiB guest memory limit, 20 million units of Wasmtime fuel and
-a one-second timeout. These are test settings. For live runs, enforce worker
-CPU, memory and deadline limits externally and bound stdout and stderr
-**during capture**. `micropython_wasm.run()` collects both streams in memory
-without a limit, which suits the check but not live runs. Use a runner that
-stops capturing at the output budget, and keep the worker memory limit as a
-backstop. The [package security notes](https://github.com/simonw/micropython-wasm#security-notes)
+The [compatibility check](checks/micropython_nodes.py) uses a 16 MiB guest
+memory limit, 20 million units of Wasmtime fuel and a one-second epoch
+timeout. Its standalone runner starts the epoch after compiling the pinned
+WASI artifact and before instantiation. These are test settings. The check
+collects both streams in memory for trusted fixtures. For live runs, enforce
+worker CPU, memory and deadline limits externally and bound stdout and stderr
+**during capture**. Use a runner that stops capturing at the output budget,
+and keep the worker memory limit as a backstop.
+The [package security notes](https://github.com/simonw/micropython-wasm#security-notes)
 explain the host limits. The package's `host_result_bytes` controls callback
 responses, so it cannot enforce the guest output budget.
 
@@ -401,7 +402,10 @@ result, so the runtime can be replaced without changing recipes.
 
 The runner limits guest memory to 16 MiB and fuel to 20 million units.
 The worker has a three-second CPU limit, a five-second parent deadline,
-a 1.5-second epoch deadline and a 64 KiB combined stream budget. Linux
+a 1.5-second epoch deadline and a 64 KiB combined stream budget. Start the
+epoch deadline after compiling the WASM module and before instantiation so
+compilation under CPU contention does not consume the guest's time budget.
+The CPU and parent deadlines still cover compilation. Linux
 also limits address space to 1 GiB. A worker watchdog stops processes
 whose peak resident memory exceeds 512 MiB on either platform. No host
 callbacks or filesystem preopens are available.

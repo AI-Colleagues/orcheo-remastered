@@ -655,7 +655,9 @@ describes.
 Both transports expose the read-only `orcheo://dialect` resource. Agents
 can read it without workspace permissions for workflow syntax, graph rules and
 examples, then use `search_nodes` and `show_node` to inspect available tools.
-Workspace events still require read access.
+Workspace events still require read access. MCP discovery lists the preferred
+workflow tool names and their deprecated recipe aliases. Each alias has the
+same permissions and behavior as its workflow counterpart.
 
 With OAuth, the API is also the authorization server. A client discovers it
 from the `401` answer at `/mcp`, registers itself, and sends a person to the

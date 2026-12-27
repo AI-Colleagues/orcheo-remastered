@@ -160,7 +160,7 @@ published revisions. Existing API clients may continue using `/recipes`,
 the `recipe` request and response fields, and the original MCP tool names
 such as `validate_recipe` and `publish_recipe`. The console also accepts
 existing `#/recipes` bookmarks. New API clients can use the equivalent
-`/workflows` routes. MCP discovery advertises the workflow tool names.
+`/workflows` routes. MCP discovery advertises the workflow tool names alongside deprecated legacy names.
 Signed locks, approvals, stored records and JSON output retain their existing
 field names. A Python source file can have any filename.
 

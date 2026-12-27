@@ -69,6 +69,20 @@ READ = [
 # Registered after the run tools, so listed after them.
 TRIGGERS_READ = ["list_triggers"]
 TRIGGERS_EXECUTE = ["create_schedule", "update_trigger", "delete_trigger"]
+LEGACY_NAMES = {
+    "validate_workflow": "validate_recipe",
+    "preview_workflow": "preview_recipe",
+    "test_workflow": "test_recipe",
+    "list_workflows": "list_recipes",
+    "resolve_workflow": "resolve_recipe",
+    "publish_workflow": "publish_recipe",
+}
+
+
+def with_legacy(canonical):
+    return canonical + [old for new, old in LEGACY_NAMES.items() if new in canonical]
+
+
 STUB_TOKEN = "mcp-stub-token"
 
 
@@ -172,7 +186,7 @@ def test_negotiates_stateless_and_legacy_revisions(offline):
     assert initialized["serverInfo"]["name"] == "orcheo"
     legacy = ask(offline, "tools/list", meta=False)["result"]
     assert "resultType" not in legacy and "ttlMs" not in legacy
-    assert [tool["name"] for tool in legacy["tools"]] == OFFLINE
+    assert [tool["name"] for tool in legacy["tools"]] == with_legacy(OFFLINE)
     # A stateless request is still served as one in a legacy session.
     assert ask(offline, "tools/list")["result"]["resultType"] == "complete"
     later = ask(
@@ -214,7 +228,7 @@ def test_rejects_malformed_messages(offline):
 
 def test_offline_tools_author_without_a_server(offline):
     tools = ask(offline, "tools/list")["result"]["tools"]
-    assert [tool["name"] for tool in tools] == OFFLINE
+    assert [tool["name"] for tool in tools] == with_legacy(OFFLINE)
     for tool in tools:
         assert tool["title"] and tool["description"]
         assert tool["inputSchema"]["type"] == "object"
@@ -345,19 +359,19 @@ def stub(monkeypatch):
 
 def test_lists_only_tools_the_grant_allows(stub):
     reader = Server()
-    assert names(reader) == OFFLINE + READ + TRIGGERS_READ
+    assert names(reader) == with_legacy(OFFLINE + READ + TRIGGERS_READ)
     assert ask(reader, "tools/call", {"name": "submit_run"})["error"]["code"] == -32602
     assert data(reader, "workspace_status")["permissions"] == ["read"]
 
     stub.permissions = ["read", "execute"]
     operator = Server()
-    assert names(operator) == OFFLINE + READ + [
+    assert names(operator) == with_legacy(OFFLINE + READ + [
         "new_request_key",
         "submit_run",
         "cancel_run",
         *TRIGGERS_READ,
         *TRIGGERS_EXECUTE,
-    ]
+    ])
     # The list is fixed for the life of the server.
     stub.permissions = ["read"]
     assert "submit_run" in names(operator)
@@ -540,8 +554,9 @@ def test_agent_publishes_runs_and_administers(tmp_path, monkeypatch):
         assert status["permissions"] == ["administer", "execute", "publish", "read"]
 
         resolved = data(
-            agent, "resolve_recipe", {"source": RECIPE_SOURCE, "base": "new"}
+            agent, "resolve_workflow", {"source": RECIPE_SOURCE, "base": "new"}
         )
+        assert data(agent, "resolve_recipe", {"source": RECIPE_SOURCE, "base": "new"}) == resolved
         assert resolved["recipe"] == RECIPE and resolved["lock"].startswith("lock_")
         assert list(resolved["pins"]) == ["fetch", "save"]
         assert resolved["pins"]["save"]["effect"] == "write"
@@ -559,6 +574,7 @@ def test_agent_publishes_runs_and_administers(tmp_path, monkeypatch):
             "fixtures": expected,
         }
         unaccepted = problem(agent, "publish_recipe", publication)
+        assert problem(agent, "publish_workflow", publication) == unaccepted
         assert unaccepted["code"] == "PIN_ACCEPTANCE_REQUIRED"
         assert "accept_plan_digest" in unaccepted["hint"]
         published = data(
@@ -617,6 +633,7 @@ def test_agent_publishes_runs_and_administers(tmp_path, monkeypatch):
         listed = data(agent, "list_runs", {"recipe": RECIPE, "limit": 5})
         assert [run["id"] for run in listed["runs"]] == [queued["id"]]
         [recipe] = data(agent, "list_recipes")["recipes"]
+        assert data(agent, "list_workflows")["recipes"] == [recipe]
         assert recipe["head"] == revision
         assert [
             item["alias"] for item in data(agent, "list_connections")["connections"]
@@ -637,7 +654,7 @@ def test_agent_publishes_runs_and_administers(tmp_path, monkeypatch):
 
         monkeypatch.setenv("ORCHEO_TOKEN", "reviewer-token-for-tests-test-secret")
         reviewer = Server()
-        assert names(reviewer) == OFFLINE + READ + TRIGGERS_READ
+        assert names(reviewer) == with_legacy(OFFLINE + READ + TRIGGERS_READ)
         assert (
             ask(reviewer, "tools/call", {"name": "submit_run", "arguments": request})[
                 "error"
@@ -653,14 +670,38 @@ def test_agent_publishes_runs_and_administers(tmp_path, monkeypatch):
         thread.join(timeout=2)
 
 
-def test_workflow_names_and_legacy_calls_share_results_and_permissions(offline):
-    listed = [entry["name"] for entry in ask(offline, "tools/list")["result"]["tools"]]
+def test_workflow_names_and_legacy_calls_share_results_and_permissions(offline, stub, monkeypatch):
+    with monkeypatch.context() as context:
+        context.delenv("ORCHEO_TOKEN")
+        offline_tools = {
+            entry["name"]: entry for entry in ask(offline, "tools/list")["result"]["tools"]
+        }
+    reader = Server()
+    reader_tools = {
+        entry["name"]: entry for entry in ask(reader, "tools/list")["result"]["tools"]
+    }
+    for current, legacy in LEGACY_NAMES.items():
+        current_entry = TOOLS[current]
+        legacy_entry = TOOLS[legacy]
+        assert legacy_entry.permission == current_entry.permission
+        assert legacy_entry.handler is current_entry.handler
+        assert legacy_entry.schema == current_entry.schema
+        assert legacy_entry.hints == current_entry.hints
+        for entries in (offline_tools, reader_tools):
+            assert (current in entries) == (legacy in entries)
+            if legacy in entries:
+                assert "Deprecated" in entries[legacy]["description"]
+                assert current in entries[legacy]["description"]
+                assert entries[legacy]["inputSchema"] == entries[current]["inputSchema"]
+        if current_entry.permission == "publish":
+            for name in (current, legacy):
+                assert ask(reader, "tools/call", {"name": name})["error"]["code"] == -32602
+
     for current, legacy, args in (
         ("validate_workflow", "validate_recipe", {"source": SOURCE}),
         ("preview_workflow", "preview_recipe", {"source": SOURCE}),
         ("test_workflow", "test_recipe", {"source": SOURCE, "fixtures": FIXTURES}),
     ):
-        assert current in listed and legacy not in listed
         assert data(offline, current, args) == data(offline, legacy, args)
     for name in ("resolve_workflow", "resolve_recipe", "publish_workflow", "publish_recipe",
                  "list_workflows", "list_recipes"):

@@ -1159,7 +1159,7 @@ def test_the_console_keeps_the_numbers_of_a_webhook(hooks, tmp_path):
         const matches = dom.text().includes("This delivery would start a run");
 
         await press("New trigger");
-        enter("Recipe", recipe);
+        enter("Workflow", recipe);
         await wait();
         enter("Kind", "webhook");
         enter("Fixed inputs", '{"owner": "acme"}');

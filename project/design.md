@@ -775,8 +775,8 @@ aliases for the existing `/recipes` and `#/recipes` routes. Both use the same
 handlers, authorization checks and response shapes. MCP lists
 `validate_workflow`, `preview_workflow`, `test_workflow`, `list_workflows`,
 `resolve_workflow` and `publish_workflow`. The corresponding legacy
-`*_recipe` and `list_recipes` names remain callable with identical schemas
-and permission checks.
+`*_recipe` and `list_recipes` names are also listed as deprecated and remain
+callable with identical schemas and permission checks.
 
 The `recipe` field, lock signatures, diagnostic codes, database tables and
 CLI JSON retain their existing names for compatibility. Source filenames

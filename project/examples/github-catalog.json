@@ -142,7 +142,7 @@
           "upstreamFingerprint": "7987cfc3ab6ca3003742aea33ba86df45ea62e16b7574b55a4876cf3bb9cee7b"
         },
         "run_script": {
-          "summary": "Open up to 20 public web pages in a headless browser, run a JavaScript function on each and return its JSON value. The script is a literal in the recipe; arg can come from state.",
+          "summary": "Open up to 20 public web pages in a headless browser, run a JavaScript function on each and return its JSON value. The script is a literal in the workflow; arg can come from state.",
           "effect": "write",
           "arguments": {
             "type": "object",

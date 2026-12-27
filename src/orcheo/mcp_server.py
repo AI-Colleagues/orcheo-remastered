@@ -20,6 +20,7 @@ import threading
 import time
 from collections import OrderedDict
 from contextlib import nullcontext
+from copy import copy
 from importlib.resources import files
 from urllib.parse import quote, urlencode
 
@@ -300,8 +301,7 @@ class Tool:
 
 
 TOOLS = {}
-# Older MCP clients may continue calling these names. Only the workflow names
-# are advertised in tools/list.
+# Older MCP clients may continue discovering and calling these names.
 LEGACY_TOOLS = {
     "validate_recipe": "validate_workflow",
     "preview_recipe": "preview_workflow",
@@ -1062,6 +1062,16 @@ def check_runtime(server, args, cancelled):
     return server.api("POST", "/runtime/check", {})
 
 
+# Register aliases after the canonical tools so discovery lists the preferred
+# names first. The same handler, schema and permission govern both names.
+for legacy_name, canonical_name in LEGACY_TOOLS.items():
+    legacy = copy(TOOLS[canonical_name])
+    legacy.name = legacy_name
+    legacy.title = f"{legacy.title} (deprecated)"
+    legacy.description = f"Deprecated. Use {canonical_name} instead. {legacy.description}"
+    TOOLS[legacy_name] = legacy
+
+
 def listing(granted):
     """The tools a grant may use. None lists them all."""
     return [
@@ -1481,7 +1491,7 @@ class Server:
             raise ProtocolError(
                 INVALID_PARAMS, "tools/call needs a tool name and an arguments object"
             )
-        entry = TOOLS.get(LEGACY_TOOLS.get(name, name))
+        entry = TOOLS.get(name)
         if entry is None or entry not in self.visible():
             raise ProtocolError(INVALID_PARAMS, f"Unknown tool: {name}")
         problem = best_match(entry.validator.iter_errors(arguments))

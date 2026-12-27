@@ -141,6 +141,14 @@ def fixtures(lock):
             target = value["expectTarget"]
             if target["tool"] == "github_oauth.get_latest_release":
                 target.update(tool="sample.get_latest_release", version="1.0.0")
+                # The synthetic local contract validates the nullable body at
+                # the read step, unlike the remote provider's untyped result.
+                if value["returns"].get("body", "") is None:
+                    fixture["expectFailure"] = {
+                        "code": "INVALID_NODE_RESULT",
+                        "step": "fetch",
+                        "path": "/steps/fetch/result/body",
+                    }
             value["expectTarget"]["connectionId"] = lock["plan"]["steps"][step]["pin"][
                 "connectionId"
             ]

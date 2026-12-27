@@ -997,8 +997,11 @@ ticket response across a restart. A live run against test accounts must
 create exactly the expected tickets and post one digest.
 
 The offline gate passes with synthetic Linear and notification responses.
-The live test-account run remains pending. Slack is excluded by the owner's
-2026-12-26 instruction, so live notification verification is deferred.
+The [OAuth triage adapter](examples/pr_triage_oauth.py) also passes a
+synthetic OAuth worker test. The live test-account run remains pending
+sign-in and representative PRs. See the [M7 evidence](evidence/m7/iteration.md).
+Slack is excluded by the owner's instruction, so live notification
+verification is deferred.
 
 ## M8 · Enable shared hosting
 

@@ -209,6 +209,8 @@ class LiveExecutor(Executor):
             session = self.service.remotes.session(
                 binding, lifetime=max(1, self.deadline - time.monotonic())
             )
+            if github_pr.oauth_connection(binding):
+                session = github_pr.OAuthSession(session)
             self.sessions[connection_id] = session
         tool = definition["tool"]
         session.prepare({tool: definition["pin"]["contractFingerprint"]}, {tool: args})
@@ -327,7 +329,11 @@ class LiveExecutor(Executor):
                             raise conflict("RUN_DEADLINE")
                         return session.github_page(definition["tool"], args, page, method)
 
-            if definition["tool"] in github_pr.UPSTREAM and not getattr(session, "remote", False):
+            if isinstance(session, github_pr.OAuthSession) and definition["tool"] in github_pr.OAUTH_TOOLS:
+                result = session.call_result(
+                    request_id, definition["tool"], contract, args=args, next_page=next_page
+                )
+            elif definition["tool"] in github_pr.UPSTREAM and not getattr(session, "remote", False):
                 result = session.call_result(
                     request_id, definition["tool"], contract, args=args, next_page=next_page
                 )

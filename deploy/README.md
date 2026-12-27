@@ -788,6 +788,21 @@ register. Without one, its sign-in fails with
    `ORCHEO_GITHUB_CLIENT_SECRET` in the environment file, and restart the API
    and worker.
 
+For OAuth PR triage, give the app read access to **Pull requests**,
+**Checks** and **Commit statuses**, and install it on the intended
+repositories. Add the remote server at `https://api.githubcopilot.com/mcp/`
+with package `github_oauth` and alias `source`, then sign in. The hosted
+listing must include `list_pull_requests` and `pull_request_read` with
+the required methods and pagination parameters. When available, the catalog
+also lists `github_oauth.triage_list_pull_requests`,
+`github_oauth.triage_get_checks` and `github_oauth.triage_get_reviews`.
+Use the [OAuth triage recipe](../project/examples/pr_triage_oauth.py) with
+an authorized Linear connection named `tracker`. No personal access token
+is needed. Disable `github_oauth.list_pull_requests` or
+`github_oauth.pull_request_read` to disable the corresponding aliases too.
+For a separate test instance, register its own callback URL and configure
+its GitHub App credentials in that instance's environment.
+
 Then add the server, or sign in to a connection declared with
 `auth = "oauth"`. A connection keeps the way it signs in: one declared with
 `auth = "token"` stays so, and switching means adding another under a new

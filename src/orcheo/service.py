@@ -18,7 +18,7 @@ from cryptography.fernet import Fernet
 import psycopg
 from psycopg.types.json import Jsonb
 
-from . import bundled
+from . import bundled, github_pr
 from .catalog import Catalog
 from .compiler import (
     Compiler,
@@ -579,7 +579,7 @@ class Service:
         package = selector["tool"].partition(".")[0]
         if binding["package"] != package:
             raise conflict("TOOL_NOT_PERMITTED", tool=selector["tool"])
-        if selector["tool"] in binding["disabledTools"]:
+        if github_pr.oauth_disabled(binding, selector["tool"]):
             raise conflict("TOOL_NOT_PERMITTED", tool=selector["tool"])
         if not binding["enabled"]:
             raise conflict("CONNECTION_UNAVAILABLE", connection=alias)
@@ -612,7 +612,7 @@ class Service:
             if (
                 binding["policyVersion"] != pin["policyVersion"]
                 or binding["package"] != step["tool"].partition(".")[0]
-                or step["tool"] in binding["disabledTools"]
+                or github_pr.oauth_disabled(binding, step["tool"])
                 or (not allow_disabled and not binding["enabled"])
             ):
                 raise conflict("PIN_CONFLICT", connectionId=binding["id"])

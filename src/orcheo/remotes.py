@@ -29,6 +29,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from psycopg.types.json import Jsonb
 
 from . import bundled
+from . import github_pr
 from .core import Diagnostic, canonical, conflict, digest, new_id, parse_json
 from .remote import (
     DEFAULT_TIMEOUT,
@@ -473,7 +474,10 @@ class Remotes:
 
     @staticmethod
     def snapshot(record, alias, tools, session):
-        generated = manifest(record["package"], alias, tools)
+        generated = manifest(
+            record["package"], alias, tools,
+            github_triage=github_pr.oauth_connection(record),
+        )
         return {
             "connection": record["id"],
             "package": record["package"],
@@ -837,9 +841,10 @@ class Remotes:
                         )
             view = self.view(conn, record)
         tools = []
-        for tool in (latest or {}).get("tools", []):
-            qualified = f"{record['package']}.{tool['name']}"
-            contract = latest["manifest"]["tools"][tool["name"]]
+        listed = {tool["name"]: tool for tool in (latest or {}).get("tools", [])}
+        for name, contract in (latest or {}).get("manifest", {}).get("tools", {}).items():
+            tool = listed.get(name, {})
+            qualified = f"{record['package']}.{name}"
             tools.append(
                 {
                     "tool": qualified,
@@ -847,7 +852,7 @@ class Remotes:
                     "summary": contract["summary"],
                     "effect": contract["effect"],
                     "fingerprint": contract["upstreamFingerprint"],
-                    "disabled": qualified in record["disabledTools"],
+                    "disabled": github_pr.oauth_disabled(record, qualified),
                     "revisions": used.get(qualified, []),
                 }
             )

@@ -261,6 +261,15 @@ that depends on parallel reads. State comparisons use canonical JSON values.
 
 ### Branches, joins and iteration
 
+The [OAuth triage example](examples/pr_triage_oauth.py) uses a remote
+GitHub connection named `source`, with package `github_oauth`. For the
+GitHub-hosted OAuth endpoint, Orcheo adds read-only triage aliases to the
+listed package when the required upstream tools and parameters are present.
+The aliases pin the actual upstream fingerprints and apply the same bounded
+pagination, head checks and result normalization as the local server.
+Disabling an upstream tool also disables its aliases. Other remote endpoints
+and token connections do not receive these aliases.
+
 The [PR triage recipe](examples/pr_triage.py) uses the curated GitHub reads
 and the Linear tool verified in M6. Its Slack binding remains a placeholder.
 The [offline harness](checks/m7_triage.py) substitutes a synthetic

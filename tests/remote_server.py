@@ -134,6 +134,7 @@ class RemoteServer:
         self.trickles = {}
         self.closing = threading.Event()
         self.calls = []
+        self.custom_results = {}
         self.requests = []
         self.issues = {}
         self.lock = threading.Lock()
@@ -554,7 +555,10 @@ class RemoteServer:
                         message,
                         {"content": [{"type": "text", "text": "failed"}], "isError": True},
                     )
-                if name == "get_issue":
+                if name in outer.custom_results:
+                    value = outer.custom_results[name](args)
+                    result = {"content": [{"type": "text", "text": json.dumps(value)}]}
+                elif name == "get_issue":
                     key = args["key"]
                     result = {
                         "content": [{"type": "text", "text": json.dumps({"key": key, "title": "Fix it"})}],

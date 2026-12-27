@@ -58,13 +58,22 @@ the team. The signed-in GitHub browser showed the private repository with
 zero open and zero closed PRs. The GitHub connector returned 404 for the
 repository. No test issues were created.
 
-The live run remains pending. It needs a test workspace with the curated
-GitHub 1.1.0 server profile and an authorized `source` connection, plus an
-authorized Linear remote connection for `tracker`. The current curated
-GitHub profile uses the pinned local GitHub MCP server and its GitHub
-credential; the hosted GitHub OAuth connection used in
-[M6](../m6/verification-2026-12-26.md) exposes its own raw tool listing.
+The owner requested an OAuth-only approach. The
+[OAuth recipe](../../examples/pr_triage_oauth.py) now uses curated aliases
+derived from the hosted GitHub connection's tool listing. The aliases pin the
+upstream fingerprints, constrain methods and retain the normal pagination and
+head checks. Disabling an upstream tool disables its aliases.
+
+The [OAuth tests](../../../tests/test_github_oauth.py) exercise the worker
+with synthetic OAuth providers for GitHub and Linear, including one failing
+PR, one ready PR, one issue and a returned digest. They also cover paginated
+reads and upstream tool restrictions. This is a simulated integration check.
+
+The live run remains pending. The isolated local test workspace has GitHub
+and Linear OAuth endpoints configured. Its GitHub App client must be
+registered for the test instance's callback and installed on the test
+repository before sign-in. See the [operator guide](../../../deploy/README.md#remote-mcp-servers).
 The test repository also needs open PRs with representative check results,
-including a failing check to exercise issue creation. Verify the resulting
-issue count and returned digest using the [no-Slack recipe](../../examples/pr_triage_no_slack.py).
+including a failing check. Verify the resulting issue count and returned
+digest using the OAuth recipe.
 Slack remains excluded.

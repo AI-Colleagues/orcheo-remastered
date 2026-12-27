@@ -6,12 +6,11 @@ import sys
 from pathlib import Path
 
 import pytest
-from fixture_assertions import assert_fixtures_pass
+from fixture_assertions import assert_fixtures_pass, run_fixtures
 
 from orcheo.catalog import Catalog
 from orcheo.compiler import compile_source
 from orcheo.core import Diagnostic, read_json
-from orcheo.runtime import test_fixtures as run_fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "project/examples/release.py"

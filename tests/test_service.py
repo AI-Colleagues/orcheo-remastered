@@ -464,6 +464,43 @@ def test_targeted_refresh_retains_distinct_step_pins(tmp_path):
     assert third["lock"]["plan"]["steps"]["fetch2"]["pin"] == steps["fetch2"]["pin"]
 
 
+def test_publication_reports_the_actual_guest_step(tmp_path, monkeypatch):
+    from orcheo import nodes
+
+    source = '''from orcheo import StateGraph, START, END, node, state
+@node
+def first(x: int) -> int:
+    return x
+@node
+def second(x: int) -> int:
+    return x
+graph = StateGraph(inputs={"x": int})
+graph.add_node("start_value", first(x=state.x))
+graph.add_node("verdict", second(x=state.start_value))
+graph.add_edge(START, "start_value")
+graph.add_edge("start_value", "verdict")
+graph.add_edge("verdict", END)
+workflow = graph.compile(name="release-notes", output=state.verdict)
+'''
+    service, _, _ = environment(tmp_path)
+    lock = service.resolve(TOKEN, RECIPE, source, "new")["lock"]
+    data = {"case.json": {"inputs": {"x": 1}, "steps": {}, "expectCalls": [],
+                          "expectOutputs": 1}}
+
+    def guest(code):
+        if "def second" in code:
+            raise Diagnostic("NODE_LIMIT", payload="private guest data")
+        return '{"result":1}'
+
+    monkeypatch.setattr(nodes, "guest", guest)
+    with pytest.raises(AssertionError) as failure:
+        publish(service, source, lock=lock, data=data)
+    assert str(failure.value) == (
+        "Synthetic publication failed (PUBLICATION_FIXTURES_FAILED): "
+        "NODE_LIMIT step=verdict; FIXTURE_OUTPUT_MISMATCH"
+    )
+
+
 def test_publication_requires_success_and_approval_is_recipe_and_revision_scoped(
     tmp_path,
 ):

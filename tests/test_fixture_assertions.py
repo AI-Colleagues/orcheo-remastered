@@ -3,26 +3,34 @@
 import asyncio
 
 import pytest
-from fixture_assertions import assert_fixtures_pass, fixture_summary, publish_checked
+from fixture_assertions import (
+    assert_fixtures_pass, capture_custom_failures, fixture_summary, publish_checked,
+    run_fixtures, safe_step,
+)
 
 from orcheo import nodes
 from orcheo.compiler import compile_source
 from orcheo.core import Diagnostic
-from orcheo.runtime import test_fixtures as run_fixtures
+from orcheo.runtime import FixtureExecutor, test_fixtures as raw_fixtures
 
 
 def test_guest_limit_and_fixture_mismatch_have_distinct_safe_messages(monkeypatch):
     compiled = compile_source('''from orcheo import StateGraph, START, END, node, state
 @node
-def classify(x: int) -> str:
-    return "ready"
+def first(x: int) -> int:
+    return x
+@node
+def second(x: int) -> int:
+    return x
 graph = StateGraph(inputs={"x": int})
-graph.add_node("verdict", classify(x=state.x))
-graph.add_edge(START, "verdict")
+graph.add_node("start_value", first(x=state.x))
+graph.add_node("verdict", second(x=state.start_value))
+graph.add_edge(START, "start_value")
+graph.add_edge("start_value", "verdict")
 graph.add_edge("verdict", END)
 workflow = graph.compile(name="classify", output=state.verdict)
 ''')
-    fixture = {"inputs": {"x": 1}, "steps": {}, "expectCalls": [], "expectOutputs": "wrong"}
+    fixture = {"inputs": {"x": 1}, "steps": {}, "expectCalls": [], "expectOutputs": 2}
 
     def run():
         return asyncio.run(run_fixtures(compiled.plan, compiled.manifests, {"case": fixture}))
@@ -31,25 +39,56 @@ workflow = graph.compile(name="classify", output=state.verdict)
         assert_fixtures_pass(run(), compiled.plan)
     assert str(mismatch.value) == "Synthetic fixtures failed: FIXTURE_OUTPUT_MISMATCH"
 
-    def limit(_code):
-        raise Diagnostic("NODE_LIMIT", payload="private guest data")
+    failure = Diagnostic("NODE_LIMIT", payload="private guest data")
+
+    def limit(code):
+        if "def second" in code:
+            raise failure
+        return '{"result":1}'
 
     monkeypatch.setattr(nodes, "guest", limit)
     with pytest.raises(AssertionError) as limit_error:
         assert_fixtures_pass(run(), compiled.plan)
     assert str(limit_error.value) == (
-        "Synthetic fixtures failed: NODE_LIMIT; FIXTURE_OUTPUT_MISMATCH"
+        "Synthetic fixtures failed: NODE_LIMIT step=verdict; FIXTURE_OUTPUT_MISMATCH"
     )
 
+    # The production result and original exception remain unchanged.
+    raw = asyncio.run(raw_fixtures(compiled.plan, compiled.manifests, {"case": fixture}))
+    assert raw[0]["workflowDiagnostics"] == [failure.data]
+    with capture_custom_failures(compiled.plan):
+        with pytest.raises(Diagnostic) as raised:
+            asyncio.run(FixtureExecutor(fixture).invoke_custom("verdict", {
+                "custom": compiled.plan["steps"]["verdict"]["custom"]
+            }, {"x": 1}))
+    assert raised.value is failure
+
     def failed_publish():
-        raise Diagnostic("PUBLICATION_FIXTURES_FAILED", fixtures=run(), token="private token")
+        results = asyncio.run(raw_fixtures(compiled.plan, compiled.manifests, {"case": fixture}))
+        raise Diagnostic("PUBLICATION_FIXTURES_FAILED", fixtures=results, token="private token")
 
     with pytest.raises(AssertionError) as publication:
         publish_checked(compiled.plan, failed_publish)
     assert str(publication.value) == (
         "Synthetic publication failed (PUBLICATION_FIXTURES_FAILED): "
-        "NODE_LIMIT; FIXTURE_OUTPUT_MISMATCH"
+        "NODE_LIMIT step=verdict; FIXTURE_OUTPUT_MISMATCH"
     )
+
+
+def test_guest_capture_rejects_unknown_steps_and_codes(monkeypatch):
+    plan = {"steps": {"guest": {"custom": {}}, "tool": {}}}
+    assert safe_step("guest", plan, custom_only=True) == "guest"
+    for step in ("tool", "private", '["guest",0,"private"]', '["guest"]'):
+        assert safe_step(step, plan, custom_only=True) is None
+
+    async def fail(*_args):
+        raise Diagnostic("PRIVATE_TOKEN", payload="private")
+
+    monkeypatch.setattr(FixtureExecutor, "invoke_custom", fail)
+    with capture_custom_failures(plan) as failures:
+        with pytest.raises(Diagnostic):
+            asyncio.run(FixtureExecutor({}).invoke_custom("guest", {}, {}))
+    assert not failures
 
 
 def test_summary_only_prints_known_codes_and_plan_steps():

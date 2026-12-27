@@ -1,7 +1,11 @@
 """Safe summaries for synthetic fixture failures in acceptance tests."""
 
+from contextlib import contextmanager
+from unittest.mock import patch
+
 from orcheo.compiler import MAX_ITEMS, graph_path, invocation_key, invocation_path
 from orcheo.core import Diagnostic
+from orcheo.runtime import FixtureExecutor, test_fixture, test_fixtures
 
 # Only fixed diagnostic codes are printable. Never include paths, fixture names,
 # arguments, outputs, or arbitrary diagnostic fields in an assertion message.
@@ -12,6 +16,11 @@ SAFE_CODES = frozenset({
     "NODE_LIMIT", "NODE_FAILED", "NODE_INVALID_RESULT", "NODE_RUNTIME_MISMATCH",
     "INVALID_CUSTOM_NODE", "MISSING_STATE_VALUE", "ITEM_LIMIT", "PAYLOAD_LIMIT",
     "SCHEMA_CHECK_LIMIT", "SERVICE_BUSY", "UNSUPPORTED_IR", "RUN_CANCELLED",
+})
+
+GUEST_CODES = frozenset({
+    "NODE_LIMIT", "NODE_FAILED", "NODE_INVALID_RESULT", "NODE_RUNTIME_MISMATCH",
+    "INVALID_CUSTOM_NODE",
 })
 
 
@@ -25,9 +34,84 @@ def graph_steps(plan, prefix=()):
             yield from graph_steps(step["each"]["plan"], path)
 
 
+def safe_step(step, plan, *, custom_only=False):
+    """Return a canonical key only for a step in this plan."""
+    if not isinstance(step, str):
+        return None
+    try:
+        path = invocation_path(step)
+        if (not isinstance(path, list) or not path or len(path) % 2 != 1
+                or not all(type(part) is str if i % 2 == 0 else
+                           type(part) is int and 0 <= part < MAX_ITEMS
+                           for i, part in enumerate(path))
+                or graph_path(path) not in set(graph_steps(plan))):
+            return None
+        if custom_only:
+            if invocation_key(path) != step:
+                return None
+            current = plan
+            names = graph_path(path)
+            for name in names[:-1]:
+                current = current["steps"][name]["each"]["plan"]
+            if "custom" not in current["steps"][names[-1]]:
+                return None
+        return invocation_key(path)
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
+@contextmanager
+def capture_custom_failures(plan):
+    """Observe fixture guest failures without changing the exception or its data.
+
+    Keep only the diagnostic identity, code and validated invocation key. The
+    identity links the failure actually returned by the graph to its invocation,
+    including when several iteration items run concurrently.
+    """
+    failures = {}
+    original = FixtureExecutor.invoke_custom
+
+    async def invoke(executor, step, definition, args):
+        try:
+            return await original(executor, step, definition, args)
+        except Diagnostic as exc:
+            code = exc.data.get("code")
+            if isinstance(code, str) and code in GUEST_CODES:
+                known = safe_step(step, plan, custom_only=True)
+                if known is not None:
+                    failures[id(exc.data)] = (code, known)
+            raise
+
+    with patch.object(FixtureExecutor, "invoke_custom", invoke):
+        yield failures
+
+
+def with_custom_steps(results, failures):
+    """Add test-only attribution to copies of matching workflow diagnostics."""
+    def attribute(diagnostic):
+        match = failures.get(id(diagnostic))
+        if match and diagnostic.get("code") == match[0] and "step" not in diagnostic:
+            return {**diagnostic, "step": match[1]}
+        return diagnostic
+
+    return [{**result, "workflowDiagnostics": [attribute(d) for d in result.get(
+        "workflowDiagnostics", [])]} for result in results]
+
+
+async def run_fixtures(plan, manifests, fixtures):
+    with capture_custom_failures(plan) as failures:
+        results = await test_fixtures(plan, manifests, fixtures)
+        return with_custom_steps(results, failures)
+
+
+async def run_fixture(plan, manifests, fixture):
+    with capture_custom_failures(plan) as failures:
+        result = await test_fixture(plan, manifests, fixture)
+        return with_custom_steps([result], failures)[0]
+
+
 def fixture_summary(results, plan):
     """Return codes and plan known step identifiers for failed fixtures only."""
-    steps = set(graph_steps(plan))
     messages = []
     for result in results:
         if result.get("ok"):
@@ -38,18 +122,9 @@ def fixture_summary(results, plan):
                 if not isinstance(code, str) or code not in SAFE_CODES:
                     continue
                 message = code
-                step = diagnostic.get("step")
-                if isinstance(step, str):
-                    try:
-                        path = invocation_path(step)
-                        if (isinstance(path, list) and len(path) % 2 == 1
-                                and all(type(part) is str if i % 2 == 0 else
-                                        type(part) is int and 0 <= part < MAX_ITEMS
-                                        for i, part in enumerate(path))
-                                and graph_path(path) in steps):
-                            message += f" step={invocation_key(path)}"
-                    except (ValueError, TypeError):
-                        pass
+                step = safe_step(diagnostic.get("step"), plan)
+                if step is not None:
+                    message += f" step={step}"
                 if message not in messages:
                     messages.append(message)
     return "; ".join(messages) or "no safe diagnostic codes"
@@ -62,12 +137,14 @@ def assert_fixtures_pass(results, plan):
 
 def publish_checked(plan, publish, *args, **kwargs):
     """Call publication in a success case, reporting only safe fixture details."""
-    try:
-        return publish(*args, **kwargs)
-    except Diagnostic as exc:
-        if exc.data["code"] != "PUBLICATION_FIXTURES_FAILED":
-            raise
-        raise AssertionError(
-            "Synthetic publication failed (PUBLICATION_FIXTURES_FAILED): "
-            f"{fixture_summary(exc.data.get('fixtures', []), plan)}"
-        ) from None
+    with capture_custom_failures(plan) as failures:
+        try:
+            return publish(*args, **kwargs)
+        except Diagnostic as exc:
+            if exc.data["code"] != "PUBLICATION_FIXTURES_FAILED":
+                raise
+            results = with_custom_steps(exc.data.get("fixtures", []), failures)
+            raise AssertionError(
+                "Synthetic publication failed (PUBLICATION_FIXTURES_FAILED): "
+                f"{fixture_summary(results, plan)}"
+            ) from None

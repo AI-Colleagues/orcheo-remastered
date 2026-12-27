@@ -10,9 +10,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from fixture_assertions import assert_fixtures_pass
+from fixture_assertions import assert_fixtures_pass, run_fixtures
 
-from orcheo import runtime
 from orcheo.catalog import Catalog
 from orcheo.compiler import compile_source
 
@@ -47,7 +46,7 @@ def compiled_lock(source):
 
 def run(compiled, fixture):
     [result] = asyncio.run(
-        runtime.test_fixtures(
+        run_fixtures(
             compiled.plan, compiled.manifests, {"success.json": fixture}
         )
     )

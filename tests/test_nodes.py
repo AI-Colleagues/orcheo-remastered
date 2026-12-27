@@ -4,12 +4,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-from fixture_assertions import assert_fixtures_pass
+from fixture_assertions import assert_fixtures_pass, run_fixture
 
 from orcheo.compiler import compile_source
 from orcheo.core import Diagnostic
 from orcheo.nodes import definition, guest, invoke
-from orcheo.runtime import test_fixture as run_fixture
 
 
 def spec(source):

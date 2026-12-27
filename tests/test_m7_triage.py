@@ -2,11 +2,11 @@ import asyncio
 import json
 
 import pytest
-from fixture_assertions import assert_fixtures_pass
+from fixture_assertions import assert_fixtures_pass, run_fixtures
 
 from orcheo.compiler import compile_source, preview, write_limits, write_set
 from orcheo.core import Diagnostic
-from orcheo.runtime import Executor, execute, test_fixtures as run_fixtures
+from orcheo.runtime import Executor, execute
 from project.checks.m7_triage import ROOT, compile_triage
 
 FIXTURES = ROOT / "project/examples/pr-triage-fixtures"

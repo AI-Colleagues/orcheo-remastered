@@ -52,16 +52,19 @@ The pinned standalone check is run in CI with
 
 ## Remaining live check
 
-A live run against designated GitHub and Linear test accounts has not been
-performed. The connected Linear account exposes the Orcheo and GatherEasy
-teams and no designated test team. M6 used a private test repository and
-created issues in the Orcheo team, as documented in the
-[M6 verification](../m6/verification-2026-12-26.md). The GitHub connector
-could not access that repository. Reusing the M6 targets requires the
-owner's authorization for new test issues. The owner can instead identify
-a test repository with representative PRs and a test Linear team. The test
-workspace needs a curated GitHub 1.1.0 server profile and connection for
-`source`, plus an authorized Linear remote connection for `tracker`.
-The GitHub profile must expose `list_pull_requests` and
-`pull_request_read` as described in the [curation evidence](README.md).
+On 2026-12-26 the owner authorized `AI-Colleagues/orcheo-test` and the
+Orcheo (`ORCH`) Linear team for the live run. The Linear connector listed
+the team. The signed-in GitHub browser showed the private repository with
+zero open and zero closed PRs. The GitHub connector returned 404 for the
+repository. No test issues were created.
+
+The live run remains pending. It needs a test workspace with the curated
+GitHub 1.1.0 server profile and an authorized `source` connection, plus an
+authorized Linear remote connection for `tracker`. The current curated
+GitHub profile uses the pinned local GitHub MCP server and its GitHub
+credential; the hosted GitHub OAuth connection used in
+[M6](../m6/verification-2026-12-26.md) exposes its own raw tool listing.
+The test repository also needs open PRs with representative check results,
+including a failing check to exercise issue creation. Verify the resulting
+issue count and returned digest using the [no-Slack recipe](../../examples/pr_triage_no_slack.py).
 Slack remains excluded.

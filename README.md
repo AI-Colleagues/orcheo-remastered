@@ -7,8 +7,8 @@ GitHub release notes to a confined filesystem directory.
 The [product requirements](project/requirements.md),
 [technical design](project/design.md), and [delivery plan](project/plan.md)
 define the private MVP. The compiler supports acyclic graphs with forks,
-list-source joins and restricted conditional edges. Custom nodes and
-iteration remain in development.
+list-source joins, restricted conditional edges and indexed iteration. Custom
+nodes run in an isolated MicroPython sandbox.
 
 ## Offline authoring
 

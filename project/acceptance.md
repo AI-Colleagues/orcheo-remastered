@@ -270,11 +270,15 @@ verification on an authorized workspace.
 
 ## ORCH-109 · Workflow terminology
 
-On 2026-12-27 the LangGraph semantics check passed all 9 tests and
-`ruff check --select F,E9 src tests` passed. The isolated suite without a
-database passed 608 tests, skipped 267 and deselected the environment-example
-shell test to avoid reading environment files. The skips include database
-tests, Chromium tests and opt-in physical restore drills.
+On 2026-12-27, the earlier isolated run without PostgreSQL passed 608 tests
+and skipped 267. At head `2395e72`, the synthetic suite on a disposable,
+loopback-only PostgreSQL 17 container passed 808 tests and skipped 74. Both
+runs deselected the environment-example shell test to avoid reading environment
+files. The package metadata follow-up reproduced 808 passed, 74 skipped and
+1 deselected on PostgreSQL 17.10. The remaining skips cover Chromium and its
+Linux sandbox, Linux-only address-space checks and opt-in physical restore
+drills. The container was removed. The LangGraph semantics check passed all 9
+tests and `ruff check --select F,E9 src tests` passed.
 
 The new checks exercise canonical and legacy MCP calls, permission filtering
 and identical API route handlers. Existing signed locks and stored records

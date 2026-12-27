@@ -2,6 +2,9 @@
 
 **Status** Private MVP in progress: M0–M4 verified; remote servers, schedules and webhooks, agent notifications and public access designed below · [Acceptance report](acceptance.md) · [Product requirements](requirements.md) · [Delivery plan](plan.md)
 
+The [legacy email inventory](legacy-email-inventory.md) records source findings
+and proposed migration boundaries. It does not describe an implemented integration.
+
 ### Hosted database permissions and grant tokens
 
 After creating or migrating tables, Orcheo revokes table privileges from

@@ -50,36 +50,55 @@ def test_parent_deadline_terminates_guest(monkeypatch):
 def test_guest_epoch_starts_after_slow_compilation(tmp_path, monkeypatch):
     import threading
     import time
+    from unittest.mock import Mock
 
     from wasmtime import Config, Engine, Linker, Module, Store, Trap, TrapCode, wat2wasm
     from orcheo.node_worker import run_module
 
     config = Config()
     config.epoch_interruption = True
+    config.consume_fuel = True
     engine = Engine(config)
     original_compile = Module.from_file
     original_timer = threading.Timer
+    compiled = False
 
     def slow_compile(*args):
+        nonlocal compiled
         # Simulate compilation taking longer than the guest epoch budget.
         time.sleep(0.12)
-        return original_compile(*args)
+        module = original_compile(*args)
+        compiled = True
+        return module
 
     def short_timer(delay, callback):
         assert delay == 1.5
-        return original_timer(0.03, callback)
+        assert compiled
+        return original_timer(0.01, callback)
 
     monkeypatch.setattr(Module, "from_file", slow_compile)
-    monkeypatch.setattr(threading, "Timer", short_timer)
     for name, body in (("finite", ""), ("infinite", "(loop br 0)")):
+        compiled = False
         path = tmp_path / (name + ".wasm")
         path.write_bytes(wat2wasm(f'(module (func (export "_start") {body}))'))
         store = Store(engine)
+        # Bound the loop even if epoch interruption stops working.
+        store.set_fuel(2_000_000_000)
         if name == "finite":
-            run_module(engine, Linker(engine), store, str(path))
-        else:
-            with pytest.raises(Trap) as exc:
+            # Check ordering without a real timer racing the short guest.
+            def inactive_timer(delay, callback):
+                assert delay == 1.5
+                assert compiled
+                return Mock()
+
+            with monkeypatch.context() as patch:
+                patch.setattr(threading, "Timer", inactive_timer)
                 run_module(engine, Linker(engine), store, str(path))
+        else:
+            with monkeypatch.context() as patch:
+                patch.setattr(threading, "Timer", short_timer)
+                with pytest.raises(Trap) as exc:
+                    run_module(engine, Linker(engine), store, str(path))
             assert exc.value.trap_code == TrapCode.INTERRUPT
 
 

@@ -21,6 +21,7 @@ Line numbers refer to that revision, not the current checkout.
 | T | `apps/backend/src/orcheo_backend/app/mcp_server/email_tools.py`: registration, auth and dispatch |
 | M | `apps/backend/src/orcheo_backend/app/mcp_server/email_mail.py`: tool specs and argument models |
 | C | `apps/backend/src/orcheo_backend/app/mcp_server/email_client.py`: validation, IMAP/SMTP, vault, MIME and scheduling |
+| F | `apps/backend/src/orcheo_backend/app/mcp_server/form_tokens.py`: private form token signing and verification |
 | W | `apps/backend/src/orcheo_backend/worker/tasks.py`: scheduled dispatch task |
 | R | `apps/backend/src/orcheo_backend/app/mcp_server/server.py`: server registration |
 
@@ -47,8 +48,8 @@ of actual returned keys, not a promise of exact provider behavior.
 | Tool | Input → output | Observed effect and source | Proposed disposition |
 | --- | --- | --- | --- |
 | `list_email_accounts` | none → `accounts` with ID, display name, address, labels, default/enabled, sent-copy preference, signature presence and protocol health | Read; workspace vault metadata and decrypted config, filtered before return. `T:341–348`, `C:1194–1224` | A: expose safe account metadata |
-| `open_email_settings` | `account_id?` → account summaries, selected ID, form content and private form token in MCP metadata | Read annotation but `email:write` scope; issues a form token bound to subject/client/workspace. `T:303–339` | A: console link replaces token-bearing form |
-| `get_email_account_settings` | `form_token`, `account_id` → non-password account settings in structured content and app metadata | Read, app only, `email:write`; verifies form and account binding. `T:354–369,414–428`, `C:1154–1183` | A: console only |
+| `open_email_settings` | `account_id?` → account summaries, selected ID, form content and private form token in MCP metadata | Read annotation but `email:write` scope; issues a token bound to subject/client/workspace and purpose, with `credential_id=None` to permit switching workspace mailboxes. `T:303–339` | A: console link replaces token-bearing form |
+| `get_email_account_settings` | `form_token`, `account_id` → non-password account settings in structured content and app metadata | Read, app only, `email:write`; verifies the form and checks account equality only when the token has a credential ID. The issued email form has none. `T:354–369,414–428`, `C:1154–1183` | A: console only |
 | `save_email_account` | `form_token`, `account_id?`, display name, address, labels, default/enabled, IMAP/SMTP settings, signature, sent-copy option → `saved`, `account` | Write, app only; stores encrypted passwords, enforces quota on creation. Changed endpoint requires new password. `T:370–390,429–441`, `C:102–149,1244–1318` | A: console only, explicit admin access |
 | `test_email_account` | `form_token`, `account_id`, `protocol` (imap/smtp/both, default both) → `account_id`, `connections` status/message | Write annotation, app only; opens protocol connections and updates health in vault, not a mail send. `T:391–403,442–451`, `C:1485–1524` | A: console test with explicit network action |
 | `delete_email_account` | `form_token`, `account_id` → `account_id`, `deleted` | Destructive write, app only; deletes vault entry and may choose another default. `T:404–413,452–462`, `C:1319–1325` | A: console only, handle pending jobs explicitly |
@@ -58,7 +59,13 @@ of actual returned keys, not a promise of exact provider behavior.
 Account settings require IMAP and SMTP host, port, TLS mode and username;
 passwords are required for new accounts, and omitted passwords on unchanged
 endpoints are retained. The form uses `T:92–110` to verify its token and
-workspace; `C:1154–1183` omits passwords from settings, while the public list
+workspace. Token verification checks the subject, client, purpose and expiry
+(`F:80–121`), and `T:102–105` checks the active workspace ID. The token is
+issued with `credential_id=None` (`T:322–330`), so
+the conditional account-ID checks in get, save, test and delete (`T:355–357,
+373–375,394–396,407–409`) do not bind these app-only actions to the initially
+selected mailbox. They can target workspace mailboxes, and save can create one
+subject to quota. `C:1154–1183` omits passwords from settings, while the public list
 also omits host/user details. The account ID is a vault credential ID. The
 legacy account selection uses an enabled default or the oldest enabled account
 if no default is marked (`C:1326–1345`).
@@ -135,7 +142,9 @@ failed; never infer that retry is safe from that label alone.
   by actor (`T:69–110`, `C:1044–1152,2991–3009,3051–3072`). The caller is
   recorded for some auditing and idempotency, but this is workspace sharing, not
   per-user mailbox authorization. A crafted ID still resolves within the
-  workspace; it does not establish permission to a particular mailbox.
+  workspace; it does not establish permission to a particular mailbox. The
+  private form token likewise permits switching among workspace mailboxes for
+  settings, save, test and delete, subject to each operation's checks.
 - **Credentials:** protocol passwords are revealed server-side from encrypted
   vault entries, never intentionally returned by settings. The private form
   carries a scoped token and passwords directly into the vault. Changing an

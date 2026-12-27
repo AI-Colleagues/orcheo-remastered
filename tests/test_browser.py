@@ -3197,6 +3197,23 @@ def run_reading(service, revision, address):
 
 
 @database
+def test_existing_browser_revision_resolves_and_publishes_after_wording_change(tmp_path):
+    service, revision, _, _ = published_reading(tmp_path)
+    previous = service.get_revision(TOKEN, "release-notes", revision)
+    pin = previous["lock"]["plan"]["steps"]["read"]["pin"]
+    assert pin["manifestDigest"] == "e621f9d2326c09dc98b45209ed9b70a57cdd8c78ed05ef8a1cc8cf0f66215aff"
+    source = previous["source"] + "\n# Edit after the terminology change\n"
+    candidate = service.resolve(TOKEN, "release-notes", source, revision)
+    assert candidate["pinChanges"] == []
+    assert candidate["lock"]["plan"]["steps"]["read"]["pin"] == pin
+    result = service.publish(
+        TOKEN, "release-notes", source, revision, candidate["lock"], None,
+        previous["fixtures"], candidate["planDigest"],
+    )
+    assert result["revision"] != revision
+
+
+@database
 @pytest.mark.parametrize("tool", ["read_pages", "run_script"])
 def test_private_results_require_revision_write_approval(tmp_path, monkeypatch, tool):
     """Both a URL and a script argument can carry an earlier tool's data."""

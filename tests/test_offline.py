@@ -8,9 +8,10 @@ from pathlib import Path
 import pytest
 
 from orcheo.catalog import Catalog
-from orcheo.compiler import compile_source
+from orcheo.compiler import compile_source as _compile_source
 from orcheo.core import Diagnostic, read_json
 from orcheo.runtime import test_fixtures as run_fixtures
+from example_catalog import example_catalog
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "project/examples/release.py"
@@ -18,6 +19,10 @@ SOURCE = EXAMPLE.read_text()
 FIXTURES = {
     file.name: read_json(file) for file in EXAMPLE.with_name("fixtures").glob("*.json")
 }
+
+
+def compile_source(source, filename="recipe.py", catalog=None):
+    return _compile_source(source, filename, catalog if catalog is not None else example_catalog())
 
 
 def cli(*args):
@@ -397,11 +402,11 @@ def test_columns_count_only_the_lines_python_ends(separator):
     # A blank line above the bad one, so that taking the wrong line shows.
     source = source.replace('graph.add_node("save"', '\ngraph.add_node("save"')
     with pytest.raises(Diagnostic) as plain:
-        compile_source(source, "release.py", Catalog())
+        compile_source(source, "release.py", example_catalog())
     assert plain.value.data["source"]["column"] == 62
     # A separator before the first statement, then the recipe as it was.
     with pytest.raises(Diagnostic) as shifted:
-        compile_source(separator + source, "release.py", Catalog())
+        compile_source(separator + source, "release.py", example_catalog())
     expected = dict(plain.value.data["source"])
     expected["line"] += separator.count("\n")
     assert shifted.value.data["source"] == expected
@@ -412,13 +417,13 @@ def test_a_step_may_take_arguments_in_a_dictionary():
         "content=state.fetch.body", '**{"content": state.fetch.body}'
     )
     assert mixed != SOURCE
-    plan = compile_source(mixed, "release.py", Catalog()).plan
-    assert plan == compile_source(SOURCE, "release.py", Catalog()).plan
+    plan = compile_source(mixed, "release.py", example_catalog()).plan
+    assert plan == compile_source(SOURCE, "release.py", example_catalog()).plan
 
     # A mistake is reported at the key that makes it.
     wrong = mixed.replace('"content"', '"contents"')
     with pytest.raises(Diagnostic) as error:
-        compile_source(wrong, "release.py", Catalog())
+        compile_source(wrong, "release.py", example_catalog())
     assert error.value.data["code"] == "UNKNOWN_ARGUMENT"
     line = wrong.splitlines()[error.value.data["source"]["line"] - 1]
     assert error.value.data["source"]["column"] == line.index('"contents"') + 1
@@ -466,7 +471,7 @@ def test_a_step_may_take_arguments_in_a_dictionary():
 def test_other_uses_of_unpacking_are_refused(old, new, code, hint):
     assert old in SOURCE
     with pytest.raises(Diagnostic) as error:
-        compile_source(SOURCE.replace(old, new, 1), "release.py", Catalog())
+        compile_source(SOURCE.replace(old, new, 1), "release.py", example_catalog())
     assert error.value.data["code"] == (code or "UNSUPPORTED_SYNTAX")
     if hint:
         assert hint in error.value.data["hint"]

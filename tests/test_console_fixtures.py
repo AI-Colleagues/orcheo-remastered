@@ -12,8 +12,8 @@ from pathlib import Path
 import pytest
 
 from orcheo import runtime
-from orcheo.catalog import Catalog
 from orcheo.compiler import compile_source
+from example_catalog import example_catalog
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "src/orcheo/console/fixtures.js"
@@ -40,7 +40,7 @@ def node(expression, **values):
 
 
 def compiled_lock(source):
-    compiled = compile_source(source, catalog=Catalog())
+    compiled = compile_source(source, catalog=example_catalog())
     return compiled, {"plan": compiled.plan, "manifests": compiled.manifests}
 
 

@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from example_catalog import EXAMPLE_CATALOG
 from orcheo.api import create_server
 from orcheo.cli import api
 from orcheo.core import Diagnostic
@@ -112,7 +113,7 @@ def names(server, meta=True):
 @pytest.fixture
 def offline(monkeypatch):
     monkeypatch.delenv("ORCHEO_TOKEN", raising=False)
-    monkeypatch.delenv("ORCHEO_CATALOG", raising=False)
+    monkeypatch.setenv("ORCHEO_CATALOG", str(EXAMPLE_CATALOG))
     return Server()
 
 
@@ -445,6 +446,7 @@ def test_stdio_transport(stub):
     exits when the client closes stdin."""
     process = subprocess.Popen(
         [sys.executable, "-m", "orcheo.cli", "mcp"],
+        env={**os.environ, "ORCHEO_CATALOG": str(EXAMPLE_CATALOG)},
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,

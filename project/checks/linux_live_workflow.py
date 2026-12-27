@@ -21,11 +21,33 @@ from service_calls import submit as submit_run
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def repository(value):
+    parts = value.split("/")
+    if len(parts) != 2 or not all(parts) or any(c.isspace() for c in value):
+        raise argparse.ArgumentTypeError("expected OWNER/REPO")
+    return {"owner": parts[0], "repo": parts[1]}
+
+
+def check_no_notes(run):
+    """Require a successful read and a withheld write for a missing body."""
+    assert run["state"] == "failed", run["state"]
+    steps = {step["step"]: step for step in run["steps"]}
+    assert steps["fetch"]["state"] == "succeeded" and steps["fetch"]["sent"] is True
+    assert steps["save"]["state"] == "failed" and steps["save"]["sent"] is False
+    assert steps["save"].get("diagnostic", {}).get("code") in {
+        "INVALID_ARGUMENT_VALUE", "MISSING_STATE_VALUE"
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workdir", type=Path, required=True)
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--public-release", type=Path, required=True)
+    parser.add_argument(
+        "--no-notes-repository", type=repository, required=True, metavar="OWNER/REPO",
+        help="Accessible GitHub repository whose latest release has no body",
+    )
     parser.add_argument("--exports", type=Path, required=True)
     parser.add_argument("--worker", default="orcheo-worker@gates.service")
     args = parser.parse_args()
@@ -106,9 +128,7 @@ def main():
     inputs = args.workdir / "inputs.json"
     inputs.write_text(json.dumps({"owner": "github", "repo": "github-mcp-server"}))
     empty = args.workdir / "empty.json"
-    empty.write_text(
-        json.dumps({"owner": "github", "repo": "orcheo-empty-notes-probe"})
-    )
+    empty.write_text(json.dumps(args.no_notes_repository))
 
     def submit(revision, approval, *, input_file=inputs, wait=True):
         return submit_run(
@@ -131,12 +151,7 @@ def main():
     assert (args.exports / "latest.md").read_bytes() == body
     no_notes = submit(first_id, first, input_file=empty)
     assert no_notes["state"] == "failed"
-    no_notes_steps = get_run(no_notes["id"])["steps"]
-    assert all(
-        step["state"] != "succeeded"
-        for step in no_notes_steps
-        if step["step"] == "save"
-    )
+    check_no_notes(get_run(no_notes["id"]))
     assert (args.exports / "latest.md").read_bytes() == body
 
     recipe.write_text(

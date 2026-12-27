@@ -81,13 +81,18 @@ export function setToken(token) {
 // id, which names the lock this tab holds for it.
 export function setSession(tokens, id = randomHex(16)) {
   storage()?.removeItem(TOKEN_KEY);
+  const lifetime = tokens.expiresIn * 1000;
+  const expiresAt = Date.now() + lifetime;
   storage()?.setItem(
     SESSION_KEY,
     JSON.stringify({
       id,
       access: tokens.accessToken,
       refresh: tokens.refreshToken,
-      expiresAt: Date.now() + tokens.expiresIn * 1000,
+      expiresAt,
+      // Near the absolute deadline a new token can already be inside the
+      // margin. Use it until refused instead of rotating on every request.
+      renewAt: lifetime > RENEW_MARGIN ? expiresAt - RENEW_MARGIN : null,
     }),
   );
   claimSession();
@@ -214,7 +219,9 @@ function renewSession(stale) {
 export async function request(method, path, options = {}) {
   if (options.token !== undefined) return send(method, path, options);
   let session = readSession();
-  if (session && session.expiresAt - Date.now() < RENEW_MARGIN) {
+  // Older stored sessions have no renewAt. Wait for a refusal rather than
+  // guessing their original lifetime from the time remaining.
+  if (session && Number.isFinite(session.renewAt) && Date.now() >= session.renewAt) {
     await renewSession(session.access);
     session = readSession();
   }

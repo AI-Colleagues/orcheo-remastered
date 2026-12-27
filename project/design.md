@@ -1033,8 +1033,17 @@ existing database, and follow the same rules.
 - A session pairs a 15-minute access token with a refresh token that changes
   on every use. Replaying a used refresh token, however many renewals ago it
   was used, ends the session: the digests of used tokens are kept until the
-  session is removed. Console sessions last 12 hours and agent sessions 30
-  days.
+  session is removed. Console sessions have an absolute lifetime of 7 days by
+  default. `ORCHEO_CONSOLE_SESSION_DAYS` sets it to a whole number from 1 to 30;
+  an invalid value stops the API with `SERVICE_CONFIGURATION_REQUIRED` and is
+  reported by `orcheo doctor`. The setting applies to new sessions only.
+  Refresh never extends the original deadline, and access tokens expire after
+  15 minutes or at that deadline, whichever comes first. Agent sessions retain
+  their separate 30 day lifetime. The console renews tokens issued for more
+  than 60 seconds when they enter their last minute. For tokens issued for
+  60 seconds or less, and older stored sessions without a renewal time, it
+  waits for an access denial and then renews and retries once. This avoids
+  repeatedly rotating tokens near the session deadline.
 - A session belongs to an actor and acts with the grant's current
   permissions. It ends when it is signed out or disconnected, when the email
   or token it began with stops being the grant's, or when the restore epoch

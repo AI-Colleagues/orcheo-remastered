@@ -20,6 +20,7 @@ import threading
 import time
 from collections import OrderedDict
 from contextlib import nullcontext
+from importlib.resources import files
 from urllib.parse import quote, urlencode
 
 from jsonschema import Draft202012Validator
@@ -62,6 +63,15 @@ MAX_WAIT_SECONDS = 60
 CONCURRENCY = 8
 MAX_PENDING = 64
 CURRENT = object()
+DIALECT_URI = "orcheo://dialect"
+DIALECT_RESOURCE = {
+    "uri": DIALECT_URI,
+    "name": "dialect",
+    "title": "Orcheo recipe dialect",
+    "description": "Recipe structure, primitives, routing rules and runnable examples.",
+    "mimeType": "text/markdown",
+}
+DIALECT_GUIDE = files("orcheo").joinpath("dialect.md").read_text(encoding="utf-8")
 EVENTS_URI = "orcheo://events"
 EVENTS_RESOURCE = {
     "uri": EVENTS_URI,
@@ -75,8 +85,10 @@ EVENTS_RESOURCE = {
 
 INSTRUCTIONS = """\
 Orcheo runs reviewed, versioned workflows ("recipes") of MCP tool calls. A
-recipe is one Python file in a static LangGraph dialect. Orcheo parses it and
-never executes it.
+recipe is one Python file in a static LangGraph dialect. Read the
+orcheo://dialect resource with resources/read for the structure, primitives,
+constraints and examples. Orcheo parses the recipe; custom nodes run only
+in a bounded MicroPython sandbox.
 
 Author offline with search_nodes and show_node, then validate_recipe,
 preview_recipe and test_recipe with fixtures. To publish a new recipe, call
@@ -100,10 +112,13 @@ process. Tools that reach the workspace act with the token in ORCHEO_TOKEN and
 only its grant's permissions."""
 
 RECIPE_GUIDE = """\
+For the full dialect, graph rules and runnable examples, read
+orcheo://dialect with resources/read.
+
 A recipe is one Python file:
 
     from orcheo import END, START, Input, StateGraph, state, tool
-    release = tool("github.get_latest_release", version="1.0.0", connection="source")
+    release = tool("github.get_latest_release", version="1.1.0", connection="source")
     graph = StateGraph(inputs={"owner": Input(str, min_length=1), "repo": Input(str, min_length=1)})
     graph.add_node("fetch", release(owner=state.owner, repo=state.repo))
     graph.add_edge(START, "fetch")
@@ -123,7 +138,7 @@ arguments, and supplies its result:
 
     {"inputs": {"owner": "acme", "repo": "widget"},
      "steps": {"fetch": {
-         "expectTarget": {"tool": "github.get_latest_release", "version": "1.0.0", "connection": "source"},
+         "expectTarget": {"tool": "github.get_latest_release", "version": "1.1.0", "connection": "source"},
          "expectArgs": {"owner": "acme", "repo": "widget"},
          "returns": {"tag_name": "v2.1.0", "body": "Notes"}}},
      "expectCalls": ["fetch"],
@@ -1427,6 +1442,12 @@ class Server:
         return TOOLS["list_events"] in self.visible()
 
     def read_resource(self, params):
+        if params.get("uri") == DIALECT_URI:
+            return {
+                "contents": [
+                    {"uri": DIALECT_URI, "mimeType": "text/markdown", "text": DIALECT_GUIDE}
+                ]
+            }
         if params.get("uri") != EVENTS_URI or not self.can_read():
             raise ProtocolError(-32002, "Resource not found", {"uri": params.get("uri")})
         try:
@@ -1494,7 +1515,7 @@ class Server:
         elif method == "tools/list":
             body = self.list_tools(params, modern)
         elif method == "resources/list":
-            body = {"resources": [EVENTS_RESOURCE] if self.can_read() else []}
+            body = {"resources": [DIALECT_RESOURCE] + ([EVENTS_RESOURCE] if self.can_read() else [])}
         elif method == "resources/templates/list":
             body = {"resourceTemplates": []}
         elif method == "resources/read":

@@ -775,6 +775,17 @@ acceptance of its new digest.
 
 ### MCP server
 
+Both transports advertise the read-only `orcheo://dialect` resource in
+`resources/list` and link to it in discovery and initialization instructions.
+`resources/read` returns the packaged Markdown reference, including the
+supported primitives, differences from LangGraph, constraints and runnable
+recipe and fixture examples. It is available without workspace permissions or
+an API call. The resource is static and cannot be subscribed to; event
+discovery, reads and subscriptions still require read access.
+The `validate_recipe` and `test_recipe` tool descriptions also include a
+paired recipe and fixture. Their selectors and expected targets must agree,
+and the examples are exercised together through the stdio transport.
+
 The MCP server offers the same steps to agents as MCP tools, for clients that
 work through tools rather than a shell. It is a thin layer over the compiler
 and the API. Offline tools call the shared compiler and fixture executor, and

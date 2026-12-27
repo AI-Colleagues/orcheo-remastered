@@ -383,14 +383,15 @@ Keep the single-file authoring syntax in [pr_triage.py](examples/pr_triage.py).
    Report a safe step error for unsupported code, traps and timeouts.
    Never retry the function in host Python.
 
-The [compatibility check](checks/micropython_nodes.py) uses the package
-defaults: a 16 MiB guest memory limit, 20 million units of Wasmtime fuel and
-a one-second timeout. These are test settings. For live runs, enforce worker
-CPU, memory and deadline limits externally and bound stdout and stderr
-**during capture**. `micropython_wasm.run()` collects both streams in memory
-without a limit, which suits the check but not live runs. Use a runner that
-stops capturing at the output budget, and keep the worker memory limit as a
-backstop. The [package security notes](https://github.com/simonw/micropython-wasm#security-notes)
+The [compatibility check](checks/micropython_nodes.py) uses a 16 MiB guest
+memory limit, 20 million units of Wasmtime fuel and a one-second epoch
+timeout. Its standalone runner starts the epoch after compiling the pinned
+WASI artifact and before instantiation. These are test settings. The check
+collects both streams in memory for trusted fixtures. For live runs, enforce
+worker CPU, memory and deadline limits externally and bound stdout and stderr
+**during capture**. Use a runner that stops capturing at the output budget,
+and keep the worker memory limit as a backstop.
+The [package security notes](https://github.com/simonw/micropython-wasm#security-notes)
 explain the host limits. The package's `host_result_bytes` controls callback
 responses, so it cannot enforce the guest output budget.
 

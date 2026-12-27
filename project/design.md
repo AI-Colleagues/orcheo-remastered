@@ -1035,7 +1035,11 @@ existing database, and follow the same rules.
   reported by `orcheo doctor`. The setting applies to new sessions only.
   Refresh never extends the original deadline, and access tokens expire after
   15 minutes or at that deadline, whichever comes first. Agent sessions retain
-  their separate 30 day lifetime.
+  their separate 30 day lifetime. The console renews tokens issued for more
+  than 60 seconds when they enter their last minute. For tokens issued for
+  60 seconds or less, and older stored sessions without a renewal time, it
+  waits for an access denial and then renews and retries once. This avoids
+  repeatedly rotating tokens near the session deadline.
 - A session belongs to an actor and acts with the grant's current
   permissions. It ends when it is signed out or disconnected, when the email
   or token it began with stops being the grant's, or when the restore epoch

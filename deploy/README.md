@@ -614,6 +614,8 @@ To change the absolute lifetime for new console sessions, set
 from 1 to 30 and restart the API. Refreshing does not move the deadline;
 existing sessions keep their original deadline. An invalid setting stops the
 API and is reported by `orcheo doctor`. Agent sessions use a separate lifetime.
+Near the deadline, the console uses a short lived access token until the API
+refuses it, then attempts one renewal. Once the deadline passes, sign in again.
 
 ## AI agents
 

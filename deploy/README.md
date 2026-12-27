@@ -740,8 +740,9 @@ installation and to `PLAYWRIGHT_BROWSERS_PATH`. The worker
 unit allows 2 GB and 512 tasks for the browser, and the API unit 1.5 GB and
 512 tasks, for the runtime check. A page that needs more memory than the worker
 has should fail alone: the unit sets `OOMPolicy=continue`, so that the kernel
-ending one of the browser's processes doesn't stop the worker. That hasn't been
-tried on a Linux host.
+ending one of the browser's processes doesn't stop the worker. The
+[Linux browser verification](../project/evidence/browser-linux-2026-12-27.md)
+records a successful isolated cgroup OOM drill.
 
 ## Remote MCP servers
 

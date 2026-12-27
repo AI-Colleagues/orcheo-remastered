@@ -833,9 +833,9 @@ Chromium's own sandbox was on. That kernel has no AppArmor, so a host whose
 rules forbid nested user namespaces was only simulated, with bubblewrap's
 `--disable-userns`: there Chromium falls back to running without it.
 
-- [ ] On the production host, run `orcheo doctor` and see whether it reports
+- [x] On the production host, run `orcheo doctor` and see whether it reports
       `BROWSER_SANDBOX_UNAVAILABLE`.
-- [ ] On Linux, see that a refused sandbox is recognized where the host is
+- [x] On Linux, see that a refused sandbox is recognized where the host is
       what refuses it: under bubblewrap's `--disable-userns`, and on a host
       whose AppArmor rules forbid nested user namespaces (added 2026-12-25).
       `orcheo doctor` should report `BROWSER_SANDBOX_UNAVAILABLE` there;
@@ -846,14 +846,20 @@ rules forbid nested user namespaces was only simulated, with bubblewrap's
       in the page, a proxy failure isn't taken for the site's answer, the name
       `browser` is reserved, and the upgrade steps install what the browser
       needs.
-- [ ] Repeat the 2026-12-25 Linux check with these changes: the request filter,
+- [x] Repeat the 2026-12-25 Linux check with these changes: the request filter,
       the worker's peak memory and process count, and cleanup.
-- [ ] On Linux, have a page pass the worker's memory limit and see that the
+- [x] On Linux, have a page pass the worker's memory limit and see that the
       worker keeps running (`OOMPolicy=continue`, added 2026-12-25) and the
       page fails alone. Run `orcheo runtime check` in the API unit, too: it
       starts Chromium there, under limits no host has tried.
 - [ ] On Linux, time Chromium's first start under bubblewrap after a boot
       against the 30 seconds it gets (added 2026-12-26).
+      The first probe after restarting the lab machine took 0.377 seconds.
+      A cold kernel boot remains unverified because OrbStack shares the
+      host kernel and cache.
+
+The 2026-12-27 results and reproduction commands are in the
+[Linux browser evidence](evidence/browser-linux-2026-12-27.md).
 
 2026-12-25, on macOS with `--synthetic`: each limit has a test that fails when
 it is removed, the suite passes, and both tools read public sites over HTTPS.

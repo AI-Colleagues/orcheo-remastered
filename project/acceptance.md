@@ -234,3 +234,8 @@ The [M7 iteration evidence](evidence/m7/iteration.md) records the offline
 triage, sandbox and PostgreSQL worker checks and the live OAuth run.
 The run created one Linear issue and returned one digest. Slack curation
 and live notification verification were excluded by the owner on 2026-12-26.
+
+The [Linux browser checks](evidence/browser-linux-2026-12-27.md) cover
+production doctor, sandbox refusal, request filtering, worker cleanup, OOM
+recovery and the API runtime check. A cold kernel-boot measurement remains
+open after the OrbStack machine restart probe.

@@ -587,9 +587,15 @@ class MailProvider:
                     or inbound is not None and inbound < UID_WINDOW * 11 + RESPONSE_OVERHEAD
                     or remaining_time() <= 0):
                 break
-            low, uids = self.uid_window(client, high, criteria)
+            try:
+                low, uids = self.uid_window(client, high, criteria)
+            except TimeoutError:
+                # Keep the last safe boundary if a later SEARCH times out.
+                if next_before == initial_before:
+                    raise
+                break
             if remaining_time() <= 0:
-                raise TimeoutError("IMAP search deadline exceeded")
+                break
             commands += 1
             remaining -= UID_WINDOW * 11  # upper bound on the SEARCH result
             index = 0
@@ -612,6 +618,11 @@ class MailProvider:
                                                    allow_oversize=not full, allow_missing=True)
                     if remaining_time() <= 0:
                         raise TimeoutError("IMAP search deadline exceeded")
+                except TimeoutError:
+                    # The whole batch is still unprocessed. Resume at its first
+                    # UID, even if the socket timed out partway through FETCH.
+                    next_before = int(uid) + 1
+                    break
                 except Refused:
                     if not full:
                         raise

@@ -1525,7 +1525,9 @@ literals and unsolicited responses. Parsing also permits at most 4,096 lines
 per page. Fetches reserve space for response overhead before dispatch. A
 10-second deadline covers selection and search work. The remaining time is
 applied to each underlying socket read and send, including partial responses.
-An expired deadline without cursor progress fails the request. Search connections
+If a later SEARCH or FETCH times out, the page retains completed results and
+resumes before the unfinished work. An expired deadline without cursor progress
+fails the request. Search connections
 are closed without waiting for LOGOUT. Login and selection are outside the
 command count. DNS resolution, TCP connection, TLS, greeting and login share
 a separate 30-second deadline. Resolver threads are limited to eight outstanding

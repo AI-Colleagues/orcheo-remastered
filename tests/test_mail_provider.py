@@ -649,6 +649,79 @@ def test_search_without_fetch_progress_fails_instead_of_repeating_cursor(monkeyp
     assert [c[0] for c in mailbox.commands] == ["select", "SEARCH"]
 
 
+@pytest.mark.parametrize("timeout", ["socket", "after_fetch"])
+@pytest.mark.parametrize("first_fetch", [False, True])
+def test_search_fetch_timeout_preserves_only_completed_progress(monkeypatch, timeout, first_fetch):
+    import orcheo.mail_provider as module
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    mailbox = Mailbox()
+    raw = mailbox.folders["INBOX"]["1"]
+    mailbox.folders["INBOX"] = {str(i): raw for i in range(1, 4)}
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    original_uid = mailbox.uid
+    failed_uid = "3" if first_fetch else "2"
+
+    def slow_fetch(command, *args):
+        if command == "FETCH" and args[0] == failed_uid:
+            if timeout == "socket":
+                raise TimeoutError("synthetic socket timeout")
+            result = original_uid(command, *args)
+            clock.now += SEARCH_SECONDS + 1
+            return result
+        return original_uid(command, *args)
+
+    mailbox.uid = slow_fetch
+    args = {"folder": "INBOX", "limit": 10, "hasAttachment": True}
+    if first_fetch:
+        with pytest.raises(TimeoutError):
+            provider.search(mailbox, grant, args)
+        return
+    page = provider.search(mailbox, grant, args)
+    ids = [provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"]]
+    assert ids == ["3"]
+    assert provider.unseal(grant, page["nextCursor"], "cursor")[2] == "3"
+    mailbox.uid = original_uid
+    resumed = provider.search(mailbox, grant, {**args, "cursor": page["nextCursor"]})
+    ids.extend(provider.unseal(grant, item["messageId"], "message")[2] for item in resumed["items"])
+    assert ids == ["3", "2", "1"]
+    assert resumed["nextCursor"] is None
+
+
+@pytest.mark.parametrize("timeout", ["socket", "after_search"])
+def test_search_window_timeout_preserves_completed_progress(monkeypatch, timeout):
+    import orcheo.mail_provider as module
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    mailbox = Mailbox()
+    raw = mailbox.folders["INBOX"]["1"]
+    mailbox.folders["INBOX"] = {"1": raw, "1001": raw}
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    original_uid = mailbox.uid
+
+    def slow_search(command, *args):
+        if command == "SEARCH" and args[-1] == "1:1":
+            if timeout == "socket":
+                raise TimeoutError("synthetic socket timeout")
+            result = original_uid(command, *args)
+            clock.now += SEARCH_SECONDS + 1
+            return result
+        return original_uid(command, *args)
+
+    mailbox.uid = slow_search
+    args = {"folder": "INBOX", "limit": 10}
+    page = provider.search(mailbox, grant, args)
+    assert [provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"]] == ["1001"]
+    mailbox.uid = original_uid
+    resumed = provider.search(mailbox, grant, {**args, "cursor": page["nextCursor"]})
+    assert [provider.unseal(grant, item["messageId"], "message")[2] for item in resumed["items"]] == ["1"]
+    assert resumed["nextCursor"] is None
+
+
 @pytest.mark.parametrize("slow", [False, True])
 def test_search_closes_connection_without_waiting_for_logout(monkeypatch, slow):
     import orcheo.mail_provider as module

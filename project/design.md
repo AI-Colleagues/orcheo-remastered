@@ -1401,6 +1401,16 @@ are separate requests, so a change can still race with dispatch. A pinned
 server build, restricted access and conservative write outcome handling
 remain necessary.
 
+### Proposed email adapter
+
+[ORCH-125](email-adapter-contract.md) selects a separately operated HTTPS
+mailbox adapter and one explicitly enrolled remote connection per workspace
+and mailbox. The proposed enrollment, policy binding and revocation checks
+are additional integration requirements. The generic remote client does not
+currently enforce them. Agents use reviewed workflows, with no direct mailbox
+facade in the first release. See the contract for examples, trust limits and
+synthetic acceptance scenarios.
+
 ### Remote servers
 
 A remote server skips curation. Its provider runs and changes it, so there

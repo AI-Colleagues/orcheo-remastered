@@ -1042,3 +1042,19 @@ the migration. Historical M0–M7 evidence remains unchanged.
 2026-12-27: Introduced workflow labels and canonical console, API and MCP
 names. Existing routes, MCP calls and persisted identifiers remain supported.
 Verification is recorded in the acceptance report.
+
+## ORCH-125 · Email adapter contract
+
+On 2026-12-28, the [proposed contract](email-adapter-contract.md) defines hosting,
+workspace and mailbox binding, revocation and workflow-only agent access.
+Implementation remains deferred to separate slices after this design review.
+
+- [ ] Enforce enrollment and dispatch binding with a synthetic adapter and
+      revocation tests.
+- [ ] Add bounded read operations and synthetic provider tests.
+- [ ] Add attachment retrieval and separately reviewed organization and draft
+      writes.
+- [ ] Add send operations with recipient policy and partial or unknown outcome
+      tests.
+- [ ] Evaluate legacy scheduling and a direct facade separately. Deferred
+      2026-12-28 pending the workflow-based integration.

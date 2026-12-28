@@ -1078,6 +1078,8 @@ the resource; it carries no message. The HTTP stream and stdio polling can
 coalesce updates. Older clients, or clients without subscriptions, can call
 list_due_reminders. After reconnecting, inspect the history to recover
 missed notifications. Use its next_before cursor to page older deliveries.
+Delivery sequence numbers and cursors are local to the signed-in actor and
+workspace. Keep cursors with the authorization context that returned them.
 Modern clients receive private, immediately stale cache hints for reminder
 and event reads and for resource discovery. Keep cached responses scoped to
 the authorization context.
@@ -1109,7 +1111,9 @@ A skipped local time or invalid date, such as 31 February, produces no
 firing and does not count toward COUNT. A repeated local time fires once
 at its first occurrence. An exhausted schedule has no next time. Calendar
 evaluation is limited to 100 years from the start. Choose a new start if
-that limit is reached.
+that limit is reached. If the next occurrence exceeds the limit, the current
+due firing is handled normally and the trigger pauses with `INVALID_SCHEDULE`.
+Edit the schedule with a new start before resuming it.
 
 Existing cron schedules remain available under **Legacy cron**. Select
 **Convert compatible cron** when editing one to preserve its pending due

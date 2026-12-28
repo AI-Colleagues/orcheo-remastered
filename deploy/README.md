@@ -649,8 +649,12 @@ orcheo grants apply viewer --permission read --token-env VIEWER_TOKEN
 
 Pausing and resuming execution from the console needs nothing on the host. The
 worker keeps running while execution is paused and picks up queued runs once it
-resumes. The console's compatibility check is `orcheo runtime check` and has the
-same requirements: execution paused and the worker service stopped, because the
+resumes. If it started during a pause, it also checks for interrupted runs
+every 30 seconds until it can recover them after resume, even with no queued
+work. An interrupted write may have an unknown outcome. Inspect its destination
+before submitting a new run. The console's compatibility check is
+`orcheo runtime check` and has the same requirements: execution paused and the
+worker service stopped, because the
 check takes the host's execution slot. Stop it with
 `systemctl stop orcheo-worker@<workspace>` and start it again after resuming.
 Connections files, package registration, server approval, loss acknowledgment

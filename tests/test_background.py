@@ -27,6 +27,21 @@ needs_db = pytest.mark.skipif(
 )
 
 
+def test_publish_one_propagates_other_lease_diagnostics(monkeypatch):
+    from types import SimpleNamespace
+
+    from orcheo.core import Diagnostic
+
+    publications = Publications(SimpleNamespace(workspace="test"))
+
+    def unverified():
+        raise Diagnostic("HISTORY_UNVERIFIED")
+
+    monkeypatch.setattr(publications, "lease", unverified)
+    with pytest.raises(Diagnostic, match="HISTORY_UNVERIFIED"):
+        publications.publish_one(lambda *_: pytest.fail("must not publish"))
+
+
 @pytest.fixture
 def storage(tmp_path):
     if not os.environ.get("ORCHEO_TEST_DSN"):

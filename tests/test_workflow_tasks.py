@@ -134,6 +134,58 @@ def test_interrupted_target_is_unknown_and_redelivery_cannot_claim_it(tmp_path):
 
 
 @needs_database
+def test_beat_cleans_while_paused_and_publishes_after_resume(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from psycopg.types.json import Jsonb
+
+    from orcheo import celery_app
+
+    service, _, _ = environment(tmp_path)
+    published = publish(service)
+    compatibility(service)
+    finished, _, _ = submit(service, published)
+    queued, _, _ = submit(service, published)
+    worker = Worker(service, synthetic=True)
+    with worker.ownership():
+        assert worker.run_once(finished["id"])
+    old = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
+    with service.storage.transaction(write=True) as (conn, _, _):
+        conn.execute(
+            "UPDATE runs SET record=record || %s WHERE workspace_id=%s AND id=%s",
+            (Jsonb({"finished": old}), service.workspace, finished["id"]),
+        )
+    admin = lambda conn: service.authorize(conn, TOKEN, "administer")  # noqa: E731
+    service.storage.pause(admin, True)
+    monkeypatch.setenv("ORCHEO_DSN", os.environ["ORCHEO_TEST_DSN"])
+    monkeypatch.setenv("ORCHEO_WORKSPACE", service.workspace)
+    monkeypatch.setenv("ORCHEO_STATE_DIR", str(service.storage.directory))
+    monkeypatch.setattr(workflow_tasks, "configured_service", lambda: service)
+    sent = []
+    monkeypatch.setattr(celery_app, "send_run", lambda app, *ids: sent.append(ids))
+    app = celery_app.create_app(cleanup_handler=workflow_tasks.workflow_cleanup_handler)
+    beat = celery_app.OrcheoBeat(app=app, lazy=True)
+    monkeypatch.setattr(beat.signal, "wait", lambda *args, **kwargs: None)
+    try:
+        beat.tick()
+        with service.storage.transaction() as (conn, _, _):
+            record = service.run_record(conn, finished["id"])
+            assert record["payloadExpired"] and "inputs" not in record
+            intent = conn.execute(
+                "SELECT attempts FROM run_publications WHERE workspace_id=%s AND run_id=%s",
+                (service.workspace, queued["id"]),
+            ).fetchone()
+            assert intent == {"attempts": 0}
+        assert sent == []
+        assert service.get_run(TOKEN, queued["id"])["state"] == "queued"
+        service.storage.pause(admin, False)
+        beat.tick()
+        assert sent == [(service.workspace, queued["id"])]
+    finally:
+        beat.close()
+
+
+@needs_database
 def test_beat_expires_history_after_startup_while_worker_is_idle(tmp_path, monkeypatch):
     from datetime import datetime, timedelta, timezone
     from types import SimpleNamespace

@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 import psycopg
 
-from .core import new_id
+from .core import Diagnostic, new_id
 
 CHANNEL = "orcheo_schedule_changed"
 RESCAN_SECONDS = 30
@@ -162,7 +162,14 @@ class Publications:
 
     def publish_one(self, send):
         """Publish outside the transaction. Exceptions leave a retryable intent."""
-        lease = self.lease()
+        try:
+            lease = self.lease()
+        except Diagnostic as exc:
+            # Paused execution leaves queued intents untouched. Beat must still
+            # perform retention cleanup, which uses the ordinary history fence.
+            if exc.data["code"] == "WORKSPACE_PAUSED":
+                return False
+            raise
         if lease is None:
             return False
         try:

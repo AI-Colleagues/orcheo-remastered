@@ -56,6 +56,28 @@ def test_reminder_schedule_validation_and_timezone():
 
 
 @PG
+def test_shared_scheduler_fires_reminders_without_an_api_client(tmp_path, monkeypatch):
+    from orcheo import workflow_tasks
+
+    service, _, _ = environment(tmp_path)
+    now = datetime(2030, 1, 1, 8, tzinfo=UTC)
+    service.reminders.clock = lambda: now
+    reminder = service.reminders.create(TOKEN, {
+        "message": "synthetic",
+        "schedule": {"dtstart": "2030-01-01T09:00:00", "timezone": "UTC"},
+    })
+    monkeypatch.setattr(workflow_tasks, "configured_service", lambda: service)
+    assert workflow_tasks.workflow_next_due(service.storage) == now + timedelta(hours=1)
+    assert workflow_tasks.workflow_schedule_handler(service.storage, now) == []
+    assert service.reminders.due(TOKEN)["deliveries"] == []
+    assert workflow_tasks.workflow_schedule_handler(service.storage, now + timedelta(hours=1)) == []
+    assert workflow_tasks.workflow_next_due(service.storage) is None
+    assert service.reminders.due(TOKEN)["deliveries"][0]["reminder_id"] == reminder["id"]
+    workflow_tasks.workflow_schedule_handler(service.storage, now + timedelta(hours=1))
+    assert len(service.reminders.due(TOKEN)["deliveries"]) == 1
+
+
+@PG
 def test_reminder_changes_wake_scheduler_after_commit(tmp_path):
     service, _, _ = environment(tmp_path)
     now = datetime(2030, 1, 1, 8, tzinfo=UTC)

@@ -5,6 +5,7 @@ from functools import lru_cache
 from .background import next_schedule
 from .celery_app import create_app
 from .core import Diagnostic
+from .reminders import next_reminder_due
 from .triggers import Scheduler
 
 
@@ -17,7 +18,9 @@ def configured_service():
 
 
 def workflow_next_due(storage):
-    return next_schedule(storage)
+    """Wake for either a workflow occurrence or a private reminder."""
+    deadlines = (next_schedule(storage), next_reminder_due(storage))
+    return min((due for due in deadlines if due is not None), default=None)
 
 
 def workflow_schedule_handler(storage, now):

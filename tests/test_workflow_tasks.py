@@ -136,6 +136,7 @@ def test_interrupted_target_is_unknown_and_redelivery_cannot_claim_it(tmp_path):
 @needs_database
 def test_beat_cleans_while_paused_and_publishes_after_resume(tmp_path, monkeypatch):
     from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
 
     from psycopg.types.json import Jsonb
 
@@ -145,10 +146,12 @@ def test_beat_cleans_while_paused_and_publishes_after_resume(tmp_path, monkeypat
     published = publish(service)
     compatibility(service)
     finished, _, _ = submit(service, published)
+    later, _, _ = submit(service, published)
     queued, _, _ = submit(service, published)
     worker = Worker(service, synthetic=True)
     with worker.ownership():
         assert worker.run_once(finished["id"])
+        assert worker.run_once(later["id"])
     old = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
     with service.storage.transaction(write=True) as (conn, _, _):
         conn.execute(
@@ -161,6 +164,8 @@ def test_beat_cleans_while_paused_and_publishes_after_resume(tmp_path, monkeypat
     monkeypatch.setenv("ORCHEO_WORKSPACE", service.workspace)
     monkeypatch.setenv("ORCHEO_STATE_DIR", str(service.storage.directory))
     monkeypatch.setattr(workflow_tasks, "configured_service", lambda: service)
+    clock = [0]
+    monkeypatch.setattr(celery_app, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     sent = []
     monkeypatch.setattr(celery_app, "send_run", lambda app, *ids: sent.append(ids))
     app = celery_app.create_app(cleanup_handler=workflow_tasks.workflow_cleanup_handler)
@@ -178,6 +183,22 @@ def test_beat_cleans_while_paused_and_publishes_after_resume(tmp_path, monkeypat
             assert intent == {"attempts": 0}
         assert sent == []
         assert service.get_run(TOKEN, queued["id"])["state"] == "queued"
+        # A second payload becomes eligible after startup, while still paused.
+        with service.storage.transaction(write=True) as (conn, _, _):
+            conn.execute(
+                "UPDATE runs SET record=record || %s WHERE workspace_id=%s AND id=%s",
+                (Jsonb({"finished": old}), service.workspace, later["id"]),
+            )
+        clock[0] = 3599
+        beat.tick()
+        with service.storage.transaction() as (conn, _, _):
+            assert "inputs" in service.run_record(conn, later["id"])
+        clock[0] = 3600
+        beat.tick()
+        with service.storage.transaction() as (conn, _, _):
+            record = service.run_record(conn, later["id"])
+            assert record["payloadExpired"] and "inputs" not in record
+        assert sent == []
         service.storage.pause(admin, False)
         beat.tick()
         assert sent == [(service.workspace, queued["id"])]

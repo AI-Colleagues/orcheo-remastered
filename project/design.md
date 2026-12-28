@@ -935,6 +935,12 @@ timezone and a local ISO start time (dtstart), with an optional RRULE.
 A start without a rule fires once. Recurrences follow the shared calendar
 validation and daylight saving rules. The resource `orcheo://reminders/due` returns the
 most recent 50 deliveries; use list_due_reminders to page older deliveries.
+`GET /reminders/due` returns deliveries newest first with a `sequence` numbered
+from 1 within the authenticated actor and workspace. Pass `next_before` as
+`before` to retrieve older deliveries. The append-only history keeps these
+numbers stable across restarts. `GET /reminders/marker` returns the actor's
+delivery count, which changes only when that actor receives a delivery in the
+workspace. The database-wide sequence remains internal.
 Notifications contain only the resource URI and subscription ID. MCP
 2026-07-28 clients can request the resource through subscriptions/listen;
 stdio polls the actor's marker and HTTP uses the workspace notifier with a

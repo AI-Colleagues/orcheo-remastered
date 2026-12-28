@@ -939,6 +939,12 @@ use the tools and read the resource but cannot subscribe. Clients must
 reconnect and inspect history after a disconnect; notifications are hints
 and can be coalesced or missed.
 
+Modern resource lists and workspace resource reads carry private cache hints
+with a zero TTL. The static dialect and empty resource template list may be
+cached publicly. Legacy responses retain their original shape. Stdio holds the
+subscription lock through acknowledgment and registration so pollers cannot
+consume an update between those steps.
+
 ## Components and trust boundaries
 
 Use a shared Python AST compiler for local and service-side validation.

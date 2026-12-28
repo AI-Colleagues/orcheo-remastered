@@ -1474,16 +1474,17 @@ class Server:
             )
             self.follower.start()
 
-    def follow_reminders(self):
+    def follow_reminders(self, marker):
         """Stdio has no shared notifier. Poll only the caller's delivery marker."""
         with self.guard:
             if getattr(self, "reminder_follower", None) is not None:
                 return
-            self.reminder_follower = threading.Thread(target=self.poll_reminders, daemon=True)
+            self.reminder_follower = threading.Thread(
+                target=self.poll_reminders, args=(marker,), daemon=True
+            )
             self.reminder_follower.start()
 
-    def poll_reminders(self):
-        marker = self.reminder_marker
+    def poll_reminders(self, marker):
         while not self.stop_following.is_set():
             try:
                 current = self.api("GET", "/reminders/marker", timeout=10)["marker"]
@@ -1551,25 +1552,29 @@ class Server:
         allowed = [uri for uri in (EVENTS_URI, REMINDERS_URI) if uri in uris and self.can_read()]
         if allowed:
             honored["resourceSubscriptions"] = allowed
+        marker = None
         if REMINDERS_URI in allowed:
             try:
-                self.reminder_marker = self.api("GET", "/reminders/marker", timeout=10)["marker"]
+                marker = self.api("GET", "/reminders/marker", timeout=10)["marker"]
             except Exception:
                 raise ProtocolError(INTERNAL_ERROR, "Reminder resource unavailable") from None
-        self.send(
-            {
-                "jsonrpc": "2.0",
-                "method": "notifications/subscriptions/acknowledged",
-                "params": {"_meta": {SUBSCRIPTION_KEY: id}, "notifications": honored},
-            }
-        )
-        if honored:
-            with self.guard:
+        # Pollers take guard when selecting recipients. Hold it through the
+        # acknowledgment and registration so no update can slip between them.
+        with self.guard:
+            self.send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/subscriptions/acknowledged",
+                    "params": {"_meta": {SUBSCRIPTION_KEY: id}, "notifications": honored},
+                }
+            )
+            if honored:
                 self.subscriptions[id] = honored
+        if honored:
             if EVENTS_URI in allowed:
                 self.follow()
             if REMINDERS_URI in allowed:
-                self.follow_reminders()
+                self.follow_reminders(marker)
 
     def can_read(self):
         return TOOLS["list_events"] in self.visible()
@@ -1659,6 +1664,12 @@ class Server:
             body = self.read_resource(params)
         else:
             body = self.call_tool(params, cancelled)
+        if modern and method in ("resources/list", "resources/templates/list", "resources/read"):
+            private = method == "resources/list" or (
+                method == "resources/read" and params.get("uri") != DIALECT_URI
+            )
+            body.update(ttlMs=0 if private else LIST_TTL_MS,
+                        cacheScope="private" if private else "public")
         return reply(id, self.shape(body, modern))
 
     def notify(self, method, params):

@@ -996,6 +996,9 @@ the resource; it carries no message. The HTTP stream and stdio polling can
 coalesce updates. Older clients, or clients without subscriptions, can call
 list_due_reminders. After reconnecting, inspect the history to recover
 missed notifications. Use its next_before cursor to page older deliveries.
+Modern clients receive private, immediately stale cache hints for reminder
+and event reads and for resource discovery. Keep cached responses scoped to
+the authorization context.
 
 ## Schedules and webhooks
 

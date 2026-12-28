@@ -145,16 +145,35 @@ def test_http_guidance_is_static_and_events_still_require_read_access():
                            "io.modelcontextprotocol/clientCapabilities": {}}
         return server.process({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
 
-    assert [r["uri"] for r in request("resources/list")["result"]["resources"]] == [DIALECT_URI]
-    guide = request("resources/read", {"uri": DIALECT_URI})["result"]["contents"][0]["text"]
+    listed = request("resources/list")["result"]
+    assert [r["uri"] for r in listed["resources"]] == [DIALECT_URI]
+    assert (listed["cacheScope"], listed["ttlMs"]) == ("private", 0)
+    templates = request("resources/templates/list")["result"]
+    assert templates["cacheScope"] == "public" and templates["ttlMs"] > 0
+    guide_result = request("resources/read", {"uri": DIALECT_URI})["result"]
+    assert guide_result["cacheScope"] == "public" and guide_result["ttlMs"] > 0
+    guide = guide_result["contents"][0]["text"]
     assert "add_conditional_edges" in guide and not calls
     assert request("resources/read", {"uri": EVENTS_URI})["error"]["code"] == -32002
     server.caller.permissions = ["read"]
     from orcheo.mcp_server import REMINDERS_URI
 
-    assert [r["uri"] for r in request("resources/list")["result"]["resources"]] == [
+    listed = request("resources/list")["result"]
+    assert (listed["cacheScope"], listed["ttlMs"]) == ("private", 0)
+    assert [r["uri"] for r in listed["resources"]] == [
         DIALECT_URI, EVENTS_URI, REMINDERS_URI
     ]
-    assert json.loads(request("resources/read", {"uri": EVENTS_URI})["result"]["contents"][0]["text"])["ok"]
-    assert json.loads(request("resources/read", {"uri": REMINDERS_URI})["result"]["contents"][0]["text"])["data"] == {"deliveries": []}
+    events = request("resources/read", {"uri": EVENTS_URI})["result"]
+    reminders = request("resources/read", {"uri": REMINDERS_URI})["result"]
+    for result in (events, reminders):
+        assert (result["cacheScope"], result["ttlMs"]) == ("private", 0)
+    assert json.loads(events["contents"][0]["text"])["ok"]
+    assert json.loads(reminders["contents"][0]["text"])["data"] == {"deliveries": []}
     assert calls == [("GET", "/events"), ("GET", "/reminders/due")]
+
+    server.initialize({"protocolVersion": "2025-11-25"})
+    for method, params in (("resources/list", {}), ("resources/templates/list", {}),
+                           ("resources/read", {"uri": REMINDERS_URI})):
+        legacy = server.process({"jsonrpc": "2.0", "id": 2, "method": method,
+                                 "params": params})["result"]
+        assert "cacheScope" not in legacy and "ttlMs" not in legacy

@@ -248,3 +248,79 @@ def test_stdio_client_receives_resource_update_and_reads_history():
     finally:
         pipe.input.close()
         thread.join(timeout=10)
+
+
+def test_stdio_subscription_ack_and_registration_are_atomic():
+    ack_sent = threading.Event()
+    release_ack = threading.Event()
+    poll_attempted = threading.Event()
+    update_sent = threading.Event()
+    messages = []
+
+    class ObservedLock:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.poll_blocked = None
+
+        def __enter__(self):
+            if threading.current_thread().name == "reminder-poll" and not poll_attempted.is_set():
+                acquired = self.lock.acquire(blocking=False)
+                self.poll_blocked = not acquired
+                poll_attempted.set()
+                if acquired:
+                    return self
+            self.lock.acquire()
+            return self
+
+        def __exit__(self, *args):
+            self.lock.release()
+
+    class SyntheticServer(Server):
+        def visible(self):
+            return listing({"read"})
+
+        def api(self, method, path, body=None, *, timeout=120):
+            assert (method, path) == ("GET", "/reminders/marker")
+            return {"marker": int(threading.current_thread().name == "reminder-poll")}
+
+        def follow_reminders(self, marker):
+            pass
+
+        def send(self, message):
+            messages.append(message)
+            if (message["method"] == "notifications/subscriptions/acknowledged"
+                    and message["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == 2):
+                ack_sent.set()
+                assert release_ack.wait(5)
+            if message["method"] == "notifications/resources/updated":
+                update_sent.set()
+                self.stop_following.set()
+
+    server = SyntheticServer()
+    server.guard = ObservedLock()
+    params = {"_meta": MODERN, "notifications": {"resourceSubscriptions": [REMINDERS_URI]}}
+    server.listen(1, params, None)
+    listener = threading.Thread(target=server.listen, args=(2, params, None))
+    poller = threading.Thread(target=server.poll_reminders, args=(0,), name="reminder-poll")
+    listener.start()
+    try:
+        assert ack_sent.wait(5)
+        poller.start()
+        assert poll_attempted.wait(5)
+        if not server.guard.poll_blocked:
+            # Without synchronization, let the poll consume the change before registration.
+            assert update_sent.wait(5)
+    finally:
+        release_ack.set()
+        listener.join(timeout=5)
+        if poller.ident is not None:
+            poller.join(timeout=5)
+    assert not listener.is_alive() and not poller.is_alive()
+    by_id = {}
+    for message in messages:
+        subscription = message["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"]
+        by_id.setdefault(subscription, []).append(message["method"])
+    assert by_id == {
+        1: ["notifications/subscriptions/acknowledged", "notifications/resources/updated"],
+        2: ["notifications/subscriptions/acknowledged", "notifications/resources/updated"],
+    }

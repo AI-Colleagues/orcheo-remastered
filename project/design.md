@@ -1865,7 +1865,10 @@ failure.
   Invalid dates and nonexistent local times are skipped without consuming
   COUNT. A repeated local time fires at its first occurrence. Evaluation
   stops with `INVALID_SCHEDULE` at 100 years from DTSTART if the rule has
-  not exhausted. Frequency and evaluation bounds protect the scheduler.
+  not exhausted. When finding the successor to a stored due time reaches this
+  limit, the scheduler handles that firing under the usual rules, then pauses
+  the trigger with `INVALID_SCHEDULE` and clears `next`. Frequency and
+  evaluation bounds protect the scheduler.
   The evaluator uses dateutil to advance unfiltered calendar periods and
   selects dates within each period with bounded calendar arithmetic.
   For WEEKLY rules, the first period begins on DTSTART before BYSETPOS

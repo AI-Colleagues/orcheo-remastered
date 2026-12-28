@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from psycopg.types.json import Jsonb
 
-from .calendar import CalendarError, CalendarSchedule
+from .calendar import CalendarError, CalendarLimitError, CalendarSchedule
 from .compiler import approval as approval_for
 from .compiler import validate_inputs, write_set
 from .core import (
@@ -88,6 +88,13 @@ WEEKDAYS = {
 
 def invalid_schedule(reason):
     return Diagnostic("INVALID_SCHEDULE", reason=reason)
+
+
+class ScheduleLimit(Diagnostic):
+    """The following calendar occurrence exceeds the evaluation limit."""
+
+    def __init__(self, reason):
+        super().__init__("INVALID_SCHEDULE", reason=reason)
 
 
 def parse_field(text, low, high, names):
@@ -562,6 +569,8 @@ class Triggers:
         try:
             calendar = CalendarSchedule.from_config(Triggers.schedule_config(schedule))
             return calendar.next_after(after)
+        except CalendarLimitError as exc:
+            raise ScheduleLimit(str(exc)) from None
         except CalendarError as exc:
             raise invalid_schedule(str(exc)) from None
 
@@ -1040,7 +1049,14 @@ class Triggers:
             due = datetime.fromisoformat(schedule["next"])
             if due > moment:
                 return None
-            following = self.next_due(schedule, max(due, moment))
+            limited = False
+            try:
+                following = self.next_due(schedule, max(due, moment))
+            except ScheduleLimit:
+                # The stored due time remains valid even when we cannot find
+                # its successor within the bounded calendar evaluation.
+                following = None
+                limited = True
             schedule["next"] = iso(following) if following else None
             key = "at:" + iso(due)
             details = {"due": iso(due)}
@@ -1061,6 +1077,8 @@ class Triggers:
                 firing = self.start(
                     conn, state, trigger, key, dict(trigger["inputs"]), details
                 )
+            if limited and trigger["state"] == "active":
+                pause(conn, self.workspace, trigger, "INVALID_SCHEDULE")
             save(conn, self.workspace, trigger)
             return firing
 

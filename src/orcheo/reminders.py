@@ -135,8 +135,6 @@ class Reminders:
     def list(self, token):
         with self.storage.transaction() as (conn, _, _):
             owner = self.owner(conn, token, "read")
-            # Deliveries are append-only. Rank within this owner and workspace
-            # so public cursors never reveal the database-wide sequence.
             rows = conn.execute(
                 "SELECT * FROM reminders WHERE workspace_id=%s AND owner=%s ORDER BY created,id",
                 (self.workspace, owner),
@@ -198,6 +196,8 @@ class Reminders:
             raise invalid()
         with self.storage.transaction() as (conn, _, _):
             owner = self.owner(conn, token, "read")
+            # Deliveries are append-only. Rank within this owner and workspace
+            # so public cursors never reveal the database-wide sequence.
             rows = conn.execute(
                 """WITH own AS (
                      SELECT reminder_id,message,due,fired,

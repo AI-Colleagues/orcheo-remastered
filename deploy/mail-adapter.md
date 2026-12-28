@@ -88,13 +88,13 @@ same server. The subject comes from the authorization server, never from a
 workflow argument. The operator chooses the allowed tools and recipients.
 
 ```sh
-uv run --locked orcheo-mail-adapter --grants /private/mail/grants.sqlite oauth-bind \
+uv run --locked orcheo-mail-adapter oauth-bind \
   --issuer https://identity.example.invalid/realm --subject subject-one \
   --workspace ws_demo --mailbox mbx_ops --origin https://mail.example.invalid \
   --policy policy_v1 --operation search_emails --operation get_email \
   --operation send_email --recipient reports@example.invalid
 
-uv run --locked orcheo-mail-adapter --grants /private/mail/grants.sqlite serve \
+uv run --locked orcheo-mail-adapter serve \
   --config /private/mail/config.json
 ```
 
@@ -110,9 +110,21 @@ The OAuth flow authorizes **Orcheo to the adapter**. The adapter still connects
 to the mail provider using the configured IMAP/SMTP credentials. Gmail or
 Outlook provider OAuth for those protocols is not implemented here.
 
-The grant database contains policy records and write claims. Keep it on a
-private local filesystem with restrictive permissions and back it up securely.
-Use one database per installation. Do not copy it between active installations.
+The grant database contains policy records and write claims. Set
+`ORCHEO_MAIL_GRANTS_DSN` through the operator's secret manager for every
+adapter and administration process. It must point directly to PostgreSQL 17
+or a session-mode pooler. The adapter creates the `orcheo_mail` schema on
+first use. Use one database per installation, restrict database access to
+the adapter operators and service account, and back it up securely. Use
+`--database-env NAME` before the command to select another environment
+variable. Never put the DSN in command history.
+
+Existing SQLite installations must stop all adapter and administration
+processes before switching. Reconcile writes that could be retried against
+the provider and preserve the old database securely for audit. Do not reuse
+old idempotency keys in the new database. Reissue grants and bind
+subjects in PostgreSQL with new policy versions, then enroll new Orcheo
+connections. Claims and grants are not automatically imported.
 To revoke a subject, run `oauth-unbind --issuer ... --subject ...` against
 the same grant database. Revoke the authorization-server session as well when
 needed. Rebinding requires a new policy version and a newly issued token with
@@ -129,7 +141,7 @@ at the prompt. The token must contain 32–256 URL-safe characters. Do not put
 it in shell history or a configuration file.
 
 ```sh
-uv run --locked orcheo-mail-adapter --grants /private/mail/grants.sqlite issue \
+uv run --locked orcheo-mail-adapter issue \
   --workspace ws_demo --mailbox mbx_ops --origin https://mail.example.invalid \
   --policy policy_v1 --operation search_emails --operation get_email \
   --operation send_email --recipient reports@example.invalid
@@ -150,12 +162,12 @@ database. Account listing returns IDs and addresses only. The test command
 opens authenticated protocol connections without sending mail.
 
 ```sh
-uv run --locked orcheo-mail-adapter --grants /private/mail/grants.sqlite accounts \
+uv run --locked orcheo-mail-adapter accounts \
   --config /private/mail/config.json
-uv run --locked orcheo-mail-adapter --grants /private/mail/grants.sqlite test \
+uv run --locked orcheo-mail-adapter test \
   --config /private/mail/config.json --workspace ws_demo --mailbox mbx_ops \
   --protocol both
-uv run --locked orcheo-mail-adapter --grants /private/mail/grants.sqlite revoke
+uv run --locked orcheo-mail-adapter revoke
 ```
 
 Add or remove account configuration under operator control. Disable the Orcheo
@@ -228,11 +240,48 @@ plain-text and HTML alternatives when sent. Invitation replies preserve the
 event sequence and supported recurrence IDs. Unsupported or ambiguous
 instances are rejected before sending.
 Search may return an empty page with a continuation cursor when traversing
-sparse UID ranges. Follow the cursor to continue. Thread and contact scans
+sparse UID ranges or reaching its per-page budget. Follow the cursor to continue.
+Each page allows 16 search and fetch commands, 8,000,000 inbound bytes
+including unsolicited responses and literals, and 4,096 response lines. A
+10-second deadline covers connection setup, login, selection and search together,
+including partial socket responses. This leaves time for HTTP overhead within
+the default 30-second client deadline.
+Search parsing runs in a subprocess bounded by the remaining deadline. Sections
+with more than 256 encoded-word markers or 128 Content-Type markers are
+rejected before parsing. A failed parse keeps the message eligible for a later
+page. If it is the first message, the request fails. An administrator may need
+to correct the message before that search can continue.
+If a later search or fetch times out, the page returns completed results with a
+cursor before the unfinished work. An IMAP abort or socket failure closes the
+connection and follows the same rule. A refused or malformed fetch also resumes
+before the failed UID when progress can be returned. Without progress the request
+fails; retry
+with the previous cursor when the provider is responsive. Search connections close
+without waiting for LOGOUT. Other operations retain a 30-second connection and
+login limit. Providers that exceed the inbound limits fail the request.
+If a checked public address fails to connect, the adapter tries the remaining
+checked addresses within the same connection deadline.
+Attachment filters
+may need several pages even when no messages match. Ordinary searches batch
+headers, each limited to 256,000 bytes. Thread and contact scans
 cover at most ten windows of 1,000 UIDs and can omit older messages in sparse
 folders. They fetch headers in batches of eight; a message over 4,000,000 bytes
 or a malformed response causes the
 scan to fail. New arrivals can be found with a fresh search.
+
+PostgreSQL session advisory locks coordinate adapter processes. Do not use
+transaction-mode pooling or terminate lock sessions while calls are active.
+Provider calls may run concurrently. Revocation and policy changes
+close admission while waiting for started calls to finish and committing the
+change. Later calls then check the updated grant before dispatch. Stop older
+adapter and control plane processes before upgrading so every process uses
+the same admission protocol.
+
+Each active dispatch uses a dedicated PostgreSQL session for its lock.
+Size the connection limit for concurrent dispatches and short transactions.
+If PostgreSQL restarts or fails over, locks can disappear while a provider
+call is still running. Stop adapter traffic, reconcile any uncertain writes
+with the provider, and restart all adapter processes before resuming traffic.
 
 ## Legacy capability mapping
 

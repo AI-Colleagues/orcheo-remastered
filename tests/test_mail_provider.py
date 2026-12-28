@@ -4,13 +4,16 @@ from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
 import imaplib
+import io
+from types import SimpleNamespace
 
 import pytest
 from starlette.testclient import TestClient
 
 from orcheo.core import Diagnostic
-from orcheo.mail_adapter import Grant, Grants, Refused, TOOLS, create_app, execute
-from orcheo.mail_provider import HEADER_BATCH, MAX_HEADER, MAX_MESSAGE, MailProvider, PinnedIMAP
+from orcheo.mail_adapter import Grant, Refused, TOOLS, create_app, execute
+from orcheo.mail_provider import (HEADER_BATCH, MAX_HEADER, MAX_MESSAGE, SEARCH_BYTES,
+                                  SEARCH_COMMANDS, SEARCH_SECONDS, DeadlineReader, MailProvider, PinnedIMAP)
 from orcheo.remote import decode
 
 
@@ -68,6 +71,14 @@ class Mailbox:
                           f"BODY[HEADER]<0> {{{len(header)}}}").encode()
                 data.extend([(prefix, header), b")"])
             return "OK", data
+        if command == "FETCH" and "BODY.PEEK[]<" in args[1]:
+            if uid not in items:
+                return "NO", []
+            raw, _ = items[uid]
+            literal = raw[:MAX_MESSAGE]
+            prefix = (f"1 (UID {uid} RFC822.SIZE {len(raw)} "
+                      f"BODY[]<0> {{{len(literal)}}}").encode()
+            return "OK", [(prefix, literal), b")"]
         if uid not in items:
             return "NO", []
         raw, flags = items[uid]
@@ -114,7 +125,7 @@ def test_read_draft_reply_send_and_organize():
                   ("allowed@example.invalid",))
 
     @contextmanager
-    def imap(_):
+    def imap(_, **kwargs):
         yield mailbox
 
     @contextmanager
@@ -186,7 +197,7 @@ def test_published_mail_recipient_must_be_literal():
 
 @pytest.mark.parametrize("command,action", [("STORE", "flag"), ("MOVE", "delete"),
                                             ("EXPUNGE", "delete")])
-def test_uncertain_mutations_are_mcp_errors(tmp_path, command, action):
+def test_uncertain_mutations_are_mcp_errors(mail_grants, command, action):
     mailbox = Mailbox()
     if command == "EXPUNGE":
         mailbox.capabilities = ("UIDPLUS",)
@@ -207,7 +218,7 @@ def test_uncertain_mutations_are_mcp_errors(tmp_path, command, action):
         yield mailbox
 
     provider.imap = imap
-    grants = Grants(tmp_path / "grants.sqlite")
+    grants = mail_grants()
     token = "a" * 40
     grants.issue(token, grant)
     ids = [provider.message_id(grant, "INBOX", "1", uid) for uid in ("1", "2")]
@@ -437,9 +448,8 @@ def test_search_paginates_sparse_uids_and_handles_expunges():
     original_uid = mailbox.uid
 
     def expunge(operation, *args):
-        if operation == "FETCH" and args == ("10005", "(RFC822.SIZE)"):
+        if operation == "FETCH" and "10005" in args[0].split(","):
             mailbox.folders["INBOX"].pop("10005", None)
-            return "NO", []
         return original_uid(operation, *args)
 
     mailbox.uid = expunge
@@ -461,3 +471,746 @@ def test_search_paginates_sparse_uids_and_handles_expunges():
         if command == "SEARCH":
             low, high = map(int, args[-1].split(":"))
             assert 0 < high - low + 1 <= 1000
+
+
+def test_search_batches_headers_and_resumes_without_duplicates():
+    mailbox = Mailbox()
+    raw = mailbox.folders["INBOX"]["1"]
+    mailbox.folders["INBOX"] = {str(i): raw for i in range(1, 201)}
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    args = {"folder": "INBOX", "limit": 50}
+    page = provider.search(mailbox, grant, args)
+    commands = [c for c in mailbox.commands if c[0] in ("SEARCH", "FETCH")]
+    assert len(commands) == 1 + 7
+    assert all(len(c[1].split(",")) <= HEADER_BATCH for c in commands if c[0] == "FETCH")
+    seen = [provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"]]
+    while page["nextCursor"]:
+        page = provider.search(mailbox, grant, {**args, "cursor": page["nextCursor"]})
+        seen.extend(provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"])
+    assert seen == [str(i) for i in range(200, 0, -1)]
+
+
+def test_attachment_search_has_bounded_commands_and_resumes():
+    mailbox = Mailbox()
+    raw = mailbox.folders["INBOX"]["1"]
+    plain = b"Subject: plain\r\n\r\nSynthetic body", ""
+    mailbox.folders["INBOX"] = {str(i): raw for i in range(2, 201)}
+    mailbox.folders["INBOX"]["1"] = plain
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    args = {"folder": "INBOX", "limit": 1, "hasAttachment": False}
+    seen = []
+    for _ in range(20):
+        mailbox.commands.clear()
+        page = provider.search(mailbox, grant, args)
+        commands = [c for c in mailbox.commands if c[0] in ("SEARCH", "FETCH")]
+        assert len(commands) <= SEARCH_COMMANDS
+        assert all("BODY.PEEK[]" in c[2] for c in commands if c[0] == "FETCH")
+        seen.extend(provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"])
+        if not page["nextCursor"]:
+            break
+        assert page["nextCursor"] != args.get("cursor")
+        args["cursor"] = page["nextCursor"]
+    else:
+        pytest.fail("search cursor did not terminate")
+    assert seen == ["1"]
+
+
+def test_attachment_search_byte_budget_resumes_before_unfetched_uid():
+    mailbox = Mailbox()
+    raw = b"Subject: large\r\n\r\n" + b"x" * (MAX_MESSAGE - 100)
+    mailbox.folders["INBOX"] = {str(i): (raw, "") for i in range(1, 5)}
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    args = {"folder": "INBOX", "limit": 50, "hasAttachment": False}
+    page = provider.search(mailbox, grant, args)
+    fetches = [c for c in mailbox.commands if c[0] == "FETCH"]
+    assert len(fetches) == 1
+    assert len(fetches) * len(raw) <= SEARCH_BYTES
+    assert page["nextCursor"]
+    ids = [provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"]]
+    while page["nextCursor"]:
+        page = provider.search(mailbox, grant, {**args, "cursor": page["nextCursor"]})
+        ids.extend(provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"])
+    assert ids == ["4", "3", "2", "1"]
+
+
+@pytest.mark.parametrize("failure", ["no", "malformed"])
+def test_attachment_search_retries_failed_fetch_without_losing_results(failure):
+    mailbox = Mailbox()
+    raw = b"Subject: synthetic\r\n\r\nBody", ""
+    mailbox.folders["INBOX"] = {str(i): raw for i in range(1, 4)}
+    original_uid = mailbox.uid
+    failed = False
+
+    def fail_once(command, *args):
+        nonlocal failed
+        if command == "FETCH" and args[0] == "2" and not failed:
+            failed = True
+            if failure == "no":
+                return "NO", []
+            return "OK", [b"malformed"]
+        return original_uid(command, *args)
+
+    mailbox.uid = fail_once
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    args = {"folder": "INBOX", "limit": 50, "hasAttachment": False}
+    first = provider.search(mailbox, grant, args)
+    assert [provider.unseal(grant, item["messageId"], "message")[2] for item in first["items"]] == ["3"]
+    assert "skippedCount" not in first
+    assert provider.unseal(grant, first["nextCursor"], "cursor")[2] == "3"
+    resumed = provider.search(mailbox, grant, {**args, "cursor": first["nextCursor"]})
+    assert [provider.unseal(grant, item["messageId"], "message")[2] for item in resumed["items"]] == ["2", "1"]
+    assert resumed["nextCursor"] is None and "skippedCount" not in resumed
+
+
+def test_attachment_search_refuses_failed_first_fetch_and_skips_validated_oversize():
+    mailbox = Mailbox()
+    mailbox.folders["INBOX"] = {"1": (b"Subject: large\r\n\r\n" + b"x" * MAX_MESSAGE, "")}
+    original_uid = mailbox.uid
+    mailbox.uid = lambda command, *args: ("NO", []) if command == "FETCH" else original_uid(command, *args)
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    args = {"folder": "INBOX", "limit": 50, "hasAttachment": False}
+    with pytest.raises(Refused):
+        provider.search(mailbox, grant, args)
+    mailbox.uid = original_uid
+    assert provider.search(mailbox, grant, args) == {"items": [], "nextCursor": None, "skippedCount": 1}
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_search_rejects_hostile_folded_headers_without_losing_uid(monkeypatch, full):
+    import orcheo.mail_search_parse as parser
+
+    hostile = b"Subject: " + b"=?utf-8?q?a?=\r\n " * 100_000 + b"\r\n\r\nbody"
+    # The guard must run before the email package decodes any encoded words.
+    with monkeypatch.context() as patch:
+        patch.setattr(parser, "BytesParser", lambda **kw: pytest.fail("hostile header reached parser"))
+        with pytest.raises(ValueError):
+            parser.parse_section(hostile, full)
+
+    mailbox = Mailbox()
+    normal = b"Subject: normal\r\n\r\nbody", ""
+    mailbox.folders["INBOX"] = {"3": normal, "2": (hostile, ""), "1": normal}
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    args = {"folder": "INBOX", "limit": 10}
+    if full:
+        args["hasAttachment"] = False
+    # Header-only fetches have their own size limit; use a folded header that
+    # fits that limit while still exceeding the encoded-word limit.
+    if not full:
+        mailbox.folders["INBOX"]["2"] = (b"Subject: " + b"=?utf-8?q?a?=\r\n " * 1000 + b"\r\n\r\n", "")
+    page = provider.search(mailbox, grant, args)
+    assert [provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"]] == ["3"]
+    assert provider.unseal(grant, page["nextCursor"], "cursor")[2] == "3"
+    with pytest.raises(Refused):
+        provider.search(mailbox, grant, {**args, "cursor": page["nextCursor"]})
+    mailbox.folders["INBOX"]["2"] = normal
+    resumed = provider.search(mailbox, grant, {**args, "cursor": page["nextCursor"]})
+    assert [provider.unseal(grant, item["messageId"], "message")[2] for item in resumed["items"]] == ["2", "1"]
+    assert resumed["nextCursor"] is None
+
+
+def test_search_parser_timeout_keeps_unfinished_uid(monkeypatch):
+    import subprocess
+    import orcheo.mail_provider as module
+
+    mailbox = Mailbox()
+    raw = b"Subject: normal\r\n\r\nbody", ""
+    mailbox.folders["INBOX"] = {str(i): raw for i in range(1, 4)}
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    run = module.subprocess.run
+    calls = []
+
+    def timeout_second(*args, **kwargs):
+        calls.append(kwargs["timeout"])
+        if len(calls) == 2:
+            raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(module.subprocess, "run", timeout_second)
+    args = {"folder": "INBOX", "limit": 10, "hasAttachment": False}
+    page = provider.search(mailbox, grant, args)
+    assert all(0 < timeout <= SEARCH_SECONDS for timeout in calls)
+    assert [provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"]] == ["3"]
+    assert provider.unseal(grant, page["nextCursor"], "cursor")[2] == "3"
+    resumed = provider.search(mailbox, grant, {**args, "cursor": page["nextCursor"]})
+    assert [provider.unseal(grant, item["messageId"], "message")[2] for item in resumed["items"]] == ["2", "1"]
+
+
+def test_search_rejects_excessive_mime_structure_before_parsing(monkeypatch):
+    import orcheo.mail_search_parse as parser
+
+    monkeypatch.setattr(parser, "BytesParser", lambda **kw: pytest.fail("complex MIME reached parser"))
+    raw = b"Content-Type: message/rfc822\r\n\r\n" * 129 + b"Subject: nested\r\n\r\nbody"
+    with pytest.raises(ValueError):
+        parser.parse_section(raw, True)
+
+
+def test_search_skips_a_uid_expunged_before_fetch():
+    mailbox = Mailbox()
+    original_uid = mailbox.uid
+
+    def expunge(command, *args):
+        if command == "FETCH":
+            return "OK", [None]
+        return original_uid(command, *args)
+
+    mailbox.uid = expunge
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    result = provider.search(mailbox, grant, {"folder": "INBOX", "limit": 1})
+    assert result == {"items": [], "nextCursor": None, "skippedCount": 1}
+
+
+def test_slow_select_fails_without_repeating_cursor(monkeypatch):
+    import orcheo.mail_provider as module
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    mailbox = Mailbox()
+    raw = mailbox.folders["INBOX"]["1"]
+    mailbox.folders["INBOX"] = {str(i): raw for i in range(1, 21)}
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    args = {"folder": "INBOX", "limit": 1}
+    first = provider.search(mailbox, grant, args)
+    args["cursor"] = first["nextCursor"]
+    assert args["cursor"]
+    select = mailbox.select
+    timeouts = []
+    mailbox.sock = SimpleNamespace(gettimeout=lambda: 30, settimeout=timeouts.append)
+
+    def slow_select(*a, **kw):
+        assert timeouts[-1] <= SEARCH_SECONDS
+        clock.now += SEARCH_SECONDS + 1
+        return select(*a, **kw)
+
+    mailbox.select = slow_select
+    for _ in range(2):
+        mailbox.commands.clear()
+        with pytest.raises(TimeoutError):
+            provider.search(mailbox, grant, args)
+        assert [c[0] for c in mailbox.commands] == ["select"]
+        assert timeouts[-1] == 30
+    mailbox.select = select
+    resumed = provider.search(mailbox, grant, args)
+    assert resumed["items"] and resumed["nextCursor"] != args["cursor"]
+
+
+def test_slow_drip_read_obeys_absolute_deadline(monkeypatch):
+    import orcheo.mail_provider as module
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    timeouts = []
+    client = PinnedIMAP.__new__(PinnedIMAP)
+    client.sock = SimpleNamespace(settimeout=timeouts.append)
+    client.search_deadline = SEARCH_SECONDS
+
+    class Drip(io.RawIOBase):
+        def readinto(self, buffer):
+            clock.now += 4
+            buffer[0] = ord("x")
+            return 1
+
+    with io.BufferedReader(DeadlineReader(client, Drip())) as stream:
+        with pytest.raises(TimeoutError):
+            stream.readline()
+    assert timeouts == [10, 6, 6, 2, 2]
+
+
+def test_search_returns_progress_when_budget_expires_between_commands(monkeypatch):
+    import orcheo.mail_provider as module
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    mailbox = Mailbox()
+    raw = mailbox.folders["INBOX"]["1"]
+    mailbox.folders["INBOX"] = {str(i): raw for i in range(1, 4)}
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    summary = provider.summary
+
+    def slow_summary(*a):
+        result = summary(*a)
+        clock.now = SEARCH_SECONDS + 1
+        return result
+
+    monkeypatch.setattr(provider, "summary", slow_summary)
+    page = provider.search(mailbox, grant, {"folder": "INBOX", "limit": 1})
+    assert page["items"] and page["nextCursor"]
+    monkeypatch.setattr(provider, "summary", summary)
+    resumed = provider.search(mailbox, grant, {"folder": "INBOX", "limit": 3, "cursor": page["nextCursor"]})
+    ids = [provider.unseal(grant, item["messageId"], "message")[2]
+           for item in page["items"] + resumed["items"]]
+    assert ids == ["3", "2", "1"]
+
+
+def test_search_without_fetch_progress_fails_instead_of_repeating_cursor(monkeypatch):
+    import orcheo.mail_provider as module
+
+    ticks = iter([0, 0, 0, 0, 0, 10])
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    mailbox = Mailbox()
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    with pytest.raises(TimeoutError):
+        provider.search(mailbox, grant, {"folder": "INBOX", "limit": 1})
+    assert [c[0] for c in mailbox.commands] == ["select", "SEARCH"]
+
+
+@pytest.mark.parametrize("timeout", ["socket", "after_fetch"])
+@pytest.mark.parametrize("first_fetch", [False, True])
+def test_search_fetch_timeout_preserves_only_completed_progress(monkeypatch, timeout, first_fetch):
+    import orcheo.mail_provider as module
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    mailbox = Mailbox()
+    raw = mailbox.folders["INBOX"]["1"]
+    mailbox.folders["INBOX"] = {str(i): raw for i in range(1, 4)}
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    original_uid = mailbox.uid
+    failed_uid = "3" if first_fetch else "2"
+
+    def slow_fetch(command, *args):
+        if command == "FETCH" and args[0] == failed_uid:
+            if timeout == "socket":
+                raise TimeoutError("synthetic socket timeout")
+            result = original_uid(command, *args)
+            clock.now += SEARCH_SECONDS + 1
+            return result
+        return original_uid(command, *args)
+
+    mailbox.uid = slow_fetch
+    args = {"folder": "INBOX", "limit": 10, "hasAttachment": True}
+    if first_fetch:
+        with pytest.raises(TimeoutError):
+            provider.search(mailbox, grant, args)
+        return
+    page = provider.search(mailbox, grant, args)
+    ids = [provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"]]
+    assert ids == ["3"]
+    assert provider.unseal(grant, page["nextCursor"], "cursor")[2] == "3"
+    mailbox.uid = original_uid
+    resumed = provider.search(mailbox, grant, {**args, "cursor": page["nextCursor"]})
+    ids.extend(provider.unseal(grant, item["messageId"], "message")[2] for item in resumed["items"])
+    assert ids == ["3", "2", "1"]
+    assert resumed["nextCursor"] is None
+
+
+@pytest.mark.parametrize("timeout", ["socket", "after_search"])
+def test_search_window_timeout_preserves_completed_progress(monkeypatch, timeout):
+    import orcheo.mail_provider as module
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    mailbox = Mailbox()
+    raw = mailbox.folders["INBOX"]["1"]
+    mailbox.folders["INBOX"] = {"1": raw, "1001": raw}
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    original_uid = mailbox.uid
+
+    def slow_search(command, *args):
+        if command == "SEARCH" and args[-1] == "1:1":
+            if timeout == "socket":
+                raise TimeoutError("synthetic socket timeout")
+            result = original_uid(command, *args)
+            clock.now += SEARCH_SECONDS + 1
+            return result
+        return original_uid(command, *args)
+
+    mailbox.uid = slow_search
+    args = {"folder": "INBOX", "limit": 10}
+    page = provider.search(mailbox, grant, args)
+    assert [provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"]] == ["1001"]
+    mailbox.uid = original_uid
+    resumed = provider.search(mailbox, grant, {**args, "cursor": page["nextCursor"]})
+    assert [provider.unseal(grant, item["messageId"], "message")[2] for item in resumed["items"]] == ["1"]
+    assert resumed["nextCursor"] is None
+
+
+@pytest.mark.parametrize("failure", ["literal", "abort", "socket"])
+@pytest.mark.parametrize("first_fetch", [False, True])
+def test_search_discards_failed_fetch_connection_and_resumes(failure, first_fetch):
+    mailbox = Mailbox()
+    raw = b"Subject: synthetic\r\n\r\nBody", ""
+    mailbox.folders["INBOX"] = {str(i): raw for i in range(1, 4)}
+    original_uid = mailbox.uid
+    closed = []
+    mailbox.abort = imaplib.IMAP4.abort
+    mailbox.shutdown = lambda: closed.append(True)
+    failed_uid = "3" if first_fetch else "2"
+
+    def fail_fetch(command, *args):
+        assert not closed, "a failed connection must not be reused"
+        if command == "FETCH" and args[0] == failed_uid:
+            if failure == "literal":
+                # Exercise the actual literal limit before reading any bytes.
+                PinnedIMAP.read(mailbox, mailbox.literal_limit + 1)
+            if failure == "abort":
+                raise imaplib.IMAP4.abort("synthetic EOF")
+            raise ConnectionResetError("synthetic reset")
+        return original_uid(command, *args)
+
+    mailbox.uid = fail_fetch
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    args = {"folder": "INBOX", "limit": 10, "hasAttachment": False}
+    if first_fetch:
+        with pytest.raises((imaplib.IMAP4.abort, OSError)):
+            provider.search(mailbox, grant, args)
+    else:
+        page = provider.search(mailbox, grant, args)
+        assert [provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"]] == ["3"]
+        assert provider.unseal(grant, page["nextCursor"], "cursor")[2] == "3"
+        fresh = Mailbox()
+        fresh.folders = mailbox.folders
+        resumed = provider.search(fresh, grant, {**args, "cursor": page["nextCursor"]})
+        assert [provider.unseal(grant, item["messageId"], "message")[2] for item in resumed["items"]] == ["2", "1"]
+        assert resumed["nextCursor"] is None
+    assert closed
+    with pytest.raises(Refused):
+        provider.search(mailbox, grant, args)
+
+
+@pytest.mark.parametrize("failure", ["abort", "socket"])
+@pytest.mark.parametrize("first_window", [False, True])
+def test_search_discards_failed_window_connection_and_resumes(failure, first_window):
+    mailbox = Mailbox()
+    raw = mailbox.folders["INBOX"]["1"]
+    mailbox.folders["INBOX"] = {"1": raw, "1001": raw}
+    original_uid = mailbox.uid
+    closed = []
+    mailbox.shutdown = lambda: closed.append(True)
+    failed_window = "2:1001" if first_window else "1:1"
+
+    def fail_search(command, *args):
+        assert not closed, "a failed connection must not be reused"
+        if command == "SEARCH" and args[-1] == failed_window:
+            if failure == "abort":
+                raise imaplib.IMAP4.abort("synthetic malformed response")
+            raise ConnectionResetError("synthetic reset")
+        return original_uid(command, *args)
+
+    mailbox.uid = fail_search
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    args = {"folder": "INBOX", "limit": 10}
+    if first_window:
+        with pytest.raises((imaplib.IMAP4.abort, OSError)):
+            provider.search(mailbox, grant, args)
+    else:
+        page = provider.search(mailbox, grant, args)
+        assert [provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"]] == ["1001"]
+        assert provider.unseal(grant, page["nextCursor"], "cursor")[2] == "2"
+        fresh = Mailbox()
+        fresh.folders = mailbox.folders
+        resumed = provider.search(fresh, grant, {**args, "cursor": page["nextCursor"]})
+        assert [provider.unseal(grant, item["messageId"], "message")[2] for item in resumed["items"]] == ["1"]
+        assert resumed["nextCursor"] is None
+        assert ("SEARCH", None, "ALL", "UID", "1:1") in fresh.commands
+    assert closed
+    with pytest.raises(Refused):
+        provider.search(mailbox, grant, args)
+
+
+@pytest.mark.parametrize("slow", [False, True])
+def test_search_closes_connection_without_waiting_for_logout(monkeypatch, slow):
+    import orcheo.mail_provider as module
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setenv("SYNTHETIC_USER", "synthetic")
+    monkeypatch.setenv("SYNTHETIC_PASSWORD", "synthetic")
+    client = Mailbox()
+    closed = []
+    client.login = lambda *a: ("OK", [])
+    client.shutdown = lambda: closed.append(True)
+    client.logout = lambda: pytest.fail("search must not wait for LOGOUT")
+    if slow:
+        select = client.select
+        def delayed(*a, **kw):
+            clock.now += SEARCH_SECONDS + 1
+            return select(*a, **kw)
+        client.select = delayed
+    monkeypatch.setattr(module, "PinnedIMAP", lambda *a, **kw: client)
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    def run():
+        with provider.imap({"host": "example.invalid", "usernameEnv": "SYNTHETIC_USER",
+                            "passwordEnv": "SYNTHETIC_PASSWORD"}, search=True) as connection:
+            return provider.search(connection, grant, {"folder": "INBOX", "limit": 1})
+    if slow:
+        with pytest.raises(TimeoutError):
+            run()
+    else:
+        assert run()["items"]
+    assert closed == [True]
+
+
+@pytest.mark.parametrize("login_seconds,select_seconds,expected", [(25, 8, "login"), (8, 4, "select"), (3, 4, "ok")])
+def test_search_connection_and_selection_share_deadline(monkeypatch, login_seconds, select_seconds, expected):
+    import orcheo.mail_provider as module
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setenv("SYNTHETIC_USER", "synthetic")
+    monkeypatch.setenv("SYNTHETIC_PASSWORD", "synthetic")
+    client = Mailbox()
+    stages, timeouts = [], []
+    client.sock = SimpleNamespace(gettimeout=lambda: 30, settimeout=timeouts.append)
+    prepare_deadline = PinnedIMAP.prepare_deadline
+    client.shutdown = lambda: stages.append("shutdown")
+    client.logout = lambda: pytest.fail("search must not wait for LOGOUT")
+    select = client.select
+
+    def advance(stage, seconds):
+        stages.append(stage)
+        client.prepare_deadline()
+        remaining = timeouts[-1]
+        clock.now += min(seconds, remaining)
+        client.prepare_deadline()
+
+    def login(*args):
+        advance("login", login_seconds)
+        return "OK", []
+
+    def slow_select(*args, **kwargs):
+        advance("select", select_seconds)
+        return select(*args, **kwargs)
+
+    def connect(*args, deadline, **kwargs):
+        assert deadline == SEARCH_SECONDS
+        client.search_deadline = deadline
+        return client
+
+    client.login, client.select = login, slow_select
+    monkeypatch.setattr(module, "PinnedIMAP", connect)
+    # Keep the fake's deadline enforcement using the real method after patching.
+    client.prepare_deadline = lambda: prepare_deadline(client)
+    provider = MailProvider({("ws", "box"): {"imap": {"host": "example.invalid", "usernameEnv": "SYNTHETIC_USER",
+                                                       "passwordEnv": "SYNTHETIC_PASSWORD"}}}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    if expected == "ok":
+        assert provider.call("box", "search_emails", {"folder": "INBOX", "limit": 1}, grant)["items"]
+    else:
+        with pytest.raises(TimeoutError):
+            provider.call("box", "search_emails", {"folder": "INBOX", "limit": 1}, grant)
+    assert stages == (["login", "shutdown"] if expected == "login" else ["login", "select", "shutdown"])
+    assert clock.now <= SEARCH_SECONDS
+
+
+@pytest.mark.parametrize("stage", ["dns", "connect", "tls", "success"])
+def test_connection_stages_share_one_deadline(monkeypatch, stage):
+    import orcheo.mail_provider as module
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    calls = []
+
+    def advance(name):
+        calls.append(name)
+        clock.now += 11 if name == stage else 3
+
+    def resolve(*args, **kwargs):
+        advance("dns")
+        return [(2, 1, 6, "", ("8.8.8.8", 993))]
+
+    class Socket:
+        def settimeout(self, value):
+            calls.append(("timeout", value))
+
+        def connect(self, endpoint):
+            advance("connect")
+
+        def close(self):
+            calls.append("close")
+
+    sock = Socket()
+
+    def wrap(value, **kwargs):
+        assert value is sock
+        advance("tls")
+        return sock
+
+    monkeypatch.setattr(module.socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(module.socket, "socket", lambda *a: sock)
+    client = PinnedIMAP.__new__(PinnedIMAP)
+    client.host, client.port = "example.invalid", 993
+    client.search_deadline = 10
+    client.ssl_context = SimpleNamespace(wrap_socket=wrap)
+    if stage == "success":
+        assert client._create_socket(30) is sock
+        assert calls == ["dns", ("timeout", 7), "connect", ("timeout", 4), ("timeout", 4), "tls"]
+    else:
+        with pytest.raises((Refused, TimeoutError)):
+            client._create_socket(30)
+        assert stage in calls
+        if stage == "dns":
+            assert "connect" not in calls
+        elif stage == "connect":
+            assert "tls" not in calls and "close" in calls
+        else:
+            assert "close" in calls
+
+
+def test_stalled_resolver_wait_is_bounded(monkeypatch):
+    import orcheo.mail_provider as module
+
+    waits = []
+
+    class EmptyQueue:
+        def __init__(self, **kwargs):
+            pass
+
+        def get(self, timeout):
+            waits.append(timeout)
+            raise module.queue.Empty
+
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: 0))
+    monkeypatch.setattr(module, "_RESOLVER_SLOTS", SimpleNamespace(acquire=lambda **kw: True))
+    monkeypatch.setattr(module, "queue", SimpleNamespace(Queue=EmptyQueue, Empty=module.queue.Empty))
+    monkeypatch.setattr(module.threading, "Thread", lambda **kw: SimpleNamespace(start=lambda: None))
+    with pytest.raises(TimeoutError):
+        module.resolve_addresses("example.invalid", 993, 10)
+    assert waits == [10]
+
+
+@pytest.mark.parametrize("phase", ["select", "search"])
+@pytest.mark.parametrize("flood", ["literals", "lines"])
+def test_unsolicited_responses_are_bounded_while_parsing(monkeypatch, phase, flood):
+    import re
+    import orcheo.mail_provider as module
+
+    if flood == "literals":
+        literal = b"x" * 4_000_000
+        wire = (b"* 1 FETCH (BODY[] {4000000}\r\n" + literal + b")\r\n") * 3
+    else:
+        monkeypatch.setattr(module, "SEARCH_RESPONSES", 4)
+        wire = b"* 1 EXISTS\r\n" * 100
+    client = PinnedIMAP.__new__(PinnedIMAP)
+    client._mode_ascii()
+    client.file = io.BytesIO(wire)
+    client.sock = SimpleNamespace(gettimeout=lambda: 30, settimeout=lambda _: None,
+                                  shutdown=lambda _: None, close=lambda: None)
+    closed_at = []
+
+    def shutdown():
+        closed_at.append(client.file.tell())
+        PinnedIMAP.shutdown(client)
+
+    client.shutdown = shutdown
+    client.debug = 0
+    client._cmd_log, client._cmd_log_idx, client._cmd_log_len = {}, 0, 10
+    client.tagre = re.compile(b"never matches")
+    client.untagged_responses = {}
+
+    def flood_responses():
+        while True:
+            client._get_response()
+
+    if phase == "select":
+        client.select = lambda *a, **kw: flood_responses()
+    else:
+        client.select = lambda *a, **kw: ("OK", [])
+        client.response = lambda name: (name, [b"11" if name == "UIDNEXT" else b"1"])
+        client.uid = lambda *a: flood_responses()
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    with pytest.raises(imaplib.IMAP4.abort, match="response exceeds limit"):
+        provider.search(client, grant, {"folder": "INBOX", "limit": 1})
+    assert closed_at and closed_at[0] < len(wire)
+    assert len(client.untagged_responses.get("FETCH" if flood == "literals" else "EXISTS", [])) <= 4
+
+
+def test_page_reserves_wire_overhead_before_fetching_next_message():
+    mailbox = Mailbox()
+    raw = b"Subject: large\r\n\r\n" + b"x" * (MAX_MESSAGE - 100)
+    mailbox.folders["INBOX"] = {str(i): (raw, "") for i in range(1, 4)}
+    original_uid = mailbox.uid
+
+    def counted_uid(command, *args):
+        result = original_uid(command, *args)
+        if command == "SEARCH":
+            mailbox.inbound_bytes -= 100
+        elif command == "FETCH":
+            mailbox.inbound_bytes -= len(raw) + 100
+        return result
+
+    mailbox.uid = counted_uid
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    args = {"folder": "INBOX", "limit": 50, "hasAttachment": False}
+    seen = []
+    for _ in range(3):
+        page = provider.search(mailbox, grant, args)
+        seen.extend(provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"])
+        assert len(page["items"]) == 1
+        if not page["nextCursor"]:
+            break
+        assert page["nextCursor"] != args.get("cursor")
+        args["cursor"] = page["nextCursor"]
+    assert seen == ["3", "2", "1"]
+
+
+def test_failed_login_closes_socket_if_logout_cannot_run(monkeypatch):
+    import orcheo.mail_provider as module
+
+    closed = []
+
+    def fail(*args):
+        raise TimeoutError()
+
+    client = SimpleNamespace(login=fail, logout=fail, shutdown=lambda: closed.append(True))
+    monkeypatch.setattr(module, "PinnedIMAP", lambda *a, **kw: client)
+    monkeypatch.setenv("SYNTHETIC_USER", "synthetic")
+    monkeypatch.setenv("SYNTHETIC_PASSWORD", "synthetic")
+    with pytest.raises(TimeoutError):
+        with MailProvider({}, b"k" * 32).imap({
+            "host": "example.invalid", "usernameEnv": "SYNTHETIC_USER",
+            "passwordEnv": "SYNTHETIC_PASSWORD",
+        }):
+            pytest.fail("login should fail")
+    assert closed == [True]
+
+
+def test_public_socket_tries_each_checked_address_with_one_deadline(monkeypatch):
+    import orcheo.mail_provider as module
+
+    clock = [0.0]
+    sockets = []
+    addresses = [(2, 1, 6, "", ("8.8.8.8", 993)), (2, 1, 6, "", ("1.1.1.1", 993))]
+
+    class FakeSocket:
+        def __init__(self, *args):
+            self.closed = False
+            self.timeouts = []
+            sockets.append(self)
+
+        def settimeout(self, value):
+            self.timeouts.append(value)
+
+        def connect(self, address):
+            if address == addresses[0][4]:
+                clock[0] += 4
+                raise TimeoutError()
+            self.address = address
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(module, "socket", SimpleNamespace(socket=FakeSocket))
+    monkeypatch.setattr(module, "resolve_addresses", lambda *args: addresses)
+    connected = module.public_socket("mail.example.invalid", 993, 10)
+    assert sockets[0].closed and sockets[0].timeouts == [5]
+    assert connected is sockets[1] and connected.address == addresses[1][4]
+    assert connected.timeouts == [6, 6] and not connected.closed

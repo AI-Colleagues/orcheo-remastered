@@ -4,7 +4,7 @@ import time
 import pytest
 from starlette.testclient import TestClient
 
-from orcheo.mail_adapter import Grant, Grants, Refused, TOOLS, create_app
+from orcheo.mail_adapter import Grant, Refused, TOOLS, create_app
 from orcheo.mail_oauth import MailOAuth, OAuthSubject
 
 ORIGIN = "https://mail.example.invalid"
@@ -24,7 +24,7 @@ class Provider:
 
 
 @pytest.fixture
-def setup(tmp_path, monkeypatch):
+def setup(mail_grants, monkeypatch):
     monkeypatch.setenv("TEST_INTROSPECTION_SECRET", "synthetic-secret")
     now = int(time.time())
     claims = {"active": True, "iss": ISSUER, "sub": "person-one", "aud": ORIGIN + "/mcp",
@@ -36,7 +36,7 @@ def setup(tmp_path, monkeypatch):
         return 200, claims
 
     monkeypatch.setattr("orcheo.mail_oauth.fetch", introspect)
-    grants = Grants(tmp_path / "grants.sqlite")
+    grants = mail_grants()
     grant = Grant("ws_one", "mb_one", ORIGIN, "v1", ("list_email_folders",), ())
     grants.bind(OAuthSubject(ISSUER, "person-one"), grant)
     # A token issued after binding is required.
@@ -135,7 +135,7 @@ def test_legacy_tool_names_and_effects():
     assert TOOLS["search_emails"][1] is True
 
 
-def test_orcheo_oauth_enrollment_pins_mailbox_and_executes(tmp_path, monkeypatch):
+def test_orcheo_oauth_enrollment_pins_mailbox_and_executes(mail_grants, tmp_path, monkeypatch):
     import json
     import os
     from urllib.parse import parse_qs, urlsplit
@@ -170,7 +170,7 @@ def test_orcheo_oauth_enrollment_pins_mailbox_and_executes(tmp_path, monkeypatch
                       scope="mailbox", iat=int(time.time()), exp=int(time.time()) + 300)
         return MailOAuth(config)
 
-    with tls_adapter(tmp_path, monkeypatch, service.workspace, ("send_email",),
+    with tls_adapter(mail_grants, tmp_path, monkeypatch, service.workspace, ("send_email",),
                      ("reports@example.invalid",), oauth_factory=factory) as (origin, grants, provider):
         original_fetch = remotes.fetch
 
@@ -249,16 +249,15 @@ def test_orcheo_oauth_enrollment_pins_mailbox_and_executes(tmp_path, monkeypatch
         assert result["connection"]["mailbox"]["mailboxId"] == "mb_two"
 
 
-def test_unconfigured_mailbox_cannot_use_generic_enrollment(monkeypatch, tmp_path):
+def test_unconfigured_mailbox_cannot_use_generic_enrollment(monkeypatch, mail_grants, tmp_path):
     from orcheo import mailbox_integration, remotes
     from orcheo.core import Diagnostic
-    from orcheo.mail_adapter import Grants, create_app
     from starlette.testclient import TestClient
     from test_remote import TOKEN, workspace
     from types import SimpleNamespace
 
     monkeypatch.delenv("ORCHEO_MAILBOX_ADAPTERS", raising=False)
-    with TestClient(create_app(Grants(tmp_path / "grants.sqlite"), object())) as client:
+    with TestClient(create_app(mail_grants(), object())) as client:
         challenge = client.post("/mcp").headers["www-authenticate"]
     from orcheo.remote import parse_challenge
     with pytest.raises(Diagnostic, match="MAILBOX_BINDING_INVALID"):

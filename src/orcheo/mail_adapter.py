@@ -1,7 +1,7 @@
 """Separately hosted mailbox MCP adapter. Its grant database is operator-owned.
 
-The SQLite write lock fences revocation against the start and completion of
-provider operations. Run one adapter installation per grant database. Provider
+Advisory admission and dispatch locks fence revocation against provider operations.
+Run one adapter installation per grant database. Provider
 credentials are supplied by the operator's environment and never stored here.
 """
 from __future__ import annotations
@@ -12,12 +12,13 @@ import hashlib
 import json
 import os
 import re
-import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Protocol
 
+import psycopg
+from psycopg import sql
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -85,42 +86,63 @@ def verifier(token):
 
 
 class Grants:
-    def __init__(self, path):
-        self.path = str(path)
-        # Create with restrictive permissions even with a permissive umask.
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
-        os.close(fd)
+    def __init__(self, dsn, *, schema="orcheo_mail"):
+        self.dsn = dsn
+        self.schema = schema
         with self.transaction() as db:
+            db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                       (self.lock_key("initialize"),))
+            db.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
             db.execute("CREATE TABLE IF NOT EXISTS grants (verifier TEXT PRIMARY KEY, "
-                       "record TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)")
+                       "record TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, "
+                       "ordinal BIGINT GENERATED ALWAYS AS IDENTITY)")
             db.execute("CREATE TABLE IF NOT EXISTS claims (workspace TEXT, mailbox TEXT, "
                        "operation TEXT, key TEXT, digest TEXT NOT NULL, result TEXT, "
                        "PRIMARY KEY(workspace,mailbox,operation,key))")
             db.execute("CREATE TABLE IF NOT EXISTS oauth_bindings "
-                       "(key TEXT PRIMARY KEY, not_before INTEGER NOT NULL, fresh_auth INTEGER NOT NULL)")
+                       "(key TEXT PRIMARY KEY, not_before BIGINT NOT NULL, fresh_auth INTEGER NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS oauth_policies "
                        "(key TEXT, policy TEXT, PRIMARY KEY(key,policy))")
             db.execute("CREATE TABLE IF NOT EXISTS mailbox_policies "
                        "(workspace TEXT, mailbox TEXT, policy TEXT, record TEXT NOT NULL, "
+                       "ordinal BIGINT GENERATED ALWAYS AS IDENTITY, "
                        "PRIMARY KEY(workspace,mailbox,policy))")
-            # Preserve the history even when an OAuth subject is rebound.
-            for (stored,) in db.execute("SELECT record FROM grants ORDER BY rowid"):
-                old = json.loads(stored)
-                db.execute("INSERT OR IGNORE INTO mailbox_policies VALUES (?,?,?,?)",
-                           (old["workspace"], old["mailbox"], old["policy"], stored))
+
+    def lock_key(self, name):
+        return f"orcheo-mail:{self.schema}:{name}"
+
+    def set_schema(self, db):
+        db.execute(sql.SQL("SET search_path TO {}, pg_catalog").format(sql.Identifier(self.schema)))
+
+    @contextmanager
+    def admission_lock(self, db):
+        # All processes use the same gate. A policy change holds it while
+        # draining dispatches, so new readers cannot bypass the waiting writer.
+        key = (self.lock_key("admission"),)
+        db.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", key)
+        try:
+            yield
+        finally:
+            db.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", key)
+
+    @contextmanager
+    def dispatch_lock(self, exclusive=False):
+        # Acquire the dispatch lock while holding admission. Readers release
+        # admission before provider I/O; writers retain it until commit.
+        with psycopg.connect(self.dsn, autocommit=True) as db:
+            with self.admission_lock(db):
+                function = "pg_advisory_lock" if exclusive else "pg_advisory_lock_shared"
+                db.execute(f"SELECT {function}(hashtextextended(%s, 0))", (self.lock_key("dispatch"),))
+                if exclusive:
+                    yield
+                    return
+            yield
 
     @contextmanager
     def transaction(self):
-        db = sqlite3.connect(self.path, timeout=120, isolation_level=None)
-        try:
-            db.execute("BEGIN IMMEDIATE")
+        with psycopg.connect(self.dsn) as db:
+            self.set_schema(db)
             yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
 
     def issue(self, token, grant):
         self.issue_key(verifier(token), grant)
@@ -131,9 +153,9 @@ class Grants:
     def issue_key(self, digest, grant, oauth=False):
         grant.validate()
         record = json.dumps(grant.__dict__, sort_keys=True)
-        with self.transaction() as db:
+        with self.dispatch_lock(exclusive=True), self.transaction() as db:
             policies = db.execute(
-                "SELECT policy,record FROM mailbox_policies WHERE workspace=? AND mailbox=? ORDER BY rowid",
+                "SELECT policy,record FROM mailbox_policies WHERE workspace=%s AND mailbox=%s ORDER BY ordinal",
                 (grant.workspace, grant.mailbox),
             ).fetchall()
             if policies:
@@ -150,18 +172,18 @@ class Grants:
                     raise Refused()
             previous = None
             if oauth:
-                previous = db.execute("SELECT record,revoked FROM grants WHERE verifier=?",
+                previous = db.execute("SELECT record,revoked FROM grants WHERE verifier=%s",
                                       (digest,)).fetchone()
                 if previous:
                     old = json.loads(previous[0])
                     if (not previous[1] or (old["workspace"], old["mailbox"], _origin(old["origin"]))
                             != (grant.workspace, grant.mailbox, _origin(grant.origin))):
                         raise Refused()
-                if db.execute("SELECT 1 FROM oauth_policies WHERE key=? AND policy=?",
+                if db.execute("SELECT 1 FROM oauth_policies WHERE key=%s AND policy=%s",
                               (digest, grant.policy)).fetchone():
                     raise Refused()
             history = []
-            for stored, revoked in db.execute("SELECT record,revoked FROM grants ORDER BY rowid"):
+            for stored, revoked in db.execute("SELECT record,revoked FROM grants ORDER BY ordinal"):
                 old = json.loads(stored)
                 if (old["workspace"], old["mailbox"]) != (grant.workspace, grant.mailbox):
                     continue
@@ -186,42 +208,46 @@ class Grants:
                 old = json.loads(stored)
                 if ((old["workspace"], old["mailbox"]) == (grant.workspace, grant.mailbox)
                         and old["policy"] != grant.policy):
-                    db.execute("UPDATE grants SET revoked=1 WHERE verifier=?", (old_digest,))
+                    db.execute("UPDATE grants SET revoked=1 WHERE verifier=%s", (old_digest,))
             # Keep the latest policy last in history. Only a revoked OAuth
             # subject can be rebound, and its earlier policies remain recorded.
             if previous:
-                db.execute("DELETE FROM grants WHERE verifier=?", (digest,))
-            db.execute("INSERT INTO grants(verifier,record) VALUES (?,?)", (digest, record))
-            db.execute("INSERT OR IGNORE INTO mailbox_policies VALUES (?,?,?,?)",
+                db.execute("DELETE FROM grants WHERE verifier=%s", (digest,))
+            db.execute("INSERT INTO grants(verifier,record) VALUES (%s,%s)", (digest, record))
+            db.execute("INSERT INTO mailbox_policies(workspace,mailbox,policy,record) "
+                       "VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                        (grant.workspace, grant.mailbox, grant.policy, record))
             if oauth:
                 # A rebind must not grant new authority to an older access token.
-                db.execute("INSERT OR REPLACE INTO oauth_bindings VALUES (?,?,?)",
+                db.execute("INSERT INTO oauth_bindings VALUES (%s,%s,%s) ON CONFLICT (key) "
+                           "DO UPDATE SET not_before=EXCLUDED.not_before, fresh_auth=EXCLUDED.fresh_auth",
                            (digest, int(time.time()) + 1, int(previous is not None)))
-                db.execute("INSERT INTO oauth_policies VALUES (?,?)", (digest, grant.policy))
+                db.execute("INSERT INTO oauth_policies VALUES (%s,%s)", (digest, grant.policy))
 
     def revoke(self, token):
-        with self.transaction() as db:
-            db.execute("UPDATE grants SET revoked=1 WHERE verifier=?", (verifier(token),))
+        with self.dispatch_lock(exclusive=True), self.transaction() as db:
+            db.execute("UPDATE grants SET revoked=1 WHERE verifier=%s", (verifier(token),))
 
     def unbind(self, subject):
-        with self.transaction() as db:
-            db.execute("UPDATE grants SET revoked=1 WHERE verifier=?", (subject.key(),))
+        with self.dispatch_lock(exclusive=True), self.transaction() as db:
+            db.execute("UPDATE grants SET revoked=1 WHERE verifier=%s", (subject.key(),))
 
     @contextmanager
     def authorized(self, token):
-        with self.transaction() as db:
-            yield self.lookup(db, token)
+        with self.dispatch_lock():
+            with self.transaction() as db:
+                grant = self.lookup(db, token)
+            yield grant
 
     def lookup(self, db, token):
         key = token.key() if isinstance(token, OAuthSubject) else verifier(token)
         if isinstance(token, OAuthSubject):
-            binding = db.execute("SELECT not_before,fresh_auth FROM oauth_bindings WHERE key=?", (key,)).fetchone()
+            binding = db.execute("SELECT not_before,fresh_auth FROM oauth_bindings WHERE key=%s", (key,)).fetchone()
             if not binding or type(token.issued_at) is not int or token.issued_at < binding[0]:
                 raise Refused()
             if binding[1] and (type(token.authenticated_at) is not int or token.authenticated_at < binding[0]):
                 raise Refused()
-        row = db.execute("SELECT record,revoked FROM grants WHERE verifier=?", (key,)).fetchone()
+        row = db.execute("SELECT record,revoked FROM grants WHERE verifier=%s", (key,)).fetchone()
         if not row or row[1]:
             raise Refused()
         data = json.loads(row[0])
@@ -237,30 +263,30 @@ class Grants:
         # A committed claim survives a process crash. An unfinished claim is
         # never dispatched again, even if the provider accepted the message.
         key = args.get("idempotencyKey") if isinstance(args, dict) else None
-        if key is None:
-            with self.authorized(token) as grant:
+        with self.authorized(token) as grant:
+            if key is None:
                 return execute(provider, grant, name, args)
-        with self.transaction() as db:
-            grant = self.lookup(db, token)
             validate_call(grant, name, args)
             if name not in ("send_email", "save_email_draft"):
                 raise Refused()
             scope = (grant.workspace, grant.mailbox, name, key)
             fingerprint = hashlib.sha256(json.dumps(args, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-            row = db.execute("SELECT digest,result FROM claims WHERE workspace=? AND mailbox=? "
-                             "AND operation=? AND key=?", scope).fetchone()
-            if row:
-                if row[0] != fingerprint or row[1] is None:
-                    raise Refused()
-                return json.loads(row[1])
-            db.execute("INSERT INTO claims VALUES (?,?,?,?,?,NULL)", (*scope, fingerprint))
-        # Recheck the grant after committing the claim and before provider I/O.
-        with self.authorized(token) as grant:
+            with self.transaction() as db:
+                claimed = db.execute("INSERT INTO claims VALUES (%s,%s,%s,%s,%s,NULL) "
+                                     "ON CONFLICT DO NOTHING RETURNING key", (*scope, fingerprint)).fetchone()
+                if not claimed:
+                    row = db.execute("SELECT digest,result FROM claims WHERE workspace=%s AND mailbox=%s "
+                                     "AND operation=%s AND key=%s", scope).fetchone()
+                    if row[0] != fingerprint or row[1] is None:
+                        raise Refused()
+                    return json.loads(row[1])
+            # Keep the dispatch fence across the committed claim, provider
+            # call and result, without holding a transaction over I/O.
             result = execute(provider, grant, name, args)
-        with self.transaction() as db:
-            db.execute("UPDATE claims SET result=? WHERE workspace=? AND mailbox=? "
-                       "AND operation=? AND key=?", (json.dumps(result), *scope))
-        return result
+            with self.transaction() as db:
+                db.execute("UPDATE claims SET result=%s WHERE workspace=%s AND mailbox=%s "
+                           "AND operation=%s AND key=%s", (json.dumps(result), *scope))
+            return result
 
 
 class Provider(Protocol):
@@ -484,7 +510,8 @@ def create_app(grants, provider, oauth=None):
 
 def main():
     parser = argparse.ArgumentParser(description="Operate a separate mailbox adapter")
-    parser.add_argument("--grants", required=True, help="Private SQLite grant database")
+    parser.add_argument("--database-env", default="ORCHEO_MAIL_GRANTS_DSN",
+                        help="Environment variable containing the PostgreSQL grant database DSN")
     commands = parser.add_subparsers(dest="command", required=True)
     for command in ("issue", "oauth-bind"):
         issue = commands.add_parser(command)
@@ -511,7 +538,12 @@ def main():
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8750)
     args = parser.parse_args()
-    grants = Grants(args.grants)
+    if not os.environ.get(args.database_env):
+        parser.error("The grant database environment variable is unset")
+    try:
+        grants = Grants(os.environ[args.database_env])
+    except psycopg.Error:
+        parser.error("Cannot initialize the PostgreSQL grant database")
     if args.command in ("oauth-bind", "oauth-unbind"):
         subject = OAuthSubject(args.issuer, args.subject)
         if args.command == "oauth-bind":

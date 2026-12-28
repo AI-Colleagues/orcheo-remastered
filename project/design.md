@@ -1525,7 +1525,7 @@ binding and revocation as described below. No direct mailbox facade is provided.
 #### Mailbox adapter and binding checks
 
 The separately hosted [mailbox adapter](email-adapter-contract.md) exposes
-IMAP and SMTP operations over Streamable HTTP. Its SQLite grant database
+IMAP and SMTP operations over Streamable HTTP. Its PostgreSQL grant database
 stores token verifiers, OAuth subject bindings and immutable mailbox policy
 records. The adapter can advertise OAuth protected-resource metadata for a
 configured external authorization server. It validates each access token by
@@ -1535,7 +1535,11 @@ sign-in. A new binding requires a newly issued token. Orcheo uses its existing
 OAuth client flow and verifies the mailbox binding before saving credentials.
 Different subjects can connect to different mailboxes at the same origin.
 The 17 legacy mailbox operation names are preserved in the adapter catalog.
-A database write lock fences revocation against provider operations. Durable claims prevent
+A shared advisory dispatch lock fences provider operations against exclusive
+policy changes and revocation. A separate exclusive admission lock serializes
+entry; policy changes hold it while draining dispatches and committing, so
+later calls cannot bypass a waiting revocation. PostgreSQL transactions end before
+provider I/O. Revocation waits for already-started operations to finish. Durable claims prevent
 automatic replay of interrupted keyed sends and drafts. Signed IDs bind
 messages and attachments to the workspace, mailbox and UID generation.
 Batch IMAP mutations return an MCP error if any item fails or has an uncertain
@@ -1545,13 +1549,42 @@ match the selected message's ID and its reference IDs within the bounded
 folder scan. Sending a saved draft retains its plain-text and HTML body
 alternatives and bounded attachments. Invitation replies preserve the event
 sequence and recurrence ID when present and reject unsupported instances.
-IMAP searches use bounded UID windows below UIDNEXT. Search cursors can
-continue through empty windows and remain valid across expunges in the same
-UID generation. Thread and contact scans stop after ten windows of 1,000 UIDs.
+IMAP searches use bounded UID windows below UIDNEXT. Each page permits 16
+SEARCH/FETCH commands and 8,000,000 inbound bytes, including response lines,
+literals and unsolicited responses. Parsing also permits at most 4,096 lines
+per page. Fetches reserve space for response overhead before dispatch. A
+10-second deadline covers DNS, TCP, TLS, greeting, login, selection and search
+work together, leaving room within the default 30-second HTTP client deadline.
+The remaining time is
+applied to each underlying socket read and send, including partial responses.
+Search header decoding and MIME parsing run in a subprocess with the remaining
+deadline. The subprocess rejects sections containing more than 256 encoded-word
+markers or 128 Content-Type markers before parsing. It returns only summaries
+and attachment presence through pipes. A parse failure or timeout retains the
+unfinished UID for continuation, and fails the request if no progress was made.
+If a later SEARCH or FETCH times out, the page retains completed results and
+resumes before the unfinished work. An IMAP abort or socket failure discards
+the connection immediately and follows the same boundary rule; without safe
+progress it fails the request. A refused or malformed FETCH likewise retains
+completed results and resumes before the failed UID; without progress it fails
+the request. Only validated oversized messages and missing UIDs are skipped.
+An expired deadline without cursor progress
+fails the request. Search connections
+are closed without waiting for LOGOUT. Login and selection are outside the
+command count. Other operations retain a separate 30-second connection and
+login deadline. Resolver threads are limited to eight outstanding
+calls because system DNS calls cannot be cancelled.
+Connection attempts share the remaining time across checked public addresses.
+All resolved addresses are checked before any connection is attempted.
+Ordinary searches fetch headers in batches of eight with a 256,000 byte limit
+per header. Attachment filtering fetches one bounded message at a time and
+returns a cursor before the first UID that did not fit the budget. Search
+cursors can continue through empty windows and remain valid across expunges in
+the same UID generation. Thread and contact scans stop after ten windows of 1,000 UIDs.
 They fetch at most eight UIDs per command, requesting message size and a partial
 header with PEEK. Each returned literal must match a requested UID and size;
-headers exceeding the 4,000,000 byte message limit or malformed responses are
-refused.
+headers exceeding 256,000 bytes, messages exceeding 4,000,000 bytes or malformed
+responses are refused.
 
 The operator configures approved origins and mailbox IDs through
 `ORCHEO_MAILBOX_ADAPTERS`. Remote enrollment authenticates the binding over

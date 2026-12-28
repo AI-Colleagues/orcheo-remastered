@@ -9,13 +9,20 @@ import base64
 import hmac
 import imaplib
 import ipaddress
+import io
 import itertools
 import json
 import os
+import queue
 import re
 import smtplib
 import socket
 import ssl
+import struct
+import subprocess
+import sys
+import threading
+import time
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from email import policy
@@ -32,35 +39,188 @@ TIMEOUT = 30
 UID_WINDOW = 1000
 MAX_UID_WINDOWS = 10
 HEADER_BATCH = 8
-MAX_HEADER = MAX_MESSAGE
+MAX_HEADER = 256_000
+SEARCH_BYTES = 8_000_000
+SEARCH_COMMANDS = 16
+SEARCH_MESSAGES = 200
+SEARCH_SECONDS = 10
+SEARCH_RESPONSES = 4096
+RESPONSE_OVERHEAD = 16_384
+# A blocked system resolver cannot be cancelled. Limit outstanding resolver
+# threads even when callers have already timed out.
+_RESOLVER_SLOTS = threading.BoundedSemaphore(8)
+
+
+def parse_search_sections(raw_messages, full, deadline):
+    """Decode untrusted mail outside the dispatch fence's process, with a deadline."""
+    if not raw_messages:
+        return []
+    data = b"".join(struct.pack("!I", len(raw)) + raw for raw in raw_messages)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "orcheo.mail_search_parse", "full" if full else "headers"],
+            input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=time_left(deadline), check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise TimeoutError("IMAP search parsing deadline exceeded") from None
+    time_left(deadline)
+    if result.returncode:
+        raise Refused()
+    try:
+        parsed = json.loads(result.stdout)
+        if not isinstance(parsed, list) or len(parsed) != len(raw_messages):
+            raise Refused()
+        return parsed
+    except (ValueError, UnicodeError):
+        raise Refused() from None
+
+
+def time_left(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("Mail connection deadline exceeded")
+    return left
+
+
+def resolve_addresses(host, port, deadline):
+    if not _RESOLVER_SLOTS.acquire(timeout=time_left(deadline)):
+        raise TimeoutError("Mail resolver deadline exceeded")
+    result = queue.Queue(maxsize=1)
+
+    def resolve():
+        try:
+            result.put((True, socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)))
+        except Exception as exc:
+            result.put((False, exc))
+        finally:
+            _RESOLVER_SLOTS.release()
+
+    try:
+        threading.Thread(target=resolve, daemon=True).start()
+    except BaseException:
+        _RESOLVER_SLOTS.release()
+        raise
+    try:
+        success, value = result.get(timeout=time_left(deadline))
+    except queue.Empty:
+        raise TimeoutError("Mail resolver deadline exceeded") from None
+    time_left(deadline)
+    if not success:
+        raise value
+    return value
 
 
 def public_socket(host, port, timeout=TIMEOUT):
     """Connect only to a checked public address, without resolving it again."""
     try:
-        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        deadline = time.monotonic() + (TIMEOUT if timeout is None else timeout)
+        addresses = resolve_addresses(host, port, deadline)
         def public(endpoint):
             ip = ipaddress.ip_address(endpoint)
             ip = getattr(ip, "ipv4_mapped", None) or ip
             return ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_unspecified)
         if not addresses or any(not public(a[4][0]) for a in addresses):
             raise Refused()
-        family, kind, proto, _, endpoint = addresses[0]
-        sock = socket.socket(family, kind, proto)
-        try:
-            sock.settimeout(timeout)
-            sock.connect(endpoint)
-            return sock
-        except BaseException:
-            sock.close()
-            raise
+        failure = OSError()
+        for index, (family, kind, proto, _, endpoint) in enumerate(addresses):
+            sock = None
+            try:
+                sock = socket.socket(family, kind, proto)
+                # Leave time for the remaining checked addresses if this one stalls.
+                sock.settimeout(time_left(deadline) / (len(addresses) - index))
+                sock.connect(endpoint)
+                sock.settimeout(time_left(deadline))
+                return sock
+            except OSError as exc:
+                failure = exc
+                if sock is not None:
+                    sock.close()
+            except BaseException:
+                if sock is not None:
+                    sock.close()
+                raise
+        raise failure
     except (OSError, ValueError):
         raise Refused() from None
+
+
+class DeadlineReader(io.RawIOBase):
+    """Apply the search deadline to every underlying read, including slow drips."""
+
+    def __init__(self, client, raw):
+        super().__init__()
+        self.client, self.raw = client, raw
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self.client.prepare_deadline()
+        count = self.raw.readinto(buffer)
+        self.client.prepare_deadline()
+        return count
+
+    def close(self):
+        try:
+            self.raw.close()
+        finally:
+            super().close()
 
 
 class PinnedIMAP(imaplib.IMAP4_SSL):
     literal_limit = MAX_MESSAGE
     literal_budget = None
+    inbound_bytes = None
+    inbound_responses = None
+    search_deadline = None
+
+    def __init__(self, *args, deadline=None, **kwargs):
+        # Bound greeting, capability discovery and login as well as searches.
+        self.search_deadline = deadline if deadline is not None else time.monotonic() + TIMEOUT
+        self.inbound_bytes = SEARCH_BYTES
+        self.inbound_responses = SEARCH_RESPONSES
+        super().__init__(*args, **kwargs)
+
+    def open(self, host="", port=imaplib.IMAP4_SSL_PORT, timeout=None):
+        super().open(host, port, timeout)
+        self.file.close()
+        raw = self.sock.makefile("rb", buffering=0)
+        self.file = io.BufferedReader(DeadlineReader(self, raw))
+
+    def prepare_deadline(self):
+        if self.search_deadline is not None:
+            left = self.search_deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("IMAP search deadline exceeded")
+            self.sock.settimeout(min(TIMEOUT, left))
+
+    def send(self, data):
+        self.prepare_deadline()
+        result = super().send(data)
+        self.prepare_deadline()
+        return result
+
+    def consume_inbound(self, size, response=False):
+        if (self.inbound_bytes is not None and size > self.inbound_bytes
+                or response and self.inbound_responses is not None and self.inbound_responses <= 0):
+            raise self.abort("IMAP response exceeds limit")
+        if self.inbound_bytes is not None:
+            self.inbound_bytes -= size
+        if response and self.inbound_responses is not None:
+            self.inbound_responses -= 1
+
+    def readline(self):
+        # Limit the read itself, including untagged and literal trailer lines.
+        if self.inbound_bytes is None:
+            return super().readline()
+        if self.inbound_responses is not None and self.inbound_responses <= 0:
+            raise self.abort("IMAP response exceeds limit")
+        line = self.file.readline(min(imaplib._MAXLINE + 1, self.inbound_bytes + 1))
+        self.consume_inbound(len(line), response=True)
+        if len(line) > imaplib._MAXLINE:
+            raise self.error("IMAP response line exceeds limit")
+        return line
 
     def read(self, size):
         # imaplib reads literals before returning the FETCH response. Bound the
@@ -71,14 +231,23 @@ class PinnedIMAP(imaplib.IMAP4_SSL):
             except OSError:
                 pass
             raise self.abort("IMAP literal exceeds limit")
+        self.consume_inbound(size)
         if self.literal_budget is not None:
             self.literal_budget -= size
         return super().read(size)
 
     def _create_socket(self, timeout):
-        sock = public_socket(self.host, self.port, timeout)
+        deadline = self.search_deadline
+        sock = public_socket(self.host, self.port, time_left(deadline))
         try:
-            return self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+            sock.settimeout(time_left(deadline))
+            wrapped = self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+            try:
+                time_left(deadline)
+            except BaseException:
+                wrapped.close()
+                raise
+            return wrapped
         except BaseException:
             sock.close()
             raise
@@ -215,16 +384,38 @@ class MailProvider:
                 raise Refused()
 
     @contextmanager
-    def imap(self, config):
-        client = PinnedIMAP(config["host"], config.get("port", 993), ssl_context=self.tls, timeout=TIMEOUT)
+    def imap(self, config, *, search=False):
+        # Search shares one deadline with connection setup and login. Other
+        # operations retain their separate connection timeout.
+        deadline = time.monotonic() + SEARCH_SECONDS if search else None
+        options = {"deadline": deadline} if search else {}
+        client = PinnedIMAP(config["host"], config.get("port", 993), ssl_context=self.tls,
+                            timeout=TIMEOUT, **options)
+        if search:
+            client.search_connection = True
         try:
             ok(client.login(os.environ[config["usernameEnv"]], os.environ[config["passwordEnv"]]))
+            if search:
+                time_left(deadline)
+            else:
+                client.search_deadline = None
+                client.inbound_bytes = None
+                client.inbound_responses = None
             yield client
         finally:
             try:
-                client.logout()
+                if getattr(client, "search_connection", False):
+                    # A timed-out buffered socket cannot be reused. Avoid an
+                    # unbounded LOGOUT while the authorization fence is held.
+                    if not getattr(client, "search_disconnected", False):
+                        client.shutdown()
+                else:
+                    client.logout()
             except Exception:
-                pass
+                try:
+                    client.shutdown()
+                except Exception:
+                    pass
 
     def select(self, client, folder, readonly=True):
         ok(client.select(quoted(folder), readonly=readonly))
@@ -247,7 +438,10 @@ class MailProvider:
     def uid_window(self, client, high, criteria=()):
         low = max(1, high - UID_WINDOW + 1)
         data = ok(client.uid("SEARCH", None, *(criteria or ("ALL",)), "UID", f"{low}:{high}"))
-        values = (data[0] or b"").split()
+        raw = data[0] or b""
+        if not isinstance(raw, bytes) or len(raw) > UID_WINDOW * 11:
+            raise Refused()
+        values = raw.split()
         if any(not uid.isdigit() or not low <= int(uid) <= high for uid in values):
             raise Refused()
         return low, sorted(set(values), key=int, reverse=True)
@@ -287,22 +481,33 @@ class MailProvider:
 
     def fetch_headers(self, client, uids):
         """Fetch one bounded batch, binding each literal to its requested UID."""
+        return [(uid, message) for uid, message, _, _ in self.fetch_sections(client, uids)]
+
+    def fetch_sections(self, client, uids, full=False, budget=None, allow_oversize=False,
+                       allow_missing=False, raw_sections=False):
+        """Fetch bounded sections and return the actual literal byte counts."""
         if not uids or len(uids) > HEADER_BATCH or any(not uid.isdigit() for uid in uids):
+            raise Refused()
+        if full and len(uids) != 1:
             raise Refused()
         requested = set(uids)
         if len(requested) != len(uids):
             raise Refused()
         previous_limit = getattr(client, "literal_limit", MAX_MESSAGE)
         previous_budget = getattr(client, "literal_budget", None)
-        client.literal_limit = MAX_HEADER
-        client.literal_budget = len(uids) * MAX_HEADER
+        limit = MAX_MESSAGE if full else MAX_HEADER
+        client.literal_limit = limit
+        client.literal_budget = min(len(uids) * limit, budget) if budget is not None else len(uids) * limit
         try:
+            section = "" if full else "HEADER"
             data = ok(client.uid("FETCH", b",".join(uids).decode("ascii"),
-                                 f"(UID RFC822.SIZE BODY.PEEK[HEADER]<0.{MAX_HEADER}>)"))
+                                 f"(UID RFC822.SIZE BODY.PEEK[{section}]<0.{limit}>)"))
         finally:
             client.literal_limit = previous_limit
             client.literal_budget = previous_budget
         found = {}
+        if allow_missing and data == [None]:
+            data = []  # imaplib returns this when all requested UIDs were expunged.
         if len(data) % 2:
             raise Refused()
         for index in range(0, len(data), 2):
@@ -312,7 +517,7 @@ class MailProvider:
                     or not isinstance(trailer, bytes)):
                 raise Refused()
             prefix, raw = literal
-            match = re.fullmatch(rb"\d+ \((.*?)BODY\[HEADER\]<0> \{(\d+)\}", prefix, re.I)
+            match = re.fullmatch(rb"\d+ \((.*?)BODY\[" + section.encode() + rb"\]<0> \{(\d+)\}", prefix, re.I)
             if not match or not trailer.endswith(b")"):
                 raise Refused()
             fields = (match[1] + trailer[:-1]).split()
@@ -324,14 +529,19 @@ class MailProvider:
                     or len(match[2]) > 10):
                 raise Refused()
             uid, size = metadata[b"UID"], int(metadata[b"RFC822.SIZE"])
-            if (uid not in requested or uid in found or size > MAX_MESSAGE
-                    or len(raw) != int(match[2]) or len(raw) > min(size, MAX_HEADER)
-                    or (len(raw) == MAX_HEADER and not raw.endswith(b"\r\n\r\n"))):
+            truncated = not full and len(raw) == limit and not raw.endswith(b"\r\n\r\n")
+            if (uid not in requested or uid in found or (size > MAX_MESSAGE and not allow_oversize)
+                    or len(raw) != int(match[2]) or len(raw) > min(size, limit)
+                    or (full and len(raw) != min(size, limit))
+                    or (truncated and not allow_oversize)):
                 raise Refused()
-            found[uid] = BytesParser(policy=policy.default).parsebytes(raw)
-        if set(found) != requested:
+            message_size = MAX_MESSAGE + 1 if truncated else size
+            message = (None if message_size > MAX_MESSAGE else raw if raw_sections
+                       else BytesParser(policy=policy.default).parsebytes(raw))
+            found[uid] = (message, len(raw), message_size)
+        if not allow_missing and set(found) != requested:
             raise Refused()
-        return [(uid, found[uid]) for uid in uids]
+        return [(uid, *found.get(uid, (None, 0, MAX_MESSAGE + 1))) for uid in uids]
 
     def scan_headers(self, client, limit=200):
         uids = self.latest_uids(client, limit)
@@ -361,8 +571,56 @@ class MailProvider:
         return result
 
     def search(self, client, grant, args):
+        if getattr(client, "search_disconnected", False):
+            raise Refused()
+        sock = getattr(client, "sock", None)
+        previous_timeout = sock.gettimeout() if sock else None
+        existing_deadline = getattr(client, "search_deadline", None)
+        deadline = existing_deadline if existing_deadline is not None else time.monotonic() + SEARCH_SECONDS
+        client.search_deadline = deadline
+        client.search_connection = True
+        if existing_deadline is None:
+            client.inbound_bytes = SEARCH_BYTES
+            client.inbound_responses = SEARCH_RESPONSES
+
+        def remaining_time():
+            return deadline - time.monotonic()
+
+        try:
+            if sock:
+                sock.settimeout(min(TIMEOUT, max(deadline - time.monotonic(), 0.000001)))
+            return self.search_page(client, grant, args, remaining_time)
+        except (imaplib.IMAP4.abort, OSError):
+            self.discard_search_connection(client)
+            raise
+        finally:
+            if existing_deadline is None:
+                client.search_deadline = None
+            client.inbound_bytes = None
+            client.inbound_responses = None
+            if sock and not getattr(client, "search_disconnected", False):
+                try:
+                    sock.settimeout(previous_timeout)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def discard_search_connection(client):
+        # A partial IMAP response leaves the stream unusable, even if the
+        # socket still appears open. Never send another command on it.
+        shutdown = getattr(client, "shutdown", None)
+        if shutdown is not None and not getattr(client, "search_disconnected", False):
+            client.search_disconnected = True
+            try:
+                shutdown()
+            except (imaplib.IMAP4.error, OSError):
+                pass
+
+    def search_page(self, client, grant, args, remaining_time):
         folder = args["folder"]
         generation = self.select(client, folder)
+        if remaining_time() <= 0:
+            raise TimeoutError("IMAP search deadline exceeded")
         criteria = []
         for key, command in (("text", "TEXT"), ("subject", "SUBJECT"), ("from", "FROM"), ("to", "TO")):
             if key in args:
@@ -382,34 +640,107 @@ class MailProvider:
                     raise Refused() from None
                 criteria.extend((command, value.strftime("%d-%b-%Y")))
         high = self.uid_ceiling(client)
+        if remaining_time() <= 0:
+            raise TimeoutError("IMAP search deadline exceeded")
         if "cursor" in args:
             cursor = self.unseal(grant, args["cursor"], "cursor")
             if len(cursor) != 3 or cursor[:2] != [folder, generation] or not str(cursor[2]).isdigit():
                 raise Refused()
             high = min(high, int(cursor[2]) - 1)
         items, examined, skipped = [], 0, 0
-        next_before = None
+        commands, remaining = 0, SEARCH_BYTES
+        next_before = high + 1 if high else None
+        initial_before = next_before
         for _ in range(MAX_UID_WINDOWS):
-            if high < 1:
+            inbound = getattr(client, "inbound_bytes", None)
+            if (high < 1 or commands >= SEARCH_COMMANDS or remaining < UID_WINDOW * 11
+                    or inbound is not None and inbound < UID_WINDOW * 11 + RESPONSE_OVERHEAD
+                    or remaining_time() <= 0):
                 break
-            low, uids = self.uid_window(client, high, criteria)
-            for index, uid in enumerate(uids):
-                examined += 1
+            try:
+                low, uids = self.uid_window(client, high, criteria)
+            except (imaplib.IMAP4.abort, OSError):
+                # Keep the last safe boundary if a later SEARCH loses its stream.
+                self.discard_search_connection(client)
+                if next_before == initial_before:
+                    raise
+                break
+            if remaining_time() <= 0:
+                break
+            commands += 1
+            remaining -= UID_WINDOW * 11  # upper bound on the SEARCH result
+            index = 0
+            while index < len(uids):
+                uid = uids[index]
+                full = "hasAttachment" in args
+                # Reserve enough space for a server's maximum permitted literal
+                # before issuing the command. A new page always has room to progress.
+                unit = MAX_MESSAGE if full else MAX_HEADER
+                inbound = getattr(client, "inbound_bytes", None)
+                available = remaining if inbound is None else min(remaining, max(0, inbound - RESPONSE_OVERHEAD))
+                count = min(1 if full else HEADER_BATCH, len(uids) - index, available // unit)
+                if commands >= SEARCH_COMMANDS or count < 1 or remaining_time() <= 0:
+                    next_before = int(uid) + 1
+                    break
+                batch = uids[index:index + count]
+                commands += 1
                 try:
-                    message = self.fetch(client, uid.decode(), "hasAttachment" not in args)
+                    sections = self.fetch_sections(client, batch, full=full, budget=remaining,
+                                                   allow_oversize=True, allow_missing=True, raw_sections=True)
+                    raw = [message for _, message, _, _ in sections if message is not None]
+                    parsed = iter(parse_search_sections(raw, full, client.search_deadline))
+                    sections = [(uid, next(parsed) if message is not None else None, size, message_size)
+                                for uid, message, size, message_size in sections]
+                    if remaining_time() <= 0:
+                        raise TimeoutError("IMAP search deadline exceeded")
+                except (imaplib.IMAP4.abort, OSError):
+                    # The whole batch is unprocessed. Discard the stream and
+                    # resume at its first UID only if the boundary advanced.
+                    self.discard_search_connection(client)
+                    retry_before = int(uid) + 1
+                    if retry_before == initial_before:
+                        raise
+                    next_before = retry_before
+                    break
                 except Refused:
-                    skipped += 1
-                else:
-                    if "hasAttachment" not in args or bool(self.parts(message)) == args["hasAttachment"]:
-                        items.append(self.summary(grant, folder, generation, uid.decode(), message))
-                if len(items) == args["limit"] or examined == 200:
-                    next_before = int(uid) if index + 1 < len(uids) else low
+                    # A failed command or malformed response says nothing about
+                    # the UID. Keep it on the next page, or fail if no progress
+                    # can be returned. Only validated oversized/expunged messages
+                    # below are safe to skip.
+                    retry_before = int(uid) + 1
+                    if retry_before == initial_before:
+                        raise
+                    next_before = retry_before
+                    break
+                parse_failed = False
+                for uid, message, size, message_size in sections:
+                    if message is None and message_size <= MAX_MESSAGE:
+                        retry_before = int(uid) + 1
+                        if retry_before == initial_before:
+                            raise Refused()
+                        next_before = retry_before
+                        parse_failed = True
+                        break
+                    remaining -= size
+                    examined += 1
+                    index += 1
+                    next_before = int(uid)
+                    if message_size > MAX_MESSAGE:
+                        skipped += 1
+                    elif not full or message["hasAttachment"] == args["hasAttachment"]:
+                        items.append({"messageId": self.message_id(grant, folder, generation, uid.decode()),
+                                      **message["summary"]})
+                    if len(items) == args["limit"] or examined >= SEARCH_MESSAGES:
+                        break
+                if parse_failed or len(items) == args["limit"] or examined >= SEARCH_MESSAGES:
                     break
             else:
-                high = low - 1
                 next_before = low
+                high = low - 1
                 continue
             break
+        if next_before is not None and next_before == initial_before and high >= 1:
+            raise TimeoutError("IMAP search made no progress")
         cursor = self.seal(grant, ["cursor", folder, generation, str(next_before)]) if next_before and next_before > 1 else None
         return {"items": items, "nextCursor": cursor, **({"skippedCount": skipped} if skipped else {})}
 
@@ -787,11 +1118,12 @@ class MailProvider:
                 except Exception:
                     result["sentCopy"] = "unknown"
             return result
+        if operation == "search_emails":
+            with self.imap(config["imap"], search=True) as client:
+                return self.search(client, grant, args)
         with self.imap(config["imap"]) as client:
             if operation == "list_email_folders":
                 return {"folders": self.folders(client)}
-            if operation == "search_emails":
-                return self.search(client, grant, args)
             if operation == "get_email":
                 return self.read_message(client, grant, args["messageId"], args)
             if operation == "get_email_thread":

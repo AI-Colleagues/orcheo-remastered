@@ -2696,3 +2696,9 @@ textarea.input.code-editor {
   justify-content: flex-end;
   gap: 10px;
 }
+
+/* The diagram document is sandboxed and scrolls independently for wide graphs. */
+.plan-diagram-frame { display: block; width: 100%; min-height: 200px; border: 1px solid var(--border); border-radius: 8px; background: white; }
+.plan-diagram-frame.diagram-loading { opacity: 0; pointer-events: none; }
+.diagram-source { overflow: auto; white-space: pre; font-size: 0.85rem; }
+.diagram-child { margin-left: 1rem; }

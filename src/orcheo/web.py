@@ -38,6 +38,7 @@ from .api import (
     API_POLICY,
     CONSOLE_PATH,
     CONSOLE_POLICY,
+    DIAGRAM_POLICY,
     SECURITY_HEADERS,
     console_assets,
     dispatch,
@@ -148,7 +149,7 @@ class Reply(Response):
     """A response whose header names keep their case, as the API's clients
     and tests expect."""
 
-    def __init__(self, status, body=b"", content_type=None, headers=()):
+    def __init__(self, status, body=b"", content_type=None, headers=(), *, security_headers=SECURITY_HEADERS):
         self.status_code = status
         self.body = body
         self.background = None
@@ -158,7 +159,7 @@ class Reply(Response):
         if status != 304:
             # A 304 carries no content, so it has no Content-Length.
             items.append(("Content-Length", str(len(body))))
-        self.raw_headers = encode_headers([*items, *SECURITY_HEADERS, *headers])
+        self.raw_headers = encode_headers([*items, *security_headers, *headers])
 
 
 def json_reply(status, value, headers=()):
@@ -638,6 +639,28 @@ class API:
             missing = envelope(diagnostics=[{"code": "NOT_FOUND"}], ok=False)
             return json_reply(404, missing)
         data, content_type, tag = asset
+        if path == CONSOLE_PATH + "diagram-frame.html":
+            # The sandbox can be embedded only by this console's origin.
+            headers = tuple(
+                (name, "SAMEORIGIN" if name == "X-Frame-Options" else value)
+                for name, value in SECURITY_HEADERS
+            )
+            return Reply(
+                200, data, content_type,
+                [("Content-Security-Policy", DIAGRAM_POLICY), ("Cache-Control", "no-store")],
+                security_headers=headers,
+            )
+        security_headers = SECURITY_HEADERS
+        if path in {
+            CONSOLE_PATH + name
+            for name in ("diagram-frame.css", "diagram-frame.js", "mermaid-11-15-0.js")
+        }:
+            # The sandbox has an opaque origin. These public, static assets
+            # must be loadable from it without granting access to the console.
+            security_headers = tuple(
+                (name, "cross-origin" if name == "Cross-Origin-Resource-Policy" else value)
+                for name, value in SECURITY_HEADERS
+            )
         cached = [
             ("Content-Security-Policy", CONSOLE_POLICY),
             ("Cache-Control", "no-cache"),
@@ -645,8 +668,8 @@ class API:
         ]
         match = headers.get("If-None-Match", "")
         if tag in (value.strip() for value in match.split(",")):
-            return Reply(304, b"", None, cached)
-        return Reply(200, data, content_type, cached)
+            return Reply(304, b"", None, cached, security_headers=security_headers)
+        return Reply(200, data, content_type, cached, security_headers=security_headers)
 
     def oauth(self, method, path, target_text, request, body):
         """The OAuth 2.1 authorization server and its metadata. None for

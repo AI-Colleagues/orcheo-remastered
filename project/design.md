@@ -2577,6 +2577,13 @@ inside `Worker.ownership()`. Duplicate or stale IDs do nothing. Interrupted
 running writes retain the existing unknown-outcome recovery rules. The handler
 returns no workflow data to Celery.
 
+If the worker starts while execution is paused, it schedules a recovery
+control task on its own solo queue. The task retries every 30 seconds until
+the owning worker can recover under the execution fence. It runs even when
+there are no queued workflows. Duplicate checks are harmless once recovery
+has completed. A failed retry publication stops the worker so the supervisor
+can restart it with a new check. Recovery never sends a tool request.
+
 Each workspace uses its own deterministic queue, derived from the SHA-256
 digest of its workspace ID. Producers route by that ID and each supervised
 worker subscribes only to its workspace queue. Workspaces can share a Redis

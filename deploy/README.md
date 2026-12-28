@@ -1001,6 +1001,17 @@ A tool whose schema takes more than five seconds, or more than 224 MiB of
 address space, to check a value against fails with `SCHEMA_CHECK_LIMIT`. Before
 a call, nothing is sent. On a reply, the step stays succeeded and the run fails.
 
+Keep Beat and the worker running for background OAuth refresh. Beat queues a
+scan every 15 seconds and the worker processes up to five due connections per
+scan. Refresh begins in the last half of the provider's token lifetime, at
+most five minutes before expiry. Tokens with lifetimes of 30 seconds or less
+or without a reported expiry use on-demand refresh. A busy worker can delay
+scans. Temporary failures retain the sign-in and retry after 30 seconds,
+doubling up to 15 minutes. A definitive OAuth refusal changes **Sign-in** to
+**required** on the connection. Sign in again to recover. A provider can
+expire or revoke a grant even when background refresh is running, so
+interactive sign-in may still be necessary.
+
 Orcheo refreshes access tokens before they expire and once after a refused
 request. If the provider refuses the refresh, runs that use the connection
 fail with `SIGN_IN_REQUIRED` before sending; sign in again, and the same

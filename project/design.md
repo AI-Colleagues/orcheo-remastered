@@ -2807,6 +2807,30 @@ that introduces it.
 
 ### Remote servers and sign-in
 
+The worker refreshes enabled remote OAuth sign-ins in the background. Beat
+queues a workspace-only scan at startup and every 15 seconds. Each scan
+processes at most five due connections, ordered by expiry. A token is due
+within the last half of its provider-supplied lifetime, capped at five minutes
+before expiry. Tokens with lifetimes of 30 seconds or less, missing expiry
+information, static tokens and sign-ins without refresh tokens remain on the
+on-demand path. A busy solo worker can delay a scan.
+
+On-demand refresh and the single retry after a refused MCP request share a
+per-workspace, per-connection PostgreSQL session advisory lock with background
+refresh. Provider requests run outside workspace transactions. An encrypted
+compare-and-swap persists the access and rotated refresh tokens together
+without overwriting a replacement or deleted sign-in. Disconnect disables the
+connection first, then waits for the refresh lock and revokes and deletes the
+latest credentials. A late refusal cannot invalidate a newer sign-in.
+
+An OAuth `invalid_grant`, `invalid_client` or `unauthorized_client` response
+marks the sign-in required, which administrators see on the connection.
+Network errors, rate limits, server errors and malformed replies retain the
+credentials. Background retries start after 30 seconds, double up to 15
+minutes, and survive restarts in the encrypted credential record. On-demand
+refresh remains available during backoff. Broker messages carry only workspace
+IDs. Provider-enforced grant expiry can still require interactive sign-in.
+
 | Code | Meaning |
 | --- | --- |
 | `INVALID_REMOTE_URL` | A server's address isn't a valid URL. |

@@ -1,0 +1,303 @@
+"""Background OAuth refresh against synthetic credentials and a synthetic provider."""
+
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+import pytest
+from cryptography.fernet import Fernet
+
+from orcheo.broker import BrokerSettings
+from orcheo.celery_app import (
+    OAUTH_REFRESH_SECONDS, OAUTH_REFRESH_TASK, create_app, send_oauth_refresh, workspace_queue,
+)
+from orcheo.core import Diagnostic
+from orcheo.remotes import BACKGROUND_MIN_LIFETIME, RETRY_MAX, Remotes
+
+
+class Cursor:
+    def __init__(self, rows=(), count=0):
+        self.rows = list(rows)
+        self.rowcount = count
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self):
+        return self.rows
+
+
+class MemoryStore:
+    """A small SQL double for the credential queries, with shared lock ownership."""
+
+    def __init__(self):
+        self.rows = {}
+        self.enabled = {}
+        self.mutex = threading.RLock()
+        self.locks = {}
+        self.local = threading.local()
+
+
+class MemoryRemotes(Remotes):
+    def __init__(self, store, key, clock):
+        super().__init__(SimpleNamespace(storage=None, workspace="test"), key, clock=clock)
+        self.store = store
+
+    @contextmanager
+    def refresh_lock(self, connection_id):
+        with self.store.mutex:
+            lock = self.store.locks.setdefault(connection_id, threading.Lock())
+        with lock:
+            yield
+
+    @contextmanager
+    def db(self):
+        self.store.local.in_db = True
+        try:
+            yield self
+        finally:
+            self.store.local.in_db = False
+
+    def execute(self, query, args):
+        q = " ".join(query.split())
+        with self.store.mutex:
+            rows = self.store.rows
+            if q.startswith("SELECT c.connection_id,c.sealed"):
+                return Cursor(
+                    {"connection_id": k, "sealed": r["sealed"]}
+                    for k, r in rows.items()
+                    if r["status"] == "active" and self.store.enabled.get(k)
+                )
+            if q.startswith("SELECT c.sealed,c.status,n.record"):
+                row = rows.get(args[1])
+                return Cursor([{**row, "record": {"enabled": self.store.enabled[args[1]]}}] if row else [])
+            if q.startswith("SELECT sealed,status"):
+                row = rows.get(args[1])
+                return Cursor([row.copy()] if row else [])
+            if q.startswith("SELECT sealed FROM"):
+                row = rows.get(args[1])
+                return Cursor([row.copy()] if row else [])
+            if q.startswith("UPDATE remote_credentials SET"):
+                if "SET status=" in q:
+                    _, connection, sealed = args
+                    row = rows.get(connection)
+                    if row and row["sealed"] == sealed and row["status"] == "active":
+                        row["status"] = "sign_in_required"
+                        return Cursor(count=1)
+                else:
+                    new, _, connection, sealed = args
+                    row = rows.get(connection)
+                    if row and row["sealed"] == sealed and row["status"] == "active":
+                        row["sealed"] = new
+                        return Cursor(count=1)
+                return Cursor()
+            if q.startswith("DELETE FROM remote_credentials"):
+                rows.pop(args[1], None)
+                return Cursor(count=1)
+            if q.startswith("DELETE FROM remote_sign_ins"):
+                return Cursor()
+            raise AssertionError(q)
+
+    def put(self, connection, value, enabled=True):
+        with self.store.mutex:
+            self.store.rows[connection] = {"sealed": self.seal(value), "status": "active"}
+            self.store.enabled[connection] = enabled
+
+
+@pytest.fixture
+def setup():
+    clock = [1000.0]
+    key = Fernet.generate_key()
+    store = MemoryStore()
+    remotes = MemoryRemotes(store, key, lambda: clock[0])
+    value = {
+        "kind": "oauth", "access": "secret-access-1", "refresh": "secret-refresh-1",
+        "expiresAt": 1600, "lifetime": 600, "resource": "https://example.test/mcp",
+        "tokenEndpoint": "https://example.test/token", "client": {"id": "test-client"},
+    }
+    remotes.put("connection", value)
+    return remotes, store, clock, key, value
+
+
+def test_eligibility_rotation_and_short_lifetimes(setup, monkeypatch):
+    remotes, store, clock, _, value = setup
+    remotes.put("static", {"kind": "token", "access": "static"})
+    remotes.put("disabled", value, enabled=False)
+    remotes.put("no_refresh", {k: v for k, v in value.items() if k != "refresh"})
+    remotes.put("short", {**value, "lifetime": BACKGROUND_MIN_LIFETIME})
+    assert remotes.refresh_candidates() == []
+    clock[0] = 1300
+    assert remotes.refresh_candidates() == ["connection"]
+    calls = []
+
+    def provider(*args, **kwargs):
+        assert not getattr(store.local, "in_db", False)
+        calls.append(kwargs["form"]["refresh_token"])
+        return 200, {"access_token": "secret-access-2", "refresh_token": "secret-refresh-2",
+                     "expires_in": 600}
+
+    monkeypatch.setattr("orcheo.remotes.fetch", provider)
+    remotes.refresh_background()
+    current = remotes.load_credentials("connection")
+    assert current["access"] == "secret-access-2"
+    assert current["refresh"] == "secret-refresh-2"
+    assert current["expiresAt"] == 1900
+    assert calls == ["secret-refresh-1"]
+    remotes.refresh_background()
+    assert len(calls) == 1
+    assert all("secret-" not in row["sealed"] for row in store.rows.values())
+
+
+def test_retry_survives_restart_and_refusal_requires_sign_in(setup, monkeypatch):
+    remotes, store, clock, key, _ = setup
+    clock[0] = 1300
+    calls = []
+
+    def outage(*args, **kwargs):
+        calls.append(1)
+        return 503, {"error": "temporarily_unavailable"}
+
+    monkeypatch.setattr("orcheo.remotes.fetch", outage)
+    remotes.refresh_background()
+    current = remotes.load_credentials("connection")
+    assert current["refresh"] == "secret-refresh-1"
+    assert current["_refreshRetry"]["after"] == 1330
+    restarted = MemoryRemotes(store, key, lambda: clock[0])
+    restarted.refresh_background()
+    assert len(calls) == 1
+    clock[0] = 1330
+    restarted.refresh_background()
+    assert restarted.load_credentials("connection")["_refreshRetry"]["after"] == 1390
+    for _ in range(10):
+        clock[0] = restarted.load_credentials("connection")["_refreshRetry"]["after"]
+        restarted.refresh_background()
+    delay = restarted.load_credentials("connection")["_refreshRetry"]["after"] - clock[0]
+    assert delay == RETRY_MAX
+    clock[0] += delay
+    monkeypatch.setattr("orcheo.remotes.fetch", lambda *a, **k: (400, {"error": "invalid_grant"}))
+    restarted.refresh_background()
+    assert store.rows["connection"]["status"] == "sign_in_required"
+    with pytest.raises(Diagnostic, match="SIGN_IN_REQUIRED"):
+        restarted.load_credentials("connection")
+    assert restarted.refresh_candidates() == []
+
+
+def test_background_and_on_demand_serialize_and_fence_new_sign_in(setup, monkeypatch):
+    remotes, store, clock, _, value = setup
+    clock[0] = 1550
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def provider(*args, **kwargs):
+        calls.append(kwargs["form"]["refresh_token"])
+        entered.set()
+        assert release.wait(5)
+        return 200, {"access_token": "secret-access-2", "refresh_token": "secret-refresh-2",
+                     "expires_in": 600}
+
+    monkeypatch.setattr("orcheo.remotes.fetch", provider)
+    with ThreadPoolExecutor(2) as pool:
+        background = pool.submit(remotes.refresh_background)
+        assert entered.wait(5)
+        demand = pool.submit(remotes.renew, "connection", value["access"])
+        release.set()
+        background.result(timeout=5)
+        assert demand.result(timeout=5)["refresh"] == "secret-refresh-2"
+    assert calls == ["secret-refresh-1"]
+
+    # A replacement made while the provider answers wins the compare-and-swap.
+    entered.clear()
+    release.clear()
+    clock[0] = 1850
+    with ThreadPoolExecutor(1) as pool:
+        background = pool.submit(remotes.refresh_background)
+        assert entered.wait(5)
+        remotes.put("connection", {**value, "access": "new-sign-in", "refresh": "new-refresh"})
+        release.set()
+        background.result(timeout=5)
+    assert remotes.load_credentials("connection")["access"] == "new-sign-in"
+
+
+def test_disconnect_waits_for_rotation_and_deletes_latest(setup, monkeypatch):
+    remotes, store, clock, _, _ = setup
+    clock[0] = 1300
+    entered, release = threading.Event(), threading.Event()
+    revoked = []
+
+    def provider(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return 200, {"access_token": "secret-access-2", "refresh_token": "secret-refresh-2",
+                     "expires_in": 600}
+
+    monkeypatch.setattr("orcheo.remotes.fetch", provider)
+    monkeypatch.setattr(remotes, "revoke", lambda value: revoked.append(value["refresh"]) or True)
+    with ThreadPoolExecutor(2) as pool:
+        background = pool.submit(remotes.refresh_background)
+        assert entered.wait(5)
+        store.enabled["connection"] = False
+        disconnect = pool.submit(remotes.forget_sign_in, "connection")
+        release.set()
+        background.result(timeout=5)
+        assert disconnect.result(timeout=5)
+    assert revoked == ["secret-refresh-2"]
+    assert "connection" not in store.rows
+    remotes.refresh_background()
+    assert "connection" not in store.rows
+
+
+def test_celery_message_contains_only_workspace_and_handler_fails_closed():
+    app = create_app(BrokerSettings("redis://127.0.0.1:6379/0"))
+    sent = []
+    app.send_task = lambda *a, **k: sent.append((a, k))
+    send_oauth_refresh(app, "test")
+    assert sent == [((OAUTH_REFRESH_TASK,), {"args": ["test"], "queue": workspace_queue("test"),
+                                             "expires": OAUTH_REFRESH_SECONDS, "retry": False})]
+    with pytest.raises(RuntimeError, match="not enabled"):
+        app.tasks[OAUTH_REFRESH_TASK].run("test")
+    seen = []
+    app = create_app(BrokerSettings("redis://127.0.0.1:6379/0"), oauth_refresh_handler=seen.append)
+    app.tasks[OAUTH_REFRESH_TASK].run("test")
+    assert seen == ["test"]
+    with pytest.raises(ValueError):
+        app.tasks[OAUTH_REFRESH_TASK].run("secret token")
+
+
+def test_scheduled_workflow_uses_background_rotated_sign_in(tmp_path):
+    import os
+    import time
+
+    if not os.environ.get("ORCHEO_TEST_DSN"):
+        pytest.skip("requires disposable PostgreSQL")
+    from orcheo.compiler import approval
+    from remote_server import RemoteServer
+    from test_remote import INPUTS, RECIPE, TOKEN, publish, sign_in, steps, work, workspace
+    from test_triggers import Clock, at
+
+    service = workspace(tmp_path)
+    with RemoteServer(auth="oauth") as server:
+        connection = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        sign_in(service, connection["id"])
+        published, _ = publish(service)
+        reviewed = approval(service.workspace, RECIPE, published["revision"], published["planDigest"])
+        clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+        trigger = service.triggers.create(TOKEN, {
+            "recipe": RECIPE, "revision": published["revision"], "approval": reviewed,
+            "inputs": INPUTS, "schedule": {"cron": "0 9 * * *", "timezone": "UTC"},
+        })
+        value = service.remotes.load_credentials(connection["id"])
+        value["expiresAt"] = time.time() + 100
+        service.remotes.store_credentials(connection["id"], value)
+        service.remotes.refresh_background()
+        assert server.refresh_counter == 1
+        rotated = service.remotes.load_credentials(connection["id"])
+        assert rotated["refresh"] != value["refresh"]
+        clock.moment = at("2026-12-21T09:00:01+00:00")
+        [firing] = service.triggers.fire_due(clock.moment)
+        work(service)
+        run = service.get_run(TOKEN, firing["run"])
+        assert run["state"] == "succeeded"
+        assert all(step["state"] == "succeeded" for step in steps(run).values())
+        assert service.triggers.get(TOKEN, trigger["id"])["state"] == "active"
+        assert server.refresh_counter == 1

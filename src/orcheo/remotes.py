@@ -70,6 +70,13 @@ REFRESH_MARGIN = 60
 # The least a token needs left to be used when that early refresh can't happen.
 # A write refused for an expired token would end with its outcome unknown.
 USABLE_SECONDS = 10
+# Background polling is bounded independently of provider lifetimes. Very short
+# tokens stay on the on-demand path to avoid continuously rotating them.
+BACKGROUND_MARGIN = 300
+BACKGROUND_MIN_LIFETIME = 30
+REFRESH_BATCH = 5
+RETRY_BASE = 30
+RETRY_MAX = 900
 ALIAS = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 CALLBACK_PATH = "/connections/oauth/callback"
 METADATA_PATH = "/oauth/client-metadata.json"
@@ -234,7 +241,8 @@ class Credentials:
             return True
 
     def required(self):
-        self.remotes.mark_required(self.id)
+        with self.lock:
+            self.remotes.mark_required(self.id, self.value and self.value["access"])
 
 
 class Remotes:
@@ -275,8 +283,9 @@ class Remotes:
 
     def store_credentials(self, connection_id, value):
         sealed = self.seal(value)
-        with self.db() as conn:
-            self.write_credentials(conn, connection_id, sealed)
+        with self.refresh_lock(connection_id):
+            with self.db() as conn:
+                self.write_credentials(conn, connection_id, sealed)
 
     def write_credentials(self, conn, connection_id, sealed):
         conn.execute(
@@ -299,12 +308,33 @@ class Remotes:
             raise Diagnostic("SIGN_IN_REQUIRED")
         return self.unseal(row["sealed"])
 
-    def mark_required(self, connection_id):
-        with self.db() as conn:
+    @contextmanager
+    def refresh_lock(self, connection_id):
+        """A session lock serializes provider calls without a workspace transaction."""
+        conn = self.storage.connect()
+        try:
+            conn.autocommit = True
             conn.execute(
-                "UPDATE remote_credentials SET status='sign_in_required', updated=clock_timestamp() WHERE workspace_id=%s AND connection_id=%s",
-                (self.workspace, connection_id),
+                "SELECT pg_advisory_lock(hashtextextended(%s, 0))",
+                (f"orcheo-remote-refresh:{self.workspace}:{connection_id}",),
             )
+            yield
+        finally:
+            conn.close()
+
+    def mark_required(self, connection_id, stale):
+        # A late 401 must not invalidate a newer sign-in or refresh.
+        with self.refresh_lock(connection_id):
+            with self.db() as conn:
+                row = conn.execute(
+                    "SELECT sealed,status FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s FOR UPDATE",
+                    (self.workspace, connection_id),
+                ).fetchone()
+                if row and row["status"] == "active" and self.unseal(row["sealed"])["access"] == stale:
+                    conn.execute(
+                        "UPDATE remote_credentials SET status='sign_in_required', updated=clock_timestamp() WHERE workspace_id=%s AND connection_id=%s",
+                        (self.workspace, connection_id),
+                    )
 
     def statuses(self, conn):
         return {
@@ -371,51 +401,118 @@ class Remotes:
             form["client_secret"] = secret
         return headers
 
-    def renew(self, connection_id, stale):
-        """Refresh the access token, serialized with every other refresh of
-        this connection. Returns the new value, or None when the connection
-        needs a sign-in. A provider that can't be reached is not a refusal."""
+    def background_due(self, value):
+        """Refresh in the latter half of a useful lifetime, at most five minutes early."""
+        expires, lifetime = value.get("expiresAt"), value.get("lifetime")
+        if (value.get("kind") != "oauth" or not value.get("refresh")
+                or not isinstance(expires, (int, float))
+                or not isinstance(lifetime, (int, float))
+                or lifetime <= BACKGROUND_MIN_LIFETIME):
+            return False
+        retry = value.get("_refreshRetry", {})
+        now = self.clock()
+        return (now >= expires - min(BACKGROUND_MARGIN, lifetime / 2)
+                and now >= retry.get("after", 0))
+
+    def refresh_candidates(self):
+        """Find due enabled sign-ins. Credentials remain on the host."""
         with self.db() as conn:
-            row = conn.execute(
-                "SELECT sealed,status FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s FOR UPDATE",
-                (self.workspace, connection_id),
-            ).fetchone()
-            if not row or row["status"] != "active":
+            rows = conn.execute(
+                """SELECT c.connection_id,c.sealed FROM remote_credentials c
+                   JOIN connections n ON n.workspace_id=c.workspace_id AND n.id=c.connection_id
+                   WHERE c.workspace_id=%s AND c.status='active'
+                   AND n.record->>'kind'='remote' AND n.record->>'enabled'='true'
+                   AND COALESCE(n.record->>'removed','false') <> 'true'""",
+                (self.workspace,),
+            ).fetchall()
+        due = []
+        for row in rows:
+            value = self.unseal(row["sealed"])
+            if self.background_due(value):
+                due.append((value["expiresAt"], row["connection_id"]))
+        return [connection for _, connection in sorted(due)[:REFRESH_BATCH]]
+
+    def refresh_background(self):
+        """Process a bounded batch. Duplicate deliveries recheck eligibility under the lock."""
+        for connection_id in self.refresh_candidates():
+            self.renew(connection_id, None, background=True)
+
+    def save_refresh(self, connection_id, sealed, *, value=None, required=False):
+        """Compare and swap so a newer sign-in or deletion always wins."""
+        with self.db() as conn:
+            if required:
+                result = conn.execute(
+                    """UPDATE remote_credentials SET status='sign_in_required', updated=clock_timestamp()
+                       WHERE workspace_id=%s AND connection_id=%s AND sealed=%s AND status='active'""",
+                    (self.workspace, connection_id, sealed),
+                )
+            else:
+                result = conn.execute(
+                    """UPDATE remote_credentials SET sealed=%s, updated=clock_timestamp()
+                       WHERE workspace_id=%s AND connection_id=%s AND sealed=%s AND status='active'""",
+                    (self.seal(value), self.workspace, connection_id, sealed),
+                )
+            return result.rowcount == 1
+
+    def renew(self, connection_id, stale, *, background=False):
+        """Serialize refreshes across processes. Network I/O holds no transaction.
+
+        An encrypted compare-and-swap fences replacements and deletions. A
+        disconnect disables the connection before waiting for this lock, then
+        revokes the latest rotated credentials.
+        """
+        with self.refresh_lock(connection_id):
+            with self.db() as conn:
+                row = conn.execute(
+                    """SELECT c.sealed,c.status,n.record FROM remote_credentials c
+                       JOIN connections n ON n.workspace_id=c.workspace_id AND n.id=c.connection_id
+                       WHERE c.workspace_id=%s AND c.connection_id=%s""",
+                    (self.workspace, connection_id),
+                ).fetchone()
+            if (not row or row["status"] != "active" or not row["record"].get("enabled")
+                    or row["record"].get("removed")):
                 return None
             value = self.unseal(row["sealed"])
-            if value["access"] != stale and not self.expiring(value):
-                # Another process refreshed it while this one waited.
+            if background and not self.background_due(value):
+                return value
+            if not background and value["access"] != stale and (
+                not self.expiring(value) or self.usable(value)
+            ):
                 return value
             if value.get("kind") != "oauth" or not value.get("refresh"):
-                conn.execute(
-                    "UPDATE remote_credentials SET status='sign_in_required' WHERE workspace_id=%s AND connection_id=%s",
-                    (self.workspace, connection_id),
-                )
+                if not background:
+                    self.save_refresh(connection_id, row["sealed"], required=True)
                 return None
             form = {
                 "grant_type": "refresh_token",
                 "refresh_token": value["refresh"],
                 "resource": value["resource"],
             }
-            headers = self.client_auth(value["client"], form)
-            status, answer = fetch(
-                "POST",
-                value["tokenEndpoint"],
-                server=value["resource"],
-                form=form,
-                headers=headers,
-            )
-            if status not in (200, 400, 401):
-                # Only an OAuth error answer refuses a refresh (RFC 6749
-                # section 5.2). An outage or rate limit keeps the sign-in.
-                raise Diagnostic("PROVIDER_UNAVAILABLE")
-            tokens = self.tokens(status, answer)
-            if tokens is None:
-                conn.execute(
-                    "UPDATE remote_credentials SET status='sign_in_required', updated=clock_timestamp() WHERE workspace_id=%s AND connection_id=%s",
-                    (self.workspace, connection_id),
+            try:
+                headers = self.client_auth(value["client"], form)
+                status, answer = fetch(
+                    "POST", value["tokenEndpoint"], server=value["resource"],
+                    form=form, headers=headers, timeout=10,
                 )
-                return None
+                refused = (status in (400, 401) and isinstance(answer, dict)
+                           and answer.get("error") in
+                           ("invalid_grant", "invalid_client", "unauthorized_client"))
+                if refused:
+                    self.save_refresh(connection_id, row["sealed"], required=True)
+                    return None
+                tokens = self.tokens(status, answer)
+                if tokens is None:
+                    raise Diagnostic("PROVIDER_UNAVAILABLE")
+            except Diagnostic:
+                if background:
+                    previous = value.get("_refreshRetry", {}).get("attempt", 0)
+                    attempt = min(previous + 1, 10)
+                    delay = min(RETRY_MAX, RETRY_BASE * 2 ** (attempt - 1))
+                    value["_refreshRetry"] = {"attempt": attempt, "after": self.clock() + delay}
+                    self.save_refresh(connection_id, row["sealed"], value=value)
+                    return None
+                raise
+            value.pop("_refreshRetry", None)
             value.update(
                 access=tokens["access"],
                 refresh=tokens.get("refresh") or value["refresh"],
@@ -423,11 +520,15 @@ class Remotes:
                 lifetime=tokens.get("lifetime"),
                 scope=tokens.get("scope", value.get("scope")),
             )
-            conn.execute(
-                "UPDATE remote_credentials SET sealed=%s, updated=clock_timestamp() WHERE workspace_id=%s AND connection_id=%s",
-                (self.seal(value), self.workspace, connection_id),
-            )
-            return value
+            if self.save_refresh(connection_id, row["sealed"], value=value):
+                return value
+            # A sign-in replaced this credential, or it was deleted.
+            try:
+                return self.load_credentials(connection_id)
+            except Diagnostic as exc:
+                if exc.data["code"] == "SIGN_IN_REQUIRED":
+                    return None
+                raise
 
     def tokens(self, status, answer):
         if (
@@ -1424,19 +1525,20 @@ class Remotes:
         """Delete a connection's tokens and pending sign-ins, revoking an
         OAuth sign-in at its provider first. Returns whether the provider
         confirmed that, or None when there was nothing to revoke."""
-        value = self.existing(connection_id)
-        revoked = None
-        if value and value.get("kind") == "oauth":
-            revoked = self.revoke(value)
-        with self.db() as conn:
-            conn.execute(
-                "DELETE FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
-                (self.workspace, connection_id),
-            )
-            conn.execute(
-                "DELETE FROM remote_sign_ins WHERE workspace_id=%s AND connection_id=%s",
-                (self.workspace, connection_id),
-            )
+        with self.refresh_lock(connection_id):
+            value = self.existing(connection_id)
+            revoked = None
+            if value and value.get("kind") == "oauth":
+                revoked = self.revoke(value)
+            with self.db() as conn:
+                conn.execute(
+                    "DELETE FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
+                    (self.workspace, connection_id),
+                )
+                conn.execute(
+                    "DELETE FROM remote_sign_ins WHERE workspace_id=%s AND connection_id=%s",
+                    (self.workspace, connection_id),
+                )
         return revoked
 
     def holds_sign_in(self, conn, connection_id):

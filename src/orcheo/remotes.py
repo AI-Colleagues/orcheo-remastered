@@ -1188,32 +1188,39 @@ class Remotes:
         # The previous tokens are replaced, not revoked: a provider may hand
         # back the same refresh token, or end the whole grant for this
         # client when one token is revoked, which would void the new ones.
-        with self.storage.transaction() as (conn, _, _):
-            record = self.remote(conn, connection_id)
-        authority = None
-        protected_mail = mailbox_integration.protected(record["url"])
-        if record.get("mailboxPending") and not protected_mail:
-            mailbox_integration.denied()
-        if protected_mail:
-            authority = mailbox_integration.enroll(
-                record["url"], "Bearer " + value["access"], self.workspace
-            )
-            if "mailbox" in record and record["mailbox"] != authority:
+        try:
+            with self.storage.transaction() as (conn, _, _):
+                record = self.remote(conn, connection_id)
+            authority = None
+            protected_mail = mailbox_integration.protected(record["url"])
+            if record.get("mailboxPending") and not protected_mail:
                 mailbox_integration.denied()
-        sealed = self.seal(value)
-        with self.storage.transaction(write=True) as (conn, _, _):
-            current = self.remote(conn, connection_id)
-            if current != record:
-                raise conflict("SIGN_IN_STATE_MISMATCH")
-            if authority is not None and "mailbox" not in current:
-                record = {**current, "mailbox": authority}
-                record.pop("mailboxPending", None)
-                conn.execute(
-                    "UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
-                    (Jsonb(record), self.workspace, connection_id),
+            if protected_mail:
+                authority = mailbox_integration.enroll(
+                    record["url"], "Bearer " + value["access"], self.workspace
                 )
-            alias = self.alias(conn, connection_id)
-            self.write_credentials(conn, connection_id, sealed)
+                if "mailbox" in record and record["mailbox"] != authority:
+                    mailbox_integration.denied()
+            sealed = self.seal(value)
+            with self.storage.transaction(write=True) as (conn, _, _):
+                current = self.remote(conn, connection_id)
+                if current != record:
+                    raise conflict("SIGN_IN_STATE_MISMATCH")
+                if authority is not None and "mailbox" not in current:
+                    record = {**current, "mailbox": authority}
+                    record.pop("mailboxPending", None)
+                    conn.execute(
+                        "UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
+                        (Jsonb(record), self.workspace, connection_id),
+                    )
+                alias = self.alias(conn, connection_id)
+                self.write_credentials(conn, connection_id, sealed)
+        except Diagnostic as exc:
+            if exc.data["code"] == "CONNECTION_REMOVED":
+                # The provider issued these tokens after the connection was
+                # removed. Revoke them without storing them.
+                self.revoke(value)
+            raise
         listing = None
         snapshot = None
         try:

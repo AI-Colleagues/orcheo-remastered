@@ -100,6 +100,14 @@ class Grants:
                        "(key TEXT PRIMARY KEY, not_before INTEGER NOT NULL, fresh_auth INTEGER NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS oauth_policies "
                        "(key TEXT, policy TEXT, PRIMARY KEY(key,policy))")
+            db.execute("CREATE TABLE IF NOT EXISTS mailbox_policies "
+                       "(workspace TEXT, mailbox TEXT, policy TEXT, record TEXT NOT NULL, "
+                       "PRIMARY KEY(workspace,mailbox,policy))")
+            # Preserve the history even when an OAuth subject is rebound.
+            for (stored,) in db.execute("SELECT record FROM grants ORDER BY rowid"):
+                old = json.loads(stored)
+                db.execute("INSERT OR IGNORE INTO mailbox_policies VALUES (?,?,?,?)",
+                           (old["workspace"], old["mailbox"], old["policy"], stored))
 
     @contextmanager
     def transaction(self):
@@ -124,6 +132,22 @@ class Grants:
         grant.validate()
         record = json.dumps(grant.__dict__, sort_keys=True)
         with self.transaction() as db:
+            policies = db.execute(
+                "SELECT policy,record FROM mailbox_policies WHERE workspace=? AND mailbox=? ORDER BY rowid",
+                (grant.workspace, grant.mailbox),
+            ).fetchall()
+            if policies:
+                latest_policy, latest_record = policies[-1]
+                old = json.loads(latest_record)
+                if _origin(old["origin"]) != _origin(grant.origin):
+                    raise Refused()
+                if grant.policy != latest_policy and any(p == grant.policy for p, _ in policies):
+                    raise Refused()
+                if grant.policy == latest_policy and (
+                    set(old["operations"]) != set(grant.operations)
+                    or set(old["recipients"]) != set(grant.recipients)
+                ):
+                    raise Refused()
             previous = None
             if oauth:
                 previous = db.execute("SELECT record,revoked FROM grants WHERE verifier=?",
@@ -168,6 +192,8 @@ class Grants:
             if previous:
                 db.execute("DELETE FROM grants WHERE verifier=?", (digest,))
             db.execute("INSERT INTO grants(verifier,record) VALUES (?,?)", (digest, record))
+            db.execute("INSERT OR IGNORE INTO mailbox_policies VALUES (?,?,?,?)",
+                       (grant.workspace, grant.mailbox, grant.policy, record))
             if oauth:
                 # A rebind must not grant new authority to an older access token.
                 db.execute("INSERT OR REPLACE INTO oauth_bindings VALUES (?,?,?)",

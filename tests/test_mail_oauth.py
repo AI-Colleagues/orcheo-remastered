@@ -103,6 +103,10 @@ def test_rebinding_requires_new_policy_and_fresh_authentication(setup, monkeypat
         grants.bind(subject, grant)
     updated = Grant("ws_one", "mb_one", ORIGIN, "v2", ("list_email_folders",), ())
     grants.bind(subject, updated)
+    with pytest.raises(Refused):
+        grants.bind(OAuthSubject(ISSUER, "another-person"), grant)
+    with pytest.raises(Refused):
+        grants.issue("x" * 40, grant)
     assert rpc(client).status_code == 403
     with pytest.raises(Refused):
         grants.bind(subject, Grant("ws_other", "mb_other", ORIGIN, "v3", ("list_email_folders",), ()))

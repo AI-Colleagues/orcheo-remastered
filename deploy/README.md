@@ -7,6 +7,10 @@ in the workspace environment to its `redis://` or `rediss://` address. The
 default is `redis://127.0.0.1:6379/0`. Use TLS and broker authentication
 where the connection leaves the host, and restrict access to the service
 accounts. Keep broker credentials out of logs and shared command history.
+Use a dedicated broker with persistence, adequate memory and
+`maxmemory-policy noeviction`. Monitor rejected writes and avoid sharing
+eviction pressure with a cache. PostgreSQL listeners need a session
+connection.
 
 Pause execution and stop the old API and worker for each workspace before
 installing the new build. Confirm the old worker's entire execution group
@@ -24,12 +28,13 @@ the API and worker. If Beat is stopped, schedules and queued work wait.
 Inspect the worker's run state before resubmitting anything. An interrupted
 write can be `unknown` and requires manual reconciliation.
 
-## Upgrade to schema 7
+## Upgrade to schema 8
 
 Stop the API and worker for each workspace before installing this build.
 With that workspace's environment loaded, run `orcheo migrate --json` as
 the service account. Migration 7 backfills invocation paths in run history
-under the workspace history fence. Run it once for every workspace sharing
+under the workspace history fence. Migration 8 adds publication intents and
+schedule notifications. Run it once for every workspace sharing
 the database, then run `orcheo doctor --json` and restart the services.
 An unverified history must be recovered before the backfill can proceed.
 

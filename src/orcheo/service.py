@@ -19,6 +19,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from . import bundled, github_pr
+from .background import enqueue, retire
 from .catalog import Catalog
 from .compiler import (
     Compiler,
@@ -1140,6 +1141,7 @@ class Service:
             "INSERT INTO runs(workspace_id,id,recipe,revision,actor,request_key,record) VALUES (%s,%s,%s,%s,%s,%s,%s)",
             (self.workspace, run["id"], recipe, revision, actor, key, Jsonb(run)),
         )
+        enqueue(conn, self.workspace, run["id"])
         return self.safe_run(run)
 
     def run_record(self, conn, id):
@@ -1163,6 +1165,8 @@ class Service:
             """,
             (Jsonb(run), self.workspace, run["id"]),
         ).fetchone()
+        if row and run["state"] != "queued":
+            retire(conn, self.workspace, run["id"])
         if (
             row
             and row["state"] not in FINAL_STATES

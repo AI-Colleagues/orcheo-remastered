@@ -414,6 +414,31 @@ def test_doctor_command_reports_through_the_envelope(monkeypatch):
     )
 
 
+def test_doctor_reports_invalid_process_broker_url_without_disclosing_it(tmp_path):
+    # Validate the process environment before initializing the Celery app.
+    url = "redis://synthetic-user:synthetic-password@localhost:invalid/0"
+    env = {
+        "ORCHEO_BROKER_URL": url,
+        "ORCHEO_DSN": "invalid_dsn",
+        "ORCHEO_STATE_DIR": str(tmp_path),
+        "ORCHEO_PAYLOAD_KEY": Fernet.generate_key().decode(),
+        "PLAYWRIGHT_BROWSERS_PATH": str(tmp_path / "no-browser"),
+    }
+    result = subprocess.run(
+        [sys.executable, "-m", "orcheo.cli", "doctor", "--json"],
+        env=env, capture_output=True, text=True, check=False, timeout=30,
+    )
+    response = json.loads(result.stdout)
+    assert result.returncode == 1 and response["ok"] is False
+    checks = by_name(response["data"]["checks"])
+    assert checks["configuration"]["status"] == "pass"
+    assert checks["broker"]["code"] == "SERVICE_CONFIGURATION_REQUIRED"
+    assert checks["broker"]["status"] == "fail"
+    assert "database" in checks and "profiles" in checks
+    for secret in (url, "synthetic-user", "synthetic-password"):
+        assert secret not in result.stdout and secret not in result.stderr
+
+
 def test_public_access_reports_the_address_and_limits_in_force():
     from orcheo.doctor import Report, check_public_access
 

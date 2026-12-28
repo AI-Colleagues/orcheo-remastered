@@ -315,7 +315,7 @@ def check_configuration(report, env):
 
 def check_broker(report, env, connect=None):
     """Ping the configured Redis broker without exposing its address or errors."""
-    from .celery_app import BrokerSettings
+    from .broker import BrokerSettings
 
     try:
         settings = BrokerSettings.from_env(env)

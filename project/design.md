@@ -1363,6 +1363,9 @@ history, so it is safe beside running services. It sends no credential to
 whatever holds the port. Each check passes, warns, fails or is skipped; a
 failure carries the diagnostic code the services would raise later and a
 repair hint, and any failure exits with code `1`.
+Broker URL validation is independent of Celery application initialization.
+An invalid URL produces a `SERVICE_CONFIGURATION_REQUIRED` broker check and
+the remaining checks still run without exposing the URL or credentials.
 
 ## Turning an MCP tool into a node
 

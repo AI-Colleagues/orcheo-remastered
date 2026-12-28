@@ -8,7 +8,6 @@ import re
 import ssl
 import time
 from copy import copy
-from dataclasses import dataclass, field
 from hashlib import sha256
 from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote, urlsplit
@@ -19,6 +18,7 @@ from celery.beat import Scheduler
 from .background import (
     RESCAN_SECONDS, WORKSPACE_ID, Publications, ScheduleSignal, next_schedule, task_ids,
 )
+from .broker import BrokerSettings
 
 TASK = "orcheo.run.dispatch"
 RECOVER_TASK = "orcheo.worker.recover"
@@ -44,31 +44,6 @@ def route_task(name, args, kwargs, options, **_):
         workspace, = args
         return {"queue": workspace_queue(workspace)}
     return None
-
-
-@dataclass(frozen=True)
-class BrokerSettings:
-    url: str = field(repr=False)
-
-    @classmethod
-    def from_env(cls, env=None):
-        env = os.environ if env is None else env
-        url = env.get("ORCHEO_BROKER_URL", "redis://127.0.0.1:6379/0")
-        try:
-            parsed = urlsplit(url)
-            valid = (
-                parsed.scheme in ("redis", "rediss")
-                and parsed.hostname is not None
-                and parsed.port != 0
-                and not parsed.query and not parsed.fragment
-                and (not parsed.path or parsed.path[1:].isdigit())
-            )
-        except (ValueError, TypeError):
-            valid = False
-        if not valid:
-            # Do not echo a URL that may contain a password.
-            raise ValueError("ORCHEO_BROKER_URL must be a Redis or TLS Redis URL")
-        return cls(url)
 
 
 class BrokerLogFormatter(logging.Formatter):

@@ -34,7 +34,9 @@ idempotent retention pass at startup and hourly. Workers process it under
 the same history fence as other maintenance. If Redis is unavailable, restore
 the broker and restart Beat if an immediate retention pass is needed.
 `orcheo doctor --json` checks the broker with a read-only ping without
-printing its credentials.
+printing its credentials. An invalid `ORCHEO_BROKER_URL` fails the broker
+check with `SERVICE_CONFIGURATION_REQUIRED`; correct the URL and rerun the
+doctor. Other host checks still run.
 
 `orcheo worker --once` is a bounded recovery probe used by the execution-slot
 drill. It acquires the same slot and can execute one queued run directly.

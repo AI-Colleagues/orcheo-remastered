@@ -1,6 +1,9 @@
 """Synthetic transport, publication and schedule recovery checks."""
 
+import json
 import os
+import socket
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -13,7 +16,7 @@ from orcheo.background import (
     next_schedule,
     task_ids,
 )
-from orcheo.celery_app import BrokerSettings, QUEUE, TASK, create_app, send_run
+from orcheo.celery_app import BrokerSettings, TASK, create_app, send_run, workspace_queue
 from orcheo.core import new_id
 from orcheo.service import token_hash
 from orcheo.storage import Storage
@@ -56,6 +59,24 @@ def insert_run(store, *, enqueue=True):
     return run_id
 
 
+@needs_db
+def test_migrate_reports_installed_schema_version(storage, monkeypatch, capsys):
+    from cryptography.fernet import Fernet
+
+    from orcheo import cli
+
+    monkeypatch.setenv("ORCHEO_DSN", os.environ["ORCHEO_TEST_DSN"])
+    monkeypatch.setenv("ORCHEO_WORKSPACE", storage.workspace)
+    monkeypatch.setenv("ORCHEO_STATE_DIR", str(storage.directory))
+    monkeypatch.setenv("ORCHEO_PAYLOAD_KEY", Fernet.generate_key().decode())
+    monkeypatch.setattr(sys, "argv", ["orcheo", "migrate", "--json"])
+    assert cli.main() == 0
+    response = json.loads(capsys.readouterr().out)
+    with storage.connect() as conn:
+        installed = conn.execute("SELECT max(version) AS version FROM schema_migrations").fetchone()
+    assert response["data"]["schemaVersion"] == installed["version"] == 8
+
+
 def test_transport_accepts_only_ids_and_fails_closed():
     app = create_app(BrokerSettings("redis://127.0.0.1:6379/0"))
     run_id = "run_" + new_id()
@@ -67,7 +88,10 @@ def test_transport_accepts_only_ids_and_fails_closed():
         app.tasks[TASK].run("workspace", run_id)
     assert app.conf.task_acks_late and app.conf.task_reject_on_worker_lost
     assert app.conf.task_ignore_result and app.conf.worker_prefetch_multiplier == 1
-    assert app.conf.task_routes[TASK]["queue"] == QUEUE
+    assert app.amqp.router.route({}, TASK, ["workspace", run_id], {})["queue"].name == workspace_queue("workspace")
+    assert workspace_queue("workspace") != workspace_queue("Workspace")
+    with pytest.raises(ValueError):
+        workspace_queue("invalid workspace")
     with pytest.raises(ValueError) as error:
         BrokerSettings.from_env({"ORCHEO_BROKER_URL": "bad://private-password"})
     assert "private-password" not in str(error.value)
@@ -187,19 +211,27 @@ def test_schedule_notification_commit_restart_and_rescan(storage):
         signal.close()
 
 
-@pytest.mark.skipif(
+needs_redis = pytest.mark.skipif(
     not os.environ.get("ORCHEO_TEST_REDIS_URL"), reason="requires disposable Redis"
 )
-def test_redis_message_contains_only_ids():
+
+
+def isolated_redis_app():
     app = create_app(BrokerSettings(os.environ["ORCHEO_TEST_REDIS_URL"]))
     # Isolate all broker keys from other test and application queues.
     app.conf.broker_transport_options = {
         **app.conf.broker_transport_options, "global_keyprefix": "test_" + new_id() + ":"
     }
+    return app
+
+
+@needs_redis
+def test_redis_message_contains_only_ids():
+    app = isolated_redis_app()
     workspace, run_id = "test_" + new_id(), "run_" + new_id()
     send_run(app, workspace, run_id)
     with app.connection_for_read() as conn:
-        with conn.SimpleQueue(QUEUE) as queue:
+        with conn.SimpleQueue(workspace_queue(workspace)) as queue:
             message = queue.get(block=False)
             try:
                 assert message.payload == [[workspace, run_id], {}, {"callbacks": None,
@@ -208,6 +240,40 @@ def test_redis_message_contains_only_ids():
             finally:
                 message.ack()
             queue.close()
+
+
+@needs_db
+@needs_redis
+def test_publisher_recovers_from_unavailable_redis(storage):
+    run_id = insert_run(storage)
+    publications = Publications(storage)
+    healthy = isolated_redis_app()
+    # Reserve a loopback port without listening, so no other service can use it.
+    with socket.socket() as unavailable:
+        unavailable.bind(("127.0.0.1", 0))
+        port = unavailable.getsockname()[1]
+        offline = create_app(BrokerSettings(f"redis://127.0.0.1:{port}/0"))
+        assert not publications.publish_one(lambda *ids: send_run(offline, *ids))
+    assert publications.lease() is None
+    with storage.transaction(write=True) as (conn, _, _):
+        row = conn.execute(
+            "SELECT attempts FROM run_publications WHERE workspace_id=%s AND run_id=%s",
+            (storage.workspace, run_id),
+        ).fetchone()
+        assert row["attempts"] == 1
+        conn.execute(
+            "UPDATE run_publications SET next_attempt=clock_timestamp() WHERE workspace_id=%s",
+            (storage.workspace,),
+        )
+    assert publications.publish_one(lambda *ids: send_run(healthy, *ids))
+    with healthy.connection_for_read() as conn:
+        with conn.SimpleQueue(workspace_queue(storage.workspace)) as queue:
+            message = queue.get(block=False)
+            try:
+                assert message.payload[0] == [storage.workspace, run_id]
+                assert message.headers["task"] == TASK
+            finally:
+                message.ack()
 
 
 def test_handler_results_and_errors_do_not_reach_celery():

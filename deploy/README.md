@@ -22,6 +22,10 @@ runs the scheduler. The old and new schedulers share an advisory lock, but
 the stopped-service cutover also prevents mixed-version execution. Queued
 runs from before the upgrade are backfilled automatically. A broker outage
 leaves queued work in PostgreSQL for publication when the broker returns.
+Each workspace uses its own queue in the configured Redis database. Run Beat
+and the supervised worker with the same workspace and broker settings.
+Beat also performs retention cleanup at startup and hourly, retrying after
+temporary failures. Cleanup continues while execution is paused.
 
 Install and enable [orcheo-beat@.service](orcheo-beat@.service) alongside
 the API and worker. If Beat is stopped, schedules and queued work wait.
@@ -32,7 +36,28 @@ write can be `unknown` and requires manual reconciliation.
 drill. It acquires the same slot and can execute one queued run directly.
 Use the supervised worker and Beat units for routine execution.
 
+For hosted Redis use a dedicated broker instance with private network access,
+authentication and TLS via `rediss://` with a trusted certificate. Supply
+the URL through the service's protected environment and keep it out of logs.
+Configure persistence and backups appropriate to the provider, preferably
+AOF with a reviewed fsync policy. Set `maxmemory-policy noeviction`, monitor
+memory and rejected writes, and reserve capacity for broker queues. Use a
+separate instance for any cache so cache eviction and resource pressure
+cannot affect delivery. Redis database numbers alone do not isolate eviction.
+PostgreSQL listeners need a session connection, including on hosted databases.
+
+During a broker outage, keep PostgreSQL available. Restore Redis connectivity
+and capacity, then allow Beat to retry queued intents. Lost acknowledgments
+and broker restarts can produce duplicate messages. A queued ID is claimed once
+under the workspace fence. Inspect interrupted runs and reconcile unknown writes
+using the [restore checklist](#interrupted-runs-backups-and-restoration).
+Never manually replay an unknown write or delete publication records to
+resolve a backlog.
+
 ## Upgrade to schema 8
+
+A successful `orcheo migrate --json` response reports `data.schemaVersion` as
+`8` for this build.
 
 Stop the API and worker for each workspace before installing this build.
 With that workspace's environment loaded, run `orcheo migrate --json` as
@@ -1214,8 +1239,9 @@ until you upgrade again. Don't restore a database backup just to undo a
 migration; that discards everything written since.
 
 Run payloads are encrypted using `ORCHEO_PAYLOAD_KEY`. Finalized inputs and
-outputs expire after the configured retention period when the worker performs
-cleanup; run IDs, request hashes and safe outcomes remain available. Provider
+outputs expire after the configured retention period when Beat performs
+cleanup; the worker also cleans up on startup. Run IDs, request hashes and
+safe outcomes remain available. Provider
 errors, stderr and intermediate tool values are excluded from routine run
 inspection.
 

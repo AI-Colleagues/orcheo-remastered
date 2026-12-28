@@ -894,11 +894,9 @@ Use `update_remote_connection`, `refresh_remote_connection`,
 For changes that block revisions, review a `dry_run` and pass its
 `impactDigest` as `accept_impact` to apply the change.
 
-The offline mailbox binding checks are not connected to enrollment or dispatch.
-Adding a generic remote connection does not authorize mailbox access. Do not
-enable a mailbox adapter until its protected enrollment, revocation and dispatch
-checks described in the [proposed adapter contract](../project/email-adapter-contract.md)
-are integrated.
+Generic remote connections do not authorize mailbox access. For a protected
+mailbox adapter, configure the operator allowlist and follow the enrollment,
+revocation and dispatch guidance in [mailbox adapter operations](mail-adapter.md).
 
 Set `ORCHEO_CREDENTIAL_KEY` in the workspace's environment file first, and
 restart the API, worker and Beat. It encrypts sign-ins and access tokens, kept

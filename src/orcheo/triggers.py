@@ -406,6 +406,16 @@ def load(conn, workspace, trigger_id, lock=False):
     return row["record"] if row else None
 
 
+def clear_drain(conn, workspace, run):
+    """Consume only this run's drain permission in the caller's transaction."""
+    if not run.get("trigger"):
+        return
+    trigger = load(conn, workspace, run["trigger"], lock=True)
+    if trigger and trigger.get("drainRun") == run["id"]:
+        trigger.pop("drainRun")
+        save(conn, workspace, trigger)
+
+
 def pause_for_run(conn, workspace, run):
     """Called when a run reaches a final state. A triggered run that fails
     pauses its trigger, and one that ends unknown always does, so a write

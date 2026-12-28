@@ -6,6 +6,7 @@ import logging
 import os
 import ssl
 import time
+from hashlib import sha256
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
@@ -13,11 +14,27 @@ from urllib.parse import urlsplit
 from celery import Celery
 from celery.beat import Scheduler
 
-from .background import Publications, ScheduleSignal, next_schedule, task_ids
+from .background import Publications, ScheduleSignal, WORKSPACE_ID, next_schedule, task_ids
 
 TASK = "orcheo.run.dispatch"
 QUEUE = "orcheo.runs"
+RETENTION_SECONDS = 3600
+RETENTION_RETRY_SECONDS = 30
 log = logging.getLogger(__name__)
+
+
+def workspace_queue(workspace):
+    """Use a bounded, deterministic queue name for each workspace."""
+    if not isinstance(workspace, str) or not WORKSPACE_ID.fullmatch(workspace):
+        raise ValueError("Invalid workspace ID")
+    return f"{QUEUE}.{sha256(workspace.encode('utf-8')).hexdigest()}"
+
+
+def route_task(name, args, kwargs, options, **_):
+    if name == TASK:
+        workspace, _ = task_ids(*args, **kwargs)
+        return {"queue": workspace_queue(workspace)}
+    return None
 
 
 @dataclass(frozen=True)
@@ -45,7 +62,8 @@ class BrokerSettings:
         return cls(url)
 
 
-def create_app(settings=None, *, run_handler=None, schedule_handler=None, next_due=None):
+def create_app(settings=None, *, run_handler=None, schedule_handler=None, next_due=None,
+               cleanup_handler=None):
     """Build the transport. A handler must own supervision and atomic ID claims.
 
     The default handler fails closed. It never invokes a workflow. Duplicate
@@ -64,8 +82,7 @@ def create_app(settings=None, *, run_handler=None, schedule_handler=None, next_d
             "socket_timeout": 5,
             "visibility_timeout": 7200,
         },
-        task_default_queue=QUEUE,
-        task_routes={TASK: {"queue": QUEUE}},
+        task_routes=(route_task,),
         task_serializer="json",
         accept_content=["json"],
         result_serializer="json",
@@ -88,6 +105,8 @@ def create_app(settings=None, *, run_handler=None, schedule_handler=None, next_d
         app.orcheo_schedule_handler = schedule_handler
     if next_due is not None:
         app.orcheo_next_due = next_due
+    if cleanup_handler is not None:
+        app.orcheo_cleanup_handler = cleanup_handler
 
     @app.task(name=TASK, ignore_result=True, shared=False, lazy=False)
     def dispatch(workspace, run_id):
@@ -108,7 +127,7 @@ def create_app(settings=None, *, run_handler=None, schedule_handler=None, next_d
 def send_run(app, workspace, run_id):
     """Send only validated IDs. Broker I/O must happen outside storage locks."""
     workspace, run_id = task_ids(workspace, run_id)
-    app.send_task(TASK, args=[workspace, run_id], queue=QUEUE, retry=False)
+    app.send_task(TASK, args=[workspace, run_id], queue=workspace_queue(workspace), retry=False)
 
 
 class OrcheoBeat(Scheduler):
@@ -131,6 +150,7 @@ class OrcheoBeat(Scheduler):
         )
         self.signal = ScheduleSignal(self.storage)
         self.publications = Publications(self.storage)
+        self.next_cleanup = 0
 
     def tick(self, *args, **kwargs):
         try:
@@ -150,6 +170,17 @@ class OrcheoBeat(Scheduler):
                     lambda workspace, run_id: send_run(self.app, workspace, run_id)
                 ):
                     break
+            cleanup = getattr(self.app, "orcheo_cleanup_handler", None)
+            if cleanup is not None and time.monotonic() >= self.next_cleanup:
+                try:
+                    cleanup(self.storage)
+                except Exception:
+                    # Cleanup is idempotent and fenced by storage transactions.
+                    # Retry after an outage without delaying dispatch for an hour.
+                    log.warning("Orcheo retention cleanup unavailable")
+                    self.next_cleanup = time.monotonic() + RETENTION_RETRY_SECONDS
+                else:
+                    self.next_cleanup = time.monotonic() + RETENTION_SECONDS
             # Two seconds also bounds the time queued work waits for a retry.
             # Ignore an overdue schedule when no handler owns scheduling.
             wake = due if handler is not None and due is not None and due > now else None

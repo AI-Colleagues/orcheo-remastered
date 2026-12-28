@@ -22,6 +22,10 @@ runs the scheduler. The old and new schedulers share an advisory lock, but
 the stopped-service cutover also prevents mixed-version execution. Queued
 runs from before the upgrade are backfilled automatically. A broker outage
 leaves queued work in PostgreSQL for publication when the broker returns.
+Each workspace uses its own queue in the configured Redis database. Run Beat
+and the supervised worker with the same workspace and broker settings.
+Beat also performs retention cleanup at startup and hourly, retrying after
+temporary failures. Cleanup continues while execution is paused.
 
 Install and enable [orcheo-beat@.service](orcheo-beat@.service) alongside
 the API and worker. If Beat is stopped, schedules and queued work wait.
@@ -1182,8 +1186,9 @@ until you upgrade again. Don't restore a database backup just to undo a
 migration; that discards everything written since.
 
 Run payloads are encrypted using `ORCHEO_PAYLOAD_KEY`. Finalized inputs and
-outputs expire after the configured retention period when the worker performs
-cleanup; run IDs, request hashes and safe outcomes remain available. Provider
+outputs expire after the configured retention period when Beat performs
+cleanup; the worker also cleans up on startup. Run IDs, request hashes and
+safe outcomes remain available. Provider
 errors, stderr and intermediate tool values are excluded from routine run
 inspection.
 

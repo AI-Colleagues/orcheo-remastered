@@ -202,7 +202,7 @@ HINTS = {
     "REMINDER_INACTIVE": "Create a new reminder; completed and cancelled reminders cannot be edited.",
     "TRIGGER_NOT_FOUND": "Call list_triggers for the workspace's trigger IDs.",
     "WEBHOOK_REQUIRES_CONSOLE": "Webhooks and their secrets are managed in the console. Agents can create schedules and pause, resume, re-point or delete any trigger.",
-    "INVALID_SCHEDULE": "Use a five-field cron expression and an IANA timezone, as reason explains.",
+    "INVALID_SCHEDULE": "Use a local DTSTART, IANA timezone and optional supported RRULE, or a five-field cron expression, as reason explains.",
     "TOOL_CONTRACT_CHANGED": "The remote server changed this tool's schema or read-only hint since the revision pinned it, so the step wasn't sent. Resolve with refresh_steps naming the step, update the workflow if its arguments changed, review the new plan and publish.",
     "SCHEMA_CHECK_LIMIT": "Checking a value didn't finish within its limits. For an input, simplify its pattern in the workflow. For an argument or a result, the schema is the remote server's: use another tool, or ask an administrator about the server.",
     "SERVICE_BUSY": "Too many schema checks or connections are in progress. Try again in a few seconds.",
@@ -341,6 +341,8 @@ def tool(
     properties=None,
     required=(),
     hints=READ_ONLY,
+    *,
+    constraints=None,
 ):
     """Register a tool. `permission` is the grant it needs: None for offline
     tools, "token" for any grant, or a named permission."""
@@ -349,6 +351,10 @@ def tool(
         entry = Tool(
             name, title, permission, description, properties or {}, required, hints
         )
+        if constraints:
+            entry.schema.update(constraints)
+            Draft202012Validator.check_schema(entry.schema)
+            entry.validator = Draft202012Validator(entry.schema)
         entry.handler = handler
         TOOLS[name] = entry
         return handler
@@ -981,7 +987,18 @@ TIMEZONE = {
     "type": "string",
     "minLength": 1,
     "maxLength": 64,
-    "description": "IANA timezone the cron expression is read in, e.g. 'Europe/Amsterdam'. Defaults to UTC.",
+    "description": "IANA timezone, e.g. 'Europe/Amsterdam'. Required for calendar schedules; cron defaults to UTC.",
+}
+
+
+DTSTART = {
+    "type": "string",
+    "description": "Local start as YYYY-MM-DDTHH:MM[:SS], without an offset.",
+}
+RRULE = {
+    "type": ["string", "null"],
+    "maxLength": 512,
+    "description": "Optional RFC 5545 rule, e.g. FREQ=MONTHLY;BYDAY=1MO. Omit for one firing.",
 }
 
 
@@ -1002,7 +1019,7 @@ def list_triggers(server, args, cancelled):
     "create_schedule",
     "Create schedule",
     "execute",
-    "Run one revision on a cron schedule, acting as you. Pass the approval "
+    "Run one revision on a calendar or legacy cron schedule, acting as you. Pass the approval "
     "from preview_revision for that revision: it authorizes exactly the "
     "revision's write set for every firing, and publishing a new revision "
     "never moves the schedule. A firing is skipped while the previous run "
@@ -1015,18 +1032,33 @@ def list_triggers(server, args, cancelled):
         "approval": APPROVAL,
         "inputs": INPUTS,
         "cron": CRON,
+        "dtstart": DTSTART,
+        "rrule": RRULE,
         "timezone": TIMEZONE,
     },
-    ["recipe", "revision", "inputs", "cron"],
+    ["recipe", "revision", "inputs"],
     changes(destructive=False, idempotent=False),
+    constraints={
+        "oneOf": [
+            {"required": ["cron"], "not": {"anyOf": [
+                {"required": ["dtstart"]}, {"required": ["rrule"]},
+            ]}},
+            {"required": ["dtstart", "timezone"], "not": {"required": ["cron"]}},
+        ],
+    },
 )
 def create_schedule(server, args, cancelled):
     body = {
         "recipe": args["recipe"],
         "revision": args["revision"],
         "inputs": args["inputs"],
-        "schedule": {"cron": args["cron"], "timezone": args.get("timezone", "UTC")},
     }
+    if "cron" in args and ("dtstart" in args or "rrule" in args):
+        raise Diagnostic("INVALID_SCHEDULE", reason="Choose cron or calendar fields")
+    if "cron" in args:
+        body["schedule"] = {"cron": args["cron"], "timezone": args.get("timezone", "UTC")}
+    else:
+        body["schedule"] = {key: args[key] for key in ("dtstart", "rrule", "timezone") if key in args}
     if "approval" in args:
         body["approval"] = args["approval"]
     return server.api("POST", "/triggers", body)
@@ -1038,7 +1070,7 @@ def create_schedule(server, args, cancelled):
     "execute",
     "Pause or resume a trigger, point it at another revision of its workflow "
     "with that revision's approval, or change its fixed inputs or a "
-    "schedule's cron and timezone. Pointing it at a revision resumes it. "
+    "schedule's calendar or cron settings. Pointing it at a revision resumes it. "
     "Doing that, or changing its inputs, cron or timezone, makes you its "
     "owner: its runs then act as you and need your execute access. Read the "
     "run that paused a trigger before resuming it: a run that ended unknown "
@@ -1051,7 +1083,10 @@ def create_schedule(server, args, cancelled):
         "approval": APPROVAL,
         "inputs": INPUTS,
         "cron": CRON,
+        "dtstart": DTSTART,
+        "rrule": RRULE,
         "timezone": TIMEZONE,
+        "migrate_cron": {"type": "boolean", "description": "Convert a compatible legacy cron schedule, preserving its pending due time."},
     },
     ["trigger_id"],
     changes(destructive=False, idempotent=True),
@@ -1062,15 +1097,27 @@ def update_trigger(server, args, cancelled):
         for key in ("paused", "revision", "approval", "inputs")
         if key in args
     }
-    if "cron" in args or "timezone" in args:
+    if args.get("migrate_cron"):
+        if {"cron", "dtstart", "rrule", "timezone"} & args.keys():
+            raise Diagnostic("INVALID_SCHEDULE", reason="Convert cron separately from editing it")
+        body["schedule"] = {"migrateCron": True}
+    if {"cron", "dtstart", "rrule", "timezone"} & args.keys():
+        if "cron" in args and ({"dtstart", "rrule"} & args.keys()):
+            raise Diagnostic("INVALID_SCHEDULE", reason="Choose cron or calendar fields")
         current = server.api("GET", f"/triggers/{segment(args['trigger_id'])}")
         schedule = current.get("schedule")
         if schedule is None:
             raise Diagnostic("INVALID_TRIGGER")
-        body["schedule"] = {
-            "cron": args.get("cron", schedule["cron"]),
-            "timezone": args.get("timezone", schedule["timezone"]),
-        }
+        if "cron" in args:
+            base = {"cron": args["cron"], "timezone": schedule["timezone"]}
+        elif "dtstart" in args or "rrule" in args:
+            base = {key: schedule[key] for key in ("dtstart", "rrule", "timezone") if key in schedule}
+        else:
+            base = {key: value for key, value in schedule.items() if key != "next"}
+        base.update({key: args[key] for key in ("dtstart", "rrule", "timezone") if key in args})
+        if base.get("rrule") is None:
+            base.pop("rrule", None)
+        body["schedule"] = base
     return server.api("PATCH", f"/triggers/{segment(args['trigger_id'])}", body)
 
 

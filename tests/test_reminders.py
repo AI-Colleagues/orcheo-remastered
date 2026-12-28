@@ -10,7 +10,8 @@ from cryptography.fernet import Fernet
 
 from orcheo.core import Diagnostic
 from orcheo.mcp_server import REMINDERS_URI, Server, listing
-from orcheo.reminders import schedule
+from orcheo.background import CHANNEL
+from orcheo.reminders import next_reminder_due, schedule
 from orcheo.service import Service
 from test_events import MODERN, Pipe, listen, messages
 from test_service import TOKEN, environment
@@ -52,6 +53,36 @@ def test_reminder_schedule_validation_and_timezone():
     ):
         with pytest.raises(Diagnostic):
             schedule(value, now)
+
+
+@PG
+def test_reminder_changes_wake_scheduler_after_commit(tmp_path):
+    service, _, _ = environment(tmp_path)
+    now = datetime(2030, 1, 1, 8, tzinfo=UTC)
+    service.reminders.clock = lambda: now
+    with service.storage.connect() as listener:
+        listener.autocommit = True
+        listener.execute(f"LISTEN {CHANNEL}")
+
+        def notified():
+            notifications = list(listener.notifies(timeout=2, stop_after=1))
+            assert len(notifications) == 1
+            assert notifications[0].payload == ""
+
+        assert next_reminder_due(service.storage) is None
+        record = service.reminders.create(TOKEN, {
+            "message": "synthetic",
+            "schedule": {"dtstart": "2030-01-01T09:00:00", "timezone": "UTC",
+                         "rrule": "FREQ=DAILY;COUNT=2"},
+        })
+        notified()
+        assert next_reminder_due(service.storage) == now + timedelta(hours=1)
+        service.reminders.fire_due(now + timedelta(hours=1))
+        notified()
+        assert next_reminder_due(service.storage) == now + timedelta(days=1, hours=1)
+        service.reminders.cancel(TOKEN, record["id"])
+        notified()
+        assert next_reminder_due(service.storage) is None
 
 
 @PG

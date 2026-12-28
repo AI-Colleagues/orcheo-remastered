@@ -1889,20 +1889,39 @@ failure.
   someone else. Each firing acts as the owner and checks the owner's current
   execute access when it submits the run, and the worker checks it again when
   it claims the run.
-- **Schedule.** A five-field cron expression and an IANA timezone. A local
-  time that the clock skips is not fired and a repeated one fires once, at
-  its first occurrence, so an hourly schedule skips the repeated hour. When
-  both day fields are restricted, either may match, and otherwise both must,
-  as in Vixie cron: a field that starts with `*`, such as `*/2`, isn't
-  restricted, so `0 9 */2 * mon` fires on Mondays with odd dates. Due times
-  may be years apart; only an expression that no date ever matches, such as
-  30 February, is refused. A firing is skipped while the trigger's previous
-  run is unfinished, while execution is paused or history unverified, and
-  while the service is down.
-  The scheduler looks for due schedules every five seconds; a firing found
-  more than a minute after its due time is recorded as missed. Missed
-  firings are never made up; the next due time runs. Resuming a paused
-  schedule starts from the next due time after now.
+- **Schedule.** A calendar schedule has a local ISO `dtstart` without an
+  offset, an IANA `timezone`, and an optional `rrule`. Without a rule it
+  fires once. The stored `next` is an ISO UTC instant or null when exhausted.
+  A past one-off is exhausted. DTSTART must match the rule. The shared
+  `orcheo.calendar.CalendarSchedule.from_config` validates the schedule and
+  `next_after` takes an aware instant and returns the first strictly later
+  UTC instant, or None when exhausted. The original DTSTART anchors every
+  evaluation. The supported RFC 5545 fields are FREQ (DAILY, WEEKLY, MONTHLY,
+  YEARLY), INTERVAL (1–366), BYDAY, BYMONTHDAY, BYMONTH, BYSETPOS, WKST,
+  COUNT (1–10,000) and UNTIL (inclusive UTC date-time). COUNT and UNTIL are
+  mutually exclusive. Ordinal BYDAY is supported for MONTHLY and YEARLY.
+  Invalid dates and nonexistent local times are skipped without consuming
+  COUNT. A repeated local time fires at its first occurrence. Evaluation
+  stops with `INVALID_SCHEDULE` at 100 years from DTSTART if the rule has
+  not exhausted. Frequency and evaluation bounds protect the scheduler.
+  The evaluator uses dateutil to advance unfiltered calendar periods and
+  selects dates within each period with bounded calendar arithmetic.
+- **Legacy cron.** Existing five-field cron schedules continue to work with
+  their original Vixie day matching and timezone behavior. A caller may
+  request `{"schedule":{"migrateCron":true}}` on PATCH to convert a compatible
+  schedule, preserving its pending UTC due time. Conversion supports a single
+  minute and hour, unrestricted month, and daily, weekday or single
+  day-of-month patterns. Other expressions remain on cron. Conversion is
+  explicit so existing clients retain their original representation.
+  When both cron day fields are restricted, either may match, and otherwise
+  both must, as in Vixie cron. A field starting with `*` is unrestricted.
+- **Dispatch.** A firing is skipped while the trigger's previous run is
+  unfinished, while execution is paused or history unverified, and while
+  the service is down. The scheduler looks for due schedules every five
+  seconds. A firing found more than a minute after its due time is recorded
+  as missed. Missed firings are never made up. Resuming a paused schedule
+  starts from the next due time after now. The UTC due time identifies each
+  occurrence across restarts.
 - **Webhook.** `POST /hooks/{trigger_id}` accepts a JSON delivery verified
   by the trigger's scheme: an HMAC-SHA256 of the raw body in a named header,
   with an optional prefix such as GitHub's `sha256=`, or the secret as a
@@ -1986,7 +2005,7 @@ documents stand for actual identifiers returned by the service.
 | Remote tool snapshot | Connection ID, never-reused snapshot ID, time and each listed tool's name, schemas, annotations and fingerprint. Immutable. The newest is the connection's generated package; retain older ones while a revision's lock refers to them. |
 | Sign-in | Connection ID, kind (OAuth or static token), encrypted tokens, expiry, OAuth client registration and authorization server, and the time of the last refresh or failure. Kept outside the fenced history and never returned by any operation. |
 | Event | Workspace ID, restore epoch, never-reused sequence number, time, kind, workflow, revision and run IDs, any trigger ID, final state or pause reason, and any failed step and safe diagnostic code. Inserted in the transaction that records the run's final state or the trigger's pause, and deleted after 30 days. |
-| Trigger | ID, workflow, revision, write approval and write set, owner, kind, fixed inputs, active or paused with reason, and either a cron expression, timezone and next due time, or a verification scheme, header names, encrypted secret, delivery ID header, input pointers, conditions and queue limit. |
+| Trigger | ID, workflow, revision, write approval and write set, owner, kind, fixed inputs, active or paused with reason, and either a calendar or legacy cron schedule with timezone and next due time, or a verification scheme, header names, encrypted secret, delivery ID header, input pointers, conditions and queue limit. |
 | Firing | Trigger ID, due time or delivery ID, receipt time, and the run started or the reason none was: skipped, not matching, rejected input, refused or paused. Unique per trigger and due time or delivery ID, so re-pointing a trigger or changing its owner cannot start a second run for the same delivery. Kept 30 days. |
 | Workflow and revisions | Head pointer plus immutable source and source digest, compiled IR and plan digest, parent revision, compiler and backend versions, tool selector resolutions indexed by step path, retained package manifests and digests, each step's connection ID and policy version, safe connection summaries, stored fixtures with their inputs, author and time. Compatibility evidence records the tested runtime and server build combinations. |
 | Run | ID, revision, write approval, actor, any trigger and firing, request key and the restore epoch in which it was accepted, payload digest, authorized write set, protected inputs and named results, runtime ID and server builds used, state and timestamps. |
@@ -2772,7 +2791,7 @@ that introduces it.
 | `INVALID_REMINDER` | A reminder message, schedule or history cursor is invalid. |
 | `REMINDER_NOT_FOUND` | The caller has no reminder with that ID in this workspace. |
 | `REMINDER_INACTIVE` | A completed or cancelled reminder cannot be edited. |
-| `INVALID_SCHEDULE` | The cron expression or time zone isn't valid. |
+| `INVALID_SCHEDULE` | The calendar rule, start, timezone or legacy cron is invalid, or calendar evaluation exceeds its bound. |
 | `INVALID_WEBHOOK` | The webhook mapping isn't valid. |
 | `INVALID_WEBHOOK_SECRET` | A webhook secret isn't 16 to 256 printable ASCII characters, or was given for a schedule. |
 | `WEBHOOK_REQUIRES_CONSOLE` | Agents can't create webhooks or rotate their secrets. |

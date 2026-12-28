@@ -52,6 +52,15 @@ def signal_schedule_change(conn):
     conn.execute("SELECT pg_notify(%s, '')", (SCHEDULE_CHANNEL,))
 
 
+def next_reminder_due(storage):
+    """Earliest active reminder, for the shared scheduler's wake deadline."""
+    with storage.transaction() as (conn, _, _):
+        return conn.execute(
+            "SELECT min(next_due) AS due FROM reminders WHERE workspace_id=%s AND state='active'",
+            (storage.workspace,),
+        ).fetchone()["due"]
+
+
 def message(value):
     if not isinstance(value, str) or not value.strip() or len(value) > 4000:
         raise invalid()
@@ -173,14 +182,6 @@ class Reminders:
             )
             signal_schedule_change(conn)
             return public(self.service, self.row(conn, owner, id))
-
-    def next_due(self):
-        """Earliest active reminder, for the shared scheduler's wake deadline."""
-        with self.storage.transaction() as (conn, _, _):
-            return conn.execute(
-                "SELECT min(next_due) AS due FROM reminders WHERE workspace_id=%s AND state='active'",
-                (self.workspace,),
-            ).fetchone()["due"]
 
     def due(self, token, limit=50, before=None):
         if (

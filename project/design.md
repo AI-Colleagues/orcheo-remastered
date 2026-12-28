@@ -2527,6 +2527,8 @@ with the file.
 ## Celery and Redis foundation
 
 Schema 8 adds `run_publications` and a schedule change notification trigger.
+`orcheo migrate --json` reports the installed build's schema version in
+`data.schemaVersion` after the migration succeeds.
 PostgreSQL remains authoritative for runs, schedules, approvals and history.
 The API accepts submissions and verified deliveries. Beat owns schedule
 evaluation and publication, and the supervised worker consumes run IDs.

@@ -12,6 +12,11 @@ mechanism. This does not install a newer LangGraph distribution.
 
 import json
 
+WORKER_LAUNCHER = """from orcheo.cli import local_service
+from orcheo.workflow_tasks import serve_worker
+serve_worker(local_service(), synthetic=True)
+"""
+
 
 def candidate_fixtures(directory, bindings, path):
     """Adapt example fixtures to the synthetic candidate's local contracts."""
@@ -156,16 +161,8 @@ def main():
 
     def start_worker():
         nonlocal worker
-        launcher = """import signal, threading
-from orcheo.cli import local_service
-from orcheo.worker import Worker
-stop=threading.Event()
-signal.signal(signal.SIGTERM,lambda *_:stop.set())
-signal.signal(signal.SIGINT,lambda *_:stop.set())
-Worker(local_service(),synthetic=True).serve(stop=stop)
-"""
         worker = subprocess.Popen(
-            [sys.executable, "-c", launcher],
+            [sys.executable, "-c", WORKER_LAUNCHER],
             env=env,
             cwd=work,
             stdout=subprocess.DEVNULL,

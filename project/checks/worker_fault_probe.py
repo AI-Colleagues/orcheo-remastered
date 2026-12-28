@@ -81,7 +81,7 @@ finally:
         return original(session, qualified, arguments)
 
     StdioSession.send_call = stop_after_reservation
-    worker.serve(once=True)
+    worker.probe()
 
 
 if __name__ == "__main__":

@@ -243,10 +243,14 @@ folders. They fetch headers in batches of eight; a message over 4,000,000 bytes
 or a malformed response causes the
 scan to fail. New arrivals can be found with a fresh search.
 
-The grant database has a companion `.dispatch-lock` file. Keep both in the
-same protected directory on a local filesystem supporting advisory locks.
-Provider calls may run concurrently. Revocation and policy changes wait for
-started calls to finish, then prevent further calls under the revoked grant.
+The grant database has companion `.admission-lock` and `.dispatch-lock` files.
+Keep them in the same protected directory on a local filesystem supporting
+advisory locks. Do not remove or replace them while the adapter or control plane
+is running. Provider calls may run concurrently. Revocation and policy changes
+close admission while waiting for started calls to finish and committing the
+change. Later calls then check the updated grant before dispatch. Stop older
+adapter and control plane processes before upgrading so every process uses
+the same admission protocol.
 
 ## Legacy capability mapping
 

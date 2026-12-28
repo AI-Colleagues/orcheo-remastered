@@ -1,5 +1,7 @@
 """Synthetic mailbox adapter, authorization and dispatch checks."""
+import fcntl
 import json
+import os
 import threading
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
@@ -110,6 +112,77 @@ def test_revoke_waits_for_started_operation(setup):
         revoking.result(5)
     with pytest.raises(Refused):
         grants.call(TOKEN, Blocking(), "list_email_folders", {})
+
+
+@pytest.mark.parametrize("mutation", ["revoke", "rotate"])
+@pytest.mark.parametrize("keyed", [False, True])
+def test_waiting_policy_change_closes_admission(tmp_path, mutation, keyed):
+    path = tmp_path / "grants.sqlite"
+    grants = Grants(path)
+    grants.issue(TOKEN, grant())
+    started, release = threading.Event(), threading.Event()
+    gate_held, arriving = threading.Event(), threading.Event()
+    late_provider = Fake()
+
+    class Writer(Grants):
+        @contextmanager
+        def admission_lock(self):
+            with super().admission_lock():
+                gate_held.set()
+                yield
+
+    class LateReader(Grants):
+        @contextmanager
+        def admission_lock(self):
+            # Prove the writer owns admission before allowing it to drain.
+            fd = os.open(self.path + ".admission-lock", os.O_RDWR)
+            try:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+                arriving.set()
+            with super().admission_lock():
+                yield
+
+    writer, reader = Writer(path), LateReader(path)
+
+    class Blocking:
+        def call(self, *args):
+            started.set()
+            assert release.wait(5)
+            return {"status": "accepted"}
+
+    def change():
+        if mutation == "revoke":
+            writer.revoke(TOKEN)
+        else:
+            old = grant()
+            writer.issue(OTHER, Grant(old.workspace, old.mailbox, old.origin, "v2",
+                                      old.operations, old.recipients))
+
+    name = "send_email" if keyed else "list_email_folders"
+    args = ({"to": ["allowed@example.invalid"], "subject": "Test", "bodyText": "Synthetic",
+             "idempotencyKey": "request-1"} if keyed else {})
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        running = pool.submit(grants.call, TOKEN, Blocking(), name, args)
+        try:
+            assert started.wait(5)
+            # Provider I/O must not hold the SQLite transaction.
+            with grants.transaction() as db:
+                assert db.execute("SELECT 1").fetchone() == (1,)
+            changing = pool.submit(change)
+            assert gate_held.wait(5)
+            late = pool.submit(reader.call, TOKEN, late_provider, name, args)
+            assert arriving.wait(5)
+            assert not changing.done()
+        finally:
+            release.set()
+        assert running.result(5) == {"status": "accepted"}
+        changing.result(5)
+        with pytest.raises(Refused):
+            late.result(5)
+    assert not late_provider.calls
 
 
 def test_ids_are_bound_to_workspace_mailbox_and_kind():

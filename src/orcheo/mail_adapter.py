@@ -1,6 +1,6 @@
 """Separately hosted mailbox MCP adapter. Its grant database is operator-owned.
 
-An advisory dispatch lock fences revocation against provider operations.
+Advisory admission and dispatch locks fence revocation against provider operations.
 Run one adapter installation per grant database. Provider
 credentials are supplied by the operator's environment and never stored here.
 """
@@ -111,13 +111,27 @@ class Grants:
                            (old["workspace"], old["mailbox"], old["policy"], stored))
 
     @contextmanager
+    def admission_lock(self):
+        # All processes use the same gate. A policy change holds it while
+        # draining dispatches, so new readers cannot bypass the waiting writer.
+        fd = os.open(self.path + ".admission-lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    @contextmanager
     def dispatch_lock(self, exclusive=False):
-        # A separate file keeps SQLite transactions short while allowing
-        # concurrent authorized calls. Every policy mutation takes this lock
-        # exclusively before opening its database transaction.
+        # Acquire the dispatch lock while holding admission. Readers release
+        # admission before provider I/O; writers retain it until commit.
         fd = os.open(self.path + ".dispatch-lock", os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            with self.admission_lock():
+                fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+                if exclusive:
+                    yield
+                    return
             yield
         finally:
             os.close(fd)
@@ -252,30 +266,29 @@ class Grants:
         # A committed claim survives a process crash. An unfinished claim is
         # never dispatched again, even if the provider accepted the message.
         key = args.get("idempotencyKey") if isinstance(args, dict) else None
-        if key is None:
-            with self.authorized(token) as grant:
+        with self.authorized(token) as grant:
+            if key is None:
                 return execute(provider, grant, name, args)
-        with self.transaction() as db:
-            grant = self.lookup(db, token)
             validate_call(grant, name, args)
             if name not in ("send_email", "save_email_draft"):
                 raise Refused()
             scope = (grant.workspace, grant.mailbox, name, key)
             fingerprint = hashlib.sha256(json.dumps(args, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-            row = db.execute("SELECT digest,result FROM claims WHERE workspace=? AND mailbox=? "
-                             "AND operation=? AND key=?", scope).fetchone()
-            if row:
-                if row[0] != fingerprint or row[1] is None:
-                    raise Refused()
-                return json.loads(row[1])
-            db.execute("INSERT INTO claims VALUES (?,?,?,?,?,NULL)", (*scope, fingerprint))
-        # Recheck the grant after committing the claim and before provider I/O.
-        with self.authorized(token) as grant:
+            with self.transaction() as db:
+                row = db.execute("SELECT digest,result FROM claims WHERE workspace=? AND mailbox=? "
+                                 "AND operation=? AND key=?", scope).fetchone()
+                if row:
+                    if row[0] != fingerprint or row[1] is None:
+                        raise Refused()
+                    return json.loads(row[1])
+                db.execute("INSERT INTO claims VALUES (?,?,?,?,?,NULL)", (*scope, fingerprint))
+            # Keep the dispatch fence across the committed claim, provider
+            # call and result, without holding a SQLite transaction over I/O.
             result = execute(provider, grant, name, args)
-        with self.transaction() as db:
-            db.execute("UPDATE claims SET result=? WHERE workspace=? AND mailbox=? "
-                       "AND operation=? AND key=?", (json.dumps(result), *scope))
-        return result
+            with self.transaction() as db:
+                db.execute("UPDATE claims SET result=? WHERE workspace=? AND mailbox=? "
+                           "AND operation=? AND key=?", (json.dumps(result), *scope))
+            return result
 
 
 class Provider(Protocol):

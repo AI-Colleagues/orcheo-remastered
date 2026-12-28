@@ -1506,8 +1506,10 @@ OAuth client flow and verifies the mailbox binding before saving credentials.
 Different subjects can connect to different mailboxes at the same origin.
 The 17 legacy mailbox operation names are preserved in the adapter catalog.
 A shared advisory dispatch lock fences provider operations against exclusive
-policy changes and revocation. SQLite transactions end before provider I/O.
-Revocation waits for already-started operations to finish. Durable claims prevent
+policy changes and revocation. A separate exclusive admission lock serializes
+entry; policy changes hold it while draining dispatches and committing, so
+later calls cannot bypass a waiting revocation. SQLite transactions end before
+provider I/O. Revocation waits for already-started operations to finish. Durable claims prevent
 automatic replay of interrupted keyed sends and drafts. Signed IDs bind
 messages and attachments to the workspace, mailbox and UID generation.
 Batch IMAP mutations return an MCP error if any item fails or has an uncertain

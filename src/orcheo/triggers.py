@@ -880,7 +880,8 @@ class Triggers:
             except Diagnostic as exc:
                 if exc.data["code"] == "SERVICE_BUSY":
                     raise
-                problem = exc.data
+                # Validation paths may contain keys from protected inputs.
+                problem = {"code": exc.data["code"]} if "sealedInputs" in trigger else exc.data
         lowered = {key.lower(): value for key, value in headers.items()}
         named = webhook["deliveryHeader"]
         return {

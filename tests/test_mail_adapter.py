@@ -410,6 +410,13 @@ def test_mailbox_workflow_with_database(tmp_path, monkeypatch):
         preview = service.triggers.map(operator, webhook["id"], {"delivery": {}})
         assert preview["outcome"] == "started" and preview["inputs"] is None
         assert "Private synthetic webhook report" not in json.dumps(preview)
+        def invalid_inputs(*args):
+            raise Diagnostic("INVALID_INPUT", path="/inputs/Private synthetic webhook report")
+        with monkeypatch.context() as patch:
+            patch.setattr("orcheo.triggers.validate_inputs", invalid_inputs)
+            rejected = service.triggers.map(operator, webhook["id"], {"delivery": {}})
+        assert rejected["diagnostics"] == [{"code": "INVALID_INPUT"}]
+        assert "Private synthetic webhook report" not in json.dumps(rejected)
         with service.storage.transaction() as (conn, _, _):
             stored = conn.execute("SELECT record FROM triggers WHERE workspace_id=%s AND id=%s",
                                   (service.workspace, trigger["id"])).fetchone()["record"]

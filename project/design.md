@@ -1906,6 +1906,8 @@ failure.
   not exhausted. Frequency and evaluation bounds protect the scheduler.
   The evaluator uses dateutil to advance unfiltered calendar periods and
   selects dates within each period with bounded calendar arithmetic.
+  For WEEKLY rules, the first period begins on DTSTART before BYSETPOS
+  selects positions. Later periods use full weeks aligned to WKST.
 - **Legacy cron.** Existing five-field cron schedules continue to work with
   their original Vixie day matching and timezone behavior. A caller may
   request `{"schedule":{"migrateCron":true}}` on PATCH to convert a compatible

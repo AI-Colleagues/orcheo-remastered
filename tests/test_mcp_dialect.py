@@ -130,8 +130,8 @@ def test_http_guidance_is_static_and_events_still_require_read_access():
 
     def dispatch(service, method, path, body, token, synthetic):
         calls.append((method, path))
-        assert (method, path) == ("GET", "/events")
-        return {"ok": True, "data": {"events": []}}
+        assert method == "GET" and path in ("/events", "/reminders/due")
+        return {"ok": True, "data": {"events": []} if path == "/events" else {"deliveries": []}}
 
     server = RemoteServer(None, dispatch, False)
     server.caller.permissions = []
@@ -150,6 +150,11 @@ def test_http_guidance_is_static_and_events_still_require_read_access():
     assert "add_conditional_edges" in guide and not calls
     assert request("resources/read", {"uri": EVENTS_URI})["error"]["code"] == -32002
     server.caller.permissions = ["read"]
-    assert [r["uri"] for r in request("resources/list")["result"]["resources"]] == [DIALECT_URI, EVENTS_URI]
+    from orcheo.mcp_server import REMINDERS_URI
+
+    assert [r["uri"] for r in request("resources/list")["result"]["resources"]] == [
+        DIALECT_URI, EVENTS_URI, REMINDERS_URI
+    ]
     assert json.loads(request("resources/read", {"uri": EVENTS_URI})["result"]["contents"][0]["text"])["ok"]
-    assert calls == [("GET", "/events")]
+    assert json.loads(request("resources/read", {"uri": REMINDERS_URI})["result"]["contents"][0]["text"])["data"] == {"deliveries": []}
+    assert calls == [("GET", "/events"), ("GET", "/reminders/due")]

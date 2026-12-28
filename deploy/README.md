@@ -969,6 +969,31 @@ Adding, signing in, listing again, changing, disconnecting and removing are
 recorded in the audit log. `orcheo doctor` checks that `ORCHEO_CREDENTIAL_KEY` reads
 every stored sign-in, without contacting the servers.
 
+## Agent reminders
+
+The API scheduler fires reminders while agents are disconnected. Keep the
+API running and apply migrations when upgrading. Reminders are private to
+the actor who created them and the current workspace; read and execute access are
+needed to create, edit or cancel, and read access to inspect. Messages and
+delivery snapshots use the workspace payload key. Back up that key with
+the same care as run payloads.
+
+An agent can create several reminders with a schedule such as
+`{"at":"2030-01-01T09:00:00+01:00","timezone":"Europe/Amsterdam"}` or
+`{"cron":"0 9 * * mon","timezone":"Europe/Amsterdam"}`. The offset
+timestamp defines the instant; the timezone identifies the intended zone.
+Cron follows the trigger schedule rules for day matching and daylight
+saving time. After downtime, a recurring reminder records one outstanding
+delivery and resumes after the current time. Cancellation stops future
+firings; past deliveries remain available and are not automatically pruned.
+
+MCP 2026-07-28 clients may use subscriptions/listen for
+`orcheo://reminders/due`. An updated notification tells the client to read
+the resource; it carries no message. The HTTP stream and stdio polling can
+coalesce updates. Older clients, or clients without subscriptions, can call
+list_due_reminders. After reconnecting, inspect the history to recover
+missed notifications. Use its next_before cursor to page older deliveries.
+
 ## Schedules and webhooks
 
 A trigger runs one published revision on a cron schedule or on each verified

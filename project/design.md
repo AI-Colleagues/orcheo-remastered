@@ -909,6 +909,36 @@ Notifications are a prompt to look, never a source of truth. An agent reads
 the run with `get_run` before acting, and a missed notification is
 recovered by the next `list_events` call.
 
+## Persistent agent reminders
+
+The API scheduler also checks private reminders on its five second tick under
+the workspace scheduler lock. A fenced transaction records each delivery
+and advances its schedule together. On restart, an overdue one-off fires
+once; an overdue recurring reminder records its oldest outstanding due time
+and resumes after the current time. Cron uses the same five fields, day
+matching and daylight saving rules as trigger schedules. Reminders do not
+start workflows or depend on a connected client.
+
+The authenticated actor owns each reminder. Read and execute access are required to create, edit
+and cancel; read access lists and inspects only that actor's records in the
+current workspace. Messages and delivery snapshots are encrypted with the
+payload key. Delivery history survives cancellation and edits; it is not
+automatically pruned. Cancellation and firing serialize under the workspace
+lock. Identical reminders are independent.
+
+MCP exposes create_reminder, list_reminders, get_reminder, update_reminder,
+cancel_reminder and list_due_reminders. Schedules contain an explicit IANA
+timezone and either an offset ISO timestamp (an absolute instant) or a
+five-field cron expression. The resource `orcheo://reminders/due` returns the
+most recent 50 deliveries; use list_due_reminders to page older deliveries.
+Notifications contain only the resource URI and subscription ID. MCP
+2026-07-28 clients can request the resource through subscriptions/listen;
+stdio polls the actor's marker and HTTP uses the workspace notifier with a
+fresh authorization and actor marker check. Older initialized clients can
+use the tools and read the resource but cannot subscribe. Clients must
+reconnect and inspect history after a disconnect; notifications are hints
+and can be coalesced or missed.
+
 ## Components and trust boundaries
 
 Use a shared Python AST compiler for local and service-side validation.
@@ -2656,6 +2686,9 @@ that introduces it.
 | Code | Meaning |
 | --- | --- |
 | `INVALID_TRIGGER` | A trigger request or change isn't valid. |
+| `INVALID_REMINDER` | A reminder message, schedule or history cursor is invalid. |
+| `REMINDER_NOT_FOUND` | The caller has no reminder with that ID in this workspace. |
+| `REMINDER_INACTIVE` | A completed or cancelled reminder cannot be edited. |
 | `INVALID_SCHEDULE` | The cron expression or time zone isn't valid. |
 | `INVALID_WEBHOOK` | The webhook mapping isn't valid. |
 | `INVALID_WEBHOOK_SECRET` | A webhook secret isn't 16 to 256 printable ASCII characters, or was given for a schedule. |

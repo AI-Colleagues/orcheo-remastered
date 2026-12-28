@@ -1,0 +1,249 @@
+"""Private reminders and MCP delivery. Database tests require a disposable PG17."""
+
+import json
+import os
+import threading
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from cryptography.fernet import Fernet
+
+from orcheo.core import Diagnostic
+from orcheo.mcp_server import REMINDERS_URI, Server, listing
+from orcheo.reminders import schedule
+from orcheo.service import Service
+from test_events import MODERN, Pipe, listen, messages
+from test_service import TOKEN, environment
+
+UTC = timezone.utc
+PG = pytest.mark.skipif(
+    not os.environ.get("ORCHEO_TEST_DSN"), reason="requires disposable PostgreSQL"
+)
+
+
+def test_reminder_tools_require_the_right_grants():
+    names = lambda granted: {entry.name for entry in listing(granted)}
+    assert "create_reminder" not in names({"execute"})
+    assert "create_reminder" not in names({"read"})
+    assert "create_reminder" in names({"read", "execute"})
+    assert "list_due_reminders" in names({"read"})
+    assert "list_due_reminders" not in names({"execute"})
+
+
+def test_reminder_schedule_validation_and_timezone():
+    now = datetime(2026, 12, 1, 8, tzinfo=UTC)
+    config, due = schedule({"cron": "0 9 * * *", "timezone": "Europe/Amsterdam"}, now)
+    assert config["cron"] == "0 9 * * *"
+    assert due == datetime(2026, 12, 1, 8, 0, tzinfo=UTC) + timedelta(days=1)
+    config, due = schedule(
+        {"at": "2026-12-01T10:00:00+01:00", "timezone": "Europe/Amsterdam"}, now
+    )
+    assert config["at"] == "2026-12-01T09:00:00+00:00"
+    assert due == datetime(2026, 12, 1, 9, tzinfo=UTC)
+    for value in (
+        {},
+        {"at": "2026-12-01T10:00:00", "timezone": "UTC"},
+        {"at": "2026-11-01T10:00:00Z", "timezone": "UTC"},
+        {"cron": "* * * * *"},
+        {"cron": "bad", "timezone": "UTC"},
+        {"cron": "* * * * *", "timezone": "Not/AZone"},
+        {"at": "2026-12-01T10:00:00Z", "cron": "* * * * *", "timezone": "UTC"},
+    ):
+        with pytest.raises(Diagnostic):
+            schedule(value, now)
+
+
+@PG
+def test_private_reminders_restart_cancel_and_history(tmp_path):
+    key = Fernet.generate_key()
+    service, _, _ = environment(tmp_path, key=key)
+    now = datetime(2030, 1, 1, 8, tzinfo=UTC)
+    service.reminders.clock = lambda: now
+    other = "another-synthetic-token"
+    service.change_grant(TOKEN, "other", ["read", "execute"], other)
+    once = {
+        "message": "private synthetic reminder",
+        "schedule": {"at": "2030-01-01T09:00:00Z", "timezone": "UTC"},
+    }
+    one = service.reminders.create(TOKEN, once)
+    two = service.reminders.create(TOKEN, once)
+    cancelled = service.reminders.create(TOKEN, once)
+    recurring = service.reminders.create(
+        TOKEN,
+        {"message": "daily", "schedule": {"cron": "0 9 * * *", "timezone": "UTC"}},
+    )
+    service.reminders.cancel(TOKEN, cancelled["id"])
+    service.reminders.update(TOKEN, two["id"], {"message": "edited"})
+    assert service.reminders.list(other) == {"reminders": []}
+    service.change_grant(TOKEN, "executeonly", ["execute"], "execute-only-synthetic")
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        service.reminders.cancel("execute-only-synthetic", one["id"])
+    for action in (
+        lambda: service.reminders.get(other, one["id"]),
+        lambda: service.reminders.update(other, one["id"], {"message": "no"}),
+        lambda: service.reminders.cancel(other, one["id"]),
+    ):
+        with pytest.raises(Diagnostic, match="REMINDER_NOT_FOUND"):
+            action()
+    with service.storage.transaction() as (conn, _, _):
+        stored = conn.execute(
+            "SELECT message FROM reminders WHERE workspace_id=%s", (service.workspace,)
+        ).fetchall()
+        assert all("private synthetic reminder" not in row["message"] for row in stored)
+
+    # A fresh service fires while no client is connected, after a long outage.
+    restarted = Service(service.storage, key, runtime="test-runtime")
+    moment = now + timedelta(days=2, hours=2)
+    assert set(restarted.reminders.fire_due(moment)) == {
+        one["id"],
+        two["id"],
+        recurring["id"],
+    }
+    assert restarted.reminders.fire_due(moment) == []
+    history = restarted.reminders.due(TOKEN, limit=2)
+    assert len(history["deliveries"]) == 2 and history["next_before"] is not None
+    older = restarted.reminders.due(TOKEN, before=history["next_before"])
+    assert len(older["deliveries"]) == 1
+    assert restarted.reminders.due(other)["deliveries"] == []
+    assert restarted.reminders.get(TOKEN, one["id"])["state"] == "completed"
+    assert (
+        restarted.reminders.get(TOKEN, recurring["id"])["next_due"]
+        == "2030-01-04T09:00:00+00:00"
+    )
+    restarted.reminders.cancel(TOKEN, recurring["id"])
+    assert restarted.reminders.fire_due(moment + timedelta(days=10)) == []
+    with pytest.raises(Diagnostic, match="REMINDER_INACTIVE"):
+        restarted.reminders.update(TOKEN, one["id"], {"message": "no"})
+    assert len(restarted.reminders.due(TOKEN)["deliveries"]) == 3
+    another_workspace, _, _ = environment(tmp_path / "other-workspace")
+    with pytest.raises(Diagnostic, match="REMINDER_NOT_FOUND"):
+        another_workspace.reminders.get(TOKEN, one["id"])
+    assert another_workspace.reminders.due(TOKEN)["deliveries"] == []
+
+
+@PG
+def test_http_subscription_reconnects_to_private_history(tmp_path):
+    from orcheo.api import create_server
+
+    service, _, _ = environment(tmp_path)
+    now = datetime.now(UTC)
+    record = service.reminders.create(
+        TOKEN,
+        {
+            "message": "synthetic delivery",
+            "schedule": {
+                "at": (now + timedelta(hours=1)).isoformat(),
+                "timezone": "UTC",
+            },
+        },
+    )
+    server = create_server(service, port=0, synthetic=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert server.api.notifier.connected.wait(10)
+        connection, response = listen(server, TOKEN, [REMINDERS_URI])
+        [ack] = messages(response, 1, 5)
+        assert ack["params"]["notifications"]["resourceSubscriptions"] == [
+            REMINDERS_URI
+        ]
+        service.reminders.fire_due(now + timedelta(hours=2))
+        [update] = messages(response, 1, 10)
+        assert update["method"] == "notifications/resources/updated"
+        assert update["params"] == {
+            "_meta": {"io.modelcontextprotocol/subscriptionId": 7},
+            "uri": REMINDERS_URI,
+        }
+        connection.close()
+        # A delivery during disconnection is still available to the owner.
+        service.reminders.clock = lambda: now
+        second = service.reminders.create(
+            TOKEN,
+            {
+                "message": "while disconnected",
+                "schedule": {
+                    "at": (now + timedelta(hours=3)).isoformat(),
+                    "timezone": "UTC",
+                },
+            },
+        )
+        service.reminders.fire_due(now + timedelta(hours=4))
+        connection, response = listen(server, TOKEN, [REMINDERS_URI])
+        [ack] = messages(response, 1, 5)
+        assert ack["method"] == "notifications/subscriptions/acknowledged"
+        assert {
+            d["reminder_id"] for d in service.reminders.due(TOKEN)["deliveries"]
+        } == {record["id"], second["id"]}
+        connection.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)
+
+
+def test_stdio_client_receives_resource_update_and_reads_history():
+    class SyntheticServer(Server):
+        def __init__(self):
+            super().__init__()
+            self.marker = 0
+
+        def visible(self):
+            return listing({"read", "execute"})
+
+        def api(self, method, path, body=None, *, timeout=120):
+            if path == "/reminders/marker":
+                return {"marker": self.marker}
+            if path == "/reminders/due":
+                return {
+                    "deliveries": [{"message": "synthetic"}] if self.marker else [],
+                    "next_before": None,
+                }
+            raise AssertionError(path)
+
+    server = SyntheticServer()
+    pipe = Pipe()
+    thread = threading.Thread(
+        target=server.serve, args=(pipe.reader, pipe.writer), daemon=True
+    )
+    thread.start()
+    try:
+        pipe.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "subscriptions/listen",
+                "params": {
+                    "_meta": MODERN,
+                    "notifications": {"resourceSubscriptions": [REMINDERS_URI]},
+                },
+            }
+        )
+        ack = pipe.receive(
+            lambda m: m.get("method") == "notifications/subscriptions/acknowledged", 5
+        )
+        assert ack["params"]["notifications"]["resourceSubscriptions"] == [
+            REMINDERS_URI
+        ]
+        server.marker = 1
+        update = pipe.receive(
+            lambda m: m.get("method") == "notifications/resources/updated", 5
+        )
+        assert update["params"] == {
+            "_meta": {"io.modelcontextprotocol/subscriptionId": 1},
+            "uri": REMINDERS_URI,
+        }
+        pipe.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "resources/read",
+                "params": {"_meta": MODERN, "uri": REMINDERS_URI},
+            }
+        )
+        result = pipe.receive(lambda m: m.get("id") == 2, 5)["result"]
+        assert json.loads(result["contents"][0]["text"])["deliveries"] == [
+            {"message": "synthetic"}
+        ]
+    finally:
+        pipe.input.close()
+        thread.join(timeout=10)

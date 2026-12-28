@@ -18,6 +18,9 @@ import re
 import smtplib
 import socket
 import ssl
+import struct
+import subprocess
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -46,6 +49,31 @@ RESPONSE_OVERHEAD = 16_384
 # A blocked system resolver cannot be cancelled. Limit outstanding resolver
 # threads even when callers have already timed out.
 _RESOLVER_SLOTS = threading.BoundedSemaphore(8)
+
+
+def parse_search_sections(raw_messages, full, deadline):
+    """Decode untrusted mail outside the dispatch fence's process, with a deadline."""
+    if not raw_messages:
+        return []
+    data = b"".join(struct.pack("!I", len(raw)) + raw for raw in raw_messages)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "orcheo.mail_search_parse", "full" if full else "headers"],
+            input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=time_left(deadline), check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise TimeoutError("IMAP search parsing deadline exceeded") from None
+    time_left(deadline)
+    if result.returncode:
+        raise Refused()
+    try:
+        parsed = json.loads(result.stdout)
+        if not isinstance(parsed, list) or len(parsed) != len(raw_messages):
+            raise Refused()
+        return parsed
+    except (ValueError, UnicodeError):
+        raise Refused() from None
 
 
 def time_left(deadline):
@@ -455,7 +483,7 @@ class MailProvider:
         return [(uid, message) for uid, message, _, _ in self.fetch_sections(client, uids)]
 
     def fetch_sections(self, client, uids, full=False, budget=None, allow_oversize=False,
-                       allow_missing=False):
+                       allow_missing=False, raw_sections=False):
         """Fetch bounded sections and return the actual literal byte counts."""
         if not uids or len(uids) > HEADER_BATCH or any(not uid.isdigit() for uid in uids):
             raise Refused()
@@ -507,7 +535,8 @@ class MailProvider:
                     or (truncated and not allow_oversize)):
                 raise Refused()
             message_size = MAX_MESSAGE + 1 if truncated else size
-            message = None if message_size > MAX_MESSAGE else BytesParser(policy=policy.default).parsebytes(raw)
+            message = (None if message_size > MAX_MESSAGE else raw if raw_sections
+                       else BytesParser(policy=policy.default).parsebytes(raw))
             found[uid] = (message, len(raw), message_size)
         if not allow_missing and set(found) != requested:
             raise Refused()
@@ -638,7 +667,11 @@ class MailProvider:
                 commands += 1
                 try:
                     sections = self.fetch_sections(client, batch, full=full, budget=remaining,
-                                                   allow_oversize=True, allow_missing=True)
+                                                   allow_oversize=True, allow_missing=True, raw_sections=True)
+                    raw = [message for _, message, _, _ in sections if message is not None]
+                    parsed = iter(parse_search_sections(raw, full, client.search_deadline))
+                    sections = [(uid, next(parsed) if message is not None else None, size, message_size)
+                                for uid, message, size, message_size in sections]
                     if remaining_time() <= 0:
                         raise TimeoutError("IMAP search deadline exceeded")
                 except TimeoutError:
@@ -656,18 +689,27 @@ class MailProvider:
                         raise
                     next_before = retry_before
                     break
+                parse_failed = False
                 for uid, message, size, message_size in sections:
+                    if message is None and message_size <= MAX_MESSAGE:
+                        retry_before = int(uid) + 1
+                        if retry_before == initial_before:
+                            raise Refused()
+                        next_before = retry_before
+                        parse_failed = True
+                        break
                     remaining -= size
                     examined += 1
                     index += 1
                     next_before = int(uid)
                     if message_size > MAX_MESSAGE:
                         skipped += 1
-                    elif not full or bool(self.parts(message)) == args["hasAttachment"]:
-                        items.append(self.summary(grant, folder, generation, uid.decode(), message))
+                    elif not full or message["hasAttachment"] == args["hasAttachment"]:
+                        items.append({"messageId": self.message_id(grant, folder, generation, uid.decode()),
+                                      **message["summary"]})
                     if len(items) == args["limit"] or examined >= SEARCH_MESSAGES:
                         break
-                if len(items) == args["limit"] or examined >= SEARCH_MESSAGES:
+                if parse_failed or len(items) == args["limit"] or examined >= SEARCH_MESSAGES:
                     break
             else:
                 next_before = low

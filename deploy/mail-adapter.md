@@ -234,6 +234,11 @@ including unsolicited responses and literals, and 4,096 response lines. A
 10-second deadline covers connection setup, login, selection and search together,
 including partial socket responses. This leaves time for HTTP overhead within
 the default 30-second client deadline.
+Search parsing runs in a subprocess bounded by the remaining deadline. Sections
+with more than 256 encoded-word markers or 128 Content-Type markers are
+rejected before parsing. A failed parse keeps the message eligible for a later
+page. If it is the first message, the request fails. An administrator may need
+to correct the message before that search can continue.
 If a later search or fetch times out, the page returns completed results with a
 cursor before the unfinished work. A refused or malformed fetch also resumes
 before the failed UID when progress can be returned. Without progress the request

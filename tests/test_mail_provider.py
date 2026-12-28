@@ -580,6 +580,77 @@ def test_attachment_search_refuses_failed_first_fetch_and_skips_validated_oversi
     assert provider.search(mailbox, grant, args) == {"items": [], "nextCursor": None, "skippedCount": 1}
 
 
+@pytest.mark.parametrize("full", [False, True])
+def test_search_rejects_hostile_folded_headers_without_losing_uid(monkeypatch, full):
+    import orcheo.mail_search_parse as parser
+
+    hostile = b"Subject: " + b"=?utf-8?q?a?=\r\n " * 100_000 + b"\r\n\r\nbody"
+    # The guard must run before the email package decodes any encoded words.
+    with monkeypatch.context() as patch:
+        patch.setattr(parser, "BytesParser", lambda **kw: pytest.fail("hostile header reached parser"))
+        with pytest.raises(ValueError):
+            parser.parse_section(hostile, full)
+
+    mailbox = Mailbox()
+    normal = b"Subject: normal\r\n\r\nbody", ""
+    mailbox.folders["INBOX"] = {"3": normal, "2": (hostile, ""), "1": normal}
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    args = {"folder": "INBOX", "limit": 10}
+    if full:
+        args["hasAttachment"] = False
+    # Header-only fetches have their own size limit; use a folded header that
+    # fits that limit while still exceeding the encoded-word limit.
+    if not full:
+        mailbox.folders["INBOX"]["2"] = (b"Subject: " + b"=?utf-8?q?a?=\r\n " * 1000 + b"\r\n\r\n", "")
+    page = provider.search(mailbox, grant, args)
+    assert [provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"]] == ["3"]
+    assert provider.unseal(grant, page["nextCursor"], "cursor")[2] == "3"
+    with pytest.raises(Refused):
+        provider.search(mailbox, grant, {**args, "cursor": page["nextCursor"]})
+    mailbox.folders["INBOX"]["2"] = normal
+    resumed = provider.search(mailbox, grant, {**args, "cursor": page["nextCursor"]})
+    assert [provider.unseal(grant, item["messageId"], "message")[2] for item in resumed["items"]] == ["2", "1"]
+    assert resumed["nextCursor"] is None
+
+
+def test_search_parser_timeout_keeps_unfinished_uid(monkeypatch):
+    import subprocess
+    import orcheo.mail_provider as module
+
+    mailbox = Mailbox()
+    raw = b"Subject: normal\r\n\r\nbody", ""
+    mailbox.folders["INBOX"] = {str(i): raw for i in range(1, 4)}
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    run = module.subprocess.run
+    calls = []
+
+    def timeout_second(*args, **kwargs):
+        calls.append(kwargs["timeout"])
+        if len(calls) == 2:
+            raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(module.subprocess, "run", timeout_second)
+    args = {"folder": "INBOX", "limit": 10, "hasAttachment": False}
+    page = provider.search(mailbox, grant, args)
+    assert all(0 < timeout <= SEARCH_SECONDS for timeout in calls)
+    assert [provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"]] == ["3"]
+    assert provider.unseal(grant, page["nextCursor"], "cursor")[2] == "3"
+    resumed = provider.search(mailbox, grant, {**args, "cursor": page["nextCursor"]})
+    assert [provider.unseal(grant, item["messageId"], "message")[2] for item in resumed["items"]] == ["2", "1"]
+
+
+def test_search_rejects_excessive_mime_structure_before_parsing(monkeypatch):
+    import orcheo.mail_search_parse as parser
+
+    monkeypatch.setattr(parser, "BytesParser", lambda **kw: pytest.fail("complex MIME reached parser"))
+    raw = b"Content-Type: message/rfc822\r\n\r\n" * 129 + b"Subject: nested\r\n\r\nbody"
+    with pytest.raises(ValueError):
+        parser.parse_section(raw, True)
+
+
 def test_search_skips_a_uid_expunged_before_fetch():
     mailbox = Mailbox()
     original_uid = mailbox.uid

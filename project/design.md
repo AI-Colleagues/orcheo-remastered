@@ -1527,6 +1527,11 @@ per page. Fetches reserve space for response overhead before dispatch. A
 work together, leaving room within the default 30-second HTTP client deadline.
 The remaining time is
 applied to each underlying socket read and send, including partial responses.
+Search header decoding and MIME parsing run in a subprocess with the remaining
+deadline. The subprocess rejects sections containing more than 256 encoded-word
+markers or 128 Content-Type markers before parsing. It returns only summaries
+and attachment presence through pipes. A parse failure or timeout retains the
+unfinished UID for continuation, and fails the request if no progress was made.
 If a later SEARCH or FETCH times out, the page retains completed results and
 resumes before the unfinished work. A refused or malformed FETCH likewise retains
 completed results and resumes before the failed UID; without progress it fails

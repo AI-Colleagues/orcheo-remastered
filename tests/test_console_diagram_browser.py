@@ -110,6 +110,25 @@ def test_mermaid_renders_in_sandbox_and_replaces_old_revision(diagram_server):
             page.evaluate("""async () => {
               const { diagramView } = await import("./diagram-view.js");
               const leaf = { tool: "demo.read", effect: "read" };
+              const path = { $state: ["data", "x".repeat(200)] };
+              const child = { version: 1, route: ["child"], steps: { child: leaf } };
+              const plan = {
+                version: 1, route: ["first", "rows"],
+                steps: { first: leaf, rows: { each: { over: path, concurrency: 7, plan: child } } },
+                graph: {
+                  edges: [{ from: "__start__", to: "first" }, { from: "rows", to: "__end__" }],
+                  branches: [{ from: "first", test: { op: "eq", left: path, right: "ok" }, true: "rows", false: "__end__" }],
+                },
+              };
+              document.body.replaceChildren(diagramView(plan).element);
+            }""")
+            frame.locator("svg").wait_for(timeout=20000)
+            labels = ["".join(text.split()) for text in svg_labels(frame)]
+            assert any('=="ok"' in text for text in labels)
+            assert any("max100items·7concurrent" in text for text in labels)
+            page.evaluate("""async () => {
+              const { diagramView } = await import("./diagram-view.js");
+              const leaf = { tool: "demo.read", effect: "read" };
               const child = { version: 1, route: ["child"], steps: { child: leaf } };
               const plan = {
                 version: 1, route: ["left", "right", "rows"],

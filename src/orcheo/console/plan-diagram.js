@@ -10,6 +10,7 @@ const NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 const MAX_CONNECTIONS = 10500;
 const MAX_RENDER_CONNECTIONS = 300;
 const MAX_RENDER_SOURCE = 50000;
+const MAX_LABEL = 180;
 
 function requireShape(condition) {
   if (!condition) throw new Error("Unsupported plan");
@@ -19,10 +20,22 @@ function object(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function length(value) {
+  return Array.from(value).length;
+}
+
+function abbreviate(value, limit, middle = false) {
+  const chars = Array.from(value);
+  if (chars.length <= limit) return value;
+  if (limit <= 1) return "…";
+  if (!middle) return chars.slice(0, limit - 1).join("") + "…";
+  const tail = Math.floor((limit - 1) / 3);
+  return chars.slice(0, limit - 1 - tail).join("") + "…" + (tail ? chars.slice(-tail).join("") : "");
+}
+
 // Mermaid's decimal entities keep punctuation and markup out of its grammar.
 function label(value) {
-  const chars = Array.from(String(value));
-  const bounded = chars.length > 180 ? [...chars.slice(0, 179), "…"] : chars;
+  const bounded = Array.from(abbreviate(String(value), MAX_LABEL));
   return bounded.map((char) =>
     /[a-zA-Z0-9 _.-]/.test(char) ? char : `#${char.codePointAt(0)};`).join("");
 }
@@ -67,11 +80,36 @@ function literalLabel(value, exact) {
   return JSON.stringify(value);
 }
 
+function boundedLiteral(value, rendered, limit) {
+  if (length(rendered) <= limit || typeof value !== "string") return abbreviate(rendered, limit);
+  let content = "";
+  let used = 3; // Opening quote, ellipsis and closing quote.
+  for (const char of value) {
+    const escaped = JSON.stringify(char).slice(1, -1);
+    if (used + length(escaped) > limit) break;
+    content += escaped;
+    used += length(escaped);
+  }
+  return `"${content}…"`;
+}
+
 function testLabel(test, exact) {
   requireShape(object(test) && ["eq", "ne"].includes(test.op) && "right" in test);
   const right = literalLabel(test.right, exact?.right);
   requireShape(typeof right === "string");
-  return `${stateLabel(test.left, exact?.left)} ${test.op === "eq" ? "==" : "!="} ${right}`;
+  const path = stateLabel(test.left, exact?.left);
+  const op = test.op === "eq" ? " == " : " != ";
+  // Keep the comparison visible even when the path is very long. Reserve
+  // room for a useful literal prefix, then give any unused space to the literal.
+  const shownPath = abbreviate(path, MAX_LABEL - length(op) - Math.min(length(right), 64), true);
+  return shownPath + op + boundedLiteral(test.right, right, MAX_LABEL - length(shownPath) - length(op));
+}
+
+function eachLabel(name, each, exact) {
+  const prefix = `${name} · each over `;
+  const suffix = ` · max 100 items · ${each.concurrency} concurrent`;
+  const path = stateLabel(each.over, exact?.over);
+  return prefix + abbreviate(path, MAX_LABEL - length(prefix) - length(suffix), true) + suffix;
 }
 
 export function planDiagrams(plan, exact = null) {
@@ -96,7 +134,7 @@ export function planDiagrams(plan, exact = null) {
         const each = step.each;
         requireShape(object(each) && Number.isInteger(each.concurrency) && each.concurrency >= 1 && each.concurrency <= 100);
         const exactEach = exactCurrent?.steps?.[name]?.each;
-        title += ` · each over ${stateLabel(each.over, exactEach?.over)} · max 100 items · ${each.concurrency} concurrent`;
+        title = eachLabel(name, each, exactEach);
         children.push({ name, diagram: build(each.plan, depth + 1, exactEach?.plan) });
       } else {
         requireShape(typeof step.tool === "string" && ["read", "write"].includes(step.effect));
@@ -198,9 +236,12 @@ export function planDiagrams(plan, exact = null) {
       }
       for (const [from, targets] of direct) rows.push(`${from} → ${targets.join(", ")}`);
       for (const [i, branch] of branches.entries()) {
-        const test = Array.from(testLabel(branch.test, exactCurrent?.graph?.branches?.[i]?.test));
-        const display = test.length > 180 ? test.slice(0, 179).join("") + "…" : test.join("");
+        const display = testLabel(branch.test, exactCurrent?.graph?.branches?.[i]?.test);
         rows.push(`${branch.from}: ${display} → true: ${branch.true}, false: ${branch.false}`);
+      }
+      for (const name of names) {
+        const each = current.steps[name].each;
+        if (each) rows.push(eachLabel(name, each, exactCurrent?.steps?.[name]?.each));
       }
       outline = rows.join("\n");
     }

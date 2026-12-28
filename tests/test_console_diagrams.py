@@ -86,6 +86,38 @@ report({ source: graph.source });
     assert 'state.first #61;#61;' in result["source"]
     assert literal not in result["source"]
     assert '#8230;' in result["source"]
+    assert '#8230;#34;' in result["source"]
+
+
+def test_compiler_long_paths_keep_comparison_and_iteration_bounds(tmp_path):
+    key = "x" * 200
+    compiled = compile_source(f'''from orcheo import StateGraph, START, END, node, state, each, item
+@node
+def identity(x: str) -> str:
+    return x
+child = StateGraph(inputs={{"x": str}})
+child.add_node("value", identity(x=state.x))
+child.add_edge(START, "value")
+child.add_edge("value", END)
+sub = child.compile(output=state.value)
+graph = StateGraph(inputs={{"data": dict}})
+graph.add_node("first", identity(x="hello"))
+graph.add_node("rows", each(sub, over=state.data["{key}"], inputs={{"x": item}}, concurrency=7))
+graph.add_edge(START, "first")
+graph.add_conditional_edges("first", state.data["{key}"] == "ok", {{True: "rows", False: END}})
+graph.add_edge("rows", END)
+workflow = graph.compile(name="long-path", output=state.first)
+''')
+    result = run_page(tmp_path, PLAN + '''
+const graph = planDiagrams(compiledPlan);
+report({ source: graph.source, children: graph.children });
+''', compiledPlan=compiled.plan)
+    source = result["source"]
+    assert '#8230;' in source
+    assert '#61;#61; #34;ok#34;' in source
+    assert 'max 100 items #183; 7 concurrent' in source
+    assert key not in source
+    assert result["children"][0]["name"] == "rows"
 
 
 def test_compiler_forks_into_multiple_joins_and_direct_edges(tmp_path):
@@ -137,11 +169,16 @@ def test_compiler_accepted_dense_graph_uses_complete_text_fallback(tmp_path):
     sources = [f"source{i}" for i in range(9)]
     targets = [f"target{i}" for i in range(40)]
     lines = [
-        "from orcheo import StateGraph, START, END, node, state",
+        "from orcheo import StateGraph, START, END, node, state, each, item",
         "@node",
         "def step(x: bool) -> bool:",
         "    return x",
-        'graph = StateGraph(inputs={"flag": bool})',
+        'child = StateGraph(inputs={"flag": bool})',
+        'child.add_node("value", step(x=state.flag))',
+        'child.add_edge(START, "value")',
+        'child.add_edge("value", END)',
+        'sub = child.compile(output=state.value)',
+        'graph = StateGraph(inputs={"flag": bool, "items": list})',
     ]
     for name in gates + sources + targets:
         lines.append(f'graph.add_node("{name}", step(x=state.flag))')
@@ -155,12 +192,15 @@ def test_compiler_accepted_dense_graph_uses_complete_text_fallback(tmp_path):
     for source in sources:
         for target in targets:
             lines.append(f'graph.add_edge("{source}", "{target}")')
+    lines.append('graph.add_node("rows", each(sub, over=state.items, inputs={"flag": item}, concurrency=7))')
     for target in targets:
-        lines.append(f'graph.add_edge("{target}", END)')
+        destination = '"rows"' if target == targets[0] else 'END'
+        lines.append(f'graph.add_edge("{target}", {destination})')
+    lines.append('graph.add_edge("rows", END)')
     lines.append('workflow = graph.compile(name="dense", output=state.flag)')
     plan = compile_source("\n".join(lines)).plan
-    assert len(plan["route"]) == 57
-    assert len(plan["graph"]["edges"]) == 401
+    assert len(plan["route"]) == 58
+    assert len(plan["graph"]["edges"]) == 402
     assert len(plan["graph"]["branches"]) == 8
     result = run_page(tmp_path, PLAN + """
 const { diagramView } = await import("./console/diagram-view.js");
@@ -168,11 +208,13 @@ const diagram = planDiagrams(compiledPlan);
 const view = diagramView(compiledPlan);
 report({ outline: diagram.outline, source: diagram.source, text: view.element.textContent });
 """, compiledPlan=plan)
-    assert result["outline"].count(" → ") == 58
+    assert result["outline"].count(" → ") == 59
     for source in sources:
         assert f"{source} → {', '.join(targets)}" in result["outline"]
     for target in targets:
-        assert f"{target} → __end__" in result["outline"]
+        destination = "rows" if target == targets[0] else "__end__"
+        assert f"{target} → {destination}" in result["outline"]
+    assert "rows · each over state.items · max 100 items · 7 concurrent" in result["outline"]
     assert "gate0: state.flag == true → true: source0, false: gate1" in result["outline"]
     assert "source8" in result["source"] and "target39" in result["source"]
     assert "too large to draw" in result["text"]

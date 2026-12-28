@@ -1027,7 +1027,10 @@ Mermaid's measurement styles. Only allowlisted SVG elements and attributes
 are copied into the visible diagram. Generated IDs and escaped labels keep
 plan values out of Mermaid syntax. Decimal entities in SVG text are decoded
 into text nodes after parsing, including entities split across spans. Long
-labels are abbreviated for display. State paths use brackets for indices and
+labels are abbreviated for display. Path abbreviation preserves comparison
+operators and literal text when space allows, and preserves each step's item
+bound and concurrency. The grouped text fallback includes each step's collection
+and bounds. State paths use brackets for indices and
 nonidentifier keys. Branch literals retain numeric tokens from the revision's
 canonical lock text, including numbers inside arrays and objects. When that
 text is unavailable, numeric literals are marked unavailable. Public renderer

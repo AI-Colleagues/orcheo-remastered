@@ -564,9 +564,11 @@ there. Its pages are served with a content security policy that allows
 only the console's own scripts and styles and forbids framing the console.
 The Plan tab shows the selected revision's Mermaid diagram. Expand a child
 graph or the Mermaid source for details. Large graphs show a grouped list of
-connections to keep the console responsive. Long labels are abbreviated in the
-diagram. Fork labels also appear on arrows into joins. Indexed paths and quoted
-keys use brackets, and branch numbers retain their stored precision. If numeric
+connections to keep the console responsive, including each step's collection and
+bounds. Long paths are abbreviated while keeping comparison operators and each
+step's item bound and concurrency visible. Fork labels also appear on arrows into
+joins. Indexed paths and quoted keys use brackets, and branch numbers retain
+their stored precision. If numeric
 text is unavailable, the diagram marks it
 unavailable. The revision details retain the full plan. If rendering fails, the other
 revision tabs remain available. The diagram renderer is served locally in a

@@ -281,6 +281,43 @@ def test_publications_wake_and_wait_for_lease_or_resume(storage):
 
 
 @needs_db
+def test_idle_beat_does_not_repeat_backfill_or_maintenance_on_broker_failure(storage, monkeypatch):
+    from orcheo import celery_app
+
+    monkeypatch.setenv("ORCHEO_DSN", os.environ["ORCHEO_TEST_DSN"])
+    monkeypatch.setenv("ORCHEO_WORKSPACE", storage.workspace)
+    monkeypatch.setenv("ORCHEO_STATE_DIR", str(storage.directory))
+    app = create_app(
+        BrokerSettings("redis://127.0.0.1:6379/0"), maintenance_interval=3600
+    )
+    beat = celery_app.OrcheoBeat(app=app, lazy=True)
+    calls = []
+
+    def unavailable(*_):
+        calls.append("maintenance")
+        raise OSError("private broker details")
+
+    monkeypatch.setattr(celery_app, "send_maintenance", unavailable)
+    original = beat.publications.reconcile
+
+    def reconcile():
+        calls.append("reconcile")
+        return original()
+
+    monkeypatch.setattr(beat.publications, "reconcile", reconcile)
+    waits = []
+    monkeypatch.setattr(beat.signal, "wait", lambda when: waits.append(when))
+    try:
+        beat.tick()
+        beat.tick()
+        assert calls == ["reconcile", "maintenance"]
+        assert len(waits) == 2
+        assert 25 < (waits[0] - datetime.now(timezone.utc)).total_seconds() <= 30
+    finally:
+        beat.close()
+
+
+@needs_db
 def test_beat_uses_due_callback_after_restart(storage, monkeypatch):
     from orcheo.celery_app import OrcheoBeat
 

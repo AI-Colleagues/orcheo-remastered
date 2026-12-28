@@ -202,7 +202,10 @@ class OrcheoBeat(Scheduler):
         try:
             # LISTEN first. Every iteration scans after listening, including
             # after reconnect, so a change before LISTEN cannot be missed.
+            reconnecting = self.signal.conn is None
             self.signal.listen()
+            if reconnecting:
+                self.reconcile_at = 0
             now = datetime.now(timezone.utc)
             handler = getattr(self.app, "orcheo_schedule_handler", None)
             due_provider = getattr(self.app, "orcheo_next_due", next_schedule)
@@ -226,8 +229,15 @@ class OrcheoBeat(Scheduler):
                 publication = self.publications.next_due()
             interval = getattr(self.app, "orcheo_maintenance_interval", None)
             if interval and monotonic >= self.maintenance_at:
-                send_maintenance(self.app, self.storage.workspace)
-                self.maintenance_at = monotonic + interval
+                try:
+                    send_maintenance(self.app, self.storage.workspace)
+                except Exception:
+                    # A broker outage must not force a database reconnect on
+                    # every retry or expose the broker's error message.
+                    log.warning("Orcheo maintenance publication unavailable")
+                    self.maintenance_at = monotonic + min(60, interval)
+                else:
+                    self.maintenance_at = monotonic + interval
             deadlines = [now + timedelta(seconds=max(0, self.reconcile_at - monotonic))]
             if interval:
                 deadlines.append(now + timedelta(seconds=max(0, self.maintenance_at - monotonic)))

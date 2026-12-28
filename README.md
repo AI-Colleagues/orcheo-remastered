@@ -136,7 +136,8 @@ checks every call:
 | Any grant | `workspace_status` |
 | read | `list_workflows`, `list_revisions`, `get_revision`, `preview_revision`, `list_runs`, `get_run`, `list_connections`, `list_reminders`, `get_reminder`, `list_due_reminders` |
 | publish | `resolve_workflow`, `publish_workflow` |
-| execute | `new_request_key`, `submit_run`, `cancel_run`, `create_reminder`, `update_reminder`, `cancel_reminder` |
+| execute | `new_request_key`, `submit_run`, `cancel_run` |
+| read and execute | `create_reminder`, `update_reminder`, `cancel_reminder` |
 | administer | `pause_execution`, `resume_execution`, `check_runtime` |
 
 Read the `orcheo://dialect` MCP resource for the workflow language, graph rules
@@ -150,7 +151,7 @@ approval from `preview_revision`. `submit_run` is annotated as destructive so
 that a client can confirm it with the user. Agents can't change grants or
 connections, approve server builds, acknowledge a loss or install the service.
 Agents can also subscribe to `orcheo://reminders/due` with MCP 2026-07-28
- or inspect their private reminder history with list_due_reminders.
+or inspect their private reminder history with list_due_reminders.
 The server implements MCP
 2026-07-28 and accepts `initialize` from clients of earlier revisions back to
 2024-11-05.

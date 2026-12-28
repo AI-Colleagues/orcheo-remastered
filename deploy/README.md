@@ -985,7 +985,10 @@ timestamp defines the instant; the timezone identifies the intended zone.
 Cron follows the trigger schedule rules for day matching and daylight
 saving time. After downtime, a recurring reminder records one outstanding
 delivery and resumes after the current time. Cancellation stops future
-firings; past deliveries remain available and are not automatically pruned.
+firings; past deliveries remain available and are not automatically pruned. If a
+recurring schedule becomes invalid after a timezone database change, its
+last due delivery is retained and the reminder is marked invalid. Update its
+schedule to resume it or cancel it.
 
 MCP 2026-07-28 clients may use subscriptions/listen for
 `orcheo://reminders/due`. An updated notification tells the client to read

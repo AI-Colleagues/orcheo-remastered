@@ -35,6 +35,8 @@ else:
 
 @needs_database
 def test_maintenance_task_expires_once_even_while_paused(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
     from orcheo.celery_app import MAINTENANCE_TASK
     from test_service import work
 
@@ -44,17 +46,30 @@ def test_maintenance_task_expires_once_even_while_paused(tmp_path):
     run, _, _ = submit(service, published)
     work(service)
     service.retention_seconds = 0
+    old = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
+    with service.storage.transaction(write=True) as (conn, _, _):
+        conn.execute("UPDATE events SET created=%s WHERE workspace_id=%s", (old, service.workspace))
+        conn.execute(
+            "INSERT INTO firings(workspace_id,trigger_id,key,record,created) "
+            "VALUES (%s,'test','old','{}',%s)", (service.workspace, old),
+        )
     service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), True)
     worker = Worker(service, synthetic=True)
     with worker.ownership():
         app = workflow_tasks.worker_app(service, worker)
         task = app.tasks[MAINTENANCE_TASK]
-        task.run("another_workspace")
+        with pytest.raises(RuntimeError, match="Maintenance failed"):
+            task.run("another_workspace")
         assert "payloadExpired" not in service.get_run(TOKEN, run["id"])
         task.run(service.workspace)
         assert service.get_run(TOKEN, run["id"])["payloadExpired"]
         with service.storage.transaction() as (_, state, _):
             head = state["committed"]["number"]
+        with service.storage.transaction() as (conn, _, _):
+            for table in ("events", "firings"):
+                assert not conn.execute(
+                    f"SELECT 1 FROM {table} WHERE workspace_id=%s", (service.workspace,)
+                ).fetchone()
         task.run(service.workspace)
         with service.storage.transaction() as (_, state, _):
             assert state["committed"]["number"] == head

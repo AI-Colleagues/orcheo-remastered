@@ -106,13 +106,11 @@ class Publications:
             if state["paused"]:
                 return None
             return conn.execute(
-                """SELECT min(greatest(p.next_attempt, coalesce(p.lease_until, p.next_attempt))) AS due
+                f"""SELECT min(greatest(p.next_attempt, coalesce(p.lease_until, p.next_attempt))) AS due
                    FROM run_publications p JOIN runs r
                      ON r.workspace_id=p.workspace_id AND r.id=p.run_id
                    WHERE p.workspace_id=%s AND r.record->>'state'='queued'
-                     AND (r.record->>'trigger' IS NULL OR EXISTS (
-                       SELECT 1 FROM triggers t WHERE t.workspace_id=r.workspace_id
-                         AND t.id=r.record->>'trigger' AND t.record->>'state'='active'))""",
+                     AND {TRIGGER_ELIGIBLE}""",
                 (self.workspace,),
             ).fetchone()["due"]
 

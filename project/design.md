@@ -1918,7 +1918,8 @@ failure.
   a run, the trigger records its ID as `drainRun`. Publication and claiming
   permit that run alone while the trigger is paused for this reason. An
   explicit pause revokes the permission, and resuming or canceling the queued
-  run clears it. Frequency and
+  run clears it. Beat's publication deadline uses the same eligibility rule,
+  so an isolated drain run wakes publication after a restart. Frequency and
   evaluation bounds protect the scheduler.
   The evaluator uses dateutil to advance unfiltered calendar periods and
   selects dates within each period with bounded calendar arithmetic.

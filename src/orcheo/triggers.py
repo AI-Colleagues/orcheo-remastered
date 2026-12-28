@@ -886,7 +886,7 @@ class Triggers:
         return {
             "matched": matched,
             "conditions": conditions,
-            "inputs": inputs if problem is None else None,
+            "inputs": inputs if problem is None and "sealedInputs" not in trigger else None,
             "diagnostics": [problem] if problem else [],
             "outcome": "not-matching"
             if not matched

@@ -1531,6 +1531,7 @@ origins are rejected. Revisions pin the binding and connection policy.
 The worker checks the current adapter binding before dispatch, and the adapter
 checks the grant again while holding its revocation fence. Token rotation
 preserves the binding. Policy changes require a new connection and revision.
+Webhook previews for mailbox revisions omit resolved inputs to protect fixed values.
 Triggers for mailbox revisions encrypt fixed inputs and omit them from
 responses. Replacing or reviewing those inputs requires entering them again
 in the console. The scheduler decrypts them only to prepare an authorized run.

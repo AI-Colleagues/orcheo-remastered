@@ -210,12 +210,17 @@ class LiveExecutor(Executor):
             if github_pr.oauth_connection(binding):
                 session = github_pr.OAuthSession(session)
             self.sessions[connection_id] = session
+        mailbox_integration.check_session(binding, session)
         if "mailbox" in binding:
             # Authenticate the adapter outside the workspace transaction. The
             # adapter independently fences revocation at provider dispatch.
             mailbox_integration.dispatch(binding, self.service.workspace, session.header())
         tool = definition["tool"]
         session.prepare({tool: definition["pin"]["contractFingerprint"]}, {tool: args})
+        if "mailbox" in binding:
+            # Preparation can refresh credentials. Verify the exact header
+            # frozen for the call before entering the workspace send lock.
+            mailbox_integration.dispatch(binding, self.service.workspace, session.prepared_header())
         return session
 
     def gate(self, conn, run):

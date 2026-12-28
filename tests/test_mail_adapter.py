@@ -402,6 +402,14 @@ def test_mailbox_workflow_with_database(tmp_path, monkeypatch):
             "schedule": {"dtstart": "2030-01-01T00:01", "timezone": "UTC"},
         })
         assert trigger["inputsProtected"] and "inputs" not in trigger
+        webhook = service.triggers.create(operator, {
+            "recipe": "mail-report", "revision": published["revision"], "approval": reviewed,
+            "inputs": {"summary": "Private synthetic webhook report"},
+            "webhook": {"scheme": "bearer"},
+        })
+        preview = service.triggers.map(operator, webhook["id"], {"delivery": {}})
+        assert preview["outcome"] == "started" and preview["inputs"] is None
+        assert "Private synthetic webhook report" not in json.dumps(preview)
         with service.storage.transaction() as (conn, _, _):
             stored = conn.execute("SELECT record FROM triggers WHERE workspace_id=%s AND id=%s",
                                   (service.workspace, trigger["id"])).fetchone()["record"]

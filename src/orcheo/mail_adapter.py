@@ -396,16 +396,14 @@ def create_app(grants, provider, oauth=None):
     def token_from(request):
         value = request.headers.get("authorization", "")
         if not value.startswith("Bearer "):
-            if oauth:
-                raise OAuthDenied()
-            raise Refused()
+            raise OAuthDenied()
         token = value[7:]
         return oauth.identity(token) if oauth else token
 
     def unauthorized():
         headers = {"Cache-Control": "no-store"}
-        if oauth:
-            headers["WWW-Authenticate"] = oauth.challenge()
+        headers["WWW-Authenticate"] = (oauth.challenge() + ', orcheo_mailbox="1"'
+                                        if oauth else 'Bearer orcheo_mailbox="1"')
         return Response(status_code=401, headers=headers)
 
     async def metadata(request):

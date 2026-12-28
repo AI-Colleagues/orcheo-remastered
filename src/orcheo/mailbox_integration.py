@@ -61,6 +61,18 @@ def protected(url):
     return origin if origin in configured() else None
 
 
+def check_challenge(challenge):
+    if challenge.get("orcheo_mailbox") == "1":
+        denied()
+
+
+def check_session(record, session):
+    # Older generic connections must not bypass mailbox enrollment.
+    transport = getattr(session, "session", session)
+    if getattr(transport, "server_info", {}).get("name") == "orcheo-mail" and "mailbox" not in record:
+        denied()
+
+
 def verified(url, authorization, workspace):
     origin = protected(url)
     if not origin or not authorization or not authorization.startswith("Bearer "):

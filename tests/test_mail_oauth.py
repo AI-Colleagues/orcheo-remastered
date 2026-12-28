@@ -247,3 +247,85 @@ def test_orcheo_oauth_enrollment_pins_mailbox_and_executes(tmp_path, monkeypatch
         state = parse_qs(urlsplit(started["authorizationUrl"]).query)["state"][0]
         result = service.remotes.finish_sign_in(TOKEN, state, "other-code")
         assert result["connection"]["mailbox"]["mailboxId"] == "mb_two"
+
+
+def test_unconfigured_mailbox_cannot_use_generic_enrollment(monkeypatch, tmp_path):
+    from orcheo import mailbox_integration, remotes
+    from orcheo.core import Diagnostic
+    from orcheo.mail_adapter import Grants, create_app
+    from starlette.testclient import TestClient
+    from test_remote import TOKEN, workspace
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("ORCHEO_MAILBOX_ADAPTERS", raising=False)
+    with TestClient(create_app(Grants(tmp_path / "grants.sqlite"), object())) as client:
+        challenge = client.post("/mcp").headers["www-authenticate"]
+    from orcheo.remote import parse_challenge
+    with pytest.raises(Diagnostic, match="MAILBOX_BINDING_INVALID"):
+        mailbox_integration.check_challenge(parse_challenge(challenge))
+    for auth in ("token", "oauth"):
+        with pytest.raises(Diagnostic, match="MAILBOX_BINDING_INVALID"):
+            mailbox_integration.check_session({"auth": auth}, SimpleNamespace(
+                server_info={"name": "orcheo-mail"}))
+
+    import os
+    if not os.environ.get("ORCHEO_TEST_DSN"):
+        return
+    service = workspace(tmp_path)
+    url = "https://mail.example.invalid/mcp"
+    monkeypatch.setattr(remotes, "probe", lambda url: ("oauth", parse_challenge(challenge)))
+    with pytest.raises(Diagnostic, match="MAILBOX_BINDING_INVALID"):
+        service.remotes.add(TOKEN, url, "mail_ops", "ops-mail")
+    # Static enrollment is rejected on the authenticated server identity.
+    def listing(record, alias, auth):
+        return service.remotes.snapshot(record, alias, {}, SimpleNamespace(
+            server_info={"name": "orcheo-mail"}, version="2025-11-25"))
+    monkeypatch.setattr(service.remotes, "listing", listing)
+    with pytest.raises(Diagnostic, match="MAILBOX_BINDING_INVALID"):
+        service.remotes.add(TOKEN, url, "mail_ops", "ops-mail", "synthetic-token")
+
+
+def test_worker_checks_the_frozen_token_after_preparation(monkeypatch):
+    from types import SimpleNamespace
+    from orcheo import mailbox_integration
+    from orcheo.core import Diagnostic
+    from orcheo.remote import HTTPSession
+    from orcheo.worker import LiveExecutor
+
+    transport = HTTPSession.__new__(HTTPSession)
+    transport.call = object()
+    transport.call_header = "Bearer other"
+    assert transport.prepared_header() == "Bearer other"
+    transport.call = None
+    with pytest.raises(Diagnostic, match="MCP_TOOL_NOT_VERIFIED"):
+        transport.prepared_header()
+
+    class Session:
+        server_info = {"name": "orcheo-mail"}
+
+        def header(self):
+            return "Bearer original"
+
+        def prepare(self, *args):
+            pass
+
+        def prepared_header(self):
+            return "Bearer other"
+
+    checked = []
+    def verify(binding, workspace, header):
+        checked.append(header)
+        if header != "Bearer original":
+            raise Diagnostic("MAILBOX_BINDING_INVALID")
+
+    monkeypatch.setattr(mailbox_integration, "dispatch", verify)
+    executor = LiveExecutor.__new__(LiveExecutor)
+    executor.sessions = {}
+    executor.deadline = time.monotonic() + 60
+    executor.service = SimpleNamespace(workspace="ws_one",
+        remotes=SimpleNamespace(session=lambda *a, **k: Session()))
+    definition = {"tool": "mail.send_email", "pin": {
+        "connectionId": "conn_one", "contractFingerprint": "fp"}}
+    with pytest.raises(Diagnostic, match="MAILBOX_BINDING_INVALID"):
+        executor.prepare_remote(definition, {"mailbox": {}}, {})
+    assert checked == ["Bearer original", "Bearer other"]

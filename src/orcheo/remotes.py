@@ -479,6 +479,7 @@ class Remotes:
 
     @staticmethod
     def snapshot(record, alias, tools, session):
+        mailbox_integration.check_session(record, session)
         generated = manifest(
             record["package"], alias, tools,
             github_triage=github_pr.oauth_connection(record),
@@ -686,6 +687,7 @@ class Remotes:
         kind, value = probe(url)
         host = urlsplit(url).hostname
         if kind == "oauth":
+            mailbox_integration.check_challenge(value)
             offered = self.protected_resource(url, value) is not None
             return {
                 "url": url,
@@ -693,6 +695,7 @@ class Remotes:
                 "package": propose(None, host, taken),
             }
         try:
+            mailbox_integration.check_session({}, value)
             name = value.server_info.get("name")
             tools = len(value.tools)
         finally:
@@ -817,6 +820,7 @@ class Remotes:
         else:
             kind, value = probe(url)
             if kind == "oauth":
+                mailbox_integration.check_challenge(value)
                 if self.protected_resource(url, value) is None:
                     raise Diagnostic("TOKEN_REQUIRED")
                 record["auth"] = "oauth"

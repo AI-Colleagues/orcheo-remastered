@@ -21,6 +21,8 @@ from .background import (
 )
 
 TASK = "orcheo.run.dispatch"
+RECOVER_TASK = "orcheo.worker.recover"
+RECOVERY_RETRY_SECONDS = 30
 MAINTENANCE_TASK = "orcheo.maintenance.expire"
 MAINTENANCE_SECONDS = 3600
 QUEUE = "orcheo.runs"
@@ -38,7 +40,7 @@ def route_task(name, args, kwargs, options, **_):
     if name == TASK:
         workspace, _ = task_ids(*args, **kwargs)
         return {"queue": workspace_queue(workspace)}
-    if name == MAINTENANCE_TASK:
+    if name in (MAINTENANCE_TASK, RECOVER_TASK):
         workspace, = args
         return {"queue": workspace_queue(workspace)}
     return None
@@ -107,7 +109,8 @@ def configure_service_logging():
 
 
 def create_app(settings=None, *, run_handler=None, maintenance_handler=None,
-               schedule_handler=None, next_due=None, maintenance_interval=None):
+               schedule_handler=None, next_due=None, maintenance_interval=None,
+               recovery_handler=None):
     """Build the transport. A handler must own supervision and atomic ID claims.
 
     The default handler fails closed. It never invokes a workflow. Duplicate
@@ -176,6 +179,22 @@ def create_app(settings=None, *, run_handler=None, maintenance_handler=None,
             raise RuntimeError("Maintenance failed") from None
         return None
 
+    @app.task(name=RECOVER_TASK, ignore_result=True, shared=False, lazy=False)
+    def recover(workspace):
+        # This control task runs in the same solo consumer as dispatch. It
+        # cannot overlap a workflow or replace the worker's ownership slot.
+        workspace_queue(workspace)
+        if recovery_handler is None:
+            raise RuntimeError("Worker recovery is not enabled")
+        try:
+            if not recovery_handler(workspace):
+                send_recovery(app, workspace, countdown=RECOVERY_RETRY_SECONDS)
+        except Exception:
+            # A failed retry publication could strand recovery. Exit so the
+            # supervisor starts a new owner and schedules it again.
+            raise SystemExit(1) from None
+        return None
+
     return app
 
 
@@ -190,6 +209,12 @@ def send_maintenance(app, workspace):
     if not isinstance(workspace, str) or not WORKSPACE_ID.fullmatch(workspace):
         raise ValueError("Invalid workspace ID")
     app.send_task(MAINTENANCE_TASK, args=[workspace], queue=workspace_queue(workspace), retry=False)
+
+
+def send_recovery(app, workspace, *, countdown=0):
+    """Schedule an idempotent recovery check on the owner's solo queue."""
+    app.send_task(RECOVER_TASK, args=[workspace], queue=workspace_queue(workspace),
+                  countdown=countdown, retry=False)
 
 
 class OrcheoBeat(Scheduler):

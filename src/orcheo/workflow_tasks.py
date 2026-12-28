@@ -3,7 +3,9 @@
 from functools import lru_cache
 
 from .background import next_schedule
-from .celery_app import MAINTENANCE_SECONDS, configure_service_logging, create_app, workspace_queue
+from .celery_app import (
+    MAINTENANCE_SECONDS, configure_service_logging, create_app, send_recovery, workspace_queue,
+)
 from .core import Diagnostic
 from .reminders import next_reminder_due
 from .triggers import ScheduleOwner
@@ -72,7 +74,12 @@ def worker_app(service, worker):
         except Exception:
             raise SystemExit(1) from None
 
-    return create_app(run_handler=handle, maintenance_handler=maintain)
+    def recover(workspace):
+        if workspace != service.workspace:
+            raise ValueError("Workspace mismatch")
+        return worker.prepare()
+
+    return create_app(run_handler=handle, maintenance_handler=maintain, recovery_handler=recover)
 
 
 def serve_worker(service, *, synthetic=False, once=False):
@@ -87,6 +94,12 @@ def serve_worker(service, *, synthetic=False, once=False):
     # A solo consumer keeps the slot, DB session and all tool descendants in
     # the systemd execution group. No independent Celery child can outlive it.
     with worker.ownership():
+        if not worker.recovered:
+            # A paused startup has no run delivery to wake it on resume.
+            try:
+                send_recovery(celery, service.workspace)
+            except Exception:
+                raise SystemExit(1) from None
         celery.worker_main([
             "--quiet", "worker", "--pool=solo", "--concurrency=1", "--loglevel=WARNING",
             "--queues=" + workspace_queue(service.workspace),

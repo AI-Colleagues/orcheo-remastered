@@ -76,6 +76,88 @@ def test_maintenance_task_expires_once_even_while_paused(tmp_path):
 
 
 @needs_database
+@pytest.mark.skipif(
+    not os.environ.get("ORCHEO_TEST_REDIS_URL"), reason="requires disposable Redis"
+)
+def test_paused_worker_recovers_interrupted_write_on_resume_without_deliveries(tmp_path):
+    import json
+    import subprocess
+    import sys
+    import time
+
+    from cryptography.fernet import Fernet
+
+    key = Fernet.generate_key()
+    service, _, exports = environment(tmp_path, key=key)
+    published = publish(service)
+    compatibility(service)
+    run, _, _ = submit(service, published)
+    worker = Worker(service, synthetic=True)
+    with worker.ownership():
+        claimed, _ = worker.claim(run["id"])
+        with service.storage.transaction(write=True, session=worker.session) as (conn, _, _):
+            claimed["steps"]["save"] = {
+                "step": "save", "effect": "write", "state": "dispatching",
+            }
+            service.update_run(conn, claimed)
+    admin = lambda conn: service.authorize(conn, TOKEN, "administer")  # noqa: E731
+    service.storage.pause(admin, True)
+    profiles = tmp_path / "profiles.json"
+    profiles.write_text(json.dumps({"profiles": service.profiles}))
+    marker = tmp_path / "retry-observed"
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": os.environ.get("HOME", ""),
+        "ORCHEO_DSN": os.environ["ORCHEO_TEST_DSN"],
+        "ORCHEO_WORKSPACE": service.workspace,
+        "ORCHEO_STATE_DIR": str(service.storage.directory),
+        "ORCHEO_PAYLOAD_KEY": key.decode(),
+        "ORCHEO_PROFILES": str(profiles),
+        "ORCHEO_BROKER_URL": os.environ["ORCHEO_TEST_REDIS_URL"],
+        "TEST_PREFIX": "test_" + service.workspace + ":",
+        "TEST_MARKER": str(marker),
+    }
+    # Observe a real paused retry and shorten its delay for this test only.
+    script = REDIS_PROCESS.replace(
+        "from orcheo.workflow_tasks import",
+        '''celery_app.RECOVERY_RETRY_SECONDS = 1
+original_recovery = celery_app.send_recovery
+def observe_recovery(app, workspace, *, countdown=0):
+    if countdown:
+        from pathlib import Path
+        Path(os.environ["TEST_MARKER"]).touch()
+    return original_recovery(app, workspace, countdown=countdown)
+celery_app.send_recovery = observe_recovery
+from orcheo.workflow_tasks import''',
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, "worker"], env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not marker.exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.1)
+        assert service.get_run(TOKEN, run["id"])["state"] == "running"
+        service.storage.pause(admin, False)
+        while service.get_run(TOKEN, run["id"])["state"] == "running":
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.1)
+        recovered = service.get_run(TOKEN, run["id"])
+        assert recovered["state"] == "unknown"
+        assert recovered["steps"][0]["state"] == "unknown"
+        assert not (exports / "attempts").exists()
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+@needs_database
 def test_redelivery_claims_only_the_named_run_and_never_repeats_a_write(tmp_path):
     service, _, exports = environment(tmp_path)
     published = publish(service)
@@ -227,8 +309,16 @@ def test_real_beat_and_supervised_worker_execute_queued_and_scheduled_runs(tmp_p
     published = publish(service)
     compatibility(service)
     manual, _, reviewed = submit(service, published)
-    service.triggers.clock = lambda: datetime.now(timezone.utc) - timedelta(minutes=1)
     trigger = schedule(service, published, reviewed, cron="* * * * *")
+    # Set a due time within the grace period independently of the minute
+    # boundary and the time needed to start the two subprocesses.
+    due = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+    with service.storage.transaction(write=True) as (conn, _, _):
+        conn.execute(
+            "UPDATE triggers SET record=jsonb_set(record, '{schedule,next}', to_jsonb(%s::text)) "
+            "WHERE workspace_id=%s AND id=%s",
+            (due, service.workspace, trigger["id"]),
+        )
     profiles = tmp_path / "profiles.json"
     profiles.write_text(json.dumps({"profiles": service.profiles}))
     env = {
@@ -254,15 +344,16 @@ def test_real_beat_and_supervised_worker_execute_queued_and_scheduled_runs(tmp_p
         while time.monotonic() < deadline:
             assert all(proc.poll() is None for proc in processes)
             firings = service.triggers.firings(TOKEN, trigger["id"])["firings"]
-            if firings and service.get_run(TOKEN, firings[0]["run"])["state"] == "succeeded":
+            started = [f for f in firings if f["outcome"] == "started" and f["run"]]
+            if started and service.get_run(TOKEN, started[0]["run"])["state"] == "succeeded":
                 break
             time.sleep(0.1)
         else:
             pytest.fail("Beat and worker did not complete the scheduled run")
         assert service.get_run(TOKEN, manual["id"])["state"] == "succeeded"
-        assert firings[0]["outcome"] == "started"
+        assert started[0]["outcome"] == "started"
         assert (exports / "latest.md").read_text() == "Improved search."
-        assert service.get_run(TOKEN, firings[0]["run"])["recipe"] == RECIPE
+        assert service.get_run(TOKEN, started[0]["run"])["recipe"] == RECIPE
     finally:
         for proc in processes:
             proc.terminate()

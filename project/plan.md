@@ -1124,3 +1124,6 @@ notifications.
 - [x] Isolate unreadable credentials from connection views and refresh scans.
       Verify key diagnostics and explicit disconnect recovery before a new
       authorization with mixed synthetic keys (2026-12-28).
+- [x] Report revocation as confirmed only when every current and deferred
+      token is accepted. Verify partial failures and best-effort cleanup
+      with synthetic providers and PostgreSQL (2026-12-28).

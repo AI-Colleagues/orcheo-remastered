@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import re
 import secrets
 import threading
@@ -1451,12 +1452,14 @@ class Remotes:
                 return {"connection": self.view(conn, current)}
 
     def revoke(self, value):
-        """Revoke tokens at the provider when it supports RFC 7009. Best
-        effort: the stored copy is deleted either way."""
+        """Try every token and confirm only if the provider accepted each one.
+
+        Cleanup deletes the stored copy even when revocation is unconfirmed.
+        """
         endpoint = value.get("revocationEndpoint")
-        if not isinstance(endpoint, str):
+        if not isinstance(endpoint, str) or not endpoint:
             return False
-        revoked = False
+        results = []
         for kind in ("refresh", "access"):
             if not value.get(kind):
                 continue
@@ -1471,10 +1474,10 @@ class Remotes:
                     headers=headers,
                     timeout=10,
                 )
-                revoked = revoked or status == 200
-            except Diagnostic:
-                pass
-        return revoked
+                results.append(status == 200)
+            except (Diagnostic, OSError, http.client.HTTPException):
+                results.append(False)
+        return bool(results) and all(results)
 
     def revoke_stored(self, value):
         """Revoke the current grant and any exchanges deferred to protect it."""
@@ -1483,7 +1486,7 @@ class Remotes:
             results.append(self.revoke(value))
         for discarded in value.get("_discarded", []):
             results.append(self.revoke(discarded))
-        return any(results) if results else None
+        return all(results) if results else None
 
     # Changes
 

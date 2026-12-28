@@ -1042,8 +1042,12 @@ under a new package name. A server whose tool schemas refer outside
 themselves can't be listed, because Orcheo never fetches a reference.
 
 **Disconnect** disables the connection, cancels pending sign-ins, revokes
-its tokens at the provider and deletes them. A callback or token replacement
-started before disconnect cannot restore the credentials. Signing in again or
+its tokens at the provider when supported and deletes them locally. Revocation
+is confirmed only when the provider accepts every token for the current and
+deferred grants. If the console reports that the provider didn't confirm
+revocation, revoke any remaining grants directly at the provider. A callback
+or token replacement started before disconnect cannot restore the credentials.
+Signing in again or
 replacing the token, then choosing **Enable**, reconnects it. A sign-in started
 after disconnect is preserved if cleanup is still waiting for a refresh.
 If cleanup was interrupted, re-enabling the connection leaves **Sign-in**

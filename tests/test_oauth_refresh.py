@@ -1,5 +1,6 @@
 """Background OAuth refresh against synthetic credentials and a synthetic provider."""
 
+import http.client
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -194,6 +195,86 @@ def test_retry_survives_restart_and_refusal_requires_sign_in(setup, monkeypatch)
     with pytest.raises(Diagnostic, match="SIGN_IN_REQUIRED"):
         restarted.load_credentials("connection")
     assert restarted.refresh_candidates() == []
+
+
+@pytest.mark.parametrize("failure", [503, Diagnostic("PROVIDER_UNAVAILABLE"), OSError(),
+                                     http.client.HTTPException()])
+@pytest.mark.parametrize("failed_token", ["current-refresh", "current-access",
+                                          "deferred-refresh", "deferred-access"])
+def test_revocation_requires_every_token_and_grant(setup, monkeypatch, failure, failed_token):
+    remotes, store, _, _, value = setup
+    current = {**value, "access": "current-access", "refresh": "current-refresh",
+               "revocationEndpoint": "https://example.test/revoke"}
+    deferred = {**current, "access": "deferred-access", "refresh": "deferred-refresh"}
+    calls = []
+
+    def provider(*args, **kwargs):
+        assert not getattr(store.local, "in_db", False)
+        token = kwargs["form"]["token"]
+        calls.append(token)
+        if token == failed_token:
+            if isinstance(failure, Exception):
+                raise failure
+            return failure, None
+        return 200, None
+
+    monkeypatch.setattr("orcheo.remotes.fetch", provider)
+    assert remotes.revoke_stored({**current, "_discarded": [deferred]}) is False
+    assert calls == ["current-refresh", "current-access", "deferred-refresh", "deferred-access"]
+
+
+def test_revocation_missing_endpoint_or_tokens_is_unconfirmed(setup, monkeypatch):
+    remotes, _, _, _, value = setup
+    grant = {**value, "revocationEndpoint": "https://example.test/revoke"}
+    calls = []
+    monkeypatch.setattr("orcheo.remotes.fetch",
+                        lambda *a, **k: (calls.append(k["form"]["token"]) or 200, None))
+    for endpoint in (None, "", 42):
+        calls.clear()
+        assert remotes.revoke_stored({**grant, "_discarded": [
+            {**grant, "revocationEndpoint": endpoint}, grant,
+        ]}) is False
+        assert calls == [value["refresh"], value["access"]] * 2
+    assert remotes.revoke({"revocationEndpoint": grant["revocationEndpoint"]}) is False
+    assert remotes.revoke_stored({"kind": "token", "access": "static"}) is None
+    assert remotes.revoke_stored({**grant, "_discarded": [grant]}) is True
+
+
+def test_disconnect_reports_partial_revocation_and_deletes_credentials(tmp_path, monkeypatch):
+    import os
+
+    if not os.environ.get("ORCHEO_TEST_DSN"):
+        pytest.skip("requires disposable PostgreSQL")
+    from remote_server import RemoteServer
+    from test_remote import TOKEN, sign_in, store_test_credentials, workspace
+
+    service = workspace(tmp_path)
+    remotes = service.remotes
+    with RemoteServer(auth="oauth") as server:
+        connection = remotes.add(TOKEN, server.url, "tracker", "tracker")["id"]
+        sign_in(service, connection)
+        deferred = remotes.load_credentials(connection)
+        sign_in(service, connection)
+        current = remotes.load_credentials(connection)
+        store_test_credentials(remotes, connection, {**current, "_discarded": [deferred]})
+        calls = []
+
+        def provider(*args, **kwargs):
+            token = kwargs["form"]["token"]
+            calls.append(token)
+            return (200 if token in (current["refresh"], current["access"]) else 503), None
+
+        monkeypatch.setattr("orcheo.remotes.fetch", provider)
+        result = remotes.disconnect(TOKEN, connection)
+        assert result["revoked"] is False
+        assert result["connection"]["enabled"] is False
+        assert calls == [current["refresh"], current["access"], deferred["refresh"], deferred["access"]]
+        with remotes.db() as conn:
+            assert conn.execute(
+                "SELECT 1 FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
+                (service.workspace, connection),
+            ).fetchone() is None
+        assert all(token not in str(result) for token in calls)
 
 
 def test_interrupted_disconnects_do_not_starve_refresh_or_report_active(setup, monkeypatch):

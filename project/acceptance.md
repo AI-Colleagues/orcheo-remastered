@@ -353,3 +353,14 @@ connections refresh, unreadable sign-ins appear required, and doctor reports
 the mismatch. The tests cover refusal before an OAuth exchange, recovery by
 disconnecting and signing in again, and preservation of a newer credential
 encrypted under another key during delayed disconnect cleanup.
+
+## ORCH-131 · Partial revocation reporting
+
+On 2026-12-28, the locked Python 3.12 suite passed 981 tests, skipped 75 and
+deselected the environment example on disposable loopback PostgreSQL 17 and
+Redis 7. The focused OAuth suite passed 29 tests. Synthetic provider responses
+cover failures and exceptions for each current and deferred token, missing
+endpoints, and disconnect cleanup after partial revocation. The LangGraph
+semantics check passed 9 tests. Ruff F/E9, JavaScript syntax and the diff check
+passed. Chromium, platform checks and opt-in physical restore drills remain
+skipped.

@@ -1255,8 +1255,11 @@ credential, as [administration](#administration) describes.
   connection ID or policy version, so existing revisions run again without
   republishing. It doesn't revoke the replaced tokens: a provider may return
   the same refresh token, or end the whole grant when one token is revoked.
-  Disconnecting revokes the tokens at the provider when it supports
-  [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009) and deletes them. A
+  Disconnecting attempts to revoke every token of the current and deferred
+  grants when the provider supports
+  [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009), then deletes the stored
+  credentials. Revocation is confirmed only when every token request succeeds.
+  A missing endpoint or any failed request leaves revocation unconfirmed. A
   restored database can hold refresh tokens the provider has since
   replaced; the first failed refresh then asks for a new sign-in.
 - **Replace a static token.** An administrator enters a new one on the

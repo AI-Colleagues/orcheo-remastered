@@ -17,9 +17,11 @@ from .core import MAX_BYTES, Diagnostic, parse_json
 from .catalog import Catalog
 from .mcp_server import (
     EVENTS_URI,
+    REMINDERS_URI,
     INSTRUCTIONS,
     INVALID_PARAMS,
     INVALID_REQUEST,
+    INTERNAL_ERROR,
     METHOD_NOT_FOUND,
     ProtocolError,
     LEGACY_VERSIONS,
@@ -58,6 +60,7 @@ class Subscription:
         self.actor = actor
         self.token = token
         self.honored = honored
+        self.reminder_marker = None
 
 
 def listen(server, message, caller, token, legacy):
@@ -82,9 +85,17 @@ def listen(server, message, caller, token, legacy):
     if not isinstance(uris, list) or not all(isinstance(uri, str) for uri in uris):
         return error(id, INVALID_PARAMS, "resourceSubscriptions must list URIs")
     honored = {}
-    if EVENTS_URI in uris and "read" in caller["permissions"]:
-        honored["resourceSubscriptions"] = [EVENTS_URI]
-    return Subscription(id, caller["actor"], token, honored)
+    if "read" in caller["permissions"]:
+        allowed = [uri for uri in (EVENTS_URI, REMINDERS_URI) if uri in uris]
+        if allowed:
+            honored["resourceSubscriptions"] = allowed
+    subscription = Subscription(id, caller["actor"], token, honored)
+    if REMINDERS_URI in honored.get("resourceSubscriptions", []):
+        try:
+            subscription.reminder_marker = server.service.reminders.marker(token)
+        except Diagnostic:
+            return error(id, INTERNAL_ERROR, "Reminder resource unavailable")
+    return subscription
 
 
 class RemoteServer(Server):

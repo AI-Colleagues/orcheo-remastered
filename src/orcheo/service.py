@@ -56,6 +56,7 @@ from .events import (
     record_event,
     run_finished,
 )
+from .reminders import Reminders
 from .remotes import Remotes, is_remote, safe_remote
 from .runtime import test_fixtures
 from .schemas import caller_checks
@@ -166,6 +167,7 @@ class Service:
         # And this with its limit on requests that wait.
         self.waits = Waits()
         self.triggers = Triggers(self)
+        self.reminders = Reminders(self)
         self.remotes = Remotes(
             self, credential_key, public_url, clients=oauth_clients
         )

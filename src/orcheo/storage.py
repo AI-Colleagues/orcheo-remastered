@@ -18,6 +18,7 @@ from .background import SCHEMA as BACKGROUND_SCHEMA
 from .core import Diagnostic, canonical, conflict, new_id, parse_json
 from .events import SCHEMA as EVENTS_SCHEMA
 from .events import record_event, run_finished
+from .reminders import SCHEMA as REMINDERS_SCHEMA
 from .remotes import SCHEMA as REMOTES_SCHEMA
 from .triggers import SCHEMA as TRIGGERS_SCHEMA
 from .triggers import pause_all as pause_triggers
@@ -167,7 +168,7 @@ TABLES = (
     "package_contracts", "packages", "auth_challenges", "auth_sessions",
     "auth_used_refresh_tokens", "oauth_clients", "oauth_requests", "events",
     "triggers", "firings", "remote_snapshots", "remote_credentials",
-    "remote_sign_ins", "run_publications",
+    "remote_sign_ins", "reminders", "reminder_deliveries", "run_publications",
 )
 # Roles used by hosted PostgreSQL web APIs such as Supabase.
 WEB_API_ROLES = ("anon", "authenticated", "service_role")
@@ -338,10 +339,11 @@ class Storage:
             conn.execute(EVENTS_SCHEMA)
             conn.execute(TRIGGERS_SCHEMA)
             conn.execute(REMOTES_SCHEMA)
+            conn.execute(REMINDERS_SCHEMA)
             conn.execute(BACKGROUND_SCHEMA)
             protect_tables(conn)
             conn.execute(
-                "INSERT INTO schema_migrations(version) VALUES (1), (2), (3), (4), (5), (6) ON CONFLICT DO NOTHING"
+                "INSERT INTO schema_migrations(version) VALUES (1), (2), (3), (4), (5), (6), (8) ON CONFLICT DO NOTHING"
             )
         # Backfill through the workspace history fence. Each workspace runs
         # its own migration with its own independently stored history head.

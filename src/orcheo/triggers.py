@@ -1227,7 +1227,9 @@ class Scheduler:
     def tick(self):
         if not self.leader():
             return []
-        return self.service.triggers.fire_due(self.clock(), conn=self.conn)
+        moment = self.clock()
+        self.service.reminders.fire_due(moment)
+        return self.service.triggers.fire_due(moment, conn=self.conn)
 
     def close(self):
         if self.conn is not None:

@@ -73,6 +73,14 @@ DIALECT_RESOURCE = {
     "mimeType": "text/markdown",
 }
 DIALECT_GUIDE = files("orcheo").joinpath("dialect.md").read_text(encoding="utf-8")
+REMINDERS_URI = "orcheo://reminders/due"
+REMINDERS_RESOURCE = {
+    "uri": REMINDERS_URI,
+    "name": "due-reminders",
+    "title": "Your due reminders",
+    "description": "Your recent reminder deliveries. Subscribe for changes or use list_due_reminders to page through history.",
+    "mimeType": "application/json",
+}
 EVENTS_URI = "orcheo://events"
 EVENTS_RESOURCE = {
     "uri": EVENTS_URI,
@@ -189,6 +197,9 @@ HINTS = {
     "WORKSPACE_PAUSE_REQUIRED": "Pause execution first with pause_execution.",
     "EVENT_CURSOR_STALE": "The workspace was restored since this cursor was issued. Call list_events with the cursor in this diagnostic, and reread any run you were following.",
     "INVALID_EVENT_CURSOR": "Pass a cursor exactly as list_events returned it, or omit it for the most recent events.",
+    "INVALID_REMINDER": "Supply a nonempty message and a future calendar occurrence using dtstart, an IANA timezone and an optional RRULE.",
+    "REMINDER_NOT_FOUND": "Call list_reminders for your own reminder IDs.",
+    "REMINDER_INACTIVE": "Create a new reminder; completed and cancelled reminders cannot be edited.",
     "TRIGGER_NOT_FOUND": "Call list_triggers for the workspace's trigger IDs.",
     "WEBHOOK_REQUIRES_CONSOLE": "Webhooks and their secrets are managed in the console. Agents can create schedules and pause, resume, re-point or delete any trigger.",
     "INVALID_SCHEDULE": "Use a local DTSTART, IANA timezone and optional supported RRULE, or a five-field cron expression, as reason explains.",
@@ -644,6 +655,64 @@ def get_run(server, args, cancelled):
                     break
                 run = server.api("GET", path)
     return run
+
+
+REMINDER_ID = {"type": "string", "pattern": "^rem_[0-9a-f]{32}$"}
+REMINDER_MESSAGE = {"type": "string", "minLength": 1, "maxLength": 4000}
+REMINDER_SCHEDULE = {
+    "type": "object", "additionalProperties": False,
+    "properties": {
+        "dtstart": {"type": "string", "description": "Local ISO date and time without an offset."},
+        "timezone": {"type": "string", "description": "IANA timezone, e.g. Europe/Amsterdam."},
+        "rrule": {"type": "string", "maxLength": 512, "description": "Optional RFC 5545 recurrence rule."},
+    },
+    "required": ["dtstart", "timezone"],
+    "description": "A local start time and timezone, with an optional RRULE for recurrence.",
+}
+
+
+@tool("create_reminder", "Create reminder", "execute",
+      "Create a private reminder for the current actor. Due reminders fire even when disconnected.",
+      {"message": REMINDER_MESSAGE, "schedule": REMINDER_SCHEDULE}, ["message", "schedule"],
+      changes(destructive=False, idempotent=False))
+def create_reminder(server, args, cancelled):
+    return server.api("POST", "/reminders", args)
+
+
+@tool("list_reminders", "List reminders", "read",
+      "List your reminders, including completed and cancelled reminders.")
+def list_reminders(server, args, cancelled):
+    return server.api("GET", "/reminders")
+
+
+@tool("get_reminder", "Inspect reminder", "read", "Inspect one of your reminders.",
+      {"id": REMINDER_ID}, ["id"])
+def get_reminder(server, args, cancelled):
+    return server.api("GET", "/reminders/" + args["id"])
+
+
+@tool("update_reminder", "Update reminder", "execute",
+      "Change the message or schedule of an active reminder.",
+      {"id": REMINDER_ID, "message": REMINDER_MESSAGE, "schedule": REMINDER_SCHEDULE},
+      ["id"], changes(destructive=False, idempotent=False))
+def update_reminder(server, args, cancelled):
+    return server.api("POST", "/reminders/" + args["id"] + "/update",
+                      {k: v for k, v in args.items() if k != "id"})
+
+
+@tool("cancel_reminder", "Cancel reminder", "execute",
+      "Stop future firings of your reminder. Existing deliveries remain available.",
+      {"id": REMINDER_ID}, ["id"], changes(destructive=True, idempotent=True))
+def cancel_reminder(server, args, cancelled):
+    return server.api("POST", "/reminders/" + args["id"] + "/cancel", {})
+
+
+@tool("list_due_reminders", "List due reminders", "read",
+      "Read your delivered reminders, newest first. Pass next_before as before to page back.",
+      {"limit": {"type": "integer", "minimum": 1, "maximum": 200},
+       "before": {"type": "integer", "minimum": 1, "maximum": 999999999999999999}})
+def list_due_reminders(server, args, cancelled):
+    return server.api("GET", "/reminders/due?" + urlencode(args))
 
 
 @tool(
@@ -1124,7 +1193,9 @@ def listing(granted):
     return [
         entry
         for entry in TOOLS.values()
-        if entry.permission is None or granted is None or entry.permission in granted
+        if (entry.permission is None or granted is None or entry.permission in granted)
+        and (granted is None or "read" in granted or entry.name not in
+             ("create_reminder", "update_reminder", "cancel_reminder"))
     ]
 
 
@@ -1256,6 +1327,7 @@ class Server:
         self.slots = threading.Semaphore(CONCURRENCY)
         self.channel = False
         self.subscriptions = {}
+        self.reminder_markers = {}
         self.follower = None
         self.stop_following = threading.Event()
         self.cursor = "latest"
@@ -1445,6 +1517,39 @@ class Server:
             )
             self.follower.start()
 
+    def follow_reminders(self):
+        """Stdio has no shared notifier. Poll only the caller's delivery marker."""
+        with self.guard:
+            if getattr(self, "reminder_follower", None) is not None:
+                return
+            self.reminder_follower = threading.Thread(
+                target=self.poll_reminders, daemon=True
+            )
+            self.reminder_follower.start()
+
+    def poll_reminders(self):
+        while not self.stop_following.is_set():
+            try:
+                with self.guard:
+                    observed = self.reminder_markers.copy()
+                current = self.api("GET", "/reminders/marker", timeout=10)["marker"]
+                # Each subscription starts at its own acknowledged snapshot.
+                # A poll may have consumed an update before a new listener
+                # registers; a shared cursor would lose that listener's update.
+                with self.guard:
+                    targets = []
+                    for id, marker in observed.items():
+                        if self.reminder_markers.get(id) == marker and current != marker:
+                            targets.append(id)
+                            self.reminder_markers[id] = current
+                for id in targets:
+                    self.send({"jsonrpc": "2.0", "method": "notifications/resources/updated",
+                               "params": {"_meta": {SUBSCRIPTION_KEY: id}, "uri": REMINDERS_URI}})
+            except Exception:
+                # A disconnected API is retried; never include private content in notifications.
+                pass
+            self.stop_following.wait(2)
+
     def on_cursor(self, cursor):
         self.cursor = cursor
 
@@ -1470,7 +1575,8 @@ class Server:
         with self.guard:
             self.update_timer = None
             self.last_update = time.monotonic()
-            targets = list(self.subscriptions)
+            targets = [id for id, wanted in self.subscriptions.items()
+                       if EVENTS_URI in wanted.get("resourceSubscriptions", [])]
         for id in targets:
             self.send(
                 {
@@ -1492,19 +1598,36 @@ class Server:
         if not isinstance(uris, list) or not all(isinstance(uri, str) for uri in uris):
             raise ProtocolError(INVALID_PARAMS, "resourceSubscriptions must list URIs")
         honored = {}
-        if EVENTS_URI in uris and self.can_read():
-            honored["resourceSubscriptions"] = [EVENTS_URI]
-        self.send(
-            {
-                "jsonrpc": "2.0",
-                "method": "notifications/subscriptions/acknowledged",
-                "params": {"_meta": {SUBSCRIPTION_KEY: id}, "notifications": honored},
-            }
-        )
-        if honored:
-            with self.guard:
+        allowed = [uri for uri in (EVENTS_URI, REMINDERS_URI) if uri in uris and self.can_read()]
+        if allowed:
+            honored["resourceSubscriptions"] = allowed
+        marker = None
+        if REMINDERS_URI in allowed:
+            try:
+                marker = self.api("GET", "/reminders/marker", timeout=10)["marker"]
+            except Exception:
+                raise ProtocolError(INTERNAL_ERROR, "Reminder resource unavailable") from None
+        # Pollers take guard when selecting recipients. Hold it through the
+        # acknowledgment and registration so no update can slip between them.
+        with self.guard:
+            self.send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/subscriptions/acknowledged",
+                    "params": {"_meta": {SUBSCRIPTION_KEY: id}, "notifications": honored},
+                }
+            )
+            if honored:
                 self.subscriptions[id] = honored
-            self.follow()
+            if REMINDERS_URI in allowed:
+                self.reminder_markers[id] = marker
+            else:
+                self.reminder_markers.pop(id, None)
+        if honored:
+            if EVENTS_URI in allowed:
+                self.follow()
+            if REMINDERS_URI in allowed:
+                self.follow_reminders()
 
     def can_read(self):
         return TOOLS["list_events"] in self.visible()
@@ -1516,6 +1639,10 @@ class Server:
                     {"uri": DIALECT_URI, "mimeType": "text/markdown", "text": DIALECT_GUIDE}
                 ]
             }
+        if params.get("uri") == REMINDERS_URI and self.can_read():
+            page = self.api("GET", "/reminders/due")
+            return {"contents": [{"uri": REMINDERS_URI, "mimeType": "application/json",
+                                  "text": json.dumps(page, ensure_ascii=False, separators=(",", ":"))}]}
         if params.get("uri") != EVENTS_URI or not self.can_read():
             raise ProtocolError(-32002, "Resource not found", {"uri": params.get("uri")})
         try:
@@ -1583,13 +1710,19 @@ class Server:
         elif method == "tools/list":
             body = self.list_tools(params, modern)
         elif method == "resources/list":
-            body = {"resources": [DIALECT_RESOURCE] + ([EVENTS_RESOURCE] if self.can_read() else [])}
+            body = {"resources": [DIALECT_RESOURCE] + ([EVENTS_RESOURCE, REMINDERS_RESOURCE] if self.can_read() else [])}
         elif method == "resources/templates/list":
             body = {"resourceTemplates": []}
         elif method == "resources/read":
             body = self.read_resource(params)
         else:
             body = self.call_tool(params, cancelled)
+        if modern and method in ("resources/list", "resources/templates/list", "resources/read"):
+            private = method == "resources/list" or (
+                method == "resources/read" and params.get("uri") != DIALECT_URI
+            )
+            body.update(ttlMs=0 if private else LIST_TTL_MS,
+                        cacheScope="private" if private else "public")
         return reply(id, self.shape(body, modern))
 
     def notify(self, method, params):
@@ -1598,6 +1731,7 @@ class Server:
             if valid_id(target):
                 with self.guard:
                     self.subscriptions.pop(target, None)
+                    self.reminder_markers.pop(target, None)
                     event = self.inflight.get(target)
                 if event is not None:
                     event.set()

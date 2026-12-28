@@ -1067,6 +1067,38 @@ Adding, signing in, listing again, changing, disconnecting and removing are
 recorded in the audit log. `orcheo doctor` checks that `ORCHEO_CREDENTIAL_KEY` reads
 every stored sign-in, without contacting the servers.
 
+## Agent reminders
+
+The Celery scheduler fires reminders while agents are disconnected. Keep the
+scheduler and worker running and apply migrations when upgrading. Reminders are
+private to the actor who created them and the current workspace; read and
+execute access are needed to create, edit or cancel, and read access to inspect.
+Messages and delivery snapshots use the workspace payload key. Back up that key
+with the same care as run payloads.
+
+An agent can create several reminders with a schedule such as
+`{"dtstart":"2030-01-01T09:00:00","timezone":"Europe/Amsterdam"}` or
+`{"dtstart":"2030-01-07T09:00:00","timezone":"Europe/Amsterdam","rrule":"FREQ=WEEKLY;BYDAY=MO"}`.
+The start is local time in the specified IANA timezone. Omitting the rule
+creates a one-off reminder. After downtime, a recurring reminder records one
+outstanding delivery and resumes after the current time. Cancellation stops
+future firings; past deliveries remain available and are not automatically
+pruned. If a recurring schedule becomes invalid after a timezone database
+change, its last due delivery is retained and the reminder is marked invalid.
+Update its schedule to resume it or cancel it.
+
+MCP 2026-07-28 clients may use subscriptions/listen for
+`orcheo://reminders/due`. An updated notification tells the client to read
+the resource; it carries no message. The HTTP stream and stdio polling can
+coalesce updates. Older clients, or clients without subscriptions, can call
+list_due_reminders. After reconnecting, inspect the history to recover
+missed notifications. Use its next_before cursor to page older deliveries.
+Delivery sequence numbers and cursors are local to the signed-in actor and
+workspace. Keep cursors with the authorization context that returned them.
+Modern clients receive private, immediately stale cache hints for reminder
+and event reads and for resource discovery. Keep cached responses scoped to
+the authorization context.
+
 ## Schedules and webhooks
 
 A trigger runs one published revision on a calendar or legacy cron schedule or on each verified

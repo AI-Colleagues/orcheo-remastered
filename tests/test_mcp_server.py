@@ -63,6 +63,9 @@ READ = [
     "preview_revision",
     "list_runs",
     "get_run",
+    "list_reminders",
+    "get_reminder",
+    "list_due_reminders",
     "list_events",
     "list_connections",
 ]
@@ -372,7 +375,11 @@ def test_lists_only_tools_the_grant_allows(stub):
 
     stub.permissions = ["read", "execute"]
     operator = Server()
-    assert names(operator) == with_legacy(OFFLINE + READ + [
+    reminder_tools = [
+        "create_reminder", "list_reminders", "get_reminder",
+        "update_reminder", "cancel_reminder", "list_due_reminders",
+    ]
+    assert names(operator) == with_legacy(OFFLINE + READ[:7] + reminder_tools + READ[10:] + [
         "new_request_key",
         "submit_run",
         "cancel_run",

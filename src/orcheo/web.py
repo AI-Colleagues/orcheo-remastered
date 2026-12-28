@@ -54,6 +54,7 @@ from .core import (
     parse_json,
 )
 from .events import Notifier, Waits
+from .mcp_server import REMINDERS_URI
 from .mcp_http import Subscription
 from .mcp_server import CONCURRENCY
 from .triggers import HookRefused
@@ -837,9 +838,11 @@ class API:
             body = await self.body(request, 2 * self.limits.body)
         except BodyTimeout:
             return json_reply(408, {"error": "request_timeout"}, [("Connection", "close")])
+        generation = self.notifier.generation if self.notifier else None
+        marker = self.notifier.latest[:2] if self.notifier and self.notifier.latest else None
         reply = await self.run(self.mcp_reply, request, body)
         if isinstance(reply, tuple):
-            return self.subscription(*reply)
+            return self.subscription(*reply, generation=generation, event_marker=marker)
         if body.problem:
             reply.raw_headers += encode_headers([("Connection", "close")])
         return reply
@@ -1003,7 +1006,7 @@ class API:
         return json_reply(status, value, headers)
 
 
-    def subscription(self, listen, endpoint):
+    def subscription(self, listen, endpoint, *, generation, event_marker):
         """Answer subscriptions/listen with a stream: the acknowledgment, then
         at most one resource update a second while events arrive, then the
         request's result when the stream's lifetime ends."""
@@ -1023,9 +1026,10 @@ class API:
             return sse({"jsonrpc": "2.0", "method": method, "params": params})
 
         # Taken before the acknowledgment, so that every event after it counts.
-        subscribed = self.notifier.generation
+        subscribed = generation
 
         async def chunks(disconnected):
+            nonlocal event_marker
             try:
                 yield message(
                     "notifications/subscriptions/acknowledged",
@@ -1058,10 +1062,23 @@ class API:
                         if "read" not in caller["permissions"]:
                             break
                         last = loop.time()
-                        yield message(
-                            "notifications/resources/updated",
-                            {"_meta": meta, "uri": EVENTS_URI},
-                        )
+                        wanted = listen.honored.get("resourceSubscriptions", [])
+                        current = self.notifier.latest[:2] if self.notifier.latest else None
+                        if EVENTS_URI in wanted and current != event_marker:
+                            event_marker = current
+                            yield message(
+                                "notifications/resources/updated",
+                                {"_meta": meta, "uri": EVENTS_URI},
+                            )
+                        if REMINDERS_URI in wanted:
+                            try:
+                                marker = await self.run(self.service.reminders.marker, listen.token)
+                            except Diagnostic:
+                                break
+                            if marker != listen.reminder_marker:
+                                listen.reminder_marker = marker
+                                yield message("notifications/resources/updated",
+                                              {"_meta": meta, "uri": REMINDERS_URI})
                 if not disconnected.is_set():
                     yield sse(
                         {

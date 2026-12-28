@@ -912,6 +912,50 @@ Notifications are a prompt to look, never a source of truth. An agent reads
 the run with `get_run` before acting, and a missed notification is
 recovered by the next `list_events` call.
 
+## Persistent agent reminders
+
+The shared Celery scheduler checks private reminders alongside workflow schedules.
+A fenced transaction records each delivery
+and advances its schedule together. On restart, an overdue one-off fires
+once; an overdue recurring reminder records its oldest outstanding due time
+and resumes after the current time. The scheduler listens for committed schedule
+changes and waits until the next due time, with a bounded rescan after missed
+notifications. Reminders do not start workflows or depend on a connected client.
+
+The authenticated actor owns each reminder. Read and execute access are required to create, edit
+and cancel; read access lists and inspects only that actor's records in the
+current workspace. Messages and delivery snapshots are encrypted with the
+payload key. Delivery history survives cancellation and edits; it is not
+automatically pruned. Cancellation and firing serialize under the workspace
+lock. Identical reminders are independent.
+
+MCP exposes create_reminder, list_reminders, get_reminder, update_reminder,
+cancel_reminder and list_due_reminders. Schedules contain an explicit IANA
+timezone and a local ISO start time (dtstart), with an optional RRULE.
+A start without a rule fires once. Recurrences follow the shared calendar
+validation and daylight saving rules. The resource `orcheo://reminders/due` returns the
+most recent 50 deliveries; use list_due_reminders to page older deliveries.
+`GET /reminders/due` returns deliveries newest first with a `sequence` numbered
+from 1 within the authenticated actor and workspace. Pass `next_before` as
+`before` to retrieve older deliveries. The append-only history keeps these
+numbers stable across restarts. `GET /reminders/marker` returns the actor's
+delivery count, which changes only when that actor receives a delivery in the
+workspace. The database-wide sequence remains internal.
+Notifications contain only the resource URI and subscription ID. MCP
+2026-07-28 clients can request the resource through subscriptions/listen;
+stdio polls the actor's marker and HTTP uses the workspace notifier with a
+fresh authorization and actor marker check. Older initialized clients can
+use the tools and read the resource but cannot subscribe. Clients must
+reconnect and inspect history after a disconnect; notifications are hints
+and can be coalesced or missed.
+
+Modern resource lists and workspace resource reads carry private cache hints
+with a zero TTL. The static dialect and empty resource template list may be
+cached publicly. Legacy responses retain their original shape. Stdio holds the
+subscription lock through acknowledgment and registration. Each reminder
+subscription keeps its own marker; a poll only updates subscriptions present
+when it began, so a new subscription cannot miss a change consumed by another.
+
 ## Components and trust boundaries
 
 Use a shared Python AST compiler for local and service-side validation.
@@ -1887,13 +1931,12 @@ failure.
   When both cron day fields are restricted, either may match, and otherwise
   both must, as in Vixie cron. A field starting with `*` is unrestricted.
 - **Dispatch.** A firing is skipped while the trigger's previous run is
-  unfinished, while execution is paused or history unverified, and while
-  the service is down. The shared Celery scheduler wakes at the next due
-  time or after a committed schedule change and rescans at bounded intervals.
-  A firing found more than a minute after its due time is recorded
-  as missed. Missed firings are never made up. Resuming a paused schedule
-  starts from the next due time after now. The UTC due time identifies each
-  occurrence across restarts.
+  unfinished, while execution is paused or history unverified, or while the
+  service is down. The shared Celery scheduler wakes at the next due time or
+  after a committed schedule change and rescans at bounded intervals. A firing
+  found more than a minute after its due time is recorded as missed. Missed
+  firings are never made up. Resuming a paused schedule starts from the next
+  due time after now. The UTC due time identifies each occurrence across restarts.
 - **Webhook.** `POST /hooks/{trigger_id}` accepts a JSON delivery verified
   by the trigger's scheme: an HMAC-SHA256 of the raw body in a named header,
   with an optional prefix such as GitHub's `sha256=`, or the secret as a
@@ -2847,6 +2890,9 @@ that introduces it.
 | Code | Meaning |
 | --- | --- |
 | `INVALID_TRIGGER` | A trigger request or change isn't valid. |
+| `INVALID_REMINDER` | A reminder message, schedule or history cursor is invalid. |
+| `REMINDER_NOT_FOUND` | The caller has no reminder with that ID in this workspace. |
+| `REMINDER_INACTIVE` | A completed or cancelled reminder cannot be edited. |
 | `INVALID_SCHEDULE` | The calendar rule, start, timezone or legacy cron is invalid, or calendar evaluation exceeds its bound. |
 | `INVALID_WEBHOOK` | The webhook mapping isn't valid. |
 | `INVALID_WEBHOOK_SECRET` | A webhook secret isn't 16 to 256 printable ASCII characters, or was given for a schedule. |

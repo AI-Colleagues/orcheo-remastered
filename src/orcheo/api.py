@@ -511,6 +511,49 @@ def _events(call):
     )
 
 
+@API("GET", "/reminders")
+def _reminders(call):
+    query_params(call.query, set())
+    return call.service.reminders.list(call.token)
+
+
+@API("POST", "/reminders")
+def _create_reminder(call):
+    return call.service.reminders.create(call.token, call.body)
+
+
+@API("GET", "/reminders/due")
+def _due_reminders(call):
+    query = query_params(call.query, {"limit", "before"})
+    before = query.get("before")
+    if before is not None and not re.fullmatch(r"[0-9]{1,18}", before):
+        raise ValueError("Invalid cursor")
+    return call.service.reminders.due(
+        call.token, count(query.get("limit"), 50), int(before) if before else None
+    )
+
+
+@API("GET", "/reminders/marker")
+def _reminder_marker(call):
+    query_params(call.query, set())
+    return {"marker": call.service.reminders.marker(call.token)}
+
+
+@API("GET", "/reminders/{reminder}")
+def _get_reminder(call):
+    return call.service.reminders.get(call.token, call["reminder"])
+
+
+@API("POST", "/reminders/{reminder}/update")
+def _update_reminder(call):
+    return call.service.reminders.update(call.token, call["reminder"], call.body)
+
+
+@API("POST", "/reminders/{reminder}/cancel")
+def _cancel_reminder(call):
+    return call.service.reminders.cancel(call.token, call["reminder"])
+
+
 @API("GET", "/triggers")
 def _triggers(call):
     query_params(call.query, set())

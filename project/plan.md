@@ -1085,3 +1085,14 @@ handler and workflow schedule ownership.
 - [x] Add schedule notifications, bounded rescans and restart checks.
 - [x] Switch execution and scheduling ownership in ORCH-128. Verified with
       disposable PostgreSQL and Redis, supervised execution and cutover tests.
+
+## ORCH-112 · Private persistent reminders
+
+2026-12-28. Private reminders use the calendar schedule parser and shared
+scheduler deadline. The workspace actor owns each reminder and its encrypted
+delivery history.
+
+- [x] Add private creation, editing, cancellation, delivery history and MCP
+      resource notifications with authorization checks.
+- [x] Verify restart, scheduling, actor isolation and notification behavior on
+      disposable PostgreSQL and Redis. See the acceptance report.

@@ -281,13 +281,15 @@ class Notifier:
             """
             SELECT w.head->>'epoch' AS epoch,
                    (SELECT max(sequence) FROM events e
-                    WHERE e.workspace_id=w.workspace_id) AS last
+                    WHERE e.workspace_id=w.workspace_id) AS last,
+                   (SELECT max(sequence) FROM reminder_deliveries d
+                    WHERE d.workspace_id=w.workspace_id) AS reminders
             FROM workspaces w WHERE w.workspace_id=%s
             """,
             (self.storage.workspace,),
         )
         row = await cursor.fetchone()
-        marker = (row[0], row[1]) if row else None
+        marker = tuple(row) if row else None
         if marker != self.latest:
             self.latest = marker
             self.signal()

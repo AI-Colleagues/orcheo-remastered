@@ -283,3 +283,12 @@ tests and `ruff check --select F,E9 src tests` passed.
 The new checks exercise canonical and legacy MCP calls, permission filtering
 and identical API route handlers. Existing signed locks and stored records
 retain their original fields.
+
+## ORCH-112 · Private persistent reminders
+
+On 2026-12-28, the locked Python 3.12 suite on disposable PostgreSQL 17 and
+Redis passed 934 tests, skipped 75 and deselected one. The environment example
+shell test was deselected to avoid reading environment files. The skips include
+Chromium, platform-specific checks and opt-in physical restore drills.
+The LangGraph semantics check passed all 9 tests. Ruff F/E9 and the diff check
+passed. CI covers the documented Linux and restore prerequisites.

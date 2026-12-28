@@ -987,6 +987,7 @@ class HTTPSession:
         self.checked = {}
         self.call = None
         self.call_header = None
+        self.call_generation = ...
         self.lock = threading.Lock()
         try:
             self.negotiate()
@@ -1052,6 +1053,7 @@ class HTTPSession:
         body = canonical(message) if message is not None else None
         if body is not None and len(body) > MAX_BYTES:
             raise Diagnostic("PAYLOAD_LIMIT")
+        self.validate_header(authorization)
         try:
             headers = self.headers(authorization, message)
             conn.request(method, path or self.answered, body, headers)
@@ -1059,6 +1061,11 @@ class HTTPSession:
             raise Diagnostic("MCP_SEND_TIMEOUT") from None
         except (OSError, http.client.HTTPException):
             raise Diagnostic("MCP_TRANSPORT_LOST") from None
+
+    def validate_header(self, authorization, generation=...):
+        validate = getattr(self.auth, "validate_header", None)
+        if validate is not None:
+            validate(authorization, generation)
 
     def open(self, conn):
         """Read the status line and headers of the answer on `conn`."""
@@ -1390,7 +1397,11 @@ class HTTPSession:
             qualified: self.check_input(qualified, args)
             for qualified, args in (arguments or {}).items()
         }
-        self.call_header = self.header()
+        prepared_header = getattr(self.auth, "header_with_generation", None)
+        if prepared_header is None:
+            self.call_header, self.call_generation = self.header(), ...
+        else:
+            self.call_header, self.call_generation = prepared_header()
         self.call = self.connect()
 
     def drop_call(self):
@@ -1430,10 +1441,14 @@ class HTTPSession:
             raise Diagnostic("MCP_VERIFICATION_INVALIDATED")
         if time.monotonic() >= self.deadline:
             raise Diagnostic("MCP_SESSION_DEADLINE")
+        # The worker holds the workspace lock through the send. A disconnect
+        # committed since prepare must invalidate even an already prepared header.
+        self.validate_header(self.call_header, self.call_generation)
 
     def send_call(self, qualified, args):
         """Begin sending the call on the prepared connection. Anything that
         fails from here on leaves a write's outcome unknown."""
+        self.validate_header(self.call_header, self.call_generation)
         self.next_id += 1
         id = self.next_id
         conn, self.call = self.call, None

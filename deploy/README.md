@@ -1056,7 +1056,10 @@ finish revocation and cleanup.
 If an earlier sign-in finishes after cancellation, Orcheo revokes its tokens
 when safe. When a replacement needs protection from provider wide revocation,
 Orcheo keeps the canceled tokens encrypted and revokes them on disconnect or
-removal with the replacement.
+removal with the replacement. Signing in again also keeps the previous OAuth
+grant encrypted for revocation with the replacement. Orcheo checks prepared
+credentials again before sending a call, so a disconnect blocks a call
+prepared before the connection was re-enabled.
 Disabling a tool, disabling the connection or disconnecting it blocks the
 published revisions that use it, and asks you to accept that first.
 

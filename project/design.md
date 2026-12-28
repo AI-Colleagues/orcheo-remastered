@@ -2842,13 +2842,19 @@ as a replacement. When a grant must be protected, the canceled tokens are
 kept encrypted with the credential and carried through sign-in and refresh;
 disconnect or removal revokes them with the current grant. This avoids
 revoking a provider's entire grant while a replacement is in use.
-If a new sign-in finishes before disconnect cleanup, the disconnected grant
-is retained the same way until the replacement is ended.
+Successful reauthorization also retains the previous OAuth grant with the
+replacement for deferred revocation. A new sign-in finishing before
+disconnect cleanup retains the disconnected grant the same way until the
+replacement is ended. Refresh carries these deferred grants forward.
 Credential use checks the disconnect generation even if the connection is
 re-enabled before cleanup finishes. Background selection checks the same
 generation before ordering and limiting the batch. The console reports a
 stale generation as requiring sign-in. Its encrypted credentials remain
 available for safe revocation during cleanup.
+Cached transport headers are checked against the current credential before
+each send. The final dispatch gate checks the prepared header under the
+workspace lock, so a disconnect after preparation blocks the call. A changed
+credential invalidates the prepared call without changing the new sign-in.
 
 An unreadable credential also appears as requiring sign-in and is excluded
 from background selection. Other connections continue normally. The doctor

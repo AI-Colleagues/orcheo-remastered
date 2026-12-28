@@ -13,8 +13,9 @@ from orcheo.broker import BrokerSettings
 from orcheo.celery_app import (
     OAUTH_REFRESH_SECONDS, OAUTH_REFRESH_TASK, create_app, send_oauth_refresh, workspace_queue,
 )
-from orcheo.core import Diagnostic
-from orcheo.remotes import BACKGROUND_MIN_LIFETIME, RETRY_MAX, Remotes
+from orcheo.core import Diagnostic, digest
+from orcheo.remote import HTTPSession
+from orcheo.remotes import BACKGROUND_MIN_LIFETIME, RETRY_MAX, Credentials, Remotes
 
 
 class Cursor:
@@ -275,6 +276,128 @@ def test_disconnect_reports_partial_revocation_and_deletes_credentials(tmp_path,
                 (service.workspace, connection),
             ).fetchone() is None
         assert all(token not in str(result) for token in calls)
+
+
+def test_cached_headers_are_fenced_at_send_after_disconnect(setup, monkeypatch):
+    remotes, store, _, _, value = setup
+    store.generations["connection"] = "original"
+    remotes.put("connection", {**value, "_signInGeneration": "original"})
+    auth = Credentials(remotes, "connection")
+    # Avoid network negotiation. Exercise the real final dispatch and send gates.
+    monkeypatch.setattr(HTTPSession, "negotiate", lambda self: None)
+    session = HTTPSession("https://example.test/mcp", auth)
+    session.call_header, session.call_generation = auth.header_with_generation()
+    session.expected = {"tracker.read": "fingerprint"}
+    session.tools = {"read": {}}
+    session.checked = {"tracker.read": digest({})}
+    session.call = object()
+    session.validate_call("tracker.read", {})
+
+    sent = []
+    connection = SimpleNamespace(request=lambda *args: sent.append(args))
+    # Disconnect committed, cleanup was interrupted, and an admin re-enabled it.
+    store.generations["connection"] = "disconnected"
+    store.enabled["connection"] = True
+    for action in (auth.header, lambda: session.validate_call("tracker.read", {}),
+                   lambda: session.send(connection, "POST", {}, session.call_header)):
+        with pytest.raises(Diagnostic, match="SIGN_IN_REQUIRED"):
+            action()
+    assert sent == []
+
+    # Providers may return the same access token for a new grant. The
+    # prepared request still belongs to the old disconnect generation.
+    remotes.put("connection", {**value, "_signInGeneration": "disconnected"})
+    assert auth.header() == session.call_header
+    with pytest.raises(Diagnostic, match="MCP_VERIFICATION_INVALIDATED"):
+        session.validate_call("tracker.read", {})
+
+    # A subsequent valid sign-in can be used, while the old prepared header
+    # remains fenced. A late refusal must not invalidate the replacement.
+    remotes.put("connection", {
+        **value, "access": "new-access", "refresh": "new-refresh",
+        "_signInGeneration": "disconnected",
+    })
+    with pytest.raises(Diagnostic, match="MCP_VERIFICATION_INVALIDATED"):
+        session.validate_call("tracker.read", {})
+    assert auth.header() == "Bearer new-access"
+
+
+@pytest.mark.parametrize("provider_wide", [False, True])
+def test_reauthorization_retains_all_grants_until_disconnect_on_postgres(tmp_path, provider_wide):
+    import os
+
+    if not os.environ.get("ORCHEO_TEST_DSN"):
+        pytest.skip("requires disposable PostgreSQL")
+    from remote_server import RemoteServer
+    from test_remote import TOKEN, sign_in, workspace
+
+    service = workspace(tmp_path)
+    remotes = service.remotes
+    with RemoteServer(auth="oauth") as server:
+        server.revoke_all = provider_wide
+        connection = remotes.add(TOKEN, server.url, "tracker", "tracker")["id"]
+        sign_in(service, connection)
+        first = remotes.load_credentials(connection)
+        sign_in(service, connection)
+        second = remotes.load_credentials(connection)
+        assert first["access"] != second["access"]
+        assert server.revoked == []
+        assert first["access"] in server.access and first["refresh"] in server.refresh
+        assert second["access"] in server.access and second["refresh"] in server.refresh
+        result = remotes.disconnect(TOKEN, connection)
+        assert result["revoked"] is True
+        assert {first["access"], first["refresh"], second["access"], second["refresh"]} <= set(server.revoked)
+        assert not server.access and not server.refresh
+        assert all(secret not in str(result) for secret in server.revoked)
+
+
+def test_cached_dispatch_is_fenced_after_concurrent_disconnect_on_postgres(tmp_path, monkeypatch):
+    import os
+
+    if not os.environ.get("ORCHEO_TEST_DSN"):
+        pytest.skip("requires disposable PostgreSQL")
+    from remote_server import RemoteServer
+    from test_remote import TOKEN, publish, sign_in, steps, submit, work, workspace
+    from orcheo.worker import LiveExecutor
+
+    service = workspace(tmp_path)
+    remotes = service.remotes
+    with RemoteServer(auth="oauth") as server:
+        connection = remotes.add(TOKEN, server.url, "tracker", "tracker")["id"]
+        sign_in(service, connection)
+        published, _ = publish(service)
+        run = submit(service, published)
+        prepared, resume = threading.Event(), threading.Event()
+        prepare = LiveExecutor.prepare
+
+        def delayed_prepare(self, definition, args):
+            session = prepare(self, definition, args)
+            if definition["tool"].startswith("tracker.") and not prepared.is_set():
+                prepared.set()
+                assert resume.wait(10)
+            return session
+
+        def interrupted_cleanup(*args):
+            raise RuntimeError("interrupted cleanup")
+
+        monkeypatch.setattr(LiveExecutor, "prepare", delayed_prepare)
+        monkeypatch.setattr(remotes, "forget_disconnected_sign_in", interrupted_cleanup)
+        with ThreadPoolExecutor(1) as pool:
+            running = pool.submit(work, service)
+            try:
+                assert prepared.wait(10)
+                impact = remotes.disconnect(TOKEN, connection, dry_run=True)
+                with pytest.raises(RuntimeError, match="interrupted cleanup"):
+                    remotes.disconnect(TOKEN, connection, accept=impact["impactDigest"])
+                remotes.update(TOKEN, connection, {"enabled": True})
+            finally:
+                resume.set()
+            running.result(timeout=15)
+        result = service.get_run(TOKEN, run["id"])
+        assert result["state"] == "failed"
+        assert steps(result)["fetch"]["sent"] is False
+        assert steps(result)["fetch"]["diagnostic"]["code"] == "SIGN_IN_REQUIRED"
+        assert server.calls == []
 
 
 def test_interrupted_disconnects_do_not_starve_refresh_or_report_active(setup, monkeypatch):

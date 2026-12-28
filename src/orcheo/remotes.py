@@ -202,12 +202,24 @@ class Credentials:
         self.lock = threading.Lock()
 
     def header(self):
+        return self.header_with_generation()[0]
+
+    def header_with_generation(self):
         with self.lock:
-            if self.value is None:
-                self.value = self.remotes.load_credentials(self.id)
+            current = self.remotes.load_credentials(self.id)
+            if (self.value is None or self.value["access"] != current["access"]
+                    or self.value.get("_signInGeneration") != current.get("_signInGeneration")):
+                self.value = current
             if self.remotes.expiring(self.value) and not self.keep():
                 self.refresh_early()
-            return "Bearer " + self.value["access"]
+            return "Bearer " + self.value["access"], self.value.get("_signInGeneration")
+
+    def validate_header(self, authorization, generation=...):
+        """Check the prepared header against the current sign-in before sending."""
+        current = self.remotes.load_credentials(self.id)
+        if (authorization != "Bearer " + current["access"]
+                or (generation is not ... and generation != current.get("_signInGeneration"))):
+            raise Diagnostic("MCP_VERIFICATION_INVALIDATED")
 
     def keep(self):
         """Whether to go on using an expiring token without asking for
@@ -1336,16 +1348,12 @@ class Remotes:
                         raise conflict("SIGN_IN_EXPIRED")
                     alias = self.alias(conn, connection_id)
                     value["_signInGeneration"] = record.get("signInGeneration")
-                    # Preserve grants deferred during a canceled exchange. Revoking
-                    # them here could also revoke this provider's new grant.
+                    # Preserve previous grants as well as canceled exchanges.
+                    # Revoking here could end the provider's new grant.
                     if previous:
                         old = previous.copy()
                         discarded = list(old.pop("_discarded", []))
-                        # Cleanup may still be waiting for this lock after a
-                        # disconnect. Keep its old grant until it is safe to
-                        # revoke without ending the new provider grant.
-                        if (old.get("kind") == "oauth" and old.get("_signInGeneration")
-                                != record.get("signInGeneration")):
+                        if old.get("kind") == "oauth":
                             discarded.append(old)
                         if discarded:
                             value["_discarded"] = discarded

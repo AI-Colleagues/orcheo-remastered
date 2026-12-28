@@ -364,3 +364,19 @@ endpoints, and disconnect cleanup after partial revocation. The LangGraph
 semantics check passed 9 tests. Ruff F/E9, JavaScript syntax and the diff check
 passed. Chromium, platform checks and opt-in physical restore drills remain
 skipped.
+
+## ORCH-131 · Cached dispatch and replacement grants
+
+On 2026-12-28, the locked Python 3.12 suite passed 985 tests, skipped 75 and
+deselected the environment example on disposable loopback PostgreSQL 17.12
+and Redis 7.4.12. Chromium, platform checks and opt-in physical restore
+drills remain skipped. The focused OAuth suite passed 33 tests. The
+LangGraph semantics check passed 9 tests, and Ruff F/E9 and the diff check
+passed.
+
+Synthetic tests cover a prepared header across disconnect and re-enablement,
+including a provider reusing the same token in a later generation. A
+concurrent PostgreSQL test interrupts disconnect cleanup after preparation
+and verifies no tool call is sent. Reauthorization tests verify that both
+grants survive until disconnect and are revoked with token-specific and
+provider-wide revocation.

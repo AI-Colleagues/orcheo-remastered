@@ -1127,3 +1127,6 @@ notifications.
 - [x] Report revocation as confirmed only when every current and deferred
       token is accepted. Verify partial failures and best-effort cleanup
       with synthetic providers and PostgreSQL (2026-12-28).
+- [x] Fence cached and prepared credentials after disconnect, and retain
+      replaced OAuth grants for deferred revocation. Verify concurrent
+      dispatch and both provider revocation modes (2026-12-28).

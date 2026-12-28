@@ -177,6 +177,57 @@ def test_private_reminders_restart_cancel_and_history(tmp_path):
 
 
 @PG
+def test_delivery_cursors_and_markers_are_private_to_owner_and_workspace(tmp_path):
+    key = Fernet.generate_key()
+    service, _, _ = environment(tmp_path / "first", key=key)
+    other_workspace, _, _ = environment(tmp_path / "second", key=key)
+    other = "another-synthetic-token-for-reminder-cursors"
+    service.change_grant(TOKEN, "other", ["read", "execute"], other)
+    now = datetime(2030, 1, 1, 8, tzinfo=UTC)
+    service.reminders.clock = other_workspace.reminders.clock = lambda: now
+    body = {
+        "message": "synthetic private delivery",
+        "schedule": {"dtstart": "2030-01-01T09:00:00", "timezone": "UTC"},
+    }
+
+    first = service.reminders.create(TOKEN, body)
+    service.reminders.fire_due(now + timedelta(hours=1))
+    assert service.reminders.marker(TOKEN) == 1
+    foreign = service.reminders.create(other, body)
+    service.reminders.fire_due(now + timedelta(hours=1))
+    other_workspace.reminders.create(TOKEN, body)
+    other_workspace.reminders.fire_due(now + timedelta(hours=1))
+    assert service.reminders.marker(TOKEN) == 1
+    second = service.reminders.create(TOKEN, body)
+    service.reminders.fire_due(now + timedelta(hours=1))
+
+    restarted = Service(service.storage, key, runtime="test-runtime")
+    page = restarted.reminders.due(TOKEN, limit=1)
+    assert page["deliveries"][0]["sequence"] == 2
+    assert page["deliveries"][0]["reminder_id"] == second["id"]
+    assert page["next_before"] == 2
+    older = restarted.reminders.due(TOKEN, before=page["next_before"])
+    assert [(d["sequence"], d["reminder_id"]) for d in older["deliveries"]] == [
+        (1, first["id"])
+    ]
+    assert older["next_before"] is None
+    assert restarted.reminders.marker(TOKEN) == 2
+    assert restarted.reminders.marker(other) == 1
+    assert other_workspace.reminders.marker(TOKEN) == 1
+    assert restarted.reminders.due(other)["deliveries"][0]["reminder_id"] == foreign["id"]
+    with pytest.raises(Diagnostic, match="REMINDER_NOT_FOUND"):
+        restarted.reminders.get(TOKEN, foreign["id"])
+    for read in (restarted.reminders.due, restarted.reminders.marker):
+        with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+            read("invalid-synthetic-token")
+    execute_only = "execute-only-synthetic-cursor-token"
+    service.change_grant(TOKEN, "executeonly", ["execute"], execute_only)
+    for read in (restarted.reminders.due, restarted.reminders.marker):
+        with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+            read(execute_only)
+
+
+@PG
 def test_http_subscription_reconnects_to_private_history(tmp_path):
     from orcheo.api import create_server
 

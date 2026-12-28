@@ -135,6 +135,8 @@ class Reminders:
     def list(self, token):
         with self.storage.transaction() as (conn, _, _):
             owner = self.owner(conn, token, "read")
+            # Deliveries are append-only. Rank within this owner and workspace
+            # so public cursors never reveal the database-wide sequence.
             rows = conn.execute(
                 "SELECT * FROM reminders WHERE workspace_id=%s AND owner=%s ORDER BY created,id",
                 (self.workspace, owner),
@@ -197,8 +199,13 @@ class Reminders:
         with self.storage.transaction() as (conn, _, _):
             owner = self.owner(conn, token, "read")
             rows = conn.execute(
-                """SELECT * FROM reminder_deliveries WHERE workspace_id=%s AND owner=%s
-                   AND (%s::bigint IS NULL OR sequence < %s)
+                """WITH own AS (
+                     SELECT reminder_id,message,due,fired,
+                            row_number() OVER (ORDER BY sequence) AS sequence
+                     FROM reminder_deliveries WHERE workspace_id=%s AND owner=%s
+                   )
+                   SELECT * FROM own
+                   WHERE (%s::bigint IS NULL OR sequence < %s)
                    ORDER BY sequence DESC LIMIT %s""",
                 (self.workspace, owner, before, before, limit + 1),
             ).fetchall()
@@ -222,7 +229,7 @@ class Reminders:
         with self.storage.transaction() as (conn, _, _):
             owner = self.owner(conn, token, "read")
             return conn.execute(
-                """SELECT coalesce(max(sequence),0) AS n FROM reminder_deliveries
+                """SELECT count(*) AS n FROM reminder_deliveries
                    WHERE workspace_id=%s AND owner=%s""",
                 (self.workspace, owner),
             ).fetchone()["n"]

@@ -2882,12 +2882,14 @@ generation's latest credentials. A sign-in started after disconnect can
 complete while cleanup waits and is preserved. A late refusal cannot invalidate
 a newer sign-in.
 
-Each refused request carries a version derived from the exact encrypted
-credential it used. Refresh and sign-in status updates compare that version
-with the current stored credential under the refresh lock. Reauthorization
-and token rotation create a new encrypted version even when the access token
-is reused. The version stays in memory and is never exposed in records or
-responses.
+Each refused request carries a version derived from the credential it used,
+excluding retry scheduling and deferred revocation metadata. Reauthorization
+and token rotation assign a fresh credential ID even when tokens are reused.
+Refresh and sign-in status updates compare the credential version under the
+refresh lock; writes still compare the exact stored ciphertext so a concurrent
+replacement or deletion wins. A background failure can therefore update retry
+timing without preventing an on-demand refresh after a 401. The version stays
+in memory and is never exposed in records or responses.
 
 OAuth callbacks consume a session-bound state once. The callback rechecks its
 pending attempt under the refresh lock and workspace transaction after the

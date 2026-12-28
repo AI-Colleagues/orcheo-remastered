@@ -720,6 +720,44 @@ def test_interrupted_disconnect_reenabled_connections_on_postgres(tmp_path, monk
                 remotes.load_credentials(connection)
 
 
+def test_background_retry_metadata_does_not_replace_request_credential(setup, monkeypatch):
+    remotes, store, clock, _, value = setup
+    clock[0] = 1300
+    auth = Credentials(remotes, "connection")
+    monkeypatch.setattr(HTTPSession, "negotiate", lambda self: None)
+    session = HTTPSession("https://example.test/mcp", auth)
+    tokens, headers = [], []
+    original = store.rows["connection"]["sealed"]
+
+    def provider(*args, **kwargs):
+        tokens.append(kwargs["form"]["refresh_token"])
+        if len(tokens) == 1:
+            return 503, None
+        return 200, {"access_token": "secret-access-2", "refresh_token": "secret-refresh-2",
+                     "expires_in": 600}
+
+    def post(message, *, authorization):
+        headers.append(authorization)
+        if len(headers) == 1:
+            # The request captured its authorization before the background
+            # failure re-sealed the same credential with retry metadata.
+            remotes.refresh_background()
+            assert store.rows["connection"]["sealed"] != original
+            assert remotes.load_credentials("connection")["_refreshRetry"]
+            raise Unauthorized(None)
+        return object()
+
+    monkeypatch.setattr("orcheo.remotes.fetch", provider)
+    monkeypatch.setattr(session, "post", post)
+    monkeypatch.setattr(session, "settle", lambda exchange, id: {"ok": True})
+    assert session.request("tools/list", {}) == {"ok": True}
+    assert tokens == [value["refresh"], value["refresh"]]
+    assert headers == ["Bearer secret-access-1", "Bearer secret-access-2"]
+    current = remotes.load_credentials("connection")
+    assert current["refresh"] == "secret-refresh-2"
+    assert "_refreshRetry" not in current
+
+
 def test_background_and_on_demand_serialize_and_fence_new_sign_in(setup, monkeypatch):
     remotes, store, clock, _, value = setup
     original_version = remotes.load_credentials("connection")["_credentialVersion"]

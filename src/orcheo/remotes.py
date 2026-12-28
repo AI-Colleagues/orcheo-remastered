@@ -351,7 +351,17 @@ class Remotes:
         value = self.unseal(row["sealed"])
         if value.get("_signInGeneration") != row["record"].get("signInGeneration"):
             raise Diagnostic("SIGN_IN_REQUIRED")
-        return {**value, "_credentialVersion": hashed(row["sealed"])}
+        return {**value, "_credentialVersion": self.credential_version(value)}
+
+    @staticmethod
+    def credential_version(value):
+        """Identify the grant used by a request, excluding background retry state.
+
+        The stored ciphertext still fences every update. A fresh credential ID
+        on issuance distinguishes replacements even when all tokens are reused.
+        """
+        return digest({k: v for k, v in value.items()
+                       if k not in ("_refreshRetry", "_discarded", "_credentialVersion")})
 
     @contextmanager
     def refresh_lock(self, connection_id):
@@ -379,7 +389,8 @@ class Remotes:
                     "SELECT sealed,status FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s FOR UPDATE",
                     (self.workspace, connection_id),
                 ).fetchone()
-                if row and row["status"] == "active" and hashed(row["sealed"]) == stale:
+                if (row and row["status"] == "active"
+                        and self.credential_version(self.unseal(row["sealed"])) == stale):
                     conn.execute(
                         "UPDATE remote_credentials SET status='sign_in_required', updated=clock_timestamp() WHERE workspace_id=%s AND connection_id=%s AND sealed=%s AND status='active'",
                         (self.workspace, connection_id, row["sealed"]),
@@ -540,7 +551,7 @@ class Remotes:
                 return None
             if background and not self.background_due(value):
                 return value
-            version = hashed(row["sealed"])
+            version = self.credential_version(value)
             if not background and version != stale:
                 # A refusal for an older request must never refresh or mark a
                 # replacement sign-in, even when its access token is identical.
@@ -582,6 +593,7 @@ class Remotes:
                 raise
             value.pop("_refreshRetry", None)
             value.update(
+                _credentialId=new_id(),
                 access=tokens["access"],
                 refresh=tokens.get("refresh") or value["refresh"],
                 expiresAt=tokens.get("expiresAt"),
@@ -590,7 +602,7 @@ class Remotes:
             )
             saved = self.save_refresh(connection_id, row["sealed"], value=value)
             if saved:
-                return {**value, "_credentialVersion": hashed(saved)}
+                return {**value, "_credentialVersion": self.credential_version(value)}
             # A sign-in replaced this credential, or it was deleted.
             try:
                 return self.load_credentials(connection_id)
@@ -957,7 +969,9 @@ class Remotes:
             self.check_names(conn, package, alias)
         # Seal the token before anything is stored, so a missing credential
         # key leaves no connection behind.
-        sealed = None if static is None else self.seal({"kind": "token", "access": static})
+        sealed = None if static is None else self.seal({
+            "kind": "token", "access": static, "_credentialId": new_id(),
+        })
         record = {
             "id": None,
             "kind": "remote",
@@ -1417,6 +1431,7 @@ class Remotes:
                         )
                     alias = self.alias(conn, connection_id)
                     value["_signInGeneration"] = record.get("signInGeneration")
+                    value["_credentialId"] = new_id()
                     # Preserve previous grants as well as canceled exchanges.
                     # Revoking here could end the provider's new grant.
                     if previous:
@@ -1518,6 +1533,7 @@ class Remotes:
                     raise conflict("SIGN_IN_EXPIRED")
                 sealed = self.seal({
                     "kind": "token", "access": static,
+                    "_credentialId": new_id(),
                     "_signInGeneration": current.get("signInGeneration"),
                 })
                 self.save_snapshot(conn, snapshot)

@@ -536,6 +536,50 @@ def test_attachment_search_byte_budget_resumes_before_unfetched_uid():
     assert ids == ["4", "3", "2", "1"]
 
 
+@pytest.mark.parametrize("failure", ["no", "malformed"])
+def test_attachment_search_retries_failed_fetch_without_losing_results(failure):
+    mailbox = Mailbox()
+    raw = b"Subject: synthetic\r\n\r\nBody", ""
+    mailbox.folders["INBOX"] = {str(i): raw for i in range(1, 4)}
+    original_uid = mailbox.uid
+    failed = False
+
+    def fail_once(command, *args):
+        nonlocal failed
+        if command == "FETCH" and args[0] == "2" and not failed:
+            failed = True
+            if failure == "no":
+                return "NO", []
+            return "OK", [b"malformed"]
+        return original_uid(command, *args)
+
+    mailbox.uid = fail_once
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    args = {"folder": "INBOX", "limit": 50, "hasAttachment": False}
+    first = provider.search(mailbox, grant, args)
+    assert [provider.unseal(grant, item["messageId"], "message")[2] for item in first["items"]] == ["3"]
+    assert "skippedCount" not in first
+    assert provider.unseal(grant, first["nextCursor"], "cursor")[2] == "3"
+    resumed = provider.search(mailbox, grant, {**args, "cursor": first["nextCursor"]})
+    assert [provider.unseal(grant, item["messageId"], "message")[2] for item in resumed["items"]] == ["2", "1"]
+    assert resumed["nextCursor"] is None and "skippedCount" not in resumed
+
+
+def test_attachment_search_refuses_failed_first_fetch_and_skips_validated_oversize():
+    mailbox = Mailbox()
+    mailbox.folders["INBOX"] = {"1": (b"Subject: large\r\n\r\n" + b"x" * MAX_MESSAGE, "")}
+    original_uid = mailbox.uid
+    mailbox.uid = lambda command, *args: ("NO", []) if command == "FETCH" else original_uid(command, *args)
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    args = {"folder": "INBOX", "limit": 50, "hasAttachment": False}
+    with pytest.raises(Refused):
+        provider.search(mailbox, grant, args)
+    mailbox.uid = original_uid
+    assert provider.search(mailbox, grant, args) == {"items": [], "nextCursor": None, "skippedCount": 1}
+
+
 def test_search_skips_a_uid_expunged_before_fetch():
     mailbox = Mailbox()
     original_uid = mailbox.uid

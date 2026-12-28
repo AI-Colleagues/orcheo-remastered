@@ -1526,7 +1526,10 @@ per page. Fetches reserve space for response overhead before dispatch. A
 10-second deadline covers selection and search work. The remaining time is
 applied to each underlying socket read and send, including partial responses.
 If a later SEARCH or FETCH times out, the page retains completed results and
-resumes before the unfinished work. An expired deadline without cursor progress
+resumes before the unfinished work. A refused or malformed FETCH likewise retains
+completed results and resumes before the failed UID; without progress it fails
+the request. Only validated oversized messages and missing UIDs are skipped.
+An expired deadline without cursor progress
 fails the request. Search connections
 are closed without waiting for LOGOUT. Login and selection are outside the
 command count. DNS resolution, TCP connection, TLS, greeting and login share

@@ -233,7 +233,9 @@ Each page allows 16 search and fetch commands, 8,000,000 inbound bytes
 including unsolicited responses and literals, and 4,096 response lines. A
 10-second deadline covers selection and search, including partial socket responses.
 If a later search or fetch times out, the page returns completed results with a
-cursor before the unfinished work. A timeout without progress fails the request, so retry
+cursor before the unfinished work. A refused or malformed fetch also resumes
+before the failed UID when progress can be returned. Without progress the request
+fails; retry
 with the previous cursor when the provider is responsive. Search connections close
 without waiting for LOGOUT. DNS, TCP, TLS, greeting and login share a separate
 30-second limit. Providers that exceed the inbound limits fail the request.

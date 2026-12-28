@@ -484,11 +484,12 @@ class MailProvider:
             truncated = not full and len(raw) == limit and not raw.endswith(b"\r\n\r\n")
             if (uid not in requested or uid in found or (size > MAX_MESSAGE and not allow_oversize)
                     or len(raw) != int(match[2]) or len(raw) > min(size, limit)
-                    or (full and len(raw) != size)
+                    or (full and len(raw) != min(size, limit))
                     or (truncated and not allow_oversize)):
                 raise Refused()
-            found[uid] = (BytesParser(policy=policy.default).parsebytes(raw), len(raw),
-                          MAX_MESSAGE + 1 if truncated else size)
+            message_size = MAX_MESSAGE + 1 if truncated else size
+            message = None if message_size > MAX_MESSAGE else BytesParser(policy=policy.default).parsebytes(raw)
+            found[uid] = (message, len(raw), message_size)
         if not allow_missing and set(found) != requested:
             raise Refused()
         return [(uid, *found.get(uid, (None, 0, MAX_MESSAGE + 1))) for uid in uids]
@@ -615,7 +616,7 @@ class MailProvider:
                 commands += 1
                 try:
                     sections = self.fetch_sections(client, batch, full=full, budget=remaining,
-                                                   allow_oversize=not full, allow_missing=True)
+                                                   allow_oversize=True, allow_missing=True)
                     if remaining_time() <= 0:
                         raise TimeoutError("IMAP search deadline exceeded")
                 except TimeoutError:
@@ -624,15 +625,15 @@ class MailProvider:
                     next_before = int(uid) + 1
                     break
                 except Refused:
-                    if not full:
+                    # A failed command or malformed response says nothing about
+                    # the UID. Keep it on the next page, or fail if no progress
+                    # can be returned. Only validated oversized/expunged messages
+                    # below are safe to skip.
+                    retry_before = int(uid) + 1
+                    if retry_before == initial_before:
                         raise
-                    # A refused full message can have consumed its entire literal.
-                    remaining -= unit
-                    examined += 1
-                    skipped += 1
-                    index += 1
-                    next_before = int(uid)
-                    continue
+                    next_before = retry_before
+                    break
                 for uid, message, size, message_size in sections:
                     remaining -= size
                     examined += 1

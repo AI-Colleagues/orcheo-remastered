@@ -267,7 +267,7 @@ def test_publisher_recovers_from_unavailable_redis(storage):
         )
     assert publications.publish_one(lambda *ids: send_run(healthy, *ids))
     with healthy.connection_for_read() as conn:
-        with conn.SimpleQueue(QUEUE) as queue:
+        with conn.SimpleQueue(workspace_queue(storage.workspace)) as queue:
             message = queue.get(block=False)
             try:
                 assert message.payload[0] == [storage.workspace, run_id]

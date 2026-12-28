@@ -202,7 +202,11 @@ Use a one-off Orcheo schedule with DTSTART and no RRULE to send later.
 Select the published send revision and fixed inputs, and approve its writes.
 Fixed inputs for mailbox workflows are encrypted in trigger storage and
 omitted from trigger responses. Enter them again to replace them or to review
-a new revision in the console.
+a new revision. API and MCP callers must also supply fixed inputs when
+re-pointing a protected trigger. Webhook previews withhold resolved inputs.
+Protected input validation paths are withheld from previews and firing records.
+Review selected workflow outputs carefully because authorized run inspection
+can show them.
 List schedules with `list_triggers` and cancel a pending schedule with
 `update_trigger` to pause it or delete the trigger. Inspect queued runs before
 cancelling them separately. Pausing a schedule cannot undo a send already

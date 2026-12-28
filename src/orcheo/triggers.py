@@ -740,6 +740,9 @@ class Triggers:
             trigger = load(conn, self.workspace, trigger_id, lock=True)
             if trigger is None:
                 raise conflict("TRIGGER_NOT_FOUND")
+            if "revision" in body and "sealedInputs" in trigger and "inputs" not in body:
+                # A new revision could expose protected values through its outputs.
+                raise Diagnostic("INVALID_INPUT", path="/inputs")
             changes = sorted(body)
             repoint = "revision" in body
             if "approval" in body and not repoint:
@@ -784,9 +787,14 @@ class Triggers:
                 # when it runs becomes the owner, as a re-point does.
                 trigger["owner"] = actor
             if trigger["kind"] == "webhook" or rematches:
-                self.check_inputs(
-                    plan, trigger["kind"], fixed_inputs, trigger.get("webhook")
-                )
+                try:
+                    self.check_inputs(
+                        plan, trigger["kind"], fixed_inputs, trigger.get("webhook")
+                    )
+                except Diagnostic as exc:
+                    if protected and "inputs" not in body:
+                        raise Diagnostic(exc.data["code"], exit_code=exc.exit_code) from None
+                    raise
             resume = repoint or body.get("paused") is False
             if body.get("paused") is True:
                 pause(conn, self.workspace, trigger, "PAUSED_BY_CALLER", event=False)
@@ -999,7 +1007,7 @@ class Triggers:
                 key,
                 "rejected",
                 exc.data["code"],
-                path=exc.data.get("path"),
+                **({} if "sealedInputs" in trigger else {"path": exc.data.get("path")}),
                 **details,
             )
         run = service.queue_run(

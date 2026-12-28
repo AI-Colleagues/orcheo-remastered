@@ -1534,7 +1534,12 @@ preserves the binding. Policy changes require a new connection and revision.
 Webhook previews for mailbox revisions omit resolved inputs to protect fixed values.
 Triggers for mailbox revisions encrypt fixed inputs and omit them from
 responses. Replacing or reviewing those inputs requires entering them again
-in the console. The scheduler decrypts them only to prepare an authorized run.
+in the console. Re-pointing a protected trigger requires fresh fixed inputs,
+so a new revision cannot expose previously stored values through its outputs.
+Validation diagnostics omit paths that could contain protected input keys,
+including in firing records. The scheduler decrypts fixed inputs to prepare an
+authorized run. Explicitly selected workflow outputs remain available through
+authorized run inspection.
 
 `mailbox_binding.py` validates the trusted records and rejects missing,
 invalid, revoked, mismatched and stale authority. `mailbox_integration.py`
@@ -2028,7 +2033,8 @@ approval covers whatever values arrive. Take destinations and other
 consequential arguments from fixed inputs or workflow literals, and map only
 fields that select what the workflow reads. **Preview delivery** in the
 console (`POST /triggers/{id}/map`) shows the inputs and condition results a sample delivery would
-produce, without starting a run.
+produce, without starting a run. Protected inputs and their validation paths
+are withheld from the preview.
 
 ### Persisted state
 

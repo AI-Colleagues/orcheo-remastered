@@ -1073,6 +1073,10 @@ versions, revocation and safe diagnostics.
 
 ## ORCH-120 · Email migration
 
+2026-12-28: Restricted protected webhook previews and validation diagnostics
+to prevent fixed input disclosure. Synthetic regression checks cover read-only
+and execute grants, re-pointing and ordinary unprotected previews.
+
 2026-12-28: Implemented the separately hosted mailbox adapter, reviewed
 connection binding and operator guide. The legacy capability mapping and
 intentional interface changes are documented in the

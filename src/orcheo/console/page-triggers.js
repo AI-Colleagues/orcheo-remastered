@@ -610,6 +610,7 @@ function deliveryResult(trigger, { outcome, conditions, inputs, diagnostics }) {
       ],
       ["Inputs", inputs ? jsonView(inputs, { label: "Inputs from the delivery" }) : undefined],
     ]),
+    trigger.inputsProtected ? callout("info", "Fixed inputs are protected", "Resolved inputs are withheld from this preview.") : null,
   ];
 }
 

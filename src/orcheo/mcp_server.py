@@ -1008,7 +1008,7 @@ RRULE = {
     "List triggers",
     "read",
     "List the workspace's schedules and webhooks: the revision each runs, "
-    "its owner, fixed inputs, whether it is active or paused and why, its "
+    "its owner, fixed inputs when unprotected, whether it is active or paused and why, its "
     "next due time or webhook settings, and its last run. Webhook secrets "
     "are never included.",
 )

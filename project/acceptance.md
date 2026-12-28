@@ -321,3 +321,14 @@ No live provider mailbox was accessed. Provider-specific authentication,
 folder conventions and real delivery still need verification with a separately
 authorized disposable mailbox before deployment. See the
 [operator guide](../deploy/mail-adapter.md) for configuration and recovery.
+
+### Protected trigger review
+
+On 2026-12-28, synthetic tests verified that protected webhook previews withhold
+resolved inputs for read-only and execute grants. They also cover validation
+path redaction, rejection of re-pointing without fresh inputs and ordinary
+unprotected previews. The integrated locked Python 3.12 suite passed 1004 tests
+with 75 skipped against task-owned PostgreSQL 17 and Redis 7 containers.
+One environment-file test was deselected. The semantics check passed all 9
+tests, Ruff F/E9 and the diff check passed, and all 12 physical restore drills
+passed in an isolated Linux PostgreSQL 17 container.

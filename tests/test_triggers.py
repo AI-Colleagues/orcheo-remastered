@@ -1269,6 +1269,38 @@ def test_calendar_limit_preserves_current_firing_and_pauses(tmp_path):
 
 
 @needs_database
+def test_cancel_queued_calendar_drain_clears_permission(tmp_path):
+    from orcheo.background import Publications
+
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    trigger = service.triggers.create(TOKEN, {
+        "recipe": RECIPE, "revision": published["revision"], "approval": reviewed,
+        "inputs": INPUTS,
+        "schedule": {"dtstart": "2026-12-21T09:00", "timezone": "UTC",
+                     "rrule": "FREQ=YEARLY;INTERVAL=101;COUNT=2"},
+    })
+    clock.moment = at("2026-12-21T09:00:01+00:00")
+    [firing] = service.triggers.fire_due()
+    current = service.triggers.get(TOKEN, trigger["id"])
+    assert current["drainRun"] == firing["run"]
+    reader = "reader-token-" + new_id()
+    service.change_grant(TOKEN, "reader", ["read"], reader)
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        service.cancel(reader, firing["run"])
+    assert service.triggers.get(TOKEN, trigger["id"])["drainRun"] == firing["run"]
+
+    assert service.cancel(TOKEN, firing["run"])["state"] == "cancelled"
+    paused = service.triggers.get(TOKEN, trigger["id"])
+    assert paused["state"] == "paused" and paused["pausedReason"] == "INVALID_SCHEDULE"
+    assert "drainRun" not in paused
+    assert Publications(service.storage).lease() is None
+    worker = Worker(service, synthetic=True)
+    with worker.ownership():
+        assert not worker.run_once(firing["run"])
+
+
+@needs_database
 def test_manual_pause_revokes_calendar_drain(tmp_path):
     from orcheo.background import Publications
 

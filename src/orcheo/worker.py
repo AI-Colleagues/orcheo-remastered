@@ -17,6 +17,7 @@ from .core import Diagnostic, conflict
 from .mcp import StdioSession, launch
 from .runtime import Executor, check_result, execute
 from .service import now
+from .triggers import clear_drain
 
 
 def enforce_policy(binding, definition, args):
@@ -517,13 +518,7 @@ class Worker:
                 write=True, execution=True, session=self.session, locked=True
             ) as (conn, _, _):
                 run = row["record"]
-                if run.get("trigger"):
-                    from .triggers import load, save
-
-                    trigger = load(conn, self.service.workspace, run["trigger"], lock=True)
-                    if trigger and trigger.get("drainRun") == run["id"]:
-                        trigger.pop("drainRun")
-                        save(conn, self.service.workspace, trigger)
+                clear_drain(conn, self.service.workspace, run)
                 record = self.service.revision(conn, run["recipe"], run["revision"])
                 try:
                     if not self.service.grant_valid(conn, run["actor"]):

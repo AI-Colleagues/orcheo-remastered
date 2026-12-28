@@ -61,7 +61,7 @@ from .remotes import Remotes, is_remote, safe_remote
 from .runtime import test_fixtures
 from .schemas import caller_checks
 from .storage import Storage
-from .triggers import Triggers, pause_for_run
+from .triggers import Triggers, clear_drain, pause_for_run
 from .triggers import expired as firings_expired
 from .triggers import prune as prune_firings
 
@@ -1312,6 +1312,7 @@ class Service:
             if run["state"] in ("queued", "running"):
                 run["cancelRequested"] = True
                 if run["state"] == "queued":
+                    clear_drain(conn, self.workspace, run)
                     self.finish_run(run, "cancelled")
                 self.update_run(conn, run)
             return self.safe_run(run)

@@ -44,7 +44,7 @@ from orcheo.remote import (
     inline_refs,
     manifest,
 )
-from orcheo.remotes import GITHUB_ISSUER, GITHUB_SERVER, configured_clients
+from orcheo.remotes import GITHUB_ISSUER, GITHUB_SERVER, Remotes, configured_clients, safe_remote
 from orcheo.runtime import check_arguments, check_result, resolve_value
 from orcheo.schemas import bounded_error, first_error, schema_validator
 from orcheo.service import MCPToken, Service, token_hash
@@ -81,6 +81,22 @@ needs_database = pytest.mark.skipif(
 
 
 # Without a database
+
+
+def test_remote_declaration_rejects_queries_and_legacy_views_hide_them():
+    record = {
+        "id": "conn_example", "kind": "remote", "package": "example",
+        "alias": "example", "url": "https://example.com/mcp?access_token=SYNTHETIC_SECRET",
+        "auth": "token", "enabled": True,
+    }
+    with pytest.raises(Diagnostic, match="INVALID_REMOTE_URL") as error:
+        Remotes.declared(None, None, record, {}, {})
+    assert "SYNTHETIC_SECRET" not in str(error.value)
+    legacy = {**record, "policyVersion": "v1", "disabledTools": []}
+    view = safe_remote(legacy)
+    assert view["url"] == "https://example.com/mcp"
+    assert "SYNTHETIC_SECRET" not in json.dumps(view)
+    assert "SYNTHETIC_SECRET" in legacy["url"]
 
 
 def test_fingerprints_ignore_descriptions_and_follow_hints_and_schemas():
@@ -3187,9 +3203,9 @@ def test_removing_a_connection_is_always_possible_after_accepting_its_impact(tmp
         assert preview["triggers"] == []
         with pytest.raises(Diagnostic, match="IMPACT_ACCEPTANCE_REQUIRED"):
             service.remotes.remove(TOKEN, added["id"])
-        with pytest.raises(Diagnostic, match="REMOTE_REQUIRES_CONSOLE"):
-            service.remotes.remove(MCPToken(TOKEN), added["id"], accept=preview["impactDigest"])
-        result = service.remotes.remove(TOKEN, added["id"], accept=preview["impactDigest"])
+        with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+            service.remotes.remove(MCPToken(READER), added["id"], accept=preview["impactDigest"])
+        result = service.remotes.remove(MCPToken(TOKEN), added["id"], accept=preview["impactDigest"])
         assert result["removed"] is True and result["revoked"] is True
         assert tokens <= set(server.revoked)
         assert own_connections(service) == []
@@ -3342,3 +3358,82 @@ def test_a_removal_while_the_provider_answers_leaves_no_sign_in(tmp_path, monkey
                 "SELECT count(*) AS n FROM remote_credentials WHERE workspace_id=%s",
                 (service.workspace,),
             ).fetchone()["n"] == 0
+
+
+@needs_database
+def test_mcp_admin_manages_remote_connections_without_receiving_credentials(tmp_path):
+    from orcheo.api import dispatch
+    from orcheo.mcp_http import RemoteServer as MCPServer
+
+    service = workspace(tmp_path)
+    agent = MCPServer(service, dispatch, False)
+    agent.caller.token = MCPToken(TOKEN)
+    agent.caller.actor = "operator"
+    agent.caller.permissions = ["read", "administer"]
+
+    def invoke(name, arguments=None):
+        response = agent.process({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": name, "arguments": arguments or {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                },
+            },
+        })
+        return response
+
+    def result(name, arguments=None):
+        response = invoke(name, arguments)["result"]
+        assert not response["isError"], response["structuredContent"]
+        return response["structuredContent"]
+
+    with RemoteServer() as server:
+        assert result("probe_remote_server", {"url": server.url})["signIn"] == "none"
+        added = result("add_remote_connection", {
+            "url": server.url, "package": "tracker", "alias": "tracker",
+        })
+        connection_id = added["id"]
+        assert any(c["id"] == connection_id for c in result("list_connections")["connections"])
+        tools = result("list_connection_tools", {"connection_id": connection_id})["tools"]
+        assert {t["tool"] for t in tools} == {"tracker." + name for name in DEFAULT_TOOLS}
+        assert result("refresh_remote_connection", {"connection_id": connection_id})["changes"]
+        preview = result("update_remote_connection", {
+            "connection_id": connection_id, "alias": "issues", "dry_run": True,
+        })
+        updated = result("update_remote_connection", {
+            "connection_id": connection_id, "alias": "issues",
+            "accept_impact": preview["impactDigest"],
+        })
+        assert updated["connection"]["alias"] == "issues"
+        preview = result("disconnect_remote_connection", {
+            "connection_id": connection_id, "dry_run": True,
+        })
+        disconnected = result("disconnect_remote_connection", {
+            "connection_id": connection_id, "accept_impact": preview["impactDigest"],
+        })
+        assert disconnected["connection"]["enabled"] is False
+        preview = result("remove_remote_connection", {"connection_id": connection_id, "dry_run": True})
+        assert result("remove_remote_connection", {
+            "connection_id": connection_id, "accept_impact": preview["impactDigest"],
+        })["removed"]
+
+    declared = result("add_remote_connection", {
+        "url": "https://example.com/mcp", "package": "example",
+        "alias": "example", "auth": "token",
+    })
+    connection_id = declared["changes"][0]["id"]
+    connection = next(c for c in result("list_connections")["connections"] if c["id"] == connection_id)
+    assert connection["signIn"] == "required" and connection["snapshot"] is None
+    with pytest.raises(Diagnostic, match="REMOTE_REQUIRES_CONSOLE"):
+        service.remotes.replace_token(MCPToken(TOKEN), connection_id, "secret")
+    local = result("list_connections")["connections"][0]
+    assert invoke("remove_remote_connection", {"connection_id": local["id"]})["result"]["isError"]
+    agent.caller.token = MCPToken(READER)
+    agent.caller.permissions = ["read"]
+    assert invoke("add_remote_connection", {
+        "url": "https://example.com/mcp", "package": "other", "alias": "other",
+    })["error"]["code"] == -32602
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        service.remotes.update(MCPToken(READER), connection_id, {"enabled": False})

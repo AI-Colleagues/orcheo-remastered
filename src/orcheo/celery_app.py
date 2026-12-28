@@ -9,6 +9,7 @@ import ssl
 import time
 from copy import copy
 from dataclasses import dataclass, field
+from hashlib import sha256
 from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote, urlsplit
 
@@ -24,6 +25,23 @@ MAINTENANCE_TASK = "orcheo.maintenance.expire"
 MAINTENANCE_SECONDS = 3600
 QUEUE = "orcheo.runs"
 log = logging.getLogger(__name__)
+
+
+def workspace_queue(workspace):
+    """Use a bounded, deterministic queue name for each workspace."""
+    if not isinstance(workspace, str) or not WORKSPACE_ID.fullmatch(workspace):
+        raise ValueError("Invalid workspace ID")
+    return f"{QUEUE}.{sha256(workspace.encode('utf-8')).hexdigest()}"
+
+
+def route_task(name, args, kwargs, options, **_):
+    if name == TASK:
+        workspace, _ = task_ids(*args, **kwargs)
+        return {"queue": workspace_queue(workspace)}
+    if name == MAINTENANCE_TASK:
+        workspace, = args
+        return {"queue": workspace_queue(workspace)}
+    return None
 
 
 @dataclass(frozen=True)
@@ -108,8 +126,7 @@ def create_app(settings=None, *, run_handler=None, maintenance_handler=None,
             "socket_timeout": 5,
             "visibility_timeout": 7200,
         },
-        task_default_queue=QUEUE,
-        task_routes={TASK: {"queue": QUEUE}, MAINTENANCE_TASK: {"queue": QUEUE}},
+        task_routes=(route_task,),
         task_serializer="json",
         accept_content=["json"],
         result_serializer="json",
@@ -165,14 +182,14 @@ def create_app(settings=None, *, run_handler=None, maintenance_handler=None,
 def send_run(app, workspace, run_id):
     """Send only validated IDs. Broker I/O must happen outside storage locks."""
     workspace, run_id = task_ids(workspace, run_id)
-    app.send_task(TASK, args=[workspace, run_id], queue=QUEUE, retry=False)
+    app.send_task(TASK, args=[workspace, run_id], queue=workspace_queue(workspace), retry=False)
 
 
 def send_maintenance(app, workspace):
     """Queue an idempotent maintenance pass without carrying data."""
     if not isinstance(workspace, str) or not WORKSPACE_ID.fullmatch(workspace):
         raise ValueError("Invalid workspace ID")
-    app.send_task(MAINTENANCE_TASK, args=[workspace], queue=QUEUE, retry=False)
+    app.send_task(MAINTENANCE_TASK, args=[workspace], queue=workspace_queue(workspace), retry=False)
 
 
 class OrcheoBeat(Scheduler):

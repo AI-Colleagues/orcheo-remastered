@@ -24,6 +24,8 @@ from .remotes import SCHEMA as REMOTES_SCHEMA
 from .triggers import SCHEMA as TRIGGERS_SCHEMA
 from .triggers import pause_all as pause_triggers
 
+SCHEMA_VERSION = 8
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version integer PRIMARY KEY, applied timestamptz NOT NULL DEFAULT clock_timestamp()
@@ -371,7 +373,10 @@ class Storage:
                             (Jsonb(current), self.workspace, row["id"]),
                         )
         with self.connect() as conn:
-            conn.execute("INSERT INTO schema_migrations(version) VALUES (7), (8) ON CONFLICT DO NOTHING")
+            conn.execute(
+                "INSERT INTO schema_migrations(version) VALUES (7), (%s) ON CONFLICT DO NOTHING",
+                (SCHEMA_VERSION,),
+            )
 
     def initialize(self, actor, token_hash, permissions):
         self.migrate()

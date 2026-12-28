@@ -176,6 +176,9 @@ uv run --locked python project/checks/langgraph_semantics.py
 uv run --locked pytest
 # Use a dedicated test database, never a deployment database.
 ORCHEO_TEST_DSN=postgresql://orcheo@localhost/orcheo_test uv run --locked pytest
+# Set ORCHEO_TEST_REDIS_URL to a disposable Redis database for broker tests.
+ORCHEO_TEST_DSN=postgresql://orcheo@localhost/orcheo_test \
+  ORCHEO_TEST_REDIS_URL=redis://localhost:6379/9 uv run --locked pytest
 ```
 
 The acceptance suite covers the original example fixtures, compiler diagnostics,
@@ -183,6 +186,8 @@ state and route isolation, revision and lock behavior, concurrency, access,
 history fencing and controlled stdio MCP server failure modes. The PostgreSQL
 tests create distinct synthetic workspaces, with disposable export directories.
 They require a test database and are skipped if `ORCHEO_TEST_DSN` is absent.
+The Redis transport tests also require `ORCHEO_TEST_REDIS_URL` and use
+isolated test key prefixes. Acceptance CI provides both services.
 
 The historical Linux acceptance installation verified the former local GitHub
 integration and the Filesystem server. GitHub now uses the hosted MCP

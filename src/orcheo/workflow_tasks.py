@@ -3,7 +3,7 @@
 from functools import lru_cache
 
 from .background import next_schedule
-from .celery_app import MAINTENANCE_SECONDS, configure_service_logging, create_app
+from .celery_app import MAINTENANCE_SECONDS, configure_service_logging, create_app, workspace_queue
 from .core import Diagnostic
 from .reminders import next_reminder_due
 from .triggers import ScheduleOwner
@@ -47,7 +47,7 @@ def worker_app(service, worker):
     """Create handlers bound to the worker holding the execution slot."""
     def handle(workspace, run_id):
         if workspace != service.workspace:
-            return
+            raise ValueError("Workspace mismatch")
         try:
             if worker.prepare():
                 worker.run_once(run_id)
@@ -64,7 +64,7 @@ def worker_app(service, worker):
 
     def maintain(workspace):
         if workspace != service.workspace:
-            return
+            raise ValueError("Workspace mismatch")
         try:
             # Retention is safe while execution is paused. Use the owned
             # session so a lost database connection stops this worker.
@@ -89,6 +89,7 @@ def serve_worker(service, *, synthetic=False, once=False):
     with worker.ownership():
         celery.worker_main([
             "--quiet", "worker", "--pool=solo", "--concurrency=1", "--loglevel=WARNING",
+            "--queues=" + workspace_queue(service.workspace),
             "--without-gossip", "--without-mingle", "--without-heartbeat",
         ])
 

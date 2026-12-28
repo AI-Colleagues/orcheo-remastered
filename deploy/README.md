@@ -1124,7 +1124,9 @@ A skipped local time or invalid date, such as 31 February, produces no
 firing and does not count toward COUNT. A repeated local time fires once
 at its first occurrence. An exhausted schedule has no next time. Calendar
 evaluation is limited to 100 years from the start. Choose a new start if
-that limit is reached.
+that limit is reached. If the next occurrence exceeds the limit, the current
+due firing is handled normally and the trigger pauses with `INVALID_SCHEDULE`.
+Edit the schedule with a new start before resuming it.
 
 Existing cron schedules remain available under **Legacy cron**. Select
 **Convert compatible cron** when editing one to preserve its pending due

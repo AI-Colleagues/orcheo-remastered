@@ -1245,6 +1245,29 @@ def test_calendar_firings_exhaustion_and_restart(tmp_path):
 
 
 @needs_database
+def test_calendar_limit_preserves_current_firing_and_pauses(tmp_path):
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    trigger = service.triggers.create(TOKEN, {
+        "recipe": RECIPE, "revision": published["revision"], "approval": reviewed,
+        "inputs": INPUTS,
+        "schedule": {"dtstart": "2026-12-21T09:00", "timezone": "UTC",
+                     "rrule": "FREQ=YEARLY;INTERVAL=101;COUNT=2"},
+    })
+    clock.moment = at("2026-12-21T09:00:01+00:00")
+    [firing] = service.triggers.fire_due()
+    assert firing["outcome"] == "started" and firing["due"] == "2026-12-21T09:00:00+00:00"
+    assert service.get_run(TOKEN, firing["run"])["state"] == "queued"
+    current = service.triggers.get(TOKEN, trigger["id"])
+    assert current["lastRun"] == firing["run"]
+    assert current["state"] == "paused" and current["pausedReason"] == "INVALID_SCHEDULE"
+    assert current["schedule"]["next"] is None
+    assert service.triggers.fire_due() == []
+    [event] = events(service)
+    assert event["trigger"] == trigger["id"] and event["code"] == "INVALID_SCHEDULE"
+
+
+@needs_database
 def test_calendar_one_off_and_explicit_cron_conversion(tmp_path):
     service, published, reviewed = setup(tmp_path)
     clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")

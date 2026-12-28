@@ -20,6 +20,10 @@ class CalendarError(ValueError):
     """An invalid or unbounded calendar schedule."""
 
 
+class CalendarLimitError(CalendarError):
+    """The next occurrence cannot be determined within the evaluation limit."""
+
+
 FREQUENCIES = {"DAILY": DAILY, "WEEKLY": WEEKLY, "MONTHLY": MONTHLY, "YEARLY": YEARLY}
 DAYS = {name: index for index, name in enumerate(("MO", "TU", "WE", "TH", "FR", "SA", "SU"))}
 RULE_KEYS = {"FREQ", "INTERVAL", "BYDAY", "BYMONTHDAY", "BYMONTH", "BYSETPOS", "WKST", "COUNT", "UNTIL"}
@@ -257,4 +261,4 @@ class CalendarSchedule:
             return None
         if self.until is not None and self.until <= end.replace(tzinfo=self.tz).astimezone(timezone.utc):
             return None
-        raise CalendarError("Calendar evaluation exceeds the 100-year limit")
+        raise CalendarLimitError("Calendar evaluation exceeds the 100-year limit")

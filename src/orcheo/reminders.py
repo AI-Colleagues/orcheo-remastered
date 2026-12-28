@@ -51,9 +51,10 @@ def schedule(value, after):
             at = datetime.fromisoformat(value["at"])
             if at.tzinfo is None or at.utcoffset() is None or at <= after:
                 raise ValueError
+            instant = iso(at)
         except (TypeError, ValueError, OverflowError):
             raise invalid() from None
-        return {"at": iso(at), "timezone": tz.key}, at
+        return {"at": instant, "timezone": tz.key}, at
     if not isinstance(value["cron"], str) or len(value["cron"]) > 128:
         raise invalid()
     try:

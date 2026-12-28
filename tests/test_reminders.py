@@ -44,6 +44,7 @@ def test_reminder_schedule_validation_and_timezone():
         {},
         {"at": "2026-12-01T10:00:00", "timezone": "UTC"},
         {"at": "2026-11-01T10:00:00Z", "timezone": "UTC"},
+        {"at": "9999-12-31T23:59:59-23:59", "timezone": "UTC"},
         {"cron": "* * * * *"},
         {"cron": "bad", "timezone": "UTC"},
         {"cron": "* * * * *", "timezone": "Not/AZone"},

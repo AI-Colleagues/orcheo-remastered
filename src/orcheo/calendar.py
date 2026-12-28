@@ -148,7 +148,7 @@ class CalendarSchedule:
             if self.until < _local_instant(self.start, self.tz):
                 raise CalendarError("UNTIL precedes DTSTART")
         self.config["rrule"] = rule
-        if self.start.date() not in self._period_days(self._anchor().date()):
+        if self.start.date() not in self._period_days(self._anchor().date(), initial=True):
             raise CalendarError("DTSTART must match the RRULE")
 
     def _anchor(self):
@@ -161,7 +161,7 @@ class CalendarSchedule:
             day -= timedelta(days=(day.weekday() - self.wkst) % 7)
         return datetime.combine(day, time())
 
-    def _period_days(self, first):
+    def _period_days(self, first, *, initial=False):
         if self.freq == "YEARLY":
             length = 366 if calendar.isleap(first.year) else 365
         elif self.freq == "MONTHLY":
@@ -173,6 +173,10 @@ class CalendarSchedule:
         selected = []
         for offset in range(length):
             day = first + timedelta(days=offset)
+            # dateutil begins the first weekly period on DTSTART, before
+            # applying BYSETPOS. Later weeks use the full WKST-aligned week.
+            if initial and self.freq == "WEEKLY" and day < self.start.date():
+                continue
             if self.months and day.month not in self.months:
                 continue
             if self.monthdays:
@@ -225,12 +229,13 @@ class CalendarSchedule:
         # avoids dateutil searching indefinitely for impossible combinations.
         end = self.start + relativedelta(years=MAX_YEARS)
         count = 0
+        first_anchor = self._anchor()
         for anchor in rrule(
-            FREQUENCIES[self.freq], dtstart=self._anchor(), interval=self.interval, until=end
+            FREQUENCIES[self.freq], dtstart=first_anchor, interval=self.interval, until=end
         ):
             if self.until is not None and anchor.date() > self.until.astimezone(self.tz).date():
                 return None
-            for day in self._period_days(anchor.date()):
+            for day in self._period_days(anchor.date(), initial=anchor == first_anchor):
                 wall = datetime.combine(day, self.start.time())
                 if wall < self.start:
                     continue

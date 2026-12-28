@@ -38,6 +38,11 @@ def test_one_off_and_strict_next():
     ("2027-01-29T09:00", "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;COUNT=12"),
     ("2027-01-31T09:00", "FREQ=MONTHLY;BYMONTHDAY=31;COUNT=12"),
     ("2027-01-04T09:00", "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;WKST=SU;COUNT=12"),
+    ("2027-01-20T09:00", "FREQ=WEEKLY;BYDAY=MO,WE,FR;BYSETPOS=1;COUNT=12"),
+    ("2027-01-22T09:00", "FREQ=WEEKLY;BYDAY=MO,WE,FR;BYSETPOS=-1;WKST=SU;INTERVAL=2;COUNT=12"),
+    ("2027-01-04T09:00", "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=2,-2;COUNT=12"),
+    ("2027-01-04T09:00", "FREQ=YEARLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=2,-2;COUNT=12"),
+    ("2027-01-05T09:00", "FREQ=DAILY;BYDAY=TU;BYSETPOS=1;COUNT=12"),
     ("2027-01-01T09:00", "FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=1;COUNT=12"),
     ("2027-01-01T09:00", "FREQ=DAILY;INTERVAL=3;COUNT=12"),
     ("2027-01-01T09:00", "FREQ=YEARLY;BYDAY=1FR;COUNT=12"),
@@ -53,6 +58,20 @@ def test_matches_dateutil_for_supported_rules(start, rule):
         actual.append(current.replace(tzinfo=None))
     assert actual == expected
     assert calendar.next_after(current) is None
+
+
+def test_weekly_setpos_first_partial_week_and_count():
+    cal = schedule("2027-01-20T09:00", "FREQ=WEEKLY;BYDAY=MO,WE,FR;BYSETPOS=2,-2;COUNT=5")
+    current = instant("2027-01-20T08:59:59+00:00")
+    for day in ("2027-01-20", "2027-01-22", "2027-01-27", "2027-02-03", "2027-02-10"):
+        current = cal.next_after(current)
+        assert current == instant(f"{day}T09:00:00+00:00")
+    assert cal.next_after(current) is None
+
+
+def test_weekly_setpos_rejects_start_not_selected_in_first_partial_week():
+    with pytest.raises(CalendarError, match="DTSTART must match"):
+        schedule("2027-01-20T09:00", "FREQ=WEEKLY;BYDAY=MO,WE,FR;BYSETPOS=-1;COUNT=5")
 
 
 def test_until_is_inclusive_and_utc():

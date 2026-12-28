@@ -1057,6 +1057,10 @@ end. The two limits cannot be combined. Daily, weekly, monthly and yearly
 rules are supported with intervals up to 366. See the [design](../project/design.md#schedules-and-webhooks)
 for supported fields and bounds.
 
+For weekly rules with `BYSETPOS`, positions in the first week are selected
+from the dates on or after DTSTART. Subsequent weeks use the full week
+starting on `WKST` (Monday by default).
+
 A skipped local time or invalid date, such as 31 February, produces no
 firing and does not count toward COUNT. A repeated local time fires once
 at its first occurrence. An exhausted schedule has no next time. Calendar

@@ -2847,6 +2847,19 @@ generation before ordering and limiting the batch. The console reports a
 stale generation as requiring sign-in. Its encrypted credentials remain
 available for safe revocation during cleanup.
 
+An unreadable credential also appears as requiring sign-in and is excluded
+from background selection. Other connections continue normally. The doctor
+reports missing or mismatched keys; credential use still reports the key error.
+OAuth checks the previous credential before starting and again before exchanging
+the code. An unreadable grant cannot be safely reconciled with a replacement,
+so restore its key or revoke it at the provider and explicitly disconnect before
+signing in again. Disconnect and removal report unconfirmed revocation when the
+stored grant cannot be read. They delete the local ciphertext after the
+administrator accepts the operation. Static token replacement likewise refuses
+to overwrite an unreadable credential. Disconnect compares an unreadable row
+with the ciphertext seen when disconnect committed, so delayed cleanup cannot
+delete a newer credential stored under a different key.
+
 An OAuth `invalid_grant`, `invalid_client` or `unauthorized_client` response
 marks the sign-in required, which administrators see on the connection.
 Network errors, rate limits, server errors and malformed replies retain the

@@ -237,6 +237,136 @@ def test_interrupted_disconnects_do_not_starve_refresh_or_report_active(setup, m
         remotes.load_credentials("stale-0")
 
 
+def test_unreadable_credentials_do_not_block_other_connections(setup, monkeypatch):
+    remotes, store, clock, _, value = setup
+    old = MemoryRemotes(store, Fernet.generate_key(), lambda: clock[0])
+    old.put("old", {**value, "expiresAt": 1350})
+    ciphertext = store.rows["old"]["sealed"]
+    clock[0] = 1400
+    calls = []
+
+    def provider(*args, **kwargs):
+        assert not getattr(store.local, "in_db", False)
+        calls.append(kwargs["form"]["refresh_token"])
+        return 200, {"access_token": "rotated", "refresh_token": "rotated-refresh",
+                     "expires_in": 600}
+
+    monkeypatch.setattr("orcheo.remotes.fetch", provider)
+    with remotes.db() as conn:
+        assert remotes.statuses(conn) == {"connection": "active", "old": "sign_in_required"}
+    assert remotes.refresh_candidates() == ["connection"]
+    assert remotes.renew("old", None, background=True) is None
+    remotes.refresh_background()
+    assert calls == ["secret-refresh-1"]
+    assert store.rows["old"]["sealed"] == ciphertext
+    with pytest.raises(Diagnostic, match="CREDENTIAL_KEY_MISMATCH"):
+        remotes.load_credentials("old")
+
+    missing = MemoryRemotes(store, None, lambda: clock[0])
+    with missing.db() as conn:
+        assert set(missing.statuses(conn).values()) == {"sign_in_required"}
+    assert missing.refresh_candidates() == []
+    with pytest.raises(Diagnostic, match="CREDENTIAL_KEY_REQUIRED"):
+        missing.load_credentials("connection")
+
+
+def test_unreadable_sign_in_requires_disconnect_before_reauthorization(tmp_path):
+    import os
+
+    if not os.environ.get("ORCHEO_TEST_DSN"):
+        pytest.skip("requires disposable PostgreSQL")
+    from remote_server import RemoteServer
+    from test_remote import TOKEN, authorize, sign_in, workspace
+    from orcheo.core import canonical
+    from orcheo.doctor import Report, check_credential_key
+
+    service = workspace(tmp_path)
+    remotes = service.remotes
+    key = Fernet.generate_key()
+    remotes.cipher = Fernet(key)
+    with RemoteServer(auth="oauth") as server:
+        connection = remotes.add(TOKEN, server.url, "old", "old")["id"]
+        sign_in(service, connection)
+        healthy = remotes.add(TOKEN, server.url, "healthy", "healthy")["id"]
+        sign_in(service, healthy)
+        previous = remotes.load_credentials(connection)
+        # An attempt can start before a credential becomes unreadable.
+        started = remotes.begin_sign_in(TOKEN, connection)
+        answer = authorize(started["authorizationUrl"])
+        old_ciphertext = Fernet(Fernet.generate_key()).encrypt(canonical(previous)).decode()
+        with remotes.refresh_lock(connection):
+            with remotes.db() as conn:
+                remotes.write_credentials(conn, connection, old_ciphertext)
+        before = set(server.access) | set(server.refresh)
+        views = {c["id"]: c["signIn"] for c in service.connections(TOKEN) if "signIn" in c}
+        assert views[connection] == "required" and views[healthy] == "active"
+        report = Report()
+        with remotes.db() as conn:
+            check_credential_key(report, {"ORCHEO_CREDENTIAL_KEY": key}, conn, remotes.workspace)
+        assert report.checks[0]["code"] == "CREDENTIAL_KEY_MISMATCH"
+        assert report.checks[0]["detail"]["connections"] == [connection]
+        with pytest.raises(Diagnostic, match="CREDENTIAL_KEY_MISMATCH"):
+            remotes.begin_sign_in(TOKEN, connection)
+        with pytest.raises(Diagnostic, match="CREDENTIAL_KEY_MISMATCH"):
+            remotes.finish_sign_in(TOKEN, answer["state"], answer["code"])
+        assert answer["code"] in server.codes  # No token exchange took place.
+        assert (set(server.access) | set(server.refresh)) == before
+        # An operator must revoke the old grant at the provider before disconnecting.
+        server.access.pop(previous["access"], None)
+        server.refresh.pop(previous["refresh"], None)
+        result = remotes.disconnect(TOKEN, connection)
+        assert result["revoked"] is False
+        remotes.update(TOKEN, connection, {"enabled": True})
+        sign_in(service, connection)
+        assert remotes.load_credentials(connection)["access"] != previous["access"]
+
+
+def test_disconnect_preserves_a_new_unreadable_credential(tmp_path, monkeypatch):
+    import os
+
+    if not os.environ.get("ORCHEO_TEST_DSN"):
+        pytest.skip("requires disposable PostgreSQL")
+    from remote_server import RemoteServer
+    from test_remote import TOKEN, sign_in, store_test_credentials, workspace
+
+    service = workspace(tmp_path)
+    remotes = service.remotes
+    with RemoteServer(auth="oauth") as server:
+        connection = remotes.add(TOKEN, server.url, "tracker", "tracker")["id"]
+        sign_in(service, connection)
+        previous = remotes.load_credentials(connection)
+        entered, resume = threading.Event(), threading.Event()
+        cleanup = remotes.forget_disconnected_sign_in
+
+        def delayed(*args):
+            entered.set()
+            assert resume.wait(10)
+            return cleanup(*args)
+
+        monkeypatch.setattr(remotes, "forget_disconnected_sign_in", delayed)
+        with ThreadPoolExecutor(1) as pool:
+            result = pool.submit(remotes.disconnect, TOKEN, connection)
+            try:
+                assert entered.wait(10)
+                with service.storage.transaction() as (conn, _, _):
+                    generation = service.connection(conn, connection)["signInGeneration"]
+                # Model a replacement written by a process with a different key.
+                other = Fernet(Fernet.generate_key())
+                original = remotes.cipher
+                try:
+                    remotes.cipher = other
+                    store_test_credentials(remotes, connection, {
+                        **previous, "access": "new-access", "_signInGeneration": generation,
+                    })
+                finally:
+                    remotes.cipher = original
+            finally:
+                resume.set()
+            assert result.result(timeout=10)["revoked"] is False
+        remotes.cipher = other
+        assert remotes.load_credentials(connection)["access"] == "new-access"
+
+
 def test_interrupted_disconnect_reenabled_connections_on_postgres(tmp_path, monkeypatch):
     import os
     import time

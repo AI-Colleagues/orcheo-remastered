@@ -1121,3 +1121,6 @@ notifications.
 - [x] Exclude disconnected generations from refresh batches and report them
       as requiring sign-in after interrupted cleanup. Verify re-enablement
       and healthy refresh with synthetic PostgreSQL and in-memory tests.
+- [x] Isolate unreadable credentials from connection views and refresh scans.
+      Verify key diagnostics and explicit disconnect recovery before a new
+      authorization with mixed synthetic keys (2026-12-28).

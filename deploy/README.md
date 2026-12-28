@@ -1012,6 +1012,14 @@ doubling up to 15 minutes. A definitive OAuth refusal changes **Sign-in** to
 expire or revoke a grant even when background refresh is running, so
 interactive sign-in may still be necessary.
 
+If **Sign-in** is **required** after a credential key change, run
+`orcheo doctor --json` to check the credential key. Restore the original key
+when possible. If it is lost, revoke the affected grant directly at the
+provider, then **Disconnect** the connection and sign in again. For a static
+token, revoke it at the provider, disconnect, then replace it. Enable the
+connection afterward if it is disabled. Orcheo cannot revoke an unreadable
+grant and reports revocation as unconfirmed when deleting its local copy.
+
 Orcheo refreshes access tokens before they expire and once after a refused
 request. If the provider refuses the refresh, runs that use the connection
 fail with `SIGN_IN_REQUIRED` before sending; sign in again, and the same

@@ -338,3 +338,18 @@ cleanup after disconnect, re-enables seven connections and verifies their
 sign-ins are required while a healthy due connection refreshes. LangGraph
 semantics passed 9 tests, and Ruff F/E9 and the diff check passed. Physical
 restore, Chromium and platform-dependent checks remain skipped.
+
+## ORCH-131 · Unreadable credential recovery
+
+On 2026-12-28, the locked Python 3.12 suite passed 963 tests, skipped 75 and
+deselected the environment example on disposable PostgreSQL 17.12 and Redis
+7.4.12 bound to loopback. Skips include Chromium, platform checks and opt-in
+physical restore drills. The LangGraph semantics check passed 9 tests; Ruff
+F/E9, JavaScript syntax and the diff check passed. The focused OAuth and
+disconnect checks passed 37 tests.
+
+Synthetic credentials encrypted with different keys verify that healthy
+connections refresh, unreadable sign-ins appear required, and doctor reports
+the mismatch. The tests cover refusal before an OAuth exchange, recovery by
+disconnecting and signing in again, and preservation of a newer credential
+encrypted under another key during delayed disconnect cleanup.

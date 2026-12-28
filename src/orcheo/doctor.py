@@ -884,8 +884,9 @@ def check_credential_key(report, env, conn, workspace):
                 "fail",
                 "CREDENTIAL_KEY_REQUIRED",
                 "Set ORCHEO_CREDENTIAL_KEY to the key that encrypted this "
-                "workspace's remote sign-ins. Without it every remote "
-                "connection needs a new sign-in.",
+                "workspace's remote sign-ins. Restore the original key, or "
+                "revoke access at the provider and disconnect affected connections "
+                "before signing in again.",
                 signIns=len(rows),
             )
         return report.skip("credential key", "not set: remote sign-in unavailable")
@@ -918,8 +919,8 @@ def check_credential_key(report, env, conn, workspace):
             "fail",
             "CREDENTIAL_KEY_MISMATCH",
             "ORCHEO_CREDENTIAL_KEY isn't the key these sign-ins were stored "
-            "with. Restore it from its backup, or sign in to these connections "
-            "again.",
+            "with. Restore it from its backup. If it is lost, revoke access "
+            "at the provider, disconnect the affected connections, then sign in again.",
             connections=sorted(unreadable),
         )
     return report.add("credential key", "pass", signIns=len(rows))

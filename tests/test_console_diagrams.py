@@ -88,6 +88,50 @@ report({ source: graph.source });
     assert '#8230;' in result["source"]
 
 
+def test_compiler_forks_into_multiple_joins_and_direct_edges(tmp_path):
+    base = '''from orcheo import StateGraph, START, END, node, state
+@node
+def step(x: bool) -> bool:
+    return x
+graph = StateGraph(inputs={"flag": bool})
+'''
+    cases = [
+        (
+            ["a", "b", "c", "xnode", "ynode"],
+            '''graph.add_edge(START, "a")
+graph.add_edge(START, "b")
+graph.add_edge(START, "c")
+graph.add_edge(["a", "b"], "xnode")
+graph.add_edge(["a", "c"], "ynode")
+graph.add_edge("xnode", END)
+graph.add_edge("ynode", END)
+''',
+            ["n0 -->|fork| join0", "n0 -->|fork| join1", "n1 --> join0", "n2 --> join1"],
+        ),
+        (
+            ["a", "b", "xnode", "ynode"],
+            '''graph.add_edge(START, "a")
+graph.add_edge(START, "b")
+graph.add_edge(["a", "b"], "xnode")
+graph.add_edge("a", "ynode")
+graph.add_edge("xnode", END)
+graph.add_edge("ynode", END)
+''',
+            ["n0 -->|fork| join0", "n0 -->|fork| n3", "n1 --> join0"],
+        ),
+    ]
+    for names, edges, expected in cases:
+        nodes = "".join(f'graph.add_node("{name}", step(x=state.flag))\n' for name in names)
+        source = base + nodes + edges + 'workflow = graph.compile(name="fork-joins", output=state.flag)\n'
+        plan = compile_source(source).plan
+        assert plan["route"] == names
+        result = run_page(tmp_path, PLAN + '''
+report({ source: planDiagrams(compiledPlan).source });
+''', compiledPlan=plan)
+        for arrow in expected:
+            assert arrow in result["source"]
+
+
 def test_compiler_accepted_dense_graph_uses_complete_text_fallback(tmp_path):
     gates = [f"gate{i}" for i in range(8)]
     sources = [f"source{i}" for i in range(9)]

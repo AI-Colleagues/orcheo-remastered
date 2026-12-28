@@ -157,6 +157,10 @@ export function planDiagrams(plan, exact = null) {
     visit(START);
     requireShape(visited.size === ids.size && visited.has(END));
     requireShape([START, ...names].every((name) => next.has(name)));
+    function arrow(from, target) {
+      const annotation = outgoing.get(from) > 1 ? '|fork|' : "";
+      lines.push(`  ${endpoint(from, true)} -->${annotation} ${target}`);
+    }
     let join = 0;
     for (const edge of edges) {
       const sources = Array.isArray(edge.from) ? edge.from : [edge.from];
@@ -164,12 +168,10 @@ export function planDiagrams(plan, exact = null) {
       if (sources.length > 1) {
         const id = `join${join++}`;
         lines.push(`  ${id}{"Wait for all"}`);
-        for (const from of sources) lines.push(`  ${endpoint(from, true)} --> ${id}`);
+        for (const from of sources) arrow(from, id);
         lines.push(`  ${id} --> ${target}`);
       } else {
-        const from = sources[0];
-        const annotation = outgoing.get(from) > 1 ? '|fork|' : "";
-        lines.push(`  ${endpoint(from, true)} -->${annotation} ${target}`);
+        arrow(sources[0], target);
       }
     }
     branches.forEach((branch, i) => {

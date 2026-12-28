@@ -1014,8 +1014,9 @@ remain CLI operations.
 The Plan tab shows a Mermaid flowchart generated from the selected revision's
 compiled plan. Linear plans use the route's edges. Graph plans use the explicit
 edges and Boolean branches, with a wait-for-all node for each list-source join.
-Forks are labeled on outgoing edges. An `each` step shows its collection,
-100-item bound and concurrency, and expands to its own child graph. The source
+Forks are labeled on outgoing edges, including arrows into joins. An `each`
+step shows its collection, 100-item bound and concurrency, and expands to its
+own child graph. The source
 is available alongside each diagram. Missing, unsupported or failed diagrams
 show a fallback while the other revision tabs remain available.
 

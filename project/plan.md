@@ -1042,3 +1042,13 @@ the migration. Historical M0–M7 evidence remains unchanged.
 2026-12-27: Introduced workflow labels and canonical console, API and MCP
 names. Existing routes, MCP calls and persisted identifiers remain supported.
 Verification is recorded in the acceptance report.
+
+## ORCH-126 · Mailbox binding validation
+
+2026-12-28: Implemented the offline validator for server-owned mailbox
+connections, trusted adapter bindings and revision pins. Synthetic tests cover
+identity, origin, both policy versions, revocation and safe diagnostics.
+The [design](design.md#mailbox-binding-checks-offline-component) describes the
+trust boundary. Adapter authentication, protected storage, operator enrollment,
+generic connection exclusion and dispatch fencing remain deferred to the
+integration slice; no mailbox can be enrolled or called through this component.

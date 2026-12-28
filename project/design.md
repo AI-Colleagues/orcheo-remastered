@@ -1403,6 +1403,35 @@ remain necessary.
 
 ### Remote servers
 
+#### Mailbox binding checks (offline component)
+
+`mailbox_binding.py` provides pure, typed checks for the future mailbox
+integration described in the [proposed adapter contract in PR 14](https://github.com/AI-Colleagues/orcheo-remastered/blob/ee9e1ec17cdffdd4f52d68562740be89e65b77d3/project/email-adapter-contract.md).
+Enrollment compares a server-owned connection with a binding obtained through
+an authenticated adapter control plane. When updating a connection, the caller
+must load its prior record, including disabled records; changing its workspace,
+immutable mailbox or HTTPS origin requires a new connection ID. Dispatch compares
+the revision pin with the current connection and a fresh trusted adapter binding.
+It checks both the Orcheo connection policy version and the separate adapter
+policy version, and rejects missing, disabled, revoked, mismatched and stale
+records. A changed adapter policy or reactivation also requires a changed
+connection policy version. The integration must prevent reuse of historical
+versions. Origin comparison accepts HTTPS origins only, normalizing host case,
+the default port and a trailing slash. Paths, credentials, queries and fragments
+are invalid. Diagnostics contain only a fixed code and reason, never input values.
+The internal `MAILBOX_BINDING_INVALID` code uses the reasons `missing`, `invalid`,
+`revoked`, `mismatch`, `stale` and `retarget`. It is not exposed by an API,
+console or agent tool yet.
+
+These functions do not establish trust in their inputs. Future integration must
+authenticate the adapter binding, verify token uniqueness and endpoint identity,
+persist protected metadata and immutable connection identity, authorize operator
+enrollment, create pins only from trusted records, and recognize and reject
+unbound access through generic remote connections. It must enforce fresh checks
+at dispatch with revocation fencing on both sides. No enrollment, transport,
+credential handling, provider operation or dispatch path currently calls these
+checks. Existing generic remote connections do not grant mailbox authorization.
+
 A remote server skips curation. Its provider runs and changes it, so there
 is no build to pin, sandbox or contract-test. The
 [requirements](requirements.md#scope-decisions) record the decision to

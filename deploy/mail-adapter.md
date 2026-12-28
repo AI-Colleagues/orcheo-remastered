@@ -239,6 +239,8 @@ fails; retry
 with the previous cursor when the provider is responsive. Search connections close
 without waiting for LOGOUT. DNS, TCP, TLS, greeting and login share a separate
 30-second limit. Providers that exceed the inbound limits fail the request.
+If a checked public address fails to connect, the adapter tries the remaining
+checked addresses within the same connection deadline.
 Attachment filters
 may need several pages even when no messages match. Ordinary searches batch
 headers, each limited to 256,000 bytes. Thread and contact scans

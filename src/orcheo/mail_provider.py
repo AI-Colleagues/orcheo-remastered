@@ -94,16 +94,25 @@ def public_socket(host, port, timeout=TIMEOUT):
             return ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_unspecified)
         if not addresses or any(not public(a[4][0]) for a in addresses):
             raise Refused()
-        family, kind, proto, _, endpoint = addresses[0]
-        sock = socket.socket(family, kind, proto)
-        try:
-            sock.settimeout(time_left(deadline))
-            sock.connect(endpoint)
-            time_left(deadline)
-            return sock
-        except BaseException:
-            sock.close()
-            raise
+        failure = OSError()
+        for index, (family, kind, proto, _, endpoint) in enumerate(addresses):
+            sock = None
+            try:
+                sock = socket.socket(family, kind, proto)
+                # Leave time for the remaining checked addresses if this one stalls.
+                sock.settimeout(time_left(deadline) / (len(addresses) - index))
+                sock.connect(endpoint)
+                sock.settimeout(time_left(deadline))
+                return sock
+            except OSError as exc:
+                failure = exc
+                if sock is not None:
+                    sock.close()
+            except BaseException:
+                if sock is not None:
+                    sock.close()
+                raise
+        raise failure
     except (OSError, ValueError):
         raise Refused() from None
 

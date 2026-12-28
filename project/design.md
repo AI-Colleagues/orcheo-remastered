@@ -1535,6 +1535,8 @@ are closed without waiting for LOGOUT. Login and selection are outside the
 command count. DNS resolution, TCP connection, TLS, greeting and login share
 a separate 30-second deadline. Resolver threads are limited to eight outstanding
 calls because system DNS calls cannot be cancelled.
+Connection attempts share the remaining time across checked public addresses.
+All resolved addresses are checked before any connection is attempted.
 Ordinary searches fetch headers in batches of eight with a 256,000 byte limit
 per header. Attachment filtering fetches one bounded message at a time and
 returns a cursor before the first UID that did not fit the budget. Search

@@ -332,3 +332,13 @@ with 75 skipped against task-owned PostgreSQL 17 and Redis 7 containers.
 One environment-file test was deselected. The semantics check passed all 9
 tests, Ruff F/E9 and the diff check passed, and all 12 physical restore drills
 passed in an isolated Linux PostgreSQL 17 container.
+
+## ORCH-133 · Bounded IMAP address fallback
+
+On 2026-12-28, the locked Python 3.12 suite passed 1,040 tests against disposable
+PostgreSQL 17 and Redis 7. It skipped 75 optional tests and deselected the
+environment-file example. The focused synthetic mailbox and transport suites
+passed 90 tests. A resolver regression verifies that a failed checked public
+address leaves time to try the next address under the same deadline. All 9
+LangGraph semantics checks, Ruff F/E9 and the diff check passed. Physical
+restore and browser checks remain subject to their documented CI prerequisites.

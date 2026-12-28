@@ -841,7 +841,7 @@ def test_connection_stages_share_one_deadline(monkeypatch, stage):
     client.ssl_context = SimpleNamespace(wrap_socket=wrap)
     if stage == "success":
         assert client._create_socket(30) is sock
-        assert calls == ["dns", ("timeout", 7), "connect", ("timeout", 4), "tls"]
+        assert calls == ["dns", ("timeout", 7), "connect", ("timeout", 4), ("timeout", 4), "tls"]
     else:
         with pytest.raises((Refused, TimeoutError)):
             client._create_socket(30)
@@ -964,3 +964,37 @@ def test_failed_login_closes_socket_if_logout_cannot_run(monkeypatch):
         }):
             pytest.fail("login should fail")
     assert closed == [True]
+
+
+def test_public_socket_tries_each_checked_address_with_one_deadline(monkeypatch):
+    import orcheo.mail_provider as module
+
+    clock = [0.0]
+    sockets = []
+    addresses = [(2, 1, 6, "", ("8.8.8.8", 993)), (2, 1, 6, "", ("1.1.1.1", 993))]
+
+    class FakeSocket:
+        def __init__(self, *args):
+            self.closed = False
+            self.timeouts = []
+            sockets.append(self)
+
+        def settimeout(self, value):
+            self.timeouts.append(value)
+
+        def connect(self, address):
+            if address == addresses[0][4]:
+                clock[0] += 4
+                raise TimeoutError()
+            self.address = address
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(module, "socket", SimpleNamespace(socket=FakeSocket))
+    monkeypatch.setattr(module, "resolve_addresses", lambda *args: addresses)
+    connected = module.public_socket("mail.example.invalid", 993, 10)
+    assert sockets[0].closed and sockets[0].timeouts == [5]
+    assert connected is sockets[1] and connected.address == addresses[1][4]
+    assert connected.timeouts == [6, 6] and not connected.closed

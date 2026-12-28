@@ -13,10 +13,12 @@ import io
 import itertools
 import json
 import os
+import queue
 import re
 import smtplib
 import socket
 import ssl
+import threading
 import time
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -39,12 +41,53 @@ SEARCH_BYTES = 8_000_000
 SEARCH_COMMANDS = 16
 SEARCH_MESSAGES = 200
 SEARCH_SECONDS = 10
+SEARCH_RESPONSES = 4096
+RESPONSE_OVERHEAD = 16_384
+# A blocked system resolver cannot be cancelled. Limit outstanding resolver
+# threads even when callers have already timed out.
+_RESOLVER_SLOTS = threading.BoundedSemaphore(8)
+
+
+def time_left(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("Mail connection deadline exceeded")
+    return left
+
+
+def resolve_addresses(host, port, deadline):
+    if not _RESOLVER_SLOTS.acquire(timeout=time_left(deadline)):
+        raise TimeoutError("Mail resolver deadline exceeded")
+    result = queue.Queue(maxsize=1)
+
+    def resolve():
+        try:
+            result.put((True, socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)))
+        except Exception as exc:
+            result.put((False, exc))
+        finally:
+            _RESOLVER_SLOTS.release()
+
+    try:
+        threading.Thread(target=resolve, daemon=True).start()
+    except BaseException:
+        _RESOLVER_SLOTS.release()
+        raise
+    try:
+        success, value = result.get(timeout=time_left(deadline))
+    except queue.Empty:
+        raise TimeoutError("Mail resolver deadline exceeded") from None
+    time_left(deadline)
+    if not success:
+        raise value
+    return value
 
 
 def public_socket(host, port, timeout=TIMEOUT):
     """Connect only to a checked public address, without resolving it again."""
     try:
-        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        deadline = time.monotonic() + (TIMEOUT if timeout is None else timeout)
+        addresses = resolve_addresses(host, port, deadline)
         def public(endpoint):
             ip = ipaddress.ip_address(endpoint)
             ip = getattr(ip, "ipv4_mapped", None) or ip
@@ -54,8 +97,9 @@ def public_socket(host, port, timeout=TIMEOUT):
         family, kind, proto, _, endpoint = addresses[0]
         sock = socket.socket(family, kind, proto)
         try:
-            sock.settimeout(timeout)
+            sock.settimeout(time_left(deadline))
             sock.connect(endpoint)
+            time_left(deadline)
             return sock
         except BaseException:
             sock.close()
@@ -90,11 +134,15 @@ class DeadlineReader(io.RawIOBase):
 class PinnedIMAP(imaplib.IMAP4_SSL):
     literal_limit = MAX_MESSAGE
     literal_budget = None
+    inbound_bytes = None
+    inbound_responses = None
     search_deadline = None
 
     def __init__(self, *args, **kwargs):
         # Bound greeting, capability discovery and login as well as searches.
         self.search_deadline = time.monotonic() + TIMEOUT
+        self.inbound_bytes = SEARCH_BYTES
+        self.inbound_responses = SEARCH_RESPONSES
         super().__init__(*args, **kwargs)
 
     def open(self, host="", port=imaplib.IMAP4_SSL_PORT, timeout=None):
@@ -116,6 +164,27 @@ class PinnedIMAP(imaplib.IMAP4_SSL):
         self.prepare_deadline()
         return result
 
+    def consume_inbound(self, size, response=False):
+        if (self.inbound_bytes is not None and size > self.inbound_bytes
+                or response and self.inbound_responses is not None and self.inbound_responses <= 0):
+            raise self.abort("IMAP response exceeds limit")
+        if self.inbound_bytes is not None:
+            self.inbound_bytes -= size
+        if response and self.inbound_responses is not None:
+            self.inbound_responses -= 1
+
+    def readline(self):
+        # Limit the read itself, including untagged and literal trailer lines.
+        if self.inbound_bytes is None:
+            return super().readline()
+        if self.inbound_responses is not None and self.inbound_responses <= 0:
+            raise self.abort("IMAP response exceeds limit")
+        line = self.file.readline(min(imaplib._MAXLINE + 1, self.inbound_bytes + 1))
+        self.consume_inbound(len(line), response=True)
+        if len(line) > imaplib._MAXLINE:
+            raise self.error("IMAP response line exceeds limit")
+        return line
+
     def read(self, size):
         # imaplib reads literals before returning the FETCH response. Bound the
         # allocation even if a server ignores a requested partial range.
@@ -125,14 +194,23 @@ class PinnedIMAP(imaplib.IMAP4_SSL):
             except OSError:
                 pass
             raise self.abort("IMAP literal exceeds limit")
+        self.consume_inbound(size)
         if self.literal_budget is not None:
             self.literal_budget -= size
         return super().read(size)
 
     def _create_socket(self, timeout):
-        sock = public_socket(self.host, self.port, timeout)
+        deadline = self.search_deadline
+        sock = public_socket(self.host, self.port, time_left(deadline))
         try:
-            return self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+            sock.settimeout(time_left(deadline))
+            wrapped = self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+            try:
+                time_left(deadline)
+            except BaseException:
+                wrapped.close()
+                raise
+            return wrapped
         except BaseException:
             sock.close()
             raise
@@ -274,6 +352,8 @@ class MailProvider:
         try:
             ok(client.login(os.environ[config["usernameEnv"]], os.environ[config["passwordEnv"]]))
             client.search_deadline = None
+            client.inbound_bytes = None
+            client.inbound_responses = None
             yield client
         finally:
             try:
@@ -284,7 +364,10 @@ class MailProvider:
                 else:
                     client.logout()
             except Exception:
-                pass
+                try:
+                    client.shutdown()
+                except Exception:
+                    pass
 
     def select(self, client, folder, readonly=True):
         ok(client.select(quoted(folder), readonly=readonly))
@@ -443,6 +526,8 @@ class MailProvider:
         deadline = time.monotonic() + SEARCH_SECONDS
         client.search_deadline = deadline
         client.search_connection = True
+        client.inbound_bytes = SEARCH_BYTES
+        client.inbound_responses = SEARCH_RESPONSES
 
         def remaining_time():
             return deadline - time.monotonic()
@@ -453,6 +538,8 @@ class MailProvider:
             return self.search_page(client, grant, args, remaining_time)
         finally:
             client.search_deadline = None
+            client.inbound_bytes = None
+            client.inbound_responses = None
             if sock:
                 try:
                     sock.settimeout(previous_timeout)
@@ -495,7 +582,9 @@ class MailProvider:
         next_before = high + 1 if high else None
         initial_before = next_before
         for _ in range(MAX_UID_WINDOWS):
+            inbound = getattr(client, "inbound_bytes", None)
             if (high < 1 or commands >= SEARCH_COMMANDS or remaining < UID_WINDOW * 11
+                    or inbound is not None and inbound < UID_WINDOW * 11 + RESPONSE_OVERHEAD
                     or remaining_time() <= 0):
                 break
             low, uids = self.uid_window(client, high, criteria)
@@ -510,7 +599,9 @@ class MailProvider:
                 # Reserve enough space for a server's maximum permitted literal
                 # before issuing the command. A new page always has room to progress.
                 unit = MAX_MESSAGE if full else MAX_HEADER
-                count = min(1 if full else HEADER_BATCH, len(uids) - index, remaining // unit)
+                inbound = getattr(client, "inbound_bytes", None)
+                available = remaining if inbound is None else min(remaining, max(0, inbound - RESPONSE_OVERHEAD))
+                count = min(1 if full else HEADER_BATCH, len(uids) - index, available // unit)
                 if commands >= SEARCH_COMMANDS or count < 1 or remaining_time() <= 0:
                     next_before = int(uid) + 1
                     break

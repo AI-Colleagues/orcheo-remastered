@@ -1518,12 +1518,16 @@ folder scan. Sending a saved draft retains its plain-text and HTML body
 alternatives and bounded attachments. Invitation replies preserve the event
 sequence and recurrence ID when present and reject unsupported instances.
 IMAP searches use bounded UID windows below UIDNEXT. Each page permits 16
-SEARCH/FETCH commands and 8,000,000 bytes of search results and literals. A
+SEARCH/FETCH commands and 8,000,000 inbound bytes, including response lines,
+literals and unsolicited responses. Parsing also permits at most 4,096 lines
+per page. Fetches reserve space for response overhead before dispatch. A
 10-second deadline covers selection and search work. The remaining time is
 applied to each underlying socket read and send, including partial responses.
 An expired deadline without cursor progress fails the request. Search connections
 are closed without waiting for LOGOUT. Login and selection are outside the
-command count, and connection greeting and login have a separate 30-second limit.
+command count. DNS resolution, TCP connection, TLS, greeting and login share
+a separate 30-second deadline. Resolver threads are limited to eight outstanding
+calls because system DNS calls cannot be cancelled.
 Ordinary searches fetch headers in batches of eight with a 256,000 byte limit
 per header. Attachment filtering fetches one bounded message at a time and
 returns a cursor before the first UID that did not fit the budget. Search

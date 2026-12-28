@@ -681,3 +681,169 @@ def test_search_closes_connection_without_waiting_for_logout(monkeypatch, slow):
     else:
         assert run()["items"]
     assert closed == [True]
+
+
+@pytest.mark.parametrize("stage", ["dns", "connect", "tls", "success"])
+def test_connection_stages_share_one_deadline(monkeypatch, stage):
+    import orcheo.mail_provider as module
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    calls = []
+
+    def advance(name):
+        calls.append(name)
+        clock.now += 11 if name == stage else 3
+
+    def resolve(*args, **kwargs):
+        advance("dns")
+        return [(2, 1, 6, "", ("8.8.8.8", 993))]
+
+    class Socket:
+        def settimeout(self, value):
+            calls.append(("timeout", value))
+
+        def connect(self, endpoint):
+            advance("connect")
+
+        def close(self):
+            calls.append("close")
+
+    sock = Socket()
+
+    def wrap(value, **kwargs):
+        assert value is sock
+        advance("tls")
+        return sock
+
+    monkeypatch.setattr(module.socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(module.socket, "socket", lambda *a: sock)
+    client = PinnedIMAP.__new__(PinnedIMAP)
+    client.host, client.port = "example.invalid", 993
+    client.search_deadline = 10
+    client.ssl_context = SimpleNamespace(wrap_socket=wrap)
+    if stage == "success":
+        assert client._create_socket(30) is sock
+        assert calls == ["dns", ("timeout", 7), "connect", ("timeout", 4), "tls"]
+    else:
+        with pytest.raises((Refused, TimeoutError)):
+            client._create_socket(30)
+        assert stage in calls
+        if stage == "dns":
+            assert "connect" not in calls
+        elif stage == "connect":
+            assert "tls" not in calls and "close" in calls
+        else:
+            assert "close" in calls
+
+
+def test_stalled_resolver_wait_is_bounded(monkeypatch):
+    import orcheo.mail_provider as module
+
+    waits = []
+
+    class EmptyQueue:
+        def __init__(self, **kwargs):
+            pass
+
+        def get(self, timeout):
+            waits.append(timeout)
+            raise module.queue.Empty
+
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: 0))
+    monkeypatch.setattr(module, "_RESOLVER_SLOTS", SimpleNamespace(acquire=lambda **kw: True))
+    monkeypatch.setattr(module, "queue", SimpleNamespace(Queue=EmptyQueue, Empty=module.queue.Empty))
+    monkeypatch.setattr(module.threading, "Thread", lambda **kw: SimpleNamespace(start=lambda: None))
+    with pytest.raises(TimeoutError):
+        module.resolve_addresses("example.invalid", 993, 10)
+    assert waits == [10]
+
+
+@pytest.mark.parametrize("phase", ["select", "search"])
+@pytest.mark.parametrize("flood", ["literals", "lines"])
+def test_unsolicited_responses_are_bounded_while_parsing(monkeypatch, phase, flood):
+    import re
+    import orcheo.mail_provider as module
+
+    if flood == "literals":
+        literal = b"x" * 4_000_000
+        wire = (b"* 1 FETCH (BODY[] {4000000}\r\n" + literal + b")\r\n") * 3
+    else:
+        monkeypatch.setattr(module, "SEARCH_RESPONSES", 4)
+        wire = b"* 1 EXISTS\r\n" * 100
+    client = PinnedIMAP.__new__(PinnedIMAP)
+    client._mode_ascii()
+    client.file = io.BytesIO(wire)
+    client.sock = SimpleNamespace(gettimeout=lambda: 30, settimeout=lambda _: None)
+    client.debug = 0
+    client._cmd_log, client._cmd_log_idx, client._cmd_log_len = {}, 0, 10
+    client.tagre = re.compile(b"never matches")
+    client.untagged_responses = {}
+
+    def flood_responses():
+        while True:
+            client._get_response()
+
+    if phase == "select":
+        client.select = lambda *a, **kw: flood_responses()
+    else:
+        client.select = lambda *a, **kw: ("OK", [])
+        client.response = lambda name: (name, [b"11" if name == "UIDNEXT" else b"1"])
+        client.uid = lambda *a: flood_responses()
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    with pytest.raises(imaplib.IMAP4.abort, match="response exceeds limit"):
+        provider.search(client, grant, {"folder": "INBOX", "limit": 1})
+    assert client.file.tell() < len(wire)
+    assert len(client.untagged_responses.get("FETCH" if flood == "literals" else "EXISTS", [])) <= 4
+
+
+def test_page_reserves_wire_overhead_before_fetching_next_message():
+    mailbox = Mailbox()
+    raw = b"Subject: large\r\n\r\n" + b"x" * (MAX_MESSAGE - 100)
+    mailbox.folders["INBOX"] = {str(i): (raw, "") for i in range(1, 4)}
+    original_uid = mailbox.uid
+
+    def counted_uid(command, *args):
+        result = original_uid(command, *args)
+        if command == "SEARCH":
+            mailbox.inbound_bytes -= 100
+        elif command == "FETCH":
+            mailbox.inbound_bytes -= len(raw) + 100
+        return result
+
+    mailbox.uid = counted_uid
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    args = {"folder": "INBOX", "limit": 50, "hasAttachment": False}
+    seen = []
+    for _ in range(3):
+        page = provider.search(mailbox, grant, args)
+        seen.extend(provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"])
+        assert len(page["items"]) == 1
+        if not page["nextCursor"]:
+            break
+        assert page["nextCursor"] != args.get("cursor")
+        args["cursor"] = page["nextCursor"]
+    assert seen == ["3", "2", "1"]
+
+
+def test_failed_login_closes_socket_if_logout_cannot_run(monkeypatch):
+    import orcheo.mail_provider as module
+
+    closed = []
+
+    def fail(*args):
+        raise TimeoutError()
+
+    client = SimpleNamespace(login=fail, logout=fail, shutdown=lambda: closed.append(True))
+    monkeypatch.setattr(module, "PinnedIMAP", lambda *a, **kw: client)
+    monkeypatch.setenv("SYNTHETIC_USER", "synthetic")
+    monkeypatch.setenv("SYNTHETIC_PASSWORD", "synthetic")
+    with pytest.raises(TimeoutError):
+        with MailProvider({}, b"k" * 32).imap({
+            "host": "example.invalid", "usernameEnv": "SYNTHETIC_USER",
+            "passwordEnv": "SYNTHETIC_PASSWORD",
+        }):
+            pytest.fail("login should fail")
+    assert closed == [True]

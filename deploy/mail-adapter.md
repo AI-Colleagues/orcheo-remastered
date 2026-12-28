@@ -229,11 +229,13 @@ event sequence and supported recurrence IDs. Unsupported or ambiguous
 instances are rejected before sending.
 Search may return an empty page with a continuation cursor when traversing
 sparse UID ranges or reaching its per-page budget. Follow the cursor to continue.
-Each page allows 16 search and fetch commands, 8,000,000 bytes of search results
-and message literals. A 10-second deadline covers selection and search, including
-partial socket responses. A timeout without progress fails the request, so retry
+Each page allows 16 search and fetch commands, 8,000,000 inbound bytes
+including unsolicited responses and literals, and 4,096 response lines. A
+10-second deadline covers selection and search, including partial socket responses. A timeout without progress fails the request, so retry
 with the previous cursor when the provider is responsive. Search connections close
-without waiting for LOGOUT. Greeting and login have a separate 30-second limit. Attachment filters
+without waiting for LOGOUT. DNS, TCP, TLS, greeting and login share a separate
+30-second limit. Providers that exceed the inbound limits fail the request.
+Attachment filters
 may need several pages even when no messages match. Ordinary searches batch
 headers, each limited to 256,000 bytes. Thread and contact scans
 cover at most ten windows of 1,000 UIDs and can omit older messages in sparse

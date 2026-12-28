@@ -5,12 +5,26 @@ loaded and ORCHEO_M6_CANDIDATE_DRILL=1. The account must be able to create
 schemas in the configured PostgreSQL database. The drill copies /opt/orcheo's
 runtime, uses synthetic MCP peers and a loopback API, and removes its unique
 schema and temporary files on exit. It never changes the production runtime.
+Set ORCHEO_M6_TEST_BROKER_URL to a disposable Redis broker for Celery.
 
 A synthetic adapter refactor and injected regressions exercise the upgrade
 mechanism. This does not install a newer LangGraph distribution.
 """
 
 import json
+
+WORKER_LAUNCHER = """from orcheo.cli import local_service
+from orcheo.workflow_tasks import serve_worker
+serve_worker(local_service(), synthetic=True)
+"""
+
+
+def candidate_worker_commands(python):
+    """Commands for the isolated worker and its matching Beat process."""
+    return (
+        [python, "-c", WORKER_LAUNCHER],
+        [python, "-m", "orcheo.cli", "beat"],
+    )
 
 
 def candidate_fixtures(directory, bindings, path):
@@ -45,6 +59,8 @@ def main():
 
     if os.environ.get("ORCHEO_M6_CANDIDATE_DRILL") != "1":
         raise SystemExit("Set ORCHEO_M6_CANDIDATE_DRILL=1 to run the isolated drill.")
+    if not os.environ.get("ORCHEO_M6_TEST_BROKER_URL"):
+        raise SystemExit("Set ORCHEO_M6_TEST_BROKER_URL to a disposable Redis broker.")
 
     import os
     import shutil
@@ -67,7 +83,7 @@ def main():
     schema = "m6_upgrade_" + uuid.uuid4().hex
     db = psycopg.connect(base_dsn, autocommit=True)
     created = False
-    api_proc = worker = None
+    api_proc = worker = beat = None
     stage = "setup"
 
     def note(name, **details):
@@ -155,22 +171,26 @@ def main():
         raise RuntimeError("API readiness timeout")
 
     def start_worker():
-        nonlocal worker
-        launcher = """import signal, threading
-from orcheo.cli import local_service
-from orcheo.worker import Worker
-stop=threading.Event()
-signal.signal(signal.SIGTERM,lambda *_:stop.set())
-signal.signal(signal.SIGINT,lambda *_:stop.set())
-Worker(local_service(),synthetic=True).serve(stop=stop)
-"""
+        nonlocal worker, beat
+        worker_command, beat_command = candidate_worker_commands(sys.executable)
+        beat = subprocess.Popen(
+            beat_command, env=env, cwd=work,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
         worker = subprocess.Popen(
-            [sys.executable, "-c", launcher],
+            worker_command,
             env=env,
             cwd=work,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+
+    def stop_worker():
+        nonlocal worker, beat
+        stop(beat)
+        beat = None
+        stop(worker)
+        worker = None
 
     def pause():
         ok("POST", "/workspace/pause", {})
@@ -363,6 +383,7 @@ Worker(local_service(),synthetic=True).serve(stop=stop)
                 "PYTHONPATH": str(work / "src"),
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "ORCHEO_DSN": base_dsn,
+                "ORCHEO_BROKER_URL": os.environ["ORCHEO_M6_TEST_BROKER_URL"],
                 "ORCHEO_WORKSPACE": "m6_" + uuid.uuid4().hex,
                 "ORCHEO_TEST_SCHEMA": schema,
                 "ORCHEO_STATE_DIR": str(work / "state"),
@@ -457,8 +478,7 @@ except Exception as e:
             assert (exports / "release.md").read_text() == "Improved search."
             note("baseline", revisions=2, runs="succeeded")
             stage = "compatible patched server"
-            stop(worker)
-            worker = None
+            stop_worker()
             pause()
             stop(api_proc)
             api_proc = None
@@ -479,8 +499,7 @@ except Exception as e:
             )
             note("compatible_server_build", approved=True, checked=2)
             stage = "missing fixture evidence"
-            stop(worker)
-            worker = None
+            stop_worker()
             payload = """from orcheo.cli import local_service
 import sys
 s=local_service()
@@ -511,8 +530,7 @@ with s.storage.transaction(write=True) as (c,st,v):
                 run="succeeded",
             )
             stage = "disabled connection"
-            stop(worker)
-            worker = None
+            stop_worker()
             pause()
             bindings[1]["enabled"] = False
             apply(bindings)
@@ -526,8 +544,7 @@ with s.storage.transaction(write=True) as (c,st,v):
             assert submit(first, a1)["state"] == "succeeded"
             note("disabled_connection", checked=2, reenabled_run="succeeded")
             stage = "compatible adapter candidate"
-            stop(worker)
-            worker = None
+            stop_worker()
             pause()
             stop(api_proc)
             api_proc = None
@@ -564,8 +581,7 @@ with s.storage.transaction(write=True) as (c,st,v):
                 runs="succeeded",
             )
             stage = "regressing runtime candidate"
-            stop(worker)
-            worker = None
+            stop_worker()
             queued = submit(second, a2, wait=False)
             pause()
             stop(api_proc)
@@ -603,8 +619,7 @@ with s.storage.transaction(write=True) as (c,st,v):
                 queued_run="failed_before_calls",
             )
             stage = "raw decoder regression"
-            stop(worker)
-            worker = None
+            stop_worker()
             pause()
             stop(api_proc)
             api_proc = None
@@ -636,8 +651,7 @@ with s.storage.transaction(write=True) as (c,st,v):
                 and submit(second, a2)["state"] == "succeeded"
             )
             note("recovered", contract_tests="passed", runs=2)
-            stop(worker)
-            worker = None
+            stop_worker()
             stop(api_proc)
             api_proc = None
     except BaseException as e:
@@ -650,7 +664,7 @@ with s.storage.transaction(write=True) as (c,st,v):
         )
         sys.exit(1)
     finally:
-        stop(worker)
+        stop_worker()
         stop(api_proc)
         if created:
             db.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))

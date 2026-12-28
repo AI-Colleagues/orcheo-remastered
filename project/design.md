@@ -2667,6 +2667,12 @@ maintenance message is lost, the next hourly pass or Beat restart recovers
 it. The bounded worker probe is available only
 through `orcheo worker --once`; normal workers consume Celery tasks.
 
+The Linux fault and lost-reply drills call `Worker.probe()` with their
+dispatch hooks installed. The candidate-upgrade drill starts the supervised
+Celery worker through `serve_worker` in synthetic mode. Beat caches its
+configured service for the process lifetime, so operators stop and start it
+with the other services during profile updates and restoration.
+
 ## Diagnostic codes
 
 A diagnostic code is the stable name of a failure, a warning or a reason.

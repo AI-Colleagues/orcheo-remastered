@@ -88,13 +88,13 @@ same server. The subject comes from the authorization server, never from a
 workflow argument. The operator chooses the allowed tools and recipients.
 
 ```sh
-uv run --locked orcheo-mail-adapter --grants /private/mail/grants.sqlite oauth-bind \
+uv run --locked orcheo-mail-adapter oauth-bind \
   --issuer https://identity.example.invalid/realm --subject subject-one \
   --workspace ws_demo --mailbox mbx_ops --origin https://mail.example.invalid \
   --policy policy_v1 --operation search_emails --operation get_email \
   --operation send_email --recipient reports@example.invalid
 
-uv run --locked orcheo-mail-adapter --grants /private/mail/grants.sqlite serve \
+uv run --locked orcheo-mail-adapter serve \
   --config /private/mail/config.json
 ```
 
@@ -110,9 +110,21 @@ The OAuth flow authorizes **Orcheo to the adapter**. The adapter still connects
 to the mail provider using the configured IMAP/SMTP credentials. Gmail or
 Outlook provider OAuth for those protocols is not implemented here.
 
-The grant database contains policy records and write claims. Keep it on a
-private local filesystem with restrictive permissions and back it up securely.
-Use one database per installation. Do not copy it between active installations.
+The grant database contains policy records and write claims. Set
+`ORCHEO_MAIL_GRANTS_DSN` through the operator's secret manager for every
+adapter and administration process. It must point directly to PostgreSQL 17
+or a session-mode pooler. The adapter creates the `orcheo_mail` schema on
+first use. Use one database per installation, restrict database access to
+the adapter operators and service account, and back it up securely. Use
+`--database-env NAME` before the command to select another environment
+variable. Never put the DSN in command history.
+
+Existing SQLite installations must stop all adapter and administration
+processes before switching. Reconcile writes that could be retried against
+the provider and preserve the old database securely for audit. Do not reuse
+old idempotency keys in the new database. Reissue grants and bind
+subjects in PostgreSQL with new policy versions, then enroll new Orcheo
+connections. Claims and grants are not automatically imported.
 To revoke a subject, run `oauth-unbind --issuer ... --subject ...` against
 the same grant database. Revoke the authorization-server session as well when
 needed. Rebinding requires a new policy version and a newly issued token with
@@ -129,7 +141,7 @@ at the prompt. The token must contain 32–256 URL-safe characters. Do not put
 it in shell history or a configuration file.
 
 ```sh
-uv run --locked orcheo-mail-adapter --grants /private/mail/grants.sqlite issue \
+uv run --locked orcheo-mail-adapter issue \
   --workspace ws_demo --mailbox mbx_ops --origin https://mail.example.invalid \
   --policy policy_v1 --operation search_emails --operation get_email \
   --operation send_email --recipient reports@example.invalid
@@ -150,12 +162,12 @@ database. Account listing returns IDs and addresses only. The test command
 opens authenticated protocol connections without sending mail.
 
 ```sh
-uv run --locked orcheo-mail-adapter --grants /private/mail/grants.sqlite accounts \
+uv run --locked orcheo-mail-adapter accounts \
   --config /private/mail/config.json
-uv run --locked orcheo-mail-adapter --grants /private/mail/grants.sqlite test \
+uv run --locked orcheo-mail-adapter test \
   --config /private/mail/config.json --workspace ws_demo --mailbox mbx_ops \
   --protocol both
-uv run --locked orcheo-mail-adapter --grants /private/mail/grants.sqlite revoke
+uv run --locked orcheo-mail-adapter revoke
 ```
 
 Add or remove account configuration under operator control. Disable the Orcheo
@@ -257,14 +269,19 @@ folders. They fetch headers in batches of eight; a message over 4,000,000 bytes
 or a malformed response causes the
 scan to fail. New arrivals can be found with a fresh search.
 
-The grant database has companion `.admission-lock` and `.dispatch-lock` files.
-Keep them in the same protected directory on a local filesystem supporting
-advisory locks. Do not remove or replace them while the adapter or control plane
-is running. Provider calls may run concurrently. Revocation and policy changes
+PostgreSQL session advisory locks coordinate adapter processes. Do not use
+transaction-mode pooling or terminate lock sessions while calls are active.
+Provider calls may run concurrently. Revocation and policy changes
 close admission while waiting for started calls to finish and committing the
 change. Later calls then check the updated grant before dispatch. Stop older
 adapter and control plane processes before upgrading so every process uses
 the same admission protocol.
+
+Each active dispatch uses a dedicated PostgreSQL session for its lock.
+Size the connection limit for concurrent dispatches and short transactions.
+If PostgreSQL restarts or fails over, locks can disappear while a provider
+call is still running. Stop adapter traffic, reconcile any uncertain writes
+with the provider, and restart all adapter processes before resuming traffic.
 
 ## Legacy capability mapping
 

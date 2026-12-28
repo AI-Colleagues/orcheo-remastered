@@ -11,7 +11,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from orcheo.core import Diagnostic
-from orcheo.mail_adapter import Grant, Grants, Refused, TOOLS, create_app, execute
+from orcheo.mail_adapter import Grant, Refused, TOOLS, create_app, execute
 from orcheo.mail_provider import (HEADER_BATCH, MAX_HEADER, MAX_MESSAGE, SEARCH_BYTES,
                                   SEARCH_COMMANDS, SEARCH_SECONDS, DeadlineReader, MailProvider, PinnedIMAP)
 from orcheo.remote import decode
@@ -197,7 +197,7 @@ def test_published_mail_recipient_must_be_literal():
 
 @pytest.mark.parametrize("command,action", [("STORE", "flag"), ("MOVE", "delete"),
                                             ("EXPUNGE", "delete")])
-def test_uncertain_mutations_are_mcp_errors(tmp_path, command, action):
+def test_uncertain_mutations_are_mcp_errors(mail_grants, command, action):
     mailbox = Mailbox()
     if command == "EXPUNGE":
         mailbox.capabilities = ("UIDPLUS",)
@@ -218,7 +218,7 @@ def test_uncertain_mutations_are_mcp_errors(tmp_path, command, action):
         yield mailbox
 
     provider.imap = imap
-    grants = Grants(tmp_path / "grants.sqlite")
+    grants = mail_grants()
     token = "a" * 40
     grants.issue(token, grant)
     ids = [provider.message_id(grant, "INBOX", "1", uid) for uid in ("1", "2")]

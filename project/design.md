@@ -1525,7 +1525,7 @@ binding and revocation as described below. No direct mailbox facade is provided.
 #### Mailbox adapter and binding checks
 
 The separately hosted [mailbox adapter](email-adapter-contract.md) exposes
-IMAP and SMTP operations over Streamable HTTP. Its SQLite grant database
+IMAP and SMTP operations over Streamable HTTP. Its PostgreSQL grant database
 stores token verifiers, OAuth subject bindings and immutable mailbox policy
 records. The adapter can advertise OAuth protected-resource metadata for a
 configured external authorization server. It validates each access token by
@@ -1538,7 +1538,7 @@ The 17 legacy mailbox operation names are preserved in the adapter catalog.
 A shared advisory dispatch lock fences provider operations against exclusive
 policy changes and revocation. A separate exclusive admission lock serializes
 entry; policy changes hold it while draining dispatches and committing, so
-later calls cannot bypass a waiting revocation. SQLite transactions end before
+later calls cannot bypass a waiting revocation. PostgreSQL transactions end before
 provider I/O. Revocation waits for already-started operations to finish. Durable claims prevent
 automatic replay of interrupted keyed sends and drafts. Signed IDs bind
 messages and attachments to the workspace, mailbox and UID generation.

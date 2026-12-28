@@ -1,7 +1,5 @@
 """Synthetic mailbox adapter, authorization and dispatch checks."""
-import fcntl
 import json
-import os
 import threading
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
@@ -37,8 +35,8 @@ class Fake:
 
 
 @pytest.fixture
-def setup(tmp_path):
-    grants = Grants(tmp_path / "grants.sqlite")
+def setup(mail_grants):
+    grants = mail_grants()
     grants.issue(TOKEN, grant())
     grants.issue(OTHER, grant("ws_two", "mb_two"))
     provider = Fake()
@@ -49,6 +47,24 @@ def rpc(client, token, name, args):
     return client.post("/mcp", headers={"Authorization": "Bearer " + token},
                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                              "params": {"name": name, "arguments": args}})
+
+
+def test_cli_hides_database_connection_errors(monkeypatch, capsys):
+    import psycopg
+    from orcheo import mail_adapter
+
+    monkeypatch.setattr("sys.argv", ["orcheo-mail-adapter", "--database-env", "MAIL_TEST_DSN",
+                                     "revoke"])
+    monkeypatch.setenv("MAIL_TEST_DSN", "synthetic-secret")
+
+    def fail(dsn):
+        raise psycopg.OperationalError(dsn)
+
+    monkeypatch.setattr(mail_adapter, "Grants", fail)
+    with pytest.raises(SystemExit) as exc:
+        mail_adapter.main()
+    assert exc.value.code == 2
+    assert "synthetic-secret" not in capsys.readouterr().err
 
 
 def test_authenticated_binding_and_cross_workspace(setup):
@@ -88,6 +104,35 @@ def test_recipient_checks_and_durable_claims(setup):
     assert len(provider.calls) == 2
 
 
+def test_concurrent_keyed_send_is_claimed_once(mail_grants):
+    grants = mail_grants()
+    grants.issue(TOKEN, grant())
+    other = mail_grants()
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    class Blocking:
+        def call(self, *args):
+            calls.append(args)
+            started.set()
+            assert release.wait(5)
+            return {"status": "accepted"}
+
+    args = {"to": ["allowed@example.invalid"], "subject": "Test", "bodyText": "Synthetic",
+            "idempotencyKey": "concurrent"}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        running = pool.submit(grants.call, TOKEN, Blocking(), "send_email", args)
+        assert started.wait(5)
+        try:
+            with pytest.raises(Refused):
+                pool.submit(other.call, TOKEN, Blocking(), "send_email", args).result(3)
+        finally:
+            release.set()
+        assert running.result(5) == {"status": "accepted"}
+    assert other.call(TOKEN, Blocking(), "send_email", args) == {"status": "accepted"}
+    assert len(calls) == 1
+
+
 def test_revoke_waits_for_started_operation(setup):
     grants, _, _ = setup
     started, release, revoked = threading.Event(), threading.Event(), threading.Event()
@@ -116,9 +161,8 @@ def test_revoke_waits_for_started_operation(setup):
 
 @pytest.mark.parametrize("mutation", ["revoke", "rotate"])
 @pytest.mark.parametrize("keyed", [False, True])
-def test_waiting_policy_change_closes_admission(tmp_path, mutation, keyed):
-    path = tmp_path / "grants.sqlite"
-    grants = Grants(path)
+def test_waiting_policy_change_closes_admission(mail_grants, mutation, keyed):
+    grants = mail_grants()
     grants.issue(TOKEN, grant())
     started, release = threading.Event(), threading.Event()
     gate_held, arriving = threading.Event(), threading.Event()
@@ -126,26 +170,22 @@ def test_waiting_policy_change_closes_admission(tmp_path, mutation, keyed):
 
     class Writer(Grants):
         @contextmanager
-        def admission_lock(self):
-            with super().admission_lock():
+        def admission_lock(self, db):
+            with super().admission_lock(db):
                 gate_held.set()
                 yield
 
     class LateReader(Grants):
         @contextmanager
-        def admission_lock(self):
+        def admission_lock(self, db):
             # Prove the writer owns admission before allowing it to drain.
-            fd = os.open(self.path + ".admission-lock", os.O_RDWR)
-            try:
-                with pytest.raises(BlockingIOError):
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            finally:
-                os.close(fd)
-                arriving.set()
-            with super().admission_lock():
+            assert not db.execute("SELECT pg_try_advisory_lock(hashtextextended(%s, 0))",
+                                  (self.lock_key("admission"),)).fetchone()[0]
+            arriving.set()
+            with super().admission_lock(db):
                 yield
 
-    writer, reader = Writer(path), LateReader(path)
+    writer, reader = mail_grants(Writer), mail_grants(LateReader)
 
     class Blocking:
         def call(self, *args):
@@ -255,7 +295,7 @@ def test_private_dns_is_rejected(monkeypatch):
 
 
 @contextmanager
-def tls_adapter(tmp_path, monkeypatch, workspace, operations=("list_email_folders",), recipients=(), oauth_factory=None):
+def tls_adapter(mail_grants, tmp_path, monkeypatch, workspace, operations=("list_email_folders",), recipients=(), oauth_factory=None):
     """Exercise the actual Orcheo HTTP client against the synthetic adapter."""
     import ipaddress
     import socket
@@ -284,7 +324,7 @@ def tls_adapter(tmp_path, monkeypatch, workspace, operations=("list_email_folder
                                       serialization.NoEncryption()) + cert.public_bytes(serialization.Encoding.PEM))
     monkeypatch.setenv("SSL_CERT_FILE", str(pem))
     monkeypatch.setenv("ORCHEO_MAILBOX_ADAPTERS", json.dumps({origin: {workspace: ["mb_one"]}}))
-    grants = Grants(tmp_path / "grants.sqlite")
+    grants = mail_grants()
     grants.issue(TOKEN, Grant(workspace, "mb_one", origin, "v1", operations, recipients))
     provider = Fake()
     oauth = oauth_factory(origin, grants) if oauth_factory else None
@@ -305,11 +345,11 @@ def tls_adapter(tmp_path, monkeypatch, workspace, operations=("list_email_folder
         sock.close()
 
 
-def test_real_mcp_transport_with_local_tls(tmp_path, monkeypatch):
+def test_real_mcp_transport_with_local_tls(mail_grants, tmp_path, monkeypatch):
     from orcheo.remote import HTTPSession, fingerprint
     from orcheo.remotes import StaticAuth
 
-    with tls_adapter(tmp_path, monkeypatch, "ws_one") as (origin, grants, provider):
+    with tls_adapter(mail_grants, tmp_path, monkeypatch, "ws_one") as (origin, grants, provider):
         url = origin + "/mcp"
         record = {"id": "conn_one", "url": url, "auth": "token", "enabled": True,
                   "policyVersion": "conn_v1", "mailbox": integration.enroll(url, "Bearer " + TOKEN, "ws_one")}
@@ -329,8 +369,8 @@ def test_real_mcp_transport_with_local_tls(tmp_path, monkeypatch):
             session.close()
 
 
-def test_policy_rotation_invalidates_old_tokens(tmp_path):
-    grants = Grants(tmp_path / "grants.sqlite")
+def test_policy_rotation_invalidates_old_tokens(mail_grants):
+    grants = mail_grants()
     first = grant()
     grants.issue(TOKEN, first)
     grants.issue(OTHER, first)
@@ -427,7 +467,7 @@ def test_pdf_extraction_is_bounded():
         extract(b"invalid pdf", 500)
 
 
-def test_mailbox_workflow_with_database(tmp_path, monkeypatch):
+def test_mailbox_workflow_with_database(mail_grants, tmp_path, monkeypatch):
     import os
     if not os.environ.get("ORCHEO_TEST_DSN"):
         pytest.skip("requires disposable PostgreSQL")
@@ -439,7 +479,7 @@ def test_mailbox_workflow_with_database(tmp_path, monkeypatch):
     from pathlib import Path
     source = (Path(__file__).resolve().parents[1]
               / "project/examples/mail_report.py").read_text()
-    with tls_adapter(tmp_path, monkeypatch, service.workspace, ("send_email",),
+    with tls_adapter(mail_grants, tmp_path, monkeypatch, service.workspace, ("send_email",),
                      ("reports@example.invalid",)) as (origin, grants, provider):
         connection = service.remotes.add(operator, origin + "/mcp", "mail_ops", "ops-mail", TOKEN)
         candidate = service.resolve(operator, "mail-report", source, "new")
@@ -513,7 +553,7 @@ def test_mailbox_workflow_with_database(tmp_path, monkeypatch):
         assert len(provider.calls) == 2
 
 
-def test_slow_provider_does_not_hold_sqlite_write_lock(setup):
+def test_slow_provider_does_not_hold_database_transaction(setup):
     grants, _, _ = setup
     started, release = threading.Event(), threading.Event()
 

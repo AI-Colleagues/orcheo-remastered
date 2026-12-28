@@ -30,6 +30,7 @@ from psycopg.types.json import Jsonb
 
 from . import bundled
 from . import github_pr
+from . import mailbox_integration
 from .compiler import flat_steps
 from .core import Diagnostic, canonical, conflict, digest, new_id, parse_json
 from .remote import (
@@ -128,6 +129,8 @@ def safe_remote(record):
     result["url"] = parts._replace(
         netloc=parts.netloc.rsplit("@", 1)[-1], query="", fragment=""
     ).geturl()
+    if "mailbox" in record:
+        result["mailbox"] = record["mailbox"]
     return result
 
 
@@ -482,6 +485,7 @@ class Remotes:
 
     @staticmethod
     def snapshot(record, alias, tools, session):
+        mailbox_integration.check_session(record, session)
         generated = manifest(
             record["package"], alias, tools,
             github_triage=github_pr.oauth_connection(record),
@@ -681,9 +685,14 @@ class Remotes:
             self.service.authorize(conn, token, "administer")
             taken = self.taken_packages(conn)
         check_connection_url(url)
+        if mailbox_integration.protected(url):
+            offered = self.protected_resource(url, {}) is not None
+            return {"url": url, "signIn": "oauth" if offered else "token",
+                    "package": propose(None, urlsplit(url).hostname, taken)}
         kind, value = probe(url)
         host = urlsplit(url).hostname
         if kind == "oauth":
+            mailbox_integration.check_challenge(value)
             offered = self.protected_resource(url, value) is not None
             return {
                 "url": url,
@@ -691,6 +700,7 @@ class Remotes:
                 "package": propose(None, host, taken),
             }
         try:
+            mailbox_integration.check_session({}, value)
             name = value.server_info.get("name")
             tools = len(value.tools)
         finally:
@@ -740,6 +750,8 @@ class Remotes:
         ):
             raise Diagnostic("INVALID_CONNECTION_CONFIG")
         check_connection_url(item["url"])
+        if mailbox_integration.protected(item["url"]):
+            mailbox_integration.denied()
         record = {
             "id": item["id"],
             "kind": "remote",
@@ -795,13 +807,26 @@ class Remotes:
             "disabledTools": [],
             "timeout": DEFAULT_TIMEOUT,
         }
+        protected_mail = mailbox_integration.protected(url)
+        if protected_mail and static is not None:
+            record["mailbox"] = mailbox_integration.enroll(
+                url, "Bearer " + static, self.workspace
+            )
         snapshot = None
         if static is not None:
             record["auth"] = "token"
             snapshot = self.listing(record, alias, StaticAuth(static))
+        elif protected_mail:
+            if self.protected_resource(url, {}) is None:
+                mailbox_integration.denied()
+            # Remember the protected origin even if the allowlist changes
+            # while the browser is completing sign-in.
+            record["auth"] = "oauth"
+            record["mailboxPending"] = True
         else:
             kind, value = probe(url)
             if kind == "oauth":
+                mailbox_integration.check_challenge(value)
                 if self.protected_resource(url, value) is None:
                     raise Diagnostic("TOKEN_REQUIRED")
                 record["auth"] = "oauth"
@@ -1173,16 +1198,39 @@ class Remotes:
         # The previous tokens are replaced, not revoked: a provider may hand
         # back the same refresh token, or end the whole grant for this
         # client when one token is revoked, which would void the new ones.
-        self.store_credentials(connection_id, value)
-        with self.storage.transaction() as (conn, _, _):
-            removed = self.service.connection(conn, connection_id).get("removed")
-            if not removed:
+        try:
+            with self.storage.transaction() as (conn, _, _):
                 record = self.remote(conn, connection_id)
+            authority = None
+            protected_mail = mailbox_integration.protected(record["url"])
+            if record.get("mailboxPending") and not protected_mail:
+                mailbox_integration.denied()
+            if protected_mail:
+                authority = mailbox_integration.enroll(
+                    record["url"], "Bearer " + value["access"], self.workspace
+                )
+                if "mailbox" in record and record["mailbox"] != authority:
+                    mailbox_integration.denied()
+            sealed = self.seal(value)
+            with self.storage.transaction(write=True) as (conn, _, _):
+                current = self.remote(conn, connection_id)
+                if current != record:
+                    raise conflict("SIGN_IN_STATE_MISMATCH")
+                if authority is not None and "mailbox" not in current:
+                    record = {**current, "mailbox": authority}
+                    record.pop("mailboxPending", None)
+                    conn.execute(
+                        "UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
+                        (Jsonb(record), self.workspace, connection_id),
+                    )
                 alias = self.alias(conn, connection_id)
-        if removed:
-            # Removed while the provider answered.
-            self.forget_sign_in(connection_id)
-            raise conflict("CONNECTION_REMOVED", connection=connection_id)
+                self.write_credentials(conn, connection_id, sealed)
+        except Diagnostic as exc:
+            if exc.data["code"] == "CONNECTION_REMOVED":
+                # The provider issued these tokens after the connection was
+                # removed. Revoke them without storing them.
+                self.revoke(value)
+            raise
         listing = None
         snapshot = None
         try:
@@ -1211,6 +1259,9 @@ class Remotes:
             alias = self.alias(conn, connection_id)
         if record["auth"] != "token":
             raise conflict("TOKEN_NOT_OFFERED")
+        mailbox_integration.check_record(record, self.workspace)
+        if "mailbox" in record:
+            mailbox_integration.dispatch(record, self.workspace, "Bearer " + static)
         sealed = self.seal({"kind": "token", "access": static})
         # Listed with the new token first, so a refused one replaces nothing.
         snapshot = self.listing(record, alias, StaticAuth(static))
@@ -1342,7 +1393,10 @@ class Remotes:
                     raise Diagnostic("INVALID_ALIAS")
                 if new_alias in self.service.aliases(conn):
                     raise conflict("ALIAS_IN_USE", alias=new_alias)
-            policy_changed = updated["disabledTools"] != record["disabledTools"]
+            policy_changed = (
+                updated["disabledTools"] != record["disabledTools"]
+                or ("mailbox" in record and not record["enabled"] and updated["enabled"])
+            )
             blocked = (
                 self.pinned(conn, connection_id)
                 if policy_changed or (record["enabled"] and not updated["enabled"])

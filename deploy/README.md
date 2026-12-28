@@ -1384,3 +1384,8 @@ An interrupted dispatch reservation represents a potentially dispatched write.
 Inspect the destination and reconcile it manually before deliberately submitting
 another run with a new key. Prior successful writes are preserved in run
 inspection. An unknown write is never automatically replayed.
+
+## Mailbox adapter
+
+See the [mailbox adapter operator guide](mail-adapter.md) for separate hosting,
+mailbox grants, enrollment, rotation and scheduled sends.

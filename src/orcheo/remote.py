@@ -1401,6 +1401,12 @@ class HTTPSession:
         self.call_header = self.header()
         self.call = self.connect()
 
+    def prepared_header(self):
+        """The exact credential frozen for the prepared call."""
+        if self.call is None or not self.call_header:
+            raise Diagnostic("MCP_TOOL_NOT_VERIFIED")
+        return self.call_header
+
     def drop_call(self):
         if self.call is not None:
             self.call.close()

@@ -1510,46 +1510,71 @@ are separate requests, so a change can still race with dispatch. A pinned
 server build, restricted access and conservative write outcome handling
 remain necessary.
 
-### Proposed email adapter
+### Email adapter
 
-[ORCH-125](email-adapter-contract.md) selects a separately operated HTTPS
+[ORCH-125](email-adapter-contract.md) defines the separately operated HTTPS
 mailbox adapter and one explicitly enrolled remote connection per workspace
-and mailbox. The proposed enrollment, policy binding and revocation checks
-are additional integration requirements. The generic remote client does not
-currently enforce them. Agents use reviewed workflows, with no direct mailbox
-facade in the first release. See the contract for examples, trust limits and
-synthetic acceptance scenarios.
+and mailbox. Agents use reviewed workflows. The adapter and Orcheo enforce
+binding and revocation as described below. No direct mailbox facade is provided.
 
 ### Remote servers
 
-#### Mailbox binding checks (offline component)
+#### Mailbox adapter and binding checks
 
-`mailbox_binding.py` provides pure, typed checks for the future mailbox
-integration described in the [proposed adapter contract](email-adapter-contract.md).
-Enrollment compares a server-owned connection with a binding obtained through
-an authenticated adapter control plane. When updating a connection, the caller
-must load its prior record, including disabled records; changing its workspace,
-immutable mailbox or HTTPS origin requires a new connection ID. Dispatch compares
-the revision pin with the current connection and a fresh trusted adapter binding.
-It checks both the Orcheo connection policy version and the separate adapter
-policy version, and rejects missing, disabled, revoked, mismatched and stale
-records. A changed adapter policy or reactivation also requires a changed
-connection policy version. The integration must prevent reuse of historical
-versions. Origin comparison accepts HTTPS origins only, normalizing host case,
-the default port and a trailing slash. Paths, credentials, queries and fragments
-are invalid. Diagnostics contain only a fixed code and reason, never input values.
-The internal `MAILBOX_BINDING_INVALID` code uses the reasons `missing`, `invalid`,
-`revoked`, `mismatch`, `stale` and `retarget`. It is not exposed by an API,
-console or agent tool yet.
+The separately hosted [mailbox adapter](email-adapter-contract.md) exposes
+IMAP and SMTP operations over Streamable HTTP. Its SQLite grant database
+stores token verifiers, OAuth subject bindings and immutable mailbox policy
+records. The adapter can advertise OAuth protected-resource metadata for a
+configured external authorization server. It validates each access token by
+authenticated introspection, checking issuer, audience, expiry, issue time,
+scope and subject. Operators bind each subject to a mailbox and policy before
+sign-in. A new binding requires a newly issued token. Orcheo uses its existing
+OAuth client flow and verifies the mailbox binding before saving credentials.
+Different subjects can connect to different mailboxes at the same origin.
+The 17 legacy mailbox operation names are preserved in the adapter catalog.
+A database write lock fences revocation against provider operations. Durable claims prevent
+automatic replay of interrupted keyed sends and drafts. Signed IDs bind
+messages and attachments to the workspace, mailbox and UID generation.
+Batch IMAP mutations return an MCP error if any item fails or has an uncertain
+outcome. The error carries per-item statuses and stops the batch after a
+connection error. Orcheo records the dispatched write as unknown. Thread reads
+match the selected message's ID and its reference IDs within the bounded
+folder scan. Sending a saved draft retains its plain-text and HTML body
+alternatives and bounded attachments. Invitation replies preserve the event
+sequence and recurrence ID when present and reject unsupported instances.
+IMAP searches use bounded UID windows below UIDNEXT. Search cursors can
+continue through empty windows and remain valid across expunges in the same
+UID generation. Thread and contact scans stop after ten windows of 1,000 UIDs.
+They fetch at most eight UIDs per command, requesting message size and a partial
+header with PEEK. Each returned literal must match a requested UID and size;
+headers exceeding the 4,000,000 byte message limit or malformed responses are
+refused.
 
-These functions do not establish trust in their inputs. Future integration must
-authenticate the adapter binding, verify token uniqueness and endpoint identity,
-persist protected metadata and immutable connection identity, authorize operator
-enrollment, create pins only from trusted records, and recognize and reject
-unbound access through generic remote connections. It must enforce fresh checks
-at dispatch with revocation fencing on both sides. No enrollment, transport,
-credential handling, provider operation or dispatch path currently calls these
-checks. Existing generic remote connections do not grant mailbox authorization.
+The operator configures approved origins and mailbox IDs through
+`ORCHEO_MAILBOX_ADAPTERS`. Remote enrollment authenticates the binding over
+HTTPS, checks the workspace and approved mailbox, and stores the binding
+metadata with the encrypted token. Generic unbound connections to configured
+origins are rejected. Revisions pin the binding and connection policy.
+The worker checks the current adapter binding before dispatch, and the adapter
+checks the grant again while holding its revocation fence. Token rotation
+preserves the binding. Policy changes require a new connection and revision.
+Webhook previews for mailbox revisions omit resolved inputs to protect fixed values.
+Triggers for mailbox revisions encrypt fixed inputs and omit them from
+responses. Replacing or reviewing those inputs requires entering them again
+in the console. Re-pointing a protected trigger requires fresh fixed inputs,
+so a new revision cannot expose previously stored values through its outputs.
+Validation diagnostics omit paths that could contain protected input keys,
+including in firing records. The scheduler decrypts fixed inputs to prepare an
+authorized run. Explicitly selected workflow outputs remain available through
+authorized run inspection.
+
+`mailbox_binding.py` validates the trusted records and rejects missing,
+invalid, revoked, mismatched and stale authority. `mailbox_integration.py`
+obtains the binding from the authenticated control endpoint. The adapter
+operator remains responsible for its build, provider credentials and policy.
+The [operator guide](../deploy/mail-adapter.md) describes deployment,
+limitations and recovery. No direct mailbox facade or legacy scheduled-message
+import is provided. Use a reviewed one-off workflow schedule for deferred sends.
 
 A remote server skips curation. Its provider runs and changes it, so there
 is no build to pin, sandbox or contract-test. The
@@ -2035,7 +2060,8 @@ approval covers whatever values arrive. Take destinations and other
 consequential arguments from fixed inputs or workflow literals, and map only
 fields that select what the workflow reads. **Preview delivery** in the
 console (`POST /triggers/{id}/map`) shows the inputs and condition results a sample delivery would
-produce, without starting a run.
+produce, without starting a run. Protected inputs and their validation paths
+are withheld from the preview.
 
 ### Persisted state
 
@@ -2798,7 +2824,7 @@ that introduces it.
 | `CONNECTION_REMOVED` | The connection was removed from the workspace, for good. |
 | `INVALID_CONNECTION_CONFIG` | The connections file doesn't have the required shape. |
 | `INVALID_CONNECTION_POLICY` | A connection's policy isn't valid for its package. |
-| `MAILBOX_BINDING_INVALID` | A future mailbox binding failed the offline identity, policy or revocation check; the reason contains no input values. |
+| `MAILBOX_BINDING_INVALID` | A mailbox binding failed the identity, policy or revocation check; the reason contains no input values. |
 | `INVALID_NEW_CONNECTION_ID` | A new connection's ID doesn't carry the current epoch. |
 | `CONNECTION_PACKAGE_IMMUTABLE` | A connection can't change its package. |
 | `SERVER_BUILD_APPROVAL_REQUIRED` | A connection's server build changes only through approval. |

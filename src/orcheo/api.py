@@ -580,7 +580,7 @@ def _trigger(call):
     result = call.service.triggers.get(call.token, call["trigger"])
     if query.get("text"):
         # As for a revision: a form that sends these back must keep 1.0 as 1.0.
-        result["inputsText"] = editable(result["inputs"])
+        result["inputsText"] = "" if result.get("inputsProtected") else editable(result["inputs"])
         if "webhook" in result:
             conditions = result["webhook"].get("conditions", {})
             result["webhook"]["conditionsText"] = editable(conditions)

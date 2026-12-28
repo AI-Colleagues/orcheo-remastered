@@ -27,6 +27,12 @@ NOT_CODES = {
     "FREQ", "INTERVAL", "MONTHLY", "RRULE", "UNTIL", "WEEKLY", "WKST", "YEARLY",
     # GitHub pull request review states
     "APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING",
+    # IMAP commands, flags and iCalendar participation values
+    "ACCEPTED", "ANSWERED", "BEFORE", "COPY", "DECLINED", "EXPUNGE", "FETCH",
+    "FLAGGED", "FROM", "INBOX", "MOVE", "REPLY", "SEARCH", "SEEN", "SINCE",
+    "STORE", "SUBJECT", "TENTATIVE", "TEXT", "UIDNEXT", "UIDVALIDITY", "UNANSWERED",
+    "UNFLAGGED", "UNSEEN", "UIDPLUS", "DTEND", "DTSTART", "LOCATION", "METHOD",
+    "ORGANIZER", "STATUS", "SUMMARY",
     # What the console shows for a reply without a code
     "UNKNOWN",
 }

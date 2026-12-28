@@ -105,6 +105,11 @@ export function mount(root, ctx) {
         kv([
           ["Connection ID", idValue(connection.id)],
           ["Server", h("span", { class: "id-value" }, h("code", { title: connection.url }, connection.url))],
+          ...(connection.mailbox ? [
+            ["Workspace", idValue(connection.mailbox.workspaceId)],
+            ["Mailbox", idValue(connection.mailbox.mailboxId)],
+            ["Mailbox policy", idValue(connection.mailbox.adapterPolicyVersion)],
+          ] : []),
           ["Sign-in", signInKind(connection.auth)],
           [
             "Tools",

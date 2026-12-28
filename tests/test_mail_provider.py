@@ -10,7 +10,8 @@ from starlette.testclient import TestClient
 
 from orcheo.core import Diagnostic
 from orcheo.mail_adapter import Grant, Grants, Refused, TOOLS, create_app, execute
-from orcheo.mail_provider import HEADER_BATCH, MAX_HEADER, MAX_MESSAGE, MailProvider, PinnedIMAP
+from orcheo.mail_provider import (HEADER_BATCH, MAX_HEADER, MAX_MESSAGE, SEARCH_BYTES,
+                                  SEARCH_COMMANDS, MailProvider, PinnedIMAP)
 from orcheo.remote import decode
 
 
@@ -68,6 +69,14 @@ class Mailbox:
                           f"BODY[HEADER]<0> {{{len(header)}}}").encode()
                 data.extend([(prefix, header), b")"])
             return "OK", data
+        if command == "FETCH" and "BODY.PEEK[]<" in args[1]:
+            if uid not in items:
+                return "NO", []
+            raw, _ = items[uid]
+            literal = raw[:MAX_MESSAGE]
+            prefix = (f"1 (UID {uid} RFC822.SIZE {len(raw)} "
+                      f"BODY[]<0> {{{len(literal)}}}").encode()
+            return "OK", [(prefix, literal), b")"]
         if uid not in items:
             return "NO", []
         raw, flags = items[uid]
@@ -437,9 +446,8 @@ def test_search_paginates_sparse_uids_and_handles_expunges():
     original_uid = mailbox.uid
 
     def expunge(operation, *args):
-        if operation == "FETCH" and args == ("10005", "(RFC822.SIZE)"):
+        if operation == "FETCH" and "10005" in args[0].split(","):
             mailbox.folders["INBOX"].pop("10005", None)
-            return "NO", []
         return original_uid(operation, *args)
 
     mailbox.uid = expunge
@@ -461,3 +469,82 @@ def test_search_paginates_sparse_uids_and_handles_expunges():
         if command == "SEARCH":
             low, high = map(int, args[-1].split(":"))
             assert 0 < high - low + 1 <= 1000
+
+
+def test_search_batches_headers_and_resumes_without_duplicates():
+    mailbox = Mailbox()
+    raw = mailbox.folders["INBOX"]["1"]
+    mailbox.folders["INBOX"] = {str(i): raw for i in range(1, 201)}
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    args = {"folder": "INBOX", "limit": 50}
+    page = provider.search(mailbox, grant, args)
+    commands = [c for c in mailbox.commands if c[0] in ("SEARCH", "FETCH")]
+    assert len(commands) == 1 + 7
+    assert all(len(c[1].split(",")) <= HEADER_BATCH for c in commands if c[0] == "FETCH")
+    seen = [provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"]]
+    while page["nextCursor"]:
+        page = provider.search(mailbox, grant, {**args, "cursor": page["nextCursor"]})
+        seen.extend(provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"])
+    assert seen == [str(i) for i in range(200, 0, -1)]
+
+
+def test_attachment_search_has_bounded_commands_and_resumes():
+    mailbox = Mailbox()
+    raw = mailbox.folders["INBOX"]["1"]
+    plain = b"Subject: plain\r\n\r\nSynthetic body", ""
+    mailbox.folders["INBOX"] = {str(i): raw for i in range(2, 201)}
+    mailbox.folders["INBOX"]["1"] = plain
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    args = {"folder": "INBOX", "limit": 1, "hasAttachment": False}
+    seen = []
+    for _ in range(20):
+        mailbox.commands.clear()
+        page = provider.search(mailbox, grant, args)
+        commands = [c for c in mailbox.commands if c[0] in ("SEARCH", "FETCH")]
+        assert len(commands) <= SEARCH_COMMANDS
+        assert all("BODY.PEEK[]" in c[2] for c in commands if c[0] == "FETCH")
+        seen.extend(provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"])
+        if not page["nextCursor"]:
+            break
+        assert page["nextCursor"] != args.get("cursor")
+        args["cursor"] = page["nextCursor"]
+    else:
+        pytest.fail("search cursor did not terminate")
+    assert seen == ["1"]
+
+
+def test_attachment_search_byte_budget_resumes_before_unfetched_uid():
+    mailbox = Mailbox()
+    raw = b"Subject: large\r\n\r\n" + b"x" * (MAX_MESSAGE - 100)
+    mailbox.folders["INBOX"] = {str(i): (raw, "") for i in range(1, 5)}
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    args = {"folder": "INBOX", "limit": 50, "hasAttachment": False}
+    page = provider.search(mailbox, grant, args)
+    fetches = [c for c in mailbox.commands if c[0] == "FETCH"]
+    assert len(fetches) == 1
+    assert len(fetches) * len(raw) <= SEARCH_BYTES
+    assert page["nextCursor"]
+    ids = [provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"]]
+    while page["nextCursor"]:
+        page = provider.search(mailbox, grant, {**args, "cursor": page["nextCursor"]})
+        ids.extend(provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"])
+    assert ids == ["4", "3", "2", "1"]
+
+
+def test_search_skips_a_uid_expunged_before_fetch():
+    mailbox = Mailbox()
+    original_uid = mailbox.uid
+
+    def expunge(command, *args):
+        if command == "FETCH":
+            return "OK", [None]
+        return original_uid(command, *args)
+
+    mailbox.uid = expunge
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    result = provider.search(mailbox, grant, {"folder": "INBOX", "limit": 1})
+    assert result == {"items": [], "nextCursor": None, "skippedCount": 1}

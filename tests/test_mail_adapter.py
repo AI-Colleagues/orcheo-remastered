@@ -277,13 +277,14 @@ def test_policy_rotation_invalidates_old_tokens(tmp_path):
 
 
 def test_read_only_peek_and_stale_generation():
+    from email import policy
     from email.message import EmailMessage
 
     msg = EmailMessage()
     msg["From"] = "sender@example.invalid"
     msg["Subject"] = "Synthetic"
     msg.set_content("Body")
-    raw = msg.as_bytes()
+    raw = msg.as_bytes(policy=policy.SMTP)
 
     class IMAP:
         generation = b"12"
@@ -306,7 +307,9 @@ def test_read_only_peek_and_stale_generation():
                 return "OK", [b"34"]
             if command == "FETCH":
                 if "HEADER" in args[1]:
-                    return "OK", [(f"1 (RFC822.SIZE {len(raw)} BODY[HEADER])".encode(), raw)]
+                    header = raw.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n"
+                    prefix = f"1 (UID 34 RFC822.SIZE {len(raw)} BODY[HEADER]<0> {{{len(header)}}}".encode()
+                    return "OK", [(prefix, header), b")"]
                 if args[1] == "(RFC822.SIZE)":
                     return "OK", [f"1 (RFC822.SIZE {len(raw)})".encode()]
                 return "OK", [(b"1 (BODY[])", raw)]
@@ -435,3 +438,29 @@ def test_mailbox_workflow_with_database(tmp_path, monkeypatch):
         work(service)
         assert service.get_run(operator, pending["id"])["state"] != "succeeded"
         assert len(provider.calls) == 2
+
+
+def test_slow_provider_does_not_hold_sqlite_write_lock(setup):
+    grants, _, _ = setup
+    started, release = threading.Event(), threading.Event()
+
+    class Blocking:
+        def call(self, *args):
+            started.set()
+            assert release.wait(5)
+            return {"status": "accepted"}
+
+    class Fast:
+        def call(self, *args):
+            return {"status": "accepted"}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        running = pool.submit(grants.call, TOKEN, Blocking(), "list_email_folders", {})
+        assert started.wait(5)
+        try:
+            assert pool.submit(grants.call, TOKEN, Fast(), "list_email_folders", {}).result(2) == {
+                "status": "accepted"
+            }
+        finally:
+            release.set()
+        running.result(5)

@@ -1,12 +1,13 @@
 """Separately hosted mailbox MCP adapter. Its grant database is operator-owned.
 
-The SQLite write lock fences revocation against the start and completion of
-provider operations. Run one adapter installation per grant database. Provider
+An advisory dispatch lock fences revocation against provider operations.
+Run one adapter installation per grant database. Provider
 credentials are supplied by the operator's environment and never stored here.
 """
 from __future__ import annotations
 
 import argparse
+import fcntl
 import getpass
 import hashlib
 import json
@@ -110,6 +111,18 @@ class Grants:
                            (old["workspace"], old["mailbox"], old["policy"], stored))
 
     @contextmanager
+    def dispatch_lock(self, exclusive=False):
+        # A separate file keeps SQLite transactions short while allowing
+        # concurrent authorized calls. Every policy mutation takes this lock
+        # exclusively before opening its database transaction.
+        fd = os.open(self.path + ".dispatch-lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            yield
+        finally:
+            os.close(fd)
+
+    @contextmanager
     def transaction(self):
         db = sqlite3.connect(self.path, timeout=120, isolation_level=None)
         try:
@@ -131,7 +144,7 @@ class Grants:
     def issue_key(self, digest, grant, oauth=False):
         grant.validate()
         record = json.dumps(grant.__dict__, sort_keys=True)
-        with self.transaction() as db:
+        with self.dispatch_lock(exclusive=True), self.transaction() as db:
             policies = db.execute(
                 "SELECT policy,record FROM mailbox_policies WHERE workspace=? AND mailbox=? ORDER BY rowid",
                 (grant.workspace, grant.mailbox),
@@ -201,17 +214,19 @@ class Grants:
                 db.execute("INSERT INTO oauth_policies VALUES (?,?)", (digest, grant.policy))
 
     def revoke(self, token):
-        with self.transaction() as db:
+        with self.dispatch_lock(exclusive=True), self.transaction() as db:
             db.execute("UPDATE grants SET revoked=1 WHERE verifier=?", (verifier(token),))
 
     def unbind(self, subject):
-        with self.transaction() as db:
+        with self.dispatch_lock(exclusive=True), self.transaction() as db:
             db.execute("UPDATE grants SET revoked=1 WHERE verifier=?", (subject.key(),))
 
     @contextmanager
     def authorized(self, token):
-        with self.transaction() as db:
-            yield self.lookup(db, token)
+        with self.dispatch_lock():
+            with self.transaction() as db:
+                grant = self.lookup(db, token)
+            yield grant
 
     def lookup(self, db, token):
         key = token.key() if isinstance(token, OAuthSubject) else verifier(token)

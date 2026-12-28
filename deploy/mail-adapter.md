@@ -228,11 +228,20 @@ plain-text and HTML alternatives when sent. Invitation replies preserve the
 event sequence and supported recurrence IDs. Unsupported or ambiguous
 instances are rejected before sending.
 Search may return an empty page with a continuation cursor when traversing
-sparse UID ranges. Follow the cursor to continue. Thread and contact scans
+sparse UID ranges or reaching its per-page budget. Follow the cursor to continue.
+Each page allows 16 search and fetch commands, 8,000,000 bytes of search results
+and message literals. A 10-second deadline is checked between commands. Attachment filters
+may need several pages even when no messages match. Ordinary searches batch
+headers, each limited to 256,000 bytes. Thread and contact scans
 cover at most ten windows of 1,000 UIDs and can omit older messages in sparse
 folders. They fetch headers in batches of eight; a message over 4,000,000 bytes
 or a malformed response causes the
 scan to fail. New arrivals can be found with a fresh search.
+
+The grant database has a companion `.dispatch-lock` file. Keep both in the
+same protected directory on a local filesystem supporting advisory locks.
+Provider calls may run concurrently. Revocation and policy changes wait for
+started calls to finish, then prevent further calls under the revoked grant.
 
 ## Legacy capability mapping
 

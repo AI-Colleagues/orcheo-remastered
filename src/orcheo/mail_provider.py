@@ -16,6 +16,7 @@ import re
 import smtplib
 import socket
 import ssl
+import time
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from email import policy
@@ -32,7 +33,11 @@ TIMEOUT = 30
 UID_WINDOW = 1000
 MAX_UID_WINDOWS = 10
 HEADER_BATCH = 8
-MAX_HEADER = MAX_MESSAGE
+MAX_HEADER = 256_000
+SEARCH_BYTES = 8_000_000
+SEARCH_COMMANDS = 16
+SEARCH_MESSAGES = 200
+SEARCH_SECONDS = 10
 
 
 def public_socket(host, port, timeout=TIMEOUT):
@@ -247,7 +252,10 @@ class MailProvider:
     def uid_window(self, client, high, criteria=()):
         low = max(1, high - UID_WINDOW + 1)
         data = ok(client.uid("SEARCH", None, *(criteria or ("ALL",)), "UID", f"{low}:{high}"))
-        values = (data[0] or b"").split()
+        raw = data[0] or b""
+        if not isinstance(raw, bytes) or len(raw) > UID_WINDOW * 11:
+            raise Refused()
+        values = raw.split()
         if any(not uid.isdigit() or not low <= int(uid) <= high for uid in values):
             raise Refused()
         return low, sorted(set(values), key=int, reverse=True)
@@ -287,22 +295,33 @@ class MailProvider:
 
     def fetch_headers(self, client, uids):
         """Fetch one bounded batch, binding each literal to its requested UID."""
+        return [(uid, message) for uid, message, _, _ in self.fetch_sections(client, uids)]
+
+    def fetch_sections(self, client, uids, full=False, budget=None, allow_oversize=False,
+                       allow_missing=False):
+        """Fetch bounded sections and return the actual literal byte counts."""
         if not uids or len(uids) > HEADER_BATCH or any(not uid.isdigit() for uid in uids):
+            raise Refused()
+        if full and len(uids) != 1:
             raise Refused()
         requested = set(uids)
         if len(requested) != len(uids):
             raise Refused()
         previous_limit = getattr(client, "literal_limit", MAX_MESSAGE)
         previous_budget = getattr(client, "literal_budget", None)
-        client.literal_limit = MAX_HEADER
-        client.literal_budget = len(uids) * MAX_HEADER
+        limit = MAX_MESSAGE if full else MAX_HEADER
+        client.literal_limit = limit
+        client.literal_budget = min(len(uids) * limit, budget) if budget is not None else len(uids) * limit
         try:
+            section = "" if full else "HEADER"
             data = ok(client.uid("FETCH", b",".join(uids).decode("ascii"),
-                                 f"(UID RFC822.SIZE BODY.PEEK[HEADER]<0.{MAX_HEADER}>)"))
+                                 f"(UID RFC822.SIZE BODY.PEEK[{section}]<0.{limit}>)"))
         finally:
             client.literal_limit = previous_limit
             client.literal_budget = previous_budget
         found = {}
+        if allow_missing and data == [None]:
+            data = []  # imaplib returns this when all requested UIDs were expunged.
         if len(data) % 2:
             raise Refused()
         for index in range(0, len(data), 2):
@@ -312,7 +331,7 @@ class MailProvider:
                     or not isinstance(trailer, bytes)):
                 raise Refused()
             prefix, raw = literal
-            match = re.fullmatch(rb"\d+ \((.*?)BODY\[HEADER\]<0> \{(\d+)\}", prefix, re.I)
+            match = re.fullmatch(rb"\d+ \((.*?)BODY\[" + section.encode() + rb"\]<0> \{(\d+)\}", prefix, re.I)
             if not match or not trailer.endswith(b")"):
                 raise Refused()
             fields = (match[1] + trailer[:-1]).split()
@@ -324,14 +343,17 @@ class MailProvider:
                     or len(match[2]) > 10):
                 raise Refused()
             uid, size = metadata[b"UID"], int(metadata[b"RFC822.SIZE"])
-            if (uid not in requested or uid in found or size > MAX_MESSAGE
-                    or len(raw) != int(match[2]) or len(raw) > min(size, MAX_HEADER)
-                    or (len(raw) == MAX_HEADER and not raw.endswith(b"\r\n\r\n"))):
+            truncated = not full and len(raw) == limit and not raw.endswith(b"\r\n\r\n")
+            if (uid not in requested or uid in found or (size > MAX_MESSAGE and not allow_oversize)
+                    or len(raw) != int(match[2]) or len(raw) > min(size, limit)
+                    or (full and len(raw) != size)
+                    or (truncated and not allow_oversize)):
                 raise Refused()
-            found[uid] = BytesParser(policy=policy.default).parsebytes(raw)
-        if set(found) != requested:
+            found[uid] = (BytesParser(policy=policy.default).parsebytes(raw), len(raw),
+                          MAX_MESSAGE + 1 if truncated else size)
+        if not allow_missing and set(found) != requested:
             raise Refused()
-        return [(uid, found[uid]) for uid in uids]
+        return [(uid, *found.get(uid, (None, 0, MAX_MESSAGE + 1))) for uid in uids]
 
     def scan_headers(self, client, limit=200):
         uids = self.latest_uids(client, limit)
@@ -361,6 +383,26 @@ class MailProvider:
         return result
 
     def search(self, client, grant, args):
+        sock = getattr(client, "sock", None)
+        previous_timeout = sock.gettimeout() if sock else None
+        deadline = time.monotonic() + SEARCH_SECONDS
+
+        def remaining_time():
+            left = deadline - time.monotonic()
+            if left > 0 and sock:
+                sock.settimeout(min(TIMEOUT, left))
+            return left
+
+        try:
+            return self.search_page(client, grant, args, remaining_time)
+        finally:
+            if sock:
+                try:
+                    sock.settimeout(previous_timeout)
+                except OSError:
+                    pass
+
+    def search_page(self, client, grant, args, remaining_time):
         folder = args["folder"]
         generation = self.select(client, folder)
         criteria = []
@@ -388,26 +430,57 @@ class MailProvider:
                 raise Refused()
             high = min(high, int(cursor[2]) - 1)
         items, examined, skipped = [], 0, 0
-        next_before = None
+        commands, remaining = 0, SEARCH_BYTES
+        next_before = high + 1 if high else None
         for _ in range(MAX_UID_WINDOWS):
-            if high < 1:
+            if (high < 1 or commands >= SEARCH_COMMANDS or remaining < UID_WINDOW * 11
+                    or remaining_time() <= 0):
                 break
             low, uids = self.uid_window(client, high, criteria)
-            for index, uid in enumerate(uids):
-                examined += 1
+            commands += 1
+            remaining -= UID_WINDOW * 11  # upper bound on the SEARCH result
+            index = 0
+            while index < len(uids):
+                uid = uids[index]
+                full = "hasAttachment" in args
+                # Reserve enough space for a server's maximum permitted literal
+                # before issuing the command. A new page always has room to progress.
+                unit = MAX_MESSAGE if full else MAX_HEADER
+                count = min(1 if full else HEADER_BATCH, len(uids) - index, remaining // unit)
+                if commands >= SEARCH_COMMANDS or count < 1 or remaining_time() <= 0:
+                    next_before = int(uid) + 1
+                    break
+                batch = uids[index:index + count]
+                commands += 1
                 try:
-                    message = self.fetch(client, uid.decode(), "hasAttachment" not in args)
+                    sections = self.fetch_sections(client, batch, full=full, budget=remaining,
+                                                   allow_oversize=not full, allow_missing=True)
                 except Refused:
+                    if not full:
+                        raise
+                    # A refused full message can have consumed its entire literal.
+                    remaining -= unit
+                    examined += 1
                     skipped += 1
-                else:
-                    if "hasAttachment" not in args or bool(self.parts(message)) == args["hasAttachment"]:
+                    index += 1
+                    next_before = int(uid)
+                    continue
+                for uid, message, size, message_size in sections:
+                    remaining -= size
+                    examined += 1
+                    index += 1
+                    next_before = int(uid)
+                    if message_size > MAX_MESSAGE:
+                        skipped += 1
+                    elif not full or bool(self.parts(message)) == args["hasAttachment"]:
                         items.append(self.summary(grant, folder, generation, uid.decode(), message))
-                if len(items) == args["limit"] or examined == 200:
-                    next_before = int(uid) if index + 1 < len(uids) else low
+                    if len(items) == args["limit"] or examined >= SEARCH_MESSAGES:
+                        break
+                if len(items) == args["limit"] or examined >= SEARCH_MESSAGES:
                     break
             else:
-                high = low - 1
                 next_before = low
+                high = low - 1
                 continue
             break
         cursor = self.seal(grant, ["cursor", folder, generation, str(next_before)]) if next_before and next_before > 1 else None

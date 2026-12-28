@@ -2631,11 +2631,6 @@ notification or a bounded retry. The workflow schedule
 handler retains the scheduler advisory lock and idempotent firing
 transactions. The transport's default app has no schedule handler.
 
-At startup and hourly thereafter, Beat expires finalized run payloads and
-prunes old events and firings using the workspace history fence. Cleanup is
-idempotent and failures retry after a bounded delay. This keeps retention
-active while the worker is idle or execution is paused.
-
 Celery uses JSON, workspace queues, late acknowledgment, rejection on worker
 loss, one prefetched task per worker and no result backend. Failed tasks are
 acknowledged to avoid poison-message loops. Queued work is retried by the
@@ -2645,8 +2640,9 @@ never authorizes replay of a dispatched write.
 Beat also queues an ID-only retention task at startup and once per hour.
 The supervised worker expires run payloads and prunes events and firings
 under the existing history fence. Repeated tasks are safe, including while
-execution is paused. If a maintenance message is lost, the next hourly pass
-or Beat restart recovers it. The bounded worker probe is available only
+execution is paused. Failed publication retries after a bounded delay. If a
+maintenance message is lost, the next hourly pass or Beat restart recovers
+it. The bounded worker probe is available only
 through `orcheo worker --once`; normal workers consume Celery tasks.
 
 ## Diagnostic codes

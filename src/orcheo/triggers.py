@@ -1157,11 +1157,11 @@ class HookRefused(Exception):
         self.status = status
 
 
-class Scheduler:
-    """Fires due schedules while it holds the workspace's scheduler lock, a
-    PostgreSQL advisory lock held on its own connection, so that only one
-    API process fires. Another instance waits and takes over if this one's
-    connection ends."""
+class ScheduleOwner:
+    """Serialize scheduled firings with a workspace PostgreSQL advisory lock.
+
+    A replacement Beat instance can acquire the lock when the connection ends.
+    """
 
     def __init__(self, service, clock=None):
         self.service = service

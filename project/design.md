@@ -2158,9 +2158,9 @@ authoritative for run state, approvals and authorization.
 
 The supervised worker uses a single Celery solo consumer while holding the
 workspace execution slot and dedicated database session for its lifetime.
-The API scheduler and Celery Beat share the scheduler advisory lock during
-cutover. Stop the old API and worker before installing the new build and
-starting Beat and the new worker. A bounded backfill recovers queued runs
+The Beat scheduler takes the workspace advisory lock when firing schedules
+and reminders. Stop the old API and worker before installing the new build
+and starting Beat and the new worker. A bounded backfill recovers queued runs
 created before the upgrade.
 
 In the MVP, run the workspace worker on one designated host under a local
@@ -2610,8 +2610,11 @@ returns no workflow data to Celery.
 The `OrcheoBeat` adapter listens on `orcheo_schedule_changed` before
 scanning PostgreSQL. Schedule changes notify at commit with an empty payload.
 Each reconnect is followed by a full scan. A bounded wait covers missed
-notifications and wakes at the next due time. An overdue schedule that makes
-no progress waits for a notification or a bounded retry. The workflow schedule
+notifications and wakes at the next schedule or publication deadline.
+Queued runs, trigger state changes, reminder changes and execution pause
+changes notify Beat after commit. Idle scans and backfill run at most every
+30 seconds. An overdue schedule that makes no progress waits for a
+notification or a bounded retry. The workflow schedule
 handler retains the scheduler advisory lock and idempotent firing
 transactions. The transport's default app has no schedule handler.
 
@@ -2620,6 +2623,13 @@ loss, one prefetched task per worker and no result backend. Failed tasks are
 acknowledged to avoid poison-message loops. Queued work is retried by the
 PostgreSQL publisher. Redis visibility timeout is 7200 seconds. A redelivery
 never authorizes replay of a dispatched write.
+
+Beat also queues an ID-only retention task at startup and once per hour.
+The supervised worker expires run payloads and prunes events and firings
+under the existing history fence. Repeated tasks are safe, including while
+execution is paused. If a maintenance message is lost, the next hourly pass
+or Beat restart recovers it. The bounded worker probe is available only
+through `orcheo worker --once`; normal workers consume Celery tasks.
 
 ## Diagnostic codes
 
@@ -2927,6 +2937,7 @@ that introduces it.
 | `INVALID_CONFIG` | A configuration or profile file can't be read. |
 | `SYSTEMD_REQUIRED` | The services need systemd. |
 | `CGROUP_V2_REQUIRED` | The host needs cgroup v2. |
+| `BROKER_UNAVAILABLE` | The configured Redis broker did not respond to a read-only ping. |
 | `BUBBLEWRAP_REQUIRED` | bubblewrap isn't installed. |
 | `USER_NAMESPACES_UNAVAILABLE` | bubblewrap can't create its namespaces. |
 | `PROXY_NOT_TRUSTED` | The public URL goes through a proxy that isn't trusted. |

@@ -3,10 +3,10 @@
 from functools import lru_cache
 
 from .background import next_schedule
-from .celery_app import create_app
+from .celery_app import MAINTENANCE_SECONDS, configure_service_logging, create_app
 from .core import Diagnostic
 from .reminders import next_reminder_due
-from .triggers import Scheduler
+from .triggers import ScheduleOwner
 
 
 @lru_cache(maxsize=1)
@@ -24,11 +24,11 @@ def workflow_next_due(storage):
 
 
 def workflow_schedule_handler(storage, now):
-    """Use the same lock and firing keys as the former API scheduler."""
+    """Fire workflow schedules and private reminders under the workspace lock."""
     service = configured_service()
     if service.workspace != storage.workspace:
         raise ValueError("Workspace mismatch")
-    scheduler = Scheduler(service, clock=lambda: now)
+    scheduler = ScheduleOwner(service, clock=lambda: now)
     try:
         return scheduler.tick()
     finally:
@@ -38,18 +38,13 @@ def workflow_schedule_handler(storage, now):
 # Beat imports this application. Execution is enabled only by the supervised
 # worker command, which supplies a handler while holding the workspace slot.
 app = create_app(
-    schedule_handler=workflow_schedule_handler, next_due=workflow_next_due
+    schedule_handler=workflow_schedule_handler, next_due=workflow_next_due,
+    maintenance_interval=MAINTENANCE_SECONDS,
 )
 
 
-def serve_worker(service, *, synthetic=False, once=False):
-    from .worker import Worker
-
-    worker = Worker(service, synthetic=synthetic)
-    if once:
-        # A bounded operator probe used by the execution-slot recovery drill.
-        return worker.serve(once=True)
-
+def worker_app(service, worker):
+    """Create handlers bound to the worker holding the execution slot."""
     def handle(workspace, run_id):
         if workspace != service.workspace:
             return
@@ -67,15 +62,37 @@ def serve_worker(service, *, synthetic=False, once=False):
             # failed fenced transaction.
             raise SystemExit(1) from None
 
-    celery = create_app(run_handler=handle)
+    def maintain(workspace):
+        if workspace != service.workspace:
+            return
+        try:
+            # Retention is safe while execution is paused. Use the owned
+            # session so a lost database connection stops this worker.
+            service.expire_payloads(session=worker.session)
+        except Exception:
+            raise SystemExit(1) from None
+
+    return create_app(run_handler=handle, maintenance_handler=maintain)
+
+
+def serve_worker(service, *, synthetic=False, once=False):
+    from .worker import Worker
+
+    worker = Worker(service, synthetic=synthetic)
+    if once:
+        # A bounded operator probe used by the execution-slot recovery drill.
+        return worker.probe()
+    celery = worker_app(service, worker)
+    configure_service_logging()
     # A solo consumer keeps the slot, DB session and all tool descendants in
     # the systemd execution group. No independent Celery child can outlive it.
     with worker.ownership():
         celery.worker_main([
-            "worker", "--pool=solo", "--concurrency=1", "--loglevel=WARNING",
+            "--quiet", "worker", "--pool=solo", "--concurrency=1", "--loglevel=WARNING",
             "--without-gossip", "--without-mingle", "--without-heartbeat",
         ])
 
 
 def serve_beat():
-    app.start(["beat", "--loglevel=WARNING", "--pidfile="])
+    configure_service_logging()
+    app.start(["--quiet", "beat", "--loglevel=WARNING", "--pidfile="])

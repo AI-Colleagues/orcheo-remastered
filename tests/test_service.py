@@ -899,9 +899,6 @@ def test_worker_slot_and_unresolved_dispatch_recovery(tmp_path):
 
 
 def test_worker_stays_up_while_paused_and_resumes(tmp_path):
-    import time
-    from threading import Event, Thread
-
     def pause(value):
         service.storage.pause(
             lambda conn: service.authorize(conn, TOKEN, "administer"), value
@@ -927,42 +924,25 @@ def test_worker_stays_up_while_paused_and_resumes(tmp_path):
             service.update_run(conn, claimed)
     queued, _, _ = submit(service, published)
     pause(True)
-    stop, errors = Event(), []
+    from orcheo.celery_app import TASK
+    from orcheo.workflow_tasks import worker_app
 
-    def serve():
-        try:
-            Worker(service, synthetic=True).serve(stop=stop)
-        except BaseException as exc:
-            errors.append(exc)
-
-    # A worker started during a pause waits instead of exiting, and neither
-    # recovers nor claims anything until execution resumes.
-    thread = Thread(target=serve, daemon=True)
-    thread.start()
-    try:
-        time.sleep(1.5)
-        assert thread.is_alive() and not errors
+    worker = Worker(service, synthetic=True)
+    with worker.ownership():
+        app = worker_app(service, worker)
+        # A delivery during a pause cannot recover or claim execution.
+        app.tasks[TASK].run(service.workspace, queued["id"])
         assert service.get_run(TOKEN, interrupted["id"])["state"] == "running"
         assert service.get_run(TOKEN, queued["id"])["state"] == "queued"
         pause(False)
-        deadline = time.monotonic() + 20
-        while service.get_run(TOKEN, queued["id"])["state"] in ("queued", "running"):
-            assert time.monotonic() < deadline and not errors
-            time.sleep(0.1)
+        app.tasks[TASK].run(service.workspace, queued["id"])
         assert service.get_run(TOKEN, interrupted["id"])["state"] == "unknown"
         assert service.get_run(TOKEN, queued["id"])["state"] == "succeeded"
-        # Pausing again leaves the same worker running.
         pause(True)
-        time.sleep(1)
-        assert thread.is_alive() and not errors
-    finally:
-        stop.set()
-        thread.join(timeout=10)
-    assert not thread.is_alive() and not errors
+        app.tasks[TASK].run(service.workspace, queued["id"])
     assert (exports / "attempts").read_text().splitlines() == ["write"]
-    # A single claim still reports the pause, as `orcheo worker --once` does.
     with pytest.raises(Diagnostic, match="WORKSPACE_PAUSED"):
-        Worker(service, synthetic=True).serve(once=True)
+        Worker(service, synthetic=True).probe()
 
 
 def test_cancel_dispatched_write_settles_record(tmp_path):

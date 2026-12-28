@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import ssl
 import time
+from copy import copy
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from urllib.parse import urlsplit
+from datetime import datetime, timedelta, timezone
+from urllib.parse import unquote, urlsplit
 
 from celery import Celery
 from celery.beat import Scheduler
 
-from .background import Publications, ScheduleSignal, next_schedule, task_ids
+from .background import (
+    RESCAN_SECONDS, WORKSPACE_ID, Publications, ScheduleSignal, next_schedule, task_ids,
+)
 
 TASK = "orcheo.run.dispatch"
+MAINTENANCE_TASK = "orcheo.maintenance.expire"
+MAINTENANCE_SECONDS = 3600
 QUEUE = "orcheo.runs"
 log = logging.getLogger(__name__)
 
@@ -45,7 +51,45 @@ class BrokerSettings:
         return cls(url)
 
 
-def create_app(settings=None, *, run_handler=None, schedule_handler=None, next_due=None):
+class BrokerLogFormatter(logging.Formatter):
+    """Keep broker credentials and exception details out of service logs."""
+
+    def __init__(self, settings):
+        super().__init__("%(asctime)s %(levelname)s %(name)s %(message)s")
+        parsed = urlsplit(settings.url)
+        self.credentials = tuple(
+            unquote(value) for value in (parsed.password, parsed.username) if value
+        )
+
+    def format(self, record):
+        record = copy(record)
+        message = record.getMessage()
+        message = re.sub(r"rediss?://[^/\s]+", "redis://[redacted]", message)
+        for value in self.credentials:
+            message = message.replace(value, "[redacted]")
+        record.msg, record.args = message, ()
+        record.exc_info = record.exc_text = record.stack_info = None
+        return super().format(record)
+
+
+def configure_service_logging():
+    """Use a credential-safe formatter when Celery initializes logging."""
+    from celery.signals import setup_logging
+
+    formatter = BrokerLogFormatter(BrokerSettings.from_env())
+
+    def configure(**_):
+        handler = logging.StreamHandler()
+        handler.setFormatter(formatter)
+        root = logging.getLogger()
+        root.handlers[:] = [handler]
+        root.setLevel(logging.WARNING)
+
+    setup_logging.connect(configure, weak=False)
+
+
+def create_app(settings=None, *, run_handler=None, maintenance_handler=None,
+               schedule_handler=None, next_due=None, maintenance_interval=None):
     """Build the transport. A handler must own supervision and atomic ID claims.
 
     The default handler fails closed. It never invokes a workflow. Duplicate
@@ -65,7 +109,7 @@ def create_app(settings=None, *, run_handler=None, schedule_handler=None, next_d
             "visibility_timeout": 7200,
         },
         task_default_queue=QUEUE,
-        task_routes={TASK: {"queue": QUEUE}},
+        task_routes={TASK: {"queue": QUEUE}, MAINTENANCE_TASK: {"queue": QUEUE}},
         task_serializer="json",
         accept_content=["json"],
         result_serializer="json",
@@ -88,6 +132,7 @@ def create_app(settings=None, *, run_handler=None, schedule_handler=None, next_d
         app.orcheo_schedule_handler = schedule_handler
     if next_due is not None:
         app.orcheo_next_due = next_due
+    app.orcheo_maintenance_interval = maintenance_interval
 
     @app.task(name=TASK, ignore_result=True, shared=False, lazy=False)
     def dispatch(workspace, run_id):
@@ -102,6 +147,18 @@ def create_app(settings=None, *, run_handler=None, schedule_handler=None, next_d
             raise RuntimeError("Run dispatch failed") from None
         return None
 
+    @app.task(name=MAINTENANCE_TASK, ignore_result=True, shared=False, lazy=False)
+    def expire(workspace):
+        if not isinstance(workspace, str) or not WORKSPACE_ID.fullmatch(workspace):
+            raise ValueError("Invalid workspace ID")
+        if maintenance_handler is None:
+            raise RuntimeError("Maintenance is not enabled")
+        try:
+            maintenance_handler(workspace)
+        except Exception:
+            raise RuntimeError("Maintenance failed") from None
+        return None
+
     return app
 
 
@@ -109,6 +166,13 @@ def send_run(app, workspace, run_id):
     """Send only validated IDs. Broker I/O must happen outside storage locks."""
     workspace, run_id = task_ids(workspace, run_id)
     app.send_task(TASK, args=[workspace, run_id], queue=QUEUE, retry=False)
+
+
+def send_maintenance(app, workspace):
+    """Queue an idempotent maintenance pass without carrying data."""
+    if not isinstance(workspace, str) or not WORKSPACE_ID.fullmatch(workspace):
+        raise ValueError("Invalid workspace ID")
+    app.send_task(MAINTENANCE_TASK, args=[workspace], queue=QUEUE, retry=False)
 
 
 class OrcheoBeat(Scheduler):
@@ -131,6 +195,8 @@ class OrcheoBeat(Scheduler):
         )
         self.signal = ScheduleSignal(self.storage)
         self.publications = Publications(self.storage)
+        self.reconcile_at = 0
+        self.maintenance_at = 0
 
     def tick(self, *args, **kwargs):
         try:
@@ -144,16 +210,33 @@ class OrcheoBeat(Scheduler):
             if handler is not None and due is not None and due <= now:
                 handler(self.storage, now)
                 due = due_provider(self.storage)
-            self.publications.reconcile()
-            for _ in range(100):
-                if not self.publications.publish_one(
-                    lambda workspace, run_id: send_run(self.app, workspace, run_id)
-                ):
-                    break
-            # Two seconds also bounds the time queued work waits for a retry.
-            # Ignore an overdue schedule when no handler owns scheduling.
-            wake = due if handler is not None and due is not None and due > now else None
-            self.signal.wait(wake, limit=2)
+            monotonic = time.monotonic()
+            if monotonic >= self.reconcile_at:
+                # Backfill work from older builds or a missed notification in
+                # bounded batches. Continue immediately if the batch was full.
+                count = self.publications.reconcile()
+                self.reconcile_at = monotonic + (0 if count >= 100 else RESCAN_SECONDS)
+            publication = self.publications.next_due()
+            if publication is not None and publication <= now:
+                for _ in range(100):
+                    if not self.publications.publish_one(
+                        lambda workspace, run_id: send_run(self.app, workspace, run_id)
+                    ):
+                        break
+                publication = self.publications.next_due()
+            interval = getattr(self.app, "orcheo_maintenance_interval", None)
+            if interval and monotonic >= self.maintenance_at:
+                send_maintenance(self.app, self.storage.workspace)
+                self.maintenance_at = monotonic + interval
+            deadlines = [now + timedelta(seconds=max(0, self.reconcile_at - monotonic))]
+            if interval:
+                deadlines.append(now + timedelta(seconds=max(0, self.maintenance_at - monotonic)))
+            if handler is not None and due is not None:
+                # A busy leader or unverified history must not cause a hot loop.
+                deadlines.append(due if due > now else now + timedelta(seconds=2))
+            if publication is not None:
+                deadlines.append(publication if publication > now else now + timedelta(seconds=2))
+            self.signal.wait(min(deadlines))
         except Exception:
             # Never log connection errors, which may contain credentials.
             log.warning("Orcheo background scan unavailable")

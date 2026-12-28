@@ -28,6 +28,14 @@ the API and worker. If Beat is stopped, schedules and queued work wait.
 Inspect the worker's run state before resubmitting anything. An interrupted
 write can be `unknown` and requires manual reconciliation.
 
+Beat wakes on committed schedule and queue changes and on due deadlines.
+It rescans within 30 seconds if a notification is missed. Beat queues an
+idempotent retention pass at startup and hourly. Workers process it under
+the same history fence as other maintenance. If Redis is unavailable, restore
+the broker and restart Beat if an immediate retention pass is needed.
+`orcheo doctor --json` checks the broker with a read-only ping without
+printing its credentials.
+
 ## Upgrade to schema 8
 
 Stop the API and worker for each workspace before installing this build.
@@ -1236,8 +1244,9 @@ until you upgrade again. Don't restore a database backup just to undo a
 migration; that discards everything written since.
 
 Run payloads are encrypted using `ORCHEO_PAYLOAD_KEY`. Finalized inputs and
-outputs expire after the configured retention period when the worker performs
-cleanup; run IDs, request hashes and safe outcomes remain available. Provider
+outputs expire after the configured retention period when the worker processes
+the hourly maintenance task. Run IDs, request hashes and safe outcomes remain
+available. Provider
 errors, stderr and intermediate tool values are excluded from routine run
 inspection.
 

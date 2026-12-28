@@ -313,6 +313,41 @@ def check_configuration(report, env):
     return report.add("configuration", "pass", workspace=workspace)
 
 
+def check_broker(report, env, connect=None):
+    """Ping the configured Redis broker without exposing its address or errors."""
+    from .celery_app import BrokerSettings
+
+    try:
+        settings = BrokerSettings.from_env(env)
+    except ValueError:
+        return report.add(
+            "broker", "fail", "SERVICE_CONFIGURATION_REQUIRED",
+            "Set ORCHEO_BROKER_URL to a Redis or TLS Redis URL.",
+        )
+    if connect is None:
+        from redis import Redis
+
+        def connect(url):
+            return Redis.from_url(url, socket_connect_timeout=2, socket_timeout=2)
+    client = None
+    try:
+        client = connect(settings.url)
+        if not client.ping():
+            raise OSError
+    except Exception:
+        return report.add(
+            "broker", "fail", "BROKER_UNAVAILABLE",
+            "Check Redis availability, authentication and TLS for ORCHEO_BROKER_URL.",
+        )
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+    return report.add("broker", "pass")
+
+
 def check_public_access(report, env):
     """Report the address agents and browsers use and the request limits in
     force, as the API reads them from the environment, and whether it can read
@@ -1125,6 +1160,10 @@ def diagnose(env=None, *, root=Path("/")):
     check_browser(report, env)
     configured = check_configuration(report, env)
     key_valid = configured and check_payload_key(report, env)
+    if configured:
+        check_broker(report, env)
+    else:
+        report.skip("broker", "configuration incomplete")
     check_public_access(report, env)
     if profiles:
         check_profiles(report, env, profiles, linux)

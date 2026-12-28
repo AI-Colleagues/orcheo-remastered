@@ -15,6 +15,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from .background import SCHEMA as BACKGROUND_SCHEMA
+from .background import CHANNEL as SCHEDULE_CHANNEL
 from .core import Diagnostic, canonical, conflict, new_id, parse_json
 from .events import SCHEMA as EVENTS_SCHEMA
 from .events import record_event, run_finished
@@ -475,6 +476,7 @@ class Storage:
                 ):
                     self.audit(tx, authorize(tx), "pause" if paused else "resume")
                     current["paused"] = paused
+                    tx.execute("SELECT pg_notify(%s, '')", (SCHEDULE_CHANNEL,))
             return {"paused": paused, "verified": verified}
 
     def acknowledge_loss(self, authorize, reason):

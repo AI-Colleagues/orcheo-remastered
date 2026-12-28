@@ -902,7 +902,7 @@ def test_triggers_are_managed_over_http(hooks, monkeypatch):
 def test_two_schedulers_start_one_run_per_due_time(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
 
-    from orcheo.triggers import Scheduler
+    from orcheo.triggers import ScheduleOwner
 
     service, published, reviewed = setup(tmp_path)
     service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
@@ -916,7 +916,7 @@ def test_two_schedulers_start_one_run_per_due_time(tmp_path):
 
     # Only one API process holds the scheduler lock; another takes over when
     # its connection ends.
-    first, second = Scheduler(service), Scheduler(service)
+    first, second = ScheduleOwner(service), ScheduleOwner(service)
     try:
         assert first.leader() and not second.leader()
         first.close()

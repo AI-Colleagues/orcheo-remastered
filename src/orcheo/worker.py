@@ -455,7 +455,6 @@ class Worker:
                     raise
                 return False
             self.recovered = True
-            self.service.expire_payloads(session=self.session)
         return True
 
     def recover(self):
@@ -616,30 +615,9 @@ class Worker:
             self.service.update_run(conn, run)
         return True
 
-    def serve(self, once=False, stop=None):
-        """Claim and execute queued runs until `stop` is set.
-
-        A pause closes dispatch without stopping the worker: it keeps polling
-        and claims again once execution resumes, so resuming needs nothing on
-        the host. Unverified history still stops it, because recovery needs an
-        operator and the execution slot. With `once`, a pause is reported.
-        """
-        stop = stop or threading.Event()
+    def probe(self):
+        """Run at most one claim for the explicit operator recovery probe."""
         with self.ownership():
-            last_cleanup = time.monotonic()
-            while not stop.is_set():
-                if time.monotonic() - last_cleanup >= 3600:
-                    self.service.expire_payloads(session=self.session)
-                    last_cleanup = time.monotonic()
-                try:
-                    if not self.prepare():
-                        raise conflict("WORKSPACE_PAUSED")
-                    worked = self.run_once()
-                except Diagnostic as exc:
-                    if once or exc.data["code"] != "WORKSPACE_PAUSED":
-                        raise
-                    worked = False
-                if once:
-                    return
-                if not worked:
-                    stop.wait(0.5)
+            if not self.prepare():
+                raise conflict("WORKSPACE_PAUSED")
+            return self.run_once()

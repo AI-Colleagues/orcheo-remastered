@@ -17,6 +17,7 @@ from cryptography.fernet import Fernet
 
 from orcheo import doctor
 from orcheo.core import canonical
+from orcheo.doctor import check_broker
 from orcheo.mcp import build_digest
 
 FAKE = Path(__file__).with_name("fake_mcp.py")
@@ -27,6 +28,31 @@ database = pytest.mark.skipif(
 
 def by_name(checks):
     return {item["check"]: item for item in checks}
+
+
+@pytest.fixture(autouse=True)
+def isolate_broker(monkeypatch):
+    # Other doctor tests never contact a host's default Redis instance.
+    monkeypatch.setattr(doctor, "check_broker", lambda report, env: report.add("broker", "pass"))
+
+
+def test_broker_check_redacts_credentials_and_errors():
+    url = "redis://user:private-password@localhost:6379/0"
+    report = doctor.Report()
+    assert check_broker(report, {"ORCHEO_BROKER_URL": url},
+                        lambda _: SimpleNamespace(ping=lambda: True, close=lambda: None))
+    assert report.checks[0]["status"] == "pass"
+
+    def failed(_):
+        raise OSError(url)
+
+    report = doctor.Report()
+    assert not check_broker(report, {"ORCHEO_BROKER_URL": url}, failed)
+    assert report.checks[0]["code"] == "BROKER_UNAVAILABLE"
+    assert "private-password" not in repr(report.checks)
+    report = doctor.Report()
+    assert not check_broker(report, {"ORCHEO_BROKER_URL": "bad://private-password"}, failed)
+    assert "private-password" not in repr(report.checks)
 
 
 def test_configuration_reports_missing_and_invalid_settings():

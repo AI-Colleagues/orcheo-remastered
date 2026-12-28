@@ -67,7 +67,7 @@ def test_broker_failure_leaves_intent_and_restart_republishes(tmp_path):
 @needs_database
 def test_scheduler_shares_the_legacy_lock_and_fires_once(tmp_path, monkeypatch):
     from orcheo.compiler import approval
-    from orcheo.triggers import Scheduler
+    from orcheo.triggers import ScheduleOwner
     from test_service import RECIPE
 
     service, _, _ = environment(tmp_path)
@@ -79,7 +79,7 @@ def test_scheduler_shares_the_legacy_lock_and_fires_once(tmp_path, monkeypatch):
     monkeypatch.setattr(workflow_tasks, "configured_service", lambda: service)
     due = next_schedule(service.storage)
     clock.moment = due
-    legacy = Scheduler(service, clock=clock)
+    legacy = ScheduleOwner(service, clock=clock)
     try:
         assert legacy.leader()
         assert workflow_tasks.workflow_schedule_handler(service.storage, due) == []

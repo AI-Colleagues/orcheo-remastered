@@ -57,7 +57,7 @@ from .events import Notifier, Waits
 from .mcp_server import REMINDERS_URI
 from .mcp_http import Subscription
 from .mcp_server import CONCURRENCY
-from .triggers import HookRefused, Scheduler
+from .triggers import HookRefused
 
 logger = logging.getLogger("orcheo.web")
 
@@ -66,8 +66,6 @@ SUBSCRIPTION_KEY = "io.modelcontextprotocol/subscriptionId"
 EVENTS_URI = "orcheo://events"
 
 METHODS = ("GET", "POST", "PATCH", "DELETE")
-# How often the scheduler looks for due schedules.
-SCHEDULER_SECONDS = 5
 
 # The routes served without a bearer token, besides PUBLIC_SIGN_IN in api.py.
 # /mcp answers a request without a token with 401 and its resource metadata.
@@ -474,8 +472,6 @@ class API:
         self.background = []
         storage = getattr(service, "storage", None)
         self.notifier = Notifier(storage) if storage is not None else None
-        # Fire due schedules while this process holds the scheduler lock.
-        self.scheduling = getattr(service, "triggers", None) is not None
         self.streams = {}
 
     # Lifecycle
@@ -492,8 +488,6 @@ class API:
             self.service.events_waiter = self.notifier
             previous_waits = self.service.waits
             self.service.waits = self.waits()
-        if self.scheduling:
-            starts.append(lambda api: api.schedule())
         tasks = [asyncio.create_task(start(self)) for start in starts]
         try:
             yield
@@ -518,25 +512,6 @@ class API:
             min(self.limits.streams_per_actor, CONCURRENCY - 1),
             self.limits.threads // 2,
         )
-
-    async def schedule(self):
-        """Fire due schedules every few seconds. Only the instance holding
-        the workspace's advisory lock fires; the others keep trying to
-        take it over."""
-        scheduler = Scheduler(self.service)
-        try:
-            while not self.closing.is_set():
-                try:
-                    await self.run(scheduler.tick)
-                except Exception:
-                    logger.exception("Scheduler tick failed")
-                    await anyio.to_thread.run_sync(scheduler.close)
-                try:
-                    await asyncio.wait_for(self.closing.wait(), SCHEDULER_SECONDS)
-                except asyncio.TimeoutError:
-                    pass
-        finally:
-            await anyio.to_thread.run_sync(scheduler.close)
 
     async def run(self, function, *args):
         return await anyio.to_thread.run_sync(function, *args, limiter=self.limiter)

@@ -1,58 +1,40 @@
 # Private MVP operator guide
 
-## Celery and Redis foundation
+## Celery workflow cutover
 
-Schema 8 adds publication intents and schedule notifications. Stop the API
-and worker before upgrading, run `orcheo migrate`, then use the existing
-supervised worker and API scheduler as before. Celery execution and schedule
-ownership remain disabled pending ORCH-128. The example Celery units are
-templates for that integration and must not replace the live worker yet.
+Provision a private Redis broker before upgrading. Set `ORCHEO_BROKER_URL`
+in the workspace environment to its `redis://` or `rediss://` address. The
+default is `redis://127.0.0.1:6379/0`. Use TLS and broker authentication
+where the connection leaves the host, and restrict access to the service
+accounts. Keep broker credentials out of logs and shared command history.
+Use a dedicated broker with persistence, adequate memory and
+`maxmemory-policy noeviction`. Monitor rejected writes and avoid sharing
+eviction pressure with a cache. PostgreSQL listeners need a session
+connection.
 
-For an isolated local exercise, start a disposable Redis instance and use a
-disposable PostgreSQL workspace with its own state directory and synthetic
-credentials. Set `ORCHEO_BROKER_URL` to the Redis URL and supply
-`ORCHEO_DSN`, `ORCHEO_WORKSPACE` and `ORCHEO_STATE_DIR` to the processes.
-The default broker is `redis://127.0.0.1:6379/0`. Start the foundation
-processes in separate terminals only against that isolated workspace.
+Pause execution and stop the old API and worker for each workspace before
+installing the new build. Confirm the old worker's entire execution group
+has terminated. Install the new systemd units, migrate the workspace with its
+environment loaded, and run `orcheo doctor --json`. Restart the API, start
+`orcheo-beat@<workspace>` and `orcheo-worker@<workspace>`, then resume
+execution. Beat publishes queued work and fires schedules. The API no longer
+runs the scheduler. The old and new schedulers share an advisory lock, but
+the stopped-service cutover also prevents mixed-version execution. Queued
+runs from before the upgrade are backfilled automatically. A broker outage
+leaves queued work in PostgreSQL for publication when the broker returns.
 
-```sh
-uv run --locked celery -A orcheo.celery_app:app worker --pool=solo --concurrency=1 --without-gossip --without-mingle --without-heartbeat --loglevel=WARNING
-uv run --locked celery -A orcheo.celery_app:app beat --loglevel=WARNING
-```
+Install and enable [orcheo-beat@.service](orcheo-beat@.service) alongside
+the API and worker. If Beat is stopped, schedules and queued work wait.
+Inspect the worker's run state before resubmitting anything. An interrupted
+write can be `unknown` and requires manual reconciliation.
 
-The default worker rejects execution and Beat does not fire schedules.
-Beat can publish IDs for queued runs. Do not start these processes against
-a live workspace before the execution migration. The existing worker still
-owns execution. The [worker](orcheo-celery-worker@.service.example) and
-[Beat](orcheo-celery-beat@.service.example) templates illustrate separate
-process supervision. The migration must supply the supervised handler and
-review the execution slot and cgroup ownership before installation.
-
-For hosted Redis use a dedicated broker instance with private network access,
-authentication and TLS via `rediss://` with a trusted certificate. Supply
-the URL through the service's protected environment and keep it out of logs.
-Configure persistence and backups appropriate to the provider, preferably
-AOF with a reviewed fsync policy. Set `maxmemory-policy noeviction`, monitor
-memory and rejected writes, and reserve capacity for broker queues. Use a
-separate instance for any cache so cache eviction and resource pressure
-cannot affect delivery. Redis database numbers alone do not isolate eviction.
-PostgreSQL listeners need a session connection, including on hosted databases.
-
-During a broker outage, keep PostgreSQL and the existing execution path
-available. Restore Redis connectivity and capacity, then allow Beat to retry
-queued intents after the migration. Lost acknowledgments and broker restarts
-can produce duplicate messages. A queued ID is claimed once under the
-workspace fence. Inspect interrupted runs and reconcile unknown writes using
-the [restore checklist](#interrupted-runs-backups-and-restoration).
-Never manually replay an unknown write or delete publication records to
-resolve a backlog.
-
-## Upgrade to schema 7
+## Upgrade to schema 8
 
 Stop the API and worker for each workspace before installing this build.
 With that workspace's environment loaded, run `orcheo migrate --json` as
 the service account. Migration 7 backfills invocation paths in run history
-under the workspace history fence. Run it once for every workspace sharing
+under the workspace history fence. Migration 8 adds publication intents and
+schedule notifications. Run it once for every workspace sharing
 the database, then run `orcheo doctor --json` and restart the services.
 An unverified history must be recovered before the backfill can proceed.
 
@@ -140,7 +122,8 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
    should pass except the server profile checks, which fail until server
    curation is done.
 10. **Start the API.** Install [orcheo-api@.service](orcheo-api@.service)
-    and [orcheo-worker@.service](orcheo-worker@.service) in the systemd unit
+    [orcheo-worker@.service](orcheo-worker@.service) and
+    [orcheo-beat@.service](orcheo-beat@.service) in the systemd unit
     directory, then:
 
     ```sh
@@ -156,6 +139,7 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
 
     ```sh
     systemctl enable --now orcheo-worker@default
+    systemctl enable --now orcheo-beat@default
     ```
 
 `orcheo doctor` checks the platform, systemd, cgroup v2, a trial bubblewrap
@@ -175,7 +159,7 @@ provider token later, change it at its credential handle, then pause execution,
 confirm the worker has stopped and restart the API and worker.
 
 To serve several workspaces from one host, give each a name, such as `acme`,
-for its `orcheo-api@acme` and `orcheo-worker@acme` units and its
+for its `orcheo-api@acme`, `orcheo-worker@acme` and `orcheo-beat@acme` units and its
 `/etc/orcheo/acme.env`. In that file set:
 
 - `ORCHEO_WORKSPACE=acme`, the same name. The units set it from their instance

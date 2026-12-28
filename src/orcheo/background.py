@@ -1,8 +1,4 @@
-"""PostgreSQL publication intents and schedule wakeups for the Celery foundation.
-
-The existing worker and API scheduler retain ownership until the execution
-migration. All mutations here use the same workspace history fence as runs.
-"""
+"""PostgreSQL publication intents and schedule wakeups under the history fence."""
 
 from __future__ import annotations
 

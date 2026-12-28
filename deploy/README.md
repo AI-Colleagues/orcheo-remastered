@@ -1116,7 +1116,8 @@ that limit is reached. If the next occurrence exceeds the limit, the current
 due firing is handled normally and the trigger pauses with `INVALID_SCHEDULE`.
 If the firing queued a run, that run may still execute. The trigger shows it
 as `drainRun`. Pause the trigger again to hold the queued run, or cancel it
-before it starts. Edit the schedule with a new start before resuming it.
+before it starts. Beat can publish the accepted run after a restart. Edit the
+schedule with a new start before resuming it.
 
 Existing cron schedules remain available under **Legacy cron**. Select
 **Convert compatible cron** when editing one to preserve its pending due

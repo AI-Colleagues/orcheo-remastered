@@ -9,6 +9,7 @@ import base64
 import hmac
 import imaplib
 import ipaddress
+import io
 import itertools
 import json
 import os
@@ -63,9 +64,57 @@ def public_socket(host, port, timeout=TIMEOUT):
         raise Refused() from None
 
 
+class DeadlineReader(io.RawIOBase):
+    """Apply the search deadline to every underlying read, including slow drips."""
+
+    def __init__(self, client, raw):
+        super().__init__()
+        self.client, self.raw = client, raw
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self.client.prepare_deadline()
+        count = self.raw.readinto(buffer)
+        self.client.prepare_deadline()
+        return count
+
+    def close(self):
+        try:
+            self.raw.close()
+        finally:
+            super().close()
+
+
 class PinnedIMAP(imaplib.IMAP4_SSL):
     literal_limit = MAX_MESSAGE
     literal_budget = None
+    search_deadline = None
+
+    def __init__(self, *args, **kwargs):
+        # Bound greeting, capability discovery and login as well as searches.
+        self.search_deadline = time.monotonic() + TIMEOUT
+        super().__init__(*args, **kwargs)
+
+    def open(self, host="", port=imaplib.IMAP4_SSL_PORT, timeout=None):
+        super().open(host, port, timeout)
+        self.file.close()
+        raw = self.sock.makefile("rb", buffering=0)
+        self.file = io.BufferedReader(DeadlineReader(self, raw))
+
+    def prepare_deadline(self):
+        if self.search_deadline is not None:
+            left = self.search_deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("IMAP search deadline exceeded")
+            self.sock.settimeout(min(TIMEOUT, left))
+
+    def send(self, data):
+        self.prepare_deadline()
+        result = super().send(data)
+        self.prepare_deadline()
+        return result
 
     def read(self, size):
         # imaplib reads literals before returning the FETCH response. Bound the
@@ -224,10 +273,16 @@ class MailProvider:
         client = PinnedIMAP(config["host"], config.get("port", 993), ssl_context=self.tls, timeout=TIMEOUT)
         try:
             ok(client.login(os.environ[config["usernameEnv"]], os.environ[config["passwordEnv"]]))
+            client.search_deadline = None
             yield client
         finally:
             try:
-                client.logout()
+                if getattr(client, "search_connection", False):
+                    # A timed-out buffered socket cannot be reused. Avoid an
+                    # unbounded LOGOUT while the authorization fence is held.
+                    client.shutdown()
+                else:
+                    client.logout()
             except Exception:
                 pass
 
@@ -386,16 +441,18 @@ class MailProvider:
         sock = getattr(client, "sock", None)
         previous_timeout = sock.gettimeout() if sock else None
         deadline = time.monotonic() + SEARCH_SECONDS
+        client.search_deadline = deadline
+        client.search_connection = True
 
         def remaining_time():
-            left = deadline - time.monotonic()
-            if left > 0 and sock:
-                sock.settimeout(min(TIMEOUT, left))
-            return left
+            return deadline - time.monotonic()
 
         try:
+            if sock:
+                sock.settimeout(min(TIMEOUT, max(deadline - time.monotonic(), 0.000001)))
             return self.search_page(client, grant, args, remaining_time)
         finally:
+            client.search_deadline = None
             if sock:
                 try:
                     sock.settimeout(previous_timeout)
@@ -405,6 +462,8 @@ class MailProvider:
     def search_page(self, client, grant, args, remaining_time):
         folder = args["folder"]
         generation = self.select(client, folder)
+        if remaining_time() <= 0:
+            raise TimeoutError("IMAP search deadline exceeded")
         criteria = []
         for key, command in (("text", "TEXT"), ("subject", "SUBJECT"), ("from", "FROM"), ("to", "TO")):
             if key in args:
@@ -424,6 +483,8 @@ class MailProvider:
                     raise Refused() from None
                 criteria.extend((command, value.strftime("%d-%b-%Y")))
         high = self.uid_ceiling(client)
+        if remaining_time() <= 0:
+            raise TimeoutError("IMAP search deadline exceeded")
         if "cursor" in args:
             cursor = self.unseal(grant, args["cursor"], "cursor")
             if len(cursor) != 3 or cursor[:2] != [folder, generation] or not str(cursor[2]).isdigit():
@@ -432,11 +493,14 @@ class MailProvider:
         items, examined, skipped = [], 0, 0
         commands, remaining = 0, SEARCH_BYTES
         next_before = high + 1 if high else None
+        initial_before = next_before
         for _ in range(MAX_UID_WINDOWS):
             if (high < 1 or commands >= SEARCH_COMMANDS or remaining < UID_WINDOW * 11
                     or remaining_time() <= 0):
                 break
             low, uids = self.uid_window(client, high, criteria)
+            if remaining_time() <= 0:
+                raise TimeoutError("IMAP search deadline exceeded")
             commands += 1
             remaining -= UID_WINDOW * 11  # upper bound on the SEARCH result
             index = 0
@@ -455,6 +519,8 @@ class MailProvider:
                 try:
                     sections = self.fetch_sections(client, batch, full=full, budget=remaining,
                                                    allow_oversize=not full, allow_missing=True)
+                    if remaining_time() <= 0:
+                        raise TimeoutError("IMAP search deadline exceeded")
                 except Refused:
                     if not full:
                         raise
@@ -483,6 +549,8 @@ class MailProvider:
                 high = low - 1
                 continue
             break
+        if next_before is not None and next_before == initial_before and high >= 1:
+            raise TimeoutError("IMAP search made no progress")
         cursor = self.seal(grant, ["cursor", folder, generation, str(next_before)]) if next_before and next_before > 1 else None
         return {"items": items, "nextCursor": cursor, **({"skippedCount": skipped} if skipped else {})}
 

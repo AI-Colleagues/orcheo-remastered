@@ -561,7 +561,18 @@ ssh -N -L 8745:127.0.0.1:8745 orcheo-host
 The console addresses the API with relative URLs, but email sign-in, agent
 OAuth and webhook URLs need the API at the root of its origin, so serve it
 there. Its pages are served with a content security policy that allows
-only the console's own scripts and styles and forbids framing.
+only the console's own scripts and styles and forbids framing the console.
+The Plan tab shows the selected revision's Mermaid diagram. Expand a child
+graph or the Mermaid source for details. Large graphs show a grouped list of
+connections to keep the console responsive, including each step's collection and
+bounds. Long paths are abbreviated while keeping comparison operators and each
+step's item bound and concurrency visible. Fork labels also appear on arrows into
+joins. Indexed paths and quoted keys use brackets, and branch numbers retain
+their stored precision. If numeric
+text is unavailable, the diagram marks it
+unavailable. The revision details retain the full plan. If rendering fails, the other
+revision tabs remain available. The diagram renderer is served locally in a
+sandboxed frame, so the console needs no external diagram service.
 
 Sign in with a code emailed to the address on your grant, or with a token
 issued through a grant. The console keeps the token in the browser tab's
@@ -793,6 +804,23 @@ ending one of the browser's processes doesn't stop the worker. The
 [Linux browser verification](../project/evidence/browser-linux-2026-12-27.md)
 records a successful isolated cgroup OOM drill.
 
+## Proposed mailbox adapter
+
+The [email adapter contract](../project/email-adapter-contract.md) describes a
+planned separately operated service. Mailbox enrollment and enforcement are
+not available in this build. Do not connect a live mailbox through the generic
+remote connection path as a substitute for these checks.
+
+Before enabling a future implementation, an operator must verify the adapter
+origin and explicitly authorize each workspace and immutable mailbox pair.
+Issue a separate scoped token for each pair and confirm its binding through
+the adapter's protected administration channel. Review the allowed operations,
+recipient policy and connection ID before publishing a workflow. Rotate only
+within the same binding, revoke the old token at the adapter and disable the
+Orcheo connection when withdrawing access. Review queued runs and any
+uncertain writes before re-enabling or retrying. The contract lists the
+required synthetic checks and the limits of workspace-wide access.
+
 ## Remote MCP servers
 
 Workflows can call the tools of remote MCP servers, such as Linear, Gmail or
@@ -804,7 +832,7 @@ host, as below, and then signed in to there.
 The offline mailbox binding checks are not connected to enrollment or dispatch.
 Adding a generic remote connection does not authorize mailbox access. Do not
 enable a mailbox adapter until its protected enrollment, revocation and dispatch
-checks described in the [proposed adapter contract in PR 14](https://github.com/AI-Colleagues/orcheo-remastered/blob/ee9e1ec17cdffdd4f52d68562740be89e65b77d3/project/email-adapter-contract.md)
+checks described in the [proposed adapter contract](../project/email-adapter-contract.md)
 are integrated.
 
 Set `ORCHEO_CREDENTIAL_KEY` in the workspace's environment file first, and

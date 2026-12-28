@@ -21,7 +21,7 @@ NOT_CODES = {
     # Command-line placeholders
     "CRON", "INPUT_JSON_FILE", "JSON_FILE", "JSON_FILE_OR_DIR", "VARIABLE",
     # Header, SQL, protocol and recipe words
-    "DENY", "DESC", "PUBLIC", "S256", "START", "UTF8",
+    "DENY", "DESC", "PUBLIC", "S256", "SAMEORIGIN", "START", "UTF8",
     # GitHub pull request review states
     "APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING",
     # What the console shows for a reply without a code
@@ -36,6 +36,10 @@ def source_strings():
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 yield node.value
     for path in (source / "console").rglob("*.js"):
+        # The pinned Mermaid distribution contains its own parser tokens.
+        # Its integrity is checked in test_console.py.
+        if path.name == "mermaid-11-15-0.js":
+            continue
         text = path.read_text(encoding="utf-8")
         yield from re.findall(r"""["'`]([A-Z0-9_]+)["'`]""", text)
     # The console's messages name their codes as object keys.

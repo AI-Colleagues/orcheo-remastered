@@ -37,8 +37,14 @@ SECURITY_HEADERS = (
 )
 CONSOLE_POLICY = (
     "default-src 'none'; script-src 'self'; style-src 'self'; "
-    "img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
+    "img-src 'self' data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; "
     "form-action 'none'; frame-ancestors 'none'"
+)
+# Mermaid needs inline styles while measuring its SVG. Confine those styles
+# to a sandboxed, credential-free document with no network connections.
+DIAGRAM_POLICY = (
+    "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
 )
 API_POLICY = "default-src 'none'; frame-ancestors 'none'; sandbox"
 

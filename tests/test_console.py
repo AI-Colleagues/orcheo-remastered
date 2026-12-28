@@ -4,6 +4,7 @@ These run without PostgreSQL: the console's static routes never touch the
 service, and API routes are exercised against a small stand-in service.
 """
 
+import hashlib
 import http.client
 import json
 import re
@@ -128,10 +129,17 @@ def test_modules_never_render_html_strings_or_evaluate_code():
         r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function|"
         r"setAttribute\(\s*[\"']style|setAttribute\(\s*[\"']on"
     )
+    vendor = CONSOLE / "mermaid-11-15-0.js"
+    assert hashlib.sha256(vendor.read_bytes()).hexdigest() == (
+        "70137e77bb273bb2ef972b86e8b0400cca8be53cb25bfc45911a186dc98665de"
+    )
     for path in CONSOLE.glob("*.js"):
-        assert not forbidden.search(path.read_text()), path.name
+        if path != vendor:
+            assert not forbidden.search(path.read_text()), path.name
     imports = re.compile(r'from\s+"([^"]+)"|import\s+"([^"]+)"')
     for path in CONSOLE.glob("*.js"):
+        if path == vendor:
+            continue
         for found in imports.finditer(path.read_text()):
             target = found[1] or found[2]
             # Only relative imports of files that are served.
@@ -172,6 +180,18 @@ def test_unchanged_assets_revalidate(server):
     assert "Content-Length" not in headers
     status, _, body = request(server, "GET", "/ui/app.js", {"If-None-Match": '"stale"'})
     assert status == 200 and body
+
+
+@pytest.mark.parametrize("name", ["diagram-frame.css", "diagram-frame.js", "mermaid-11-15-0.js"])
+def test_sandbox_assets_revalidate_with_cross_origin_policy(server, name):
+    status, headers, body = request(server, "GET", f"/ui/{name}")
+    assert status == 200 and body
+    tag = headers["ETag"]
+    assert headers["Cross-Origin-Resource-Policy"] == "cross-origin"
+    status, headers, body = request(server, "GET", f"/ui/{name}", {"If-None-Match": tag})
+    assert status == 304 and body == b"" and headers["ETag"] == tag
+    assert headers["Cross-Origin-Resource-Policy"] == "cross-origin"
+    assert "Content-Length" not in headers
 
 
 @pytest.mark.parametrize(

@@ -2,6 +2,9 @@
 
 **Status** Private MVP in progress: M0–M4 verified; remote servers, schedules and webhooks, agent notifications and public access designed below · [Acceptance report](acceptance.md) · [Product requirements](requirements.md) · [Delivery plan](plan.md)
 
+The [legacy email inventory](legacy-email-inventory.md) records source findings
+and proposed migration boundaries. It does not describe an implemented integration.
+
 ### Hosted database permissions and grant tokens
 
 After creating or migrating tables, Orcheo revokes table privileges from
@@ -986,7 +989,7 @@ loopback port in `ORCHEO_PORT`, 8745 by default, which `orcheo serve` binds.
 | `POST /hooks/{trigger_id}` | Public. Verify a webhook delivery and start at most one run for it, as [schedules and webhooks](#schedules-and-webhooks) describes. |
 
 The API also serves a web console at `/ui/` for operators. It is a set of
-static JavaScript modules with no build step or third-party code, served with
+static JavaScript modules with no build step, served with
 a restrictive content security policy. People sign in with an emailed code,
 or with a grant token where email sign-in is off. It calls the operations above with that token or the session's
 access token, which it keeps in the browser tab's session storage and renews
@@ -1010,6 +1013,38 @@ fixtures and publishes a new workflow or revision. A revision's page downloads
 its source, lock and fixtures. Connections files, package registration, server
 approval, loss acknowledgment and setting an actor's token to a chosen value
 remain CLI operations.
+
+The Plan tab shows a Mermaid flowchart generated from the selected revision's
+compiled plan. Linear plans use the route's edges. Graph plans use the explicit
+edges and Boolean branches, with a wait-for-all node for each list-source join.
+Forks are labeled on outgoing edges, including arrows into joins. An `each`
+step shows its collection, 100-item bound and concurrency, and expands to its
+own child graph. The source
+is available alongside each diagram. Missing, unsupported or failed diagrams
+show a fallback while the other revision tabs remain available.
+
+The console ships a pinned Mermaid 11.15.0 distribution and its license in
+the console assets. Each diagram renders in a sandboxed frame with an opaque
+origin, no network connections and a separate content security policy for
+Mermaid's measurement styles. Only allowlisted SVG elements and attributes
+are copied into the visible diagram. Generated IDs and escaped labels keep
+plan values out of Mermaid syntax. Decimal entities in SVG text are decoded
+into text nodes after parsing, including entities split across spans. Long
+labels are abbreviated for display. Path abbreviation preserves comparison
+operators and literal text when space allows, and preserves each step's item
+bound and concurrency. The grouped text fallback includes each step's collection
+and bounds. State paths use brackets for indices and
+nonidentifier keys. Branch literals retain numeric tokens from the revision's
+canonical lock text, including numbers inside arrays and objects. When that
+text is unavailable, numeric literals are marked unavailable. Public renderer
+assets support ETag revalidation with their cross-origin resource policy intact.
+Diagrams with more than 300 expanded connections or 50,000 source characters
+use a grouped text list of all connections instead of invoking the renderer.
+The Mermaid source and child graphs remain available. Diagram conversion
+bounds expanded connections across the plan to 10,500, allowing for the
+compiler's 100-step graph limit. Each view owns and closes its message channels
+when the tab or revision changes. The main console retains its
+restrictive policy and the frame receives no session credentials.
 
 The publish page keeps an unpublished draft in the tab with the revision it
 builds on, so that a publication made meanwhile is refused as stale instead of
@@ -1401,12 +1436,22 @@ are separate requests, so a change can still race with dispatch. A pinned
 server build, restricted access and conservative write outcome handling
 remain necessary.
 
+### Proposed email adapter
+
+[ORCH-125](email-adapter-contract.md) selects a separately operated HTTPS
+mailbox adapter and one explicitly enrolled remote connection per workspace
+and mailbox. The proposed enrollment, policy binding and revocation checks
+are additional integration requirements. The generic remote client does not
+currently enforce them. Agents use reviewed workflows, with no direct mailbox
+facade in the first release. See the contract for examples, trust limits and
+synthetic acceptance scenarios.
+
 ### Remote servers
 
 #### Mailbox binding checks (offline component)
 
 `mailbox_binding.py` provides pure, typed checks for the future mailbox
-integration described in the [proposed adapter contract in PR 14](https://github.com/AI-Colleagues/orcheo-remastered/blob/ee9e1ec17cdffdd4f52d68562740be89e65b77d3/project/email-adapter-contract.md).
+integration described in the [proposed adapter contract](email-adapter-contract.md).
 Enrollment compares a server-owned connection with a binding obtained through
 an authenticated adapter control plane. When updating a connection, the caller
 must load its prior record, including disabled records; changing its workspace,

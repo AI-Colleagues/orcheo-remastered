@@ -16,6 +16,33 @@ needs_database = pytest.mark.skipif(
 
 
 @needs_database
+def test_maintenance_task_expires_once_even_while_paused(tmp_path):
+    from orcheo.celery_app import MAINTENANCE_TASK
+    from test_service import work
+
+    service, _, _ = environment(tmp_path)
+    published = publish(service)
+    compatibility(service)
+    run, _, _ = submit(service, published)
+    work(service)
+    service.retention_seconds = 0
+    service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), True)
+    worker = Worker(service, synthetic=True)
+    with worker.ownership():
+        app = workflow_tasks.worker_app(service, worker)
+        task = app.tasks[MAINTENANCE_TASK]
+        task.run("another_workspace")
+        assert "payloadExpired" not in service.get_run(TOKEN, run["id"])
+        task.run(service.workspace)
+        assert service.get_run(TOKEN, run["id"])["payloadExpired"]
+        with service.storage.transaction() as (_, state, _):
+            head = state["committed"]["number"]
+        task.run(service.workspace)
+        with service.storage.transaction() as (_, state, _):
+            assert state["committed"]["number"] == head
+
+
+@needs_database
 def test_redelivery_claims_only_the_named_run_and_never_repeats_a_write(tmp_path):
     service, _, exports = environment(tmp_path)
     published = publish(service)

@@ -914,13 +914,13 @@ recovered by the next `list_events` call.
 
 ## Persistent agent reminders
 
-The API scheduler also checks private reminders on its five second tick under
-the workspace scheduler lock. A fenced transaction records each delivery
+The shared Celery scheduler checks private reminders alongside workflow schedules.
+A fenced transaction records each delivery
 and advances its schedule together. On restart, an overdue one-off fires
 once; an overdue recurring reminder records its oldest outstanding due time
-and resumes after the current time. Cron uses the same five fields, day
-matching and daylight saving rules as trigger schedules. Reminders do not
-start workflows or depend on a connected client.
+and resumes after the current time. The scheduler listens for committed schedule
+changes and waits until the next due time, with a bounded rescan after missed
+notifications. Reminders do not start workflows or depend on a connected client.
 
 The authenticated actor owns each reminder. Read and execute access are required to create, edit
 and cancel; read access lists and inspects only that actor's records in the
@@ -931,8 +931,9 @@ lock. Identical reminders are independent.
 
 MCP exposes create_reminder, list_reminders, get_reminder, update_reminder,
 cancel_reminder and list_due_reminders. Schedules contain an explicit IANA
-timezone and either an offset ISO timestamp (an absolute instant) or a
-five-field cron expression. The resource `orcheo://reminders/due` returns the
+timezone and a local ISO start time (dtstart), with an optional RRULE.
+A start without a rule fires once. Recurrences follow the shared calendar
+validation and daylight saving rules. The resource `orcheo://reminders/due` returns the
 most recent 50 deliveries; use list_due_reminders to page older deliveries.
 Notifications contain only the resource URI and subscription ID. MCP
 2026-07-28 clients can request the resource through subscriptions/listen;

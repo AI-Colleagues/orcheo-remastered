@@ -197,7 +197,7 @@ HINTS = {
     "WORKSPACE_PAUSE_REQUIRED": "Pause execution first with pause_execution.",
     "EVENT_CURSOR_STALE": "The workspace was restored since this cursor was issued. Call list_events with the cursor in this diagnostic, and reread any run you were following.",
     "INVALID_EVENT_CURSOR": "Pass a cursor exactly as list_events returned it, or omit it for the most recent events.",
-    "INVALID_REMINDER": "Supply a nonempty message and a future offset timestamp or five-field cron with an IANA timezone.",
+    "INVALID_REMINDER": "Supply a nonempty message and a future calendar occurrence using dtstart, an IANA timezone and an optional RRULE.",
     "REMINDER_NOT_FOUND": "Call list_reminders for your own reminder IDs.",
     "REMINDER_INACTIVE": "Create a new reminder; completed and cancelled reminders cannot be edited.",
     "TRIGGER_NOT_FOUND": "Call list_triggers for the workspace's trigger IDs.",
@@ -654,19 +654,14 @@ def get_run(server, args, cancelled):
 REMINDER_ID = {"type": "string", "pattern": "^rem_[0-9a-f]{32}$"}
 REMINDER_MESSAGE = {"type": "string", "minLength": 1, "maxLength": 4000}
 REMINDER_SCHEDULE = {
-    "oneOf": [
-        {
-            "type": "object", "additionalProperties": False,
-            "properties": {"at": {"type": "string"}, "timezone": {"type": "string"}},
-            "required": ["at", "timezone"],
-        },
-        {
-            "type": "object", "additionalProperties": False,
-            "properties": {"cron": {"type": "string", "maxLength": 128}, "timezone": {"type": "string"}},
-            "required": ["cron", "timezone"],
-        },
-    ],
-    "description": "A future ISO timestamp with offset, or a five-field cron; both require an IANA timezone.",
+    "type": "object", "additionalProperties": False,
+    "properties": {
+        "dtstart": {"type": "string", "description": "Local ISO date and time without an offset."},
+        "timezone": {"type": "string", "description": "IANA timezone, e.g. Europe/Amsterdam."},
+        "rrule": {"type": "string", "maxLength": 512, "description": "Optional RFC 5545 recurrence rule."},
+    },
+    "required": ["dtstart", "timezone"],
+    "description": "A local start time and timezone, with an optional RRULE for recurrence.",
 }
 
 

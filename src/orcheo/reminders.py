@@ -2,13 +2,13 @@
 that advances the schedule. No client or network connection is needed to fire.
 """
 
-from datetime import datetime
-
 from psycopg.types.json import Jsonb
 
+from .background import CHANNEL as SCHEDULE_CHANNEL
+from .calendar import CalendarError, CalendarSchedule
 from .core import Diagnostic, conflict, new_id
 from .events import CHANNEL
-from .triggers import Cron, iso, now_utc, zone
+from .triggers import iso, now_utc
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS reminders (
@@ -36,33 +36,20 @@ def invalid():
 
 
 def schedule(value, after):
-    """Validate an explicit zone and either an offset timestamp or five-field cron."""
-    if not isinstance(value, dict) or set(value) not in (
-        {"at", "timezone"},
-        {"cron", "timezone"},
-    ):
-        raise invalid()
+    """Validate a calendar schedule and find its next future occurrence."""
     try:
-        tz = zone(value["timezone"])
-    except Diagnostic:
+        calendar = CalendarSchedule.from_config(value)
+        due = calendar.next_after(after)
+    except (CalendarError, OverflowError):
         raise invalid() from None
-    if "at" in value:
-        try:
-            at = datetime.fromisoformat(value["at"])
-            if at.tzinfo is None or at.utcoffset() is None or at <= after:
-                raise ValueError
-            instant = iso(at)
-        except (TypeError, ValueError, OverflowError):
-            raise invalid() from None
-        return {"at": instant, "timezone": tz.key}, at
-    if not isinstance(value["cron"], str) or len(value["cron"]) > 128:
+    if due is None:
         raise invalid()
-    try:
-        cron = Cron(value["cron"])
-        due = cron.next_after(after, tz)
-    except Diagnostic:
-        raise invalid() from None
-    return {"cron": cron.expression, "timezone": tz.key}, due
+    return calendar.config, due
+
+
+def signal_schedule_change(conn):
+    """Wake the scheduler after the enclosing transaction commits."""
+    conn.execute("SELECT pg_notify(%s, '')", (SCHEDULE_CHANNEL,))
 
 
 def message(value):
@@ -128,6 +115,7 @@ class Reminders:
                     due,
                 ),
             ).fetchone()
+            signal_schedule_change(conn)
             return public(self.service, row)
 
     def get(self, token, id):
@@ -171,6 +159,7 @@ class Reminders:
                     id,
                 ),
             )
+            signal_schedule_change(conn)
             return public(self.service, self.row(conn, owner, id))
 
     def cancel(self, token, id):
@@ -182,7 +171,16 @@ class Reminders:
                    WHERE workspace_id=%s AND id=%s AND state IN ('active','invalid')""",
                 (self.workspace, id),
             )
+            signal_schedule_change(conn)
             return public(self.service, self.row(conn, owner, id))
+
+    def next_due(self):
+        """Earliest active reminder, for the shared scheduler's wake deadline."""
+        with self.storage.transaction() as (conn, _, _):
+            return conn.execute(
+                "SELECT min(next_due) AS due FROM reminders WHERE workspace_id=%s AND state='active'",
+                (self.workspace,),
+            ).fetchone()["due"]
 
     def due(self, token, limit=50, before=None):
         if (
@@ -249,13 +247,12 @@ class Reminders:
                 config = row["schedule"]
                 next_due = None
                 state = "completed"
-                if "cron" in config:
+                if "rrule" in config:
                     try:
-                        next_due = Cron(config["cron"]).next_after(
-                            moment, zone(config["timezone"])
-                        )
-                        state = "active"
-                    except Diagnostic:
+                        next_due = CalendarSchedule.from_config(config).next_after(moment)
+                        if next_due is not None:
+                            state = "active"
+                    except (CalendarError, OverflowError):
                         # A host timezone database can change after creation.
                         # Keep this delivery and let other reminders proceed.
                         state = "invalid"
@@ -281,6 +278,7 @@ class Reminders:
                         row["id"],
                     ),
                 )
+                signal_schedule_change(conn)
                 conn.execute("SELECT pg_notify(%s,%s)", (CHANNEL, self.workspace))
                 fired.append(row["id"])
         return fired

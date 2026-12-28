@@ -1005,24 +1005,23 @@ every stored sign-in, without contacting the servers.
 
 ## Agent reminders
 
-The API scheduler fires reminders while agents are disconnected. Keep the
-API running and apply migrations when upgrading. Reminders are private to
-the actor who created them and the current workspace; read and execute access are
-needed to create, edit or cancel, and read access to inspect. Messages and
-delivery snapshots use the workspace payload key. Back up that key with
-the same care as run payloads.
+The Celery scheduler fires reminders while agents are disconnected. Keep the
+scheduler and worker running and apply migrations when upgrading. Reminders are
+private to the actor who created them and the current workspace; read and
+execute access are needed to create, edit or cancel, and read access to inspect.
+Messages and delivery snapshots use the workspace payload key. Back up that key
+with the same care as run payloads.
 
 An agent can create several reminders with a schedule such as
-`{"at":"2030-01-01T09:00:00+01:00","timezone":"Europe/Amsterdam"}` or
-`{"cron":"0 9 * * mon","timezone":"Europe/Amsterdam"}`. The offset
-timestamp defines the instant; the timezone identifies the intended zone.
-Cron follows the trigger schedule rules for day matching and daylight
-saving time. After downtime, a recurring reminder records one outstanding
-delivery and resumes after the current time. Cancellation stops future
-firings; past deliveries remain available and are not automatically pruned. If a
-recurring schedule becomes invalid after a timezone database change, its
-last due delivery is retained and the reminder is marked invalid. Update its
-schedule to resume it or cancel it.
+`{"dtstart":"2030-01-01T09:00:00","timezone":"Europe/Amsterdam"}` or
+`{"dtstart":"2030-01-07T09:00:00","timezone":"Europe/Amsterdam","rrule":"FREQ=WEEKLY;BYDAY=MO"}`.
+The start is local time in the specified IANA timezone. Omitting the rule
+creates a one-off reminder. After downtime, a recurring reminder records one
+outstanding delivery and resumes after the current time. Cancellation stops
+future firings; past deliveries remain available and are not automatically
+pruned. If a recurring schedule becomes invalid after a timezone database
+change, its last due delivery is retained and the reminder is marked invalid.
+Update its schedule to resume it or cancel it.
 
 MCP 2026-07-28 clients may use subscriptions/listen for
 `orcheo://reminders/due`. An updated notification tells the client to read

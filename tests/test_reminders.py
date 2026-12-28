@@ -32,23 +32,23 @@ def test_reminder_tools_require_the_right_grants():
 
 def test_reminder_schedule_validation_and_timezone():
     now = datetime(2026, 12, 1, 8, tzinfo=UTC)
-    config, due = schedule({"cron": "0 9 * * *", "timezone": "Europe/Amsterdam"}, now)
-    assert config["cron"] == "0 9 * * *"
-    assert due == datetime(2026, 12, 1, 8, 0, tzinfo=UTC) + timedelta(days=1)
     config, due = schedule(
-        {"at": "2026-12-01T10:00:00+01:00", "timezone": "Europe/Amsterdam"}, now
+        {"dtstart": "2026-12-01T09:00:00", "timezone": "Europe/Amsterdam", "rrule": "FREQ=DAILY"}, now
     )
-    assert config["at"] == "2026-12-01T09:00:00+00:00"
+    assert config["rrule"] == "FREQ=DAILY"
+    assert due == datetime(2026, 12, 2, 8, tzinfo=UTC)
+    config, due = schedule(
+        {"dtstart": "2026-12-01T10:00:00", "timezone": "Europe/Amsterdam"}, now
+    )
+    assert config["dtstart"] == "2026-12-01T10:00:00"
     assert due == datetime(2026, 12, 1, 9, tzinfo=UTC)
     for value in (
         {},
-        {"at": "2026-12-01T10:00:00", "timezone": "UTC"},
-        {"at": "2026-11-01T10:00:00Z", "timezone": "UTC"},
-        {"at": "9999-12-31T23:59:59-23:59", "timezone": "UTC"},
-        {"cron": "* * * * *"},
-        {"cron": "bad", "timezone": "UTC"},
-        {"cron": "* * * * *", "timezone": "Not/AZone"},
-        {"at": "2026-12-01T10:00:00Z", "cron": "* * * * *", "timezone": "UTC"},
+        {"dtstart": "2026-12-01T10:00:00Z", "timezone": "UTC"},
+        {"dtstart": "2026-11-01T10:00:00", "timezone": "UTC"},
+        {"dtstart": "9999-12-31T23:59:59", "timezone": "Not/AZone"},
+        {"dtstart": "2026-12-01T10:00:00", "timezone": "UTC", "rrule": "bad"},
+        {"at": "2026-12-01T10:00:00Z", "timezone": "UTC"},
     ):
         with pytest.raises(Diagnostic):
             schedule(value, now)
@@ -64,14 +64,14 @@ def test_private_reminders_restart_cancel_and_history(tmp_path):
     service.change_grant(TOKEN, "other", ["read", "execute"], other)
     once = {
         "message": "private synthetic reminder",
-        "schedule": {"at": "2030-01-01T09:00:00Z", "timezone": "UTC"},
+        "schedule": {"dtstart": "2030-01-01T09:00:00", "timezone": "UTC"},
     }
     one = service.reminders.create(TOKEN, once)
     two = service.reminders.create(TOKEN, once)
     cancelled = service.reminders.create(TOKEN, once)
     recurring = service.reminders.create(
         TOKEN,
-        {"message": "daily", "schedule": {"cron": "0 9 * * *", "timezone": "UTC"}},
+        {"message": "daily", "schedule": {"dtstart": "2030-01-01T09:00:00", "rrule": "FREQ=DAILY", "timezone": "UTC"}},
     )
     service.reminders.cancel(TOKEN, cancelled["id"])
     service.reminders.update(TOKEN, two["id"], {"message": "edited"})
@@ -134,7 +134,7 @@ def test_http_subscription_reconnects_to_private_history(tmp_path):
         {
             "message": "synthetic delivery",
             "schedule": {
-                "at": (now + timedelta(hours=1)).isoformat(),
+                "dtstart": (now + timedelta(hours=1)).replace(tzinfo=None).isoformat(timespec="seconds"),
                 "timezone": "UTC",
             },
         },
@@ -164,7 +164,7 @@ def test_http_subscription_reconnects_to_private_history(tmp_path):
             {
                 "message": "while disconnected",
                 "schedule": {
-                    "at": (now + timedelta(hours=3)).isoformat(),
+                    "dtstart": (now + timedelta(hours=3)).replace(tzinfo=None).isoformat(timespec="seconds"),
                     "timezone": "UTC",
                 },
             },

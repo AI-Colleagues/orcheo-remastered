@@ -90,7 +90,7 @@ const MESSAGES = {
   CLIENT_REGISTRATION_FAILED: ["Registration with the provider failed", "The provider refused to register Orcheo, or its answer couldn't be used. Try again, or check the provider's settings."],
   CLIENT_REGISTRATION_UNSUPPORTED: ["The provider can't register Orcheo", "It offers no way for Orcheo to register as a client, so its sign-in can't be used. For GitHub, the operator can set up a GitHub App first."],
   CREDENTIAL_KEY_REQUIRED: ["Remote sign-in isn't set up", "The host has no ORCHEO_CREDENTIAL_KEY, so it can't store sign-ins. An operator sets it in the workspace's environment file."],
-  CREDENTIAL_KEY_MISMATCH: ["Stored sign-ins can't be read", "ORCHEO_CREDENTIAL_KEY isn't the key they were stored with. Restore the key, or sign in to the connection again."],
+  CREDENTIAL_KEY_MISMATCH: ["Stored sign-ins can't be read", "Restore the credential key that stored the sign-in. If it is lost, revoke access at the provider, disconnect the connection, then sign in again."],
   HTTPS_REQUIRED: ["HTTPS is required", "Remote servers must use HTTPS. Plain HTTP is allowed only on this machine."],
   IMPACT_ACCEPTANCE_REQUIRED: ["This change blocks published revisions", "Preview it and accept its impact to apply it."],
   INVALID_ALIAS: ["That alias isn't valid", "Use lowercase letters, digits, - and _, starting with a letter."],

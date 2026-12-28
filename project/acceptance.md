@@ -303,6 +303,84 @@ The LangGraph semantics check passed all 9 tests. Ruff F/E9 and the diff check
 passed. The focused workflow and background suites passed 22 tests.
 CI covers the documented Linux and restore prerequisites.
 
+
+## ORCH-131 · Remote sign-in completion fencing
+
+On 2026-12-28, the locked Python 3.12 suite passed 955 tests, skipped 75 and
+deselected one on disposable PostgreSQL 17.12 and Redis 7 containers bound to
+loopback. The environment example shell test was deselected to avoid reading
+environment files. Skips include Chromium, platform-specific checks and opt-in
+physical restore drills. The LangGraph semantics check passed all 9 tests,
+Ruff F/E9 and the diff check passed, and 11 focused concurrent OAuth and
+refresh tests passed.
+
+The synthetic provider tests pause an issued authorization-code exchange
+while disconnect, removal or a newer sign-in proceeds. They verify canceled
+credentials cannot return, newer grants survive, and re-enabling during cleanup
+cannot use the disconnected generation. Discovery and static-token replacement
+are also tested across disconnect.
+
+## ORCH-131 · Canceled reauthorization cleanup
+
+On 2026-12-28, the locked Python 3.12 suite passed 958 tests, skipped 75 and
+deselected the environment example on disposable PostgreSQL 17 and Redis 7.
+Eight focused PostgreSQL tests passed, including provider-wide revocation,
+subsequent refresh and a new sign-in completing before disconnect cleanup.
+The LangGraph semantics check passed 9 tests, and Ruff F/E9 and the diff check
+passed. Physical restore and platform dependent checks remain skipped.
+
+## ORCH-131 · Interrupted disconnect recovery
+
+On 2026-12-28, the locked Python 3.12 suite passed 960 tests, skipped 75 and
+deselected the environment example on disposable PostgreSQL 17.12 and Redis 7.
+All eight focused OAuth refresh tests passed. The regression interrupts
+cleanup after disconnect, re-enables seven connections and verifies their
+sign-ins are required while a healthy due connection refreshes. LangGraph
+semantics passed 9 tests, and Ruff F/E9 and the diff check passed. Physical
+restore, Chromium and platform-dependent checks remain skipped.
+
+## ORCH-131 · Unreadable credential recovery
+
+On 2026-12-28, the locked Python 3.12 suite passed 963 tests, skipped 75 and
+deselected the environment example on disposable PostgreSQL 17.12 and Redis
+7.4.12 bound to loopback. Skips include Chromium, platform checks and opt-in
+physical restore drills. The LangGraph semantics check passed 9 tests; Ruff
+F/E9, JavaScript syntax and the diff check passed. The focused OAuth and
+disconnect checks passed 37 tests.
+
+Synthetic credentials encrypted with different keys verify that healthy
+connections refresh, unreadable sign-ins appear required, and doctor reports
+the mismatch. The tests cover refusal before an OAuth exchange, recovery by
+disconnecting and signing in again, and preservation of a newer credential
+encrypted under another key during delayed disconnect cleanup.
+
+## ORCH-131 · Partial revocation reporting
+
+On 2026-12-28, the locked Python 3.12 suite passed 981 tests, skipped 75 and
+deselected the environment example on disposable loopback PostgreSQL 17 and
+Redis 7. The focused OAuth suite passed 29 tests. Synthetic provider responses
+cover failures and exceptions for each current and deferred token, missing
+endpoints, and disconnect cleanup after partial revocation. The LangGraph
+semantics check passed 9 tests. Ruff F/E9, JavaScript syntax and the diff check
+passed. Chromium, platform checks and opt-in physical restore drills remain
+skipped.
+
+## ORCH-131 · Cached dispatch and replacement grants
+
+On 2026-12-28, the locked Python 3.12 suite passed 985 tests, skipped 75 and
+deselected the environment example on disposable loopback PostgreSQL 17.12
+and Redis 7.4.12. Chromium, platform checks and opt-in physical restore
+drills remain skipped. The focused OAuth suite passed 33 tests. The
+LangGraph semantics check passed 9 tests, and Ruff F/E9 and the diff check
+passed.
+
+Synthetic tests cover a prepared header across disconnect and re-enablement,
+including a provider reusing the same token in a later generation. A
+concurrent PostgreSQL test interrupts disconnect cleanup after preparation
+and verifies no tool call is sent. Reauthorization tests verify that both
+grants survive until disconnect and are revoked with token-specific and
+provider-wide revocation.
+
 ## ORCH-120 · Mailbox migration
 
 On 2026-12-28, the locked Python 3.12 suite passed 962 tests and skipped 75
@@ -332,3 +410,14 @@ with 75 skipped against task-owned PostgreSQL 17 and Redis 7 containers.
 One environment-file test was deselected. The semantics check passed all 9
 tests, Ruff F/E9 and the diff check passed, and all 12 physical restore drills
 passed in an isolated Linux PostgreSQL 17 container.
+
+## ORCH-131 · Integration with mailbox enrollment
+
+On 2026-12-28, the merged OAuth refresh and mailbox administration changes
+passed 1,062 tests with disposable PostgreSQL 17 and Redis 7. The suite skipped
+75 optional tests and deselected the environment-file example. The focused
+remote, OAuth and mailbox binding suites passed 294 tests with 2 skipped.
+The regression test verifies that OAuth enrollment preserves mailbox authority
+and rejects retargeting on reauthorization. All 9 LangGraph semantics checks,
+Ruff F/E9 and the diff check passed. Physical restore and browser checks remain
+subject to their documented CI prerequisites.

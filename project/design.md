@@ -1270,8 +1270,11 @@ without a credential, as [administration](#administration) describes.
   connection ID or policy version, so existing revisions run again without
   republishing. It doesn't revoke the replaced tokens: a provider may return
   the same refresh token, or end the whole grant when one token is revoked.
-  Disconnecting revokes the tokens at the provider when it supports
-  [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009) and deletes them. A
+  Disconnecting attempts to revoke every token of the current and deferred
+  grants when the provider supports
+  [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009), then deletes the stored
+  credentials. Revocation is confirmed only when every token request succeeds.
+  A missing endpoint or any failed request leaves revocation unconfirmed. A
   restored database can hold refresh tokens the provider has since
   replaced; the first failed refresh then asks for a new sign-in.
 - **Replace a static token.** An administrator enters a new one on the
@@ -2859,6 +2862,88 @@ that introduces it.
 | `LINUX_SANDBOX_REQUIRED` | A real run of a local server needs Linux, its sandbox and a profile that isn't synthetic. |
 
 ### Remote servers and sign-in
+
+The worker refreshes enabled remote OAuth sign-ins in the background. Beat
+queues a workspace-only scan at startup and every 15 seconds. Each scan
+processes at most five due connections, ordered by expiry. A token is due
+within the last half of its provider-supplied lifetime, capped at five minutes
+before expiry. Tokens with lifetimes of 30 seconds or less, missing expiry
+information, static tokens and sign-ins without refresh tokens remain on the
+on-demand path. A busy solo worker can delay a scan.
+
+On-demand refresh and the single retry after a refused MCP request share a
+per-workspace, per-connection PostgreSQL session advisory lock with background
+refresh. Provider requests run outside workspace transactions. An encrypted
+compare-and-swap persists the access and rotated refresh tokens together
+without overwriting a replacement or deleted sign-in. Disconnect disables the
+connection and invalidates pending sign-ins in the same workspace transaction.
+It then waits for the refresh lock and revokes and deletes the disconnected
+generation's latest credentials. A sign-in started after disconnect can
+complete while cleanup waits and is preserved. A late refusal cannot invalidate
+a newer sign-in.
+
+Each refused request carries a version derived from the credential it used,
+excluding retry scheduling and deferred revocation metadata. Reauthorization
+and token rotation assign a fresh credential ID even when tokens are reused.
+Refresh and sign-in status updates compare the credential version under the
+refresh lock; writes still compare the exact stored ciphertext so a concurrent
+replacement or deletion wins. A background failure can therefore update retry
+timing without preventing an on-demand refresh after a 401. A prepared call
+captures the same credential version and checks it at validation and immediately
+before sending. Reauthorization invalidates the prepared call even when the
+access token and disconnect generation are unchanged. The version stays
+in memory and is never exposed in records or responses.
+
+OAuth callbacks consume a session-bound state once. The callback rechecks its
+pending attempt under the refresh lock and workspace transaction after the
+provider exchange. A newer attempt, disconnect or removal invalidates an
+older callback. Discovery started before disconnect cannot publish a pending
+attempt afterward. Static-token replacement checks the same disconnect
+generation after listing the server. Provider calls remain outside workspace
+transactions. The session lock also serializes token exchanges with revocation.
+A canceled exchange is revoked when no valid credential or pending attempt
+needs protection. A disconnected credential awaiting cleanup does not count
+as a replacement. When a grant must be protected, the canceled tokens are
+kept encrypted with the credential and carried through sign-in and refresh;
+disconnect or removal revokes them with the current grant. This avoids
+revoking a provider's entire grant while a replacement is in use.
+Successful reauthorization also retains the previous OAuth grant with the
+replacement for deferred revocation. A new sign-in finishing before
+disconnect cleanup retains the disconnected grant the same way until the
+replacement is ended. Refresh carries these deferred grants forward.
+Credential use checks the disconnect generation even if the connection is
+re-enabled before cleanup finishes. Background selection checks the same
+generation before ordering and limiting the batch. The console reports a
+stale generation as requiring sign-in. Its encrypted credentials remain
+available for safe revocation during cleanup.
+Cached transport headers are checked against the current credential before
+each send. The final dispatch gate checks the prepared header under the
+workspace lock, so a disconnect after preparation blocks the call. A changed
+credential invalidates the prepared call without changing the new sign-in.
+If the HTTP send preflight rejects the prepared credential, the reserved
+step is recorded as failed with `sent: false`. Once the request may have
+started, a write error remains unknown even if it has the same diagnostic.
+
+An unreadable credential also appears as requiring sign-in and is excluded
+from background selection. Other connections continue normally. The doctor
+reports missing or mismatched keys; credential use still reports the key error.
+OAuth checks the previous credential before starting and again before exchanging
+the code. An unreadable grant cannot be safely reconciled with a replacement,
+so restore its key or revoke it at the provider and explicitly disconnect before
+signing in again. Disconnect and removal report unconfirmed revocation when the
+stored grant cannot be read. They delete the local ciphertext after the
+administrator accepts the operation. Static token replacement likewise refuses
+to overwrite an unreadable credential. Disconnect compares an unreadable row
+with the ciphertext seen when disconnect committed, so delayed cleanup cannot
+delete a newer credential stored under a different key.
+
+An OAuth `invalid_grant`, `invalid_client` or `unauthorized_client` response
+marks the sign-in required, which administrators see on the connection.
+Network errors, rate limits, server errors and malformed replies retain the
+credentials. Background retries start after 30 seconds, double up to 15
+minutes, and survive restarts in the encrypted credential record. On-demand
+refresh remains available during backoff. Broker messages carry only workspace
+IDs. Provider-enforced grant expiry can still require interactive sign-in.
 
 | Code | Meaning |
 | --- | --- |

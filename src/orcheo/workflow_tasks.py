@@ -4,7 +4,8 @@ from functools import lru_cache
 
 from .background import next_schedule
 from .celery_app import (
-    MAINTENANCE_SECONDS, configure_service_logging, create_app, send_recovery, workspace_queue,
+    MAINTENANCE_SECONDS, OAUTH_REFRESH_SECONDS, configure_service_logging, create_app,
+    send_recovery, workspace_queue,
 )
 from .core import Diagnostic
 from .reminders import next_reminder_due
@@ -42,6 +43,7 @@ def workflow_schedule_handler(storage, now):
 app = create_app(
     schedule_handler=workflow_schedule_handler, next_due=workflow_next_due,
     maintenance_interval=MAINTENANCE_SECONDS,
+    oauth_refresh_interval=OAUTH_REFRESH_SECONDS,
 )
 
 
@@ -79,7 +81,13 @@ def worker_app(service, worker):
             raise ValueError("Workspace mismatch")
         return worker.prepare()
 
-    return create_app(run_handler=handle, maintenance_handler=maintain, recovery_handler=recover)
+    def refresh_oauth(workspace):
+        if workspace != service.workspace:
+            raise ValueError("Workspace mismatch")
+        service.remotes.refresh_background()
+
+    return create_app(run_handler=handle, maintenance_handler=maintain, recovery_handler=recover,
+                      oauth_refresh_handler=refresh_oauth)
 
 
 def serve_worker(service, *, synthetic=False, once=False):

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import re
 import secrets
 import threading
@@ -71,6 +72,13 @@ REFRESH_MARGIN = 60
 # The least a token needs left to be used when that early refresh can't happen.
 # A write refused for an expired token would end with its outcome unknown.
 USABLE_SECONDS = 10
+# Background polling is bounded independently of provider lifetimes. Very short
+# tokens stay on the on-demand path to avoid continuously rotating them.
+BACKGROUND_MARGIN = 300
+BACKGROUND_MIN_LIFETIME = 30
+REFRESH_BATCH = 5
+RETRY_BASE = 30
+RETRY_MAX = 900
 ALIAS = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 CALLBACK_PATH = "/connections/oauth/callback"
 METADATA_PATH = "/oauth/client-metadata.json"
@@ -204,47 +212,61 @@ class Credentials:
         self.lock = threading.Lock()
 
     def header(self):
+        return self.header_with_version()[0]
+
+    def header_with_version(self):
+        """Capture the version used by this request, even if another updates the cache."""
         with self.lock:
-            if self.value is None:
-                self.value = self.remotes.load_credentials(self.id)
+            current = self.remotes.load_credentials(self.id)
+            if self.value is None or self.value["_credentialVersion"] != current["_credentialVersion"]:
+                self.value = current
             if self.remotes.expiring(self.value) and not self.keep():
                 self.refresh_early()
-            return "Bearer " + self.value["access"]
+            return "Bearer " + self.value["access"], self.value["_credentialVersion"]
+
+    def validate_header(self, authorization, version=...):
+        """Check the exact prepared credential against the current sign-in."""
+        current = self.remotes.load_credentials(self.id)
+        if (authorization != "Bearer " + current["access"]
+                or (version is not ... and version != current["_credentialVersion"])):
+            raise Diagnostic("MCP_VERIFICATION_INVALIDATED")
 
     def keep(self):
         """Whether to go on using an expiring token without asking for
         another: it has time left, and none can be had or asking just
         failed."""
         return self.remotes.usable(self.value) and (
-            not self.value.get("refresh") or self.put_off == self.value["access"]
+            not self.value.get("refresh") or self.put_off == self.value["_credentialVersion"]
         )
 
     def refresh_early(self):
         try:
-            value = self.remotes.renew(self.id, self.value["access"])
+            value = self.remotes.renew(self.id, self.value["_credentialVersion"])
         except Diagnostic as exc:
             # Checked after the attempt, which may have taken a while.
             if exc.data["code"] != "PROVIDER_UNAVAILABLE" or not self.remotes.usable(
                 self.value
             ):
                 raise
-            self.put_off = self.value["access"]
+            self.put_off = self.value["_credentialVersion"]
             return
         if value is None:
             raise Diagnostic("SIGN_IN_REQUIRED")
         self.value = value
 
-    def refresh(self):
+    def refresh(self, version=None):
         with self.lock:
-            stale = self.value["access"] if self.value else None
+            stale = version if version is not None else (self.value or {}).get("_credentialVersion")
             value = self.remotes.renew(self.id, stale)
             if value is None:
                 return False
             self.value = value
             return True
 
-    def required(self):
-        self.remotes.mark_required(self.id)
+    def required(self, version=None):
+        with self.lock:
+            stale = version if version is not None else (self.value or {}).get("_credentialVersion")
+            self.remotes.mark_required(self.id, stale)
 
 
 class Remotes:
@@ -283,10 +305,18 @@ class Remotes:
         except (InvalidToken, ValueError):
             raise Diagnostic("CREDENTIAL_KEY_MISMATCH", exit_code=1) from None
 
-    def store_credentials(self, connection_id, value):
-        sealed = self.seal(value)
-        with self.db() as conn:
-            self.write_credentials(conn, connection_id, sealed)
+    def readable(self, text):
+        """Inspect a stored credential without letting one bad key block a list.
+
+        The doctor still checks every ciphertext and reports key failures.
+        Replacement and token exchange must read the old grant strictly.
+        """
+        try:
+            return self.unseal(text)
+        except Diagnostic as exc:
+            if exc.data["code"] in ("CREDENTIAL_KEY_REQUIRED", "CREDENTIAL_KEY_MISMATCH"):
+                return None
+            raise
 
     def write_credentials(self, conn, connection_id, sealed):
         conn.execute(
@@ -302,28 +332,78 @@ class Remotes:
     def load_credentials(self, connection_id):
         with self.db() as conn:
             row = conn.execute(
-                "SELECT sealed,status FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
+                """SELECT sealed,status,n.record FROM remote_credentials c
+                   JOIN connections n ON n.workspace_id=c.workspace_id AND n.id=c.connection_id
+                   WHERE c.workspace_id=%s AND c.connection_id=%s""",
                 (self.workspace, connection_id),
             ).fetchone()
-        if not row or row["status"] != "active":
+        if not row or row["status"] != "active" or row["record"].get("removed"):
             raise Diagnostic("SIGN_IN_REQUIRED")
-        return self.unseal(row["sealed"])
+        value = self.unseal(row["sealed"])
+        if value.get("_signInGeneration") != row["record"].get("signInGeneration"):
+            raise Diagnostic("SIGN_IN_REQUIRED")
+        return {**value, "_credentialVersion": self.credential_version(value)}
 
-    def mark_required(self, connection_id):
-        with self.db() as conn:
+    @staticmethod
+    def credential_version(value):
+        """Identify the grant used by a request, excluding background retry state.
+
+        The stored ciphertext still fences every update. A fresh credential ID
+        on issuance distinguishes replacements even when all tokens are reused.
+        """
+        return digest({k: v for k, v in value.items()
+                       if k not in ("_refreshRetry", "_discarded", "_credentialVersion")})
+
+    @contextmanager
+    def refresh_lock(self, connection_id):
+        """A session lock serializes provider calls without a workspace transaction."""
+        conn = self.storage.connect()
+        try:
+            conn.autocommit = True
+            # A callback can hold this lock during a provider exchange and
+            # best-effort revocation. Allow waiters longer than either request.
+            conn.execute("SET statement_timeout = '90000'")
+            conn.execute("SET lock_timeout = '90000'")
             conn.execute(
-                "UPDATE remote_credentials SET status='sign_in_required', updated=clock_timestamp() WHERE workspace_id=%s AND connection_id=%s",
-                (self.workspace, connection_id),
+                "SELECT pg_advisory_lock(hashtextextended(%s, 0))",
+                (f"orcheo-remote-refresh:{self.workspace}:{connection_id}",),
             )
+            yield
+        finally:
+            conn.close()
+
+    def mark_required(self, connection_id, stale):
+        # A late 401 must not invalidate a newer sign-in or refresh.
+        with self.refresh_lock(connection_id):
+            with self.db() as conn:
+                row = conn.execute(
+                    "SELECT sealed,status FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s FOR UPDATE",
+                    (self.workspace, connection_id),
+                ).fetchone()
+                if (row and row["status"] == "active"
+                        and self.credential_version(self.unseal(row["sealed"])) == stale):
+                    conn.execute(
+                        "UPDATE remote_credentials SET status='sign_in_required', updated=clock_timestamp() WHERE workspace_id=%s AND connection_id=%s AND sealed=%s AND status='active'",
+                        (self.workspace, connection_id, row["sealed"]),
+                    )
 
     def statuses(self, conn):
-        return {
-            row["connection_id"]: row["status"]
-            for row in conn.execute(
-                "SELECT connection_id,status FROM remote_credentials WHERE workspace_id=%s",
-                (self.workspace,),
-            )
-        }
+        """Report active sign-ins only when they belong to the current generation."""
+        result = {}
+        for row in conn.execute(
+            """SELECT c.connection_id,c.status,c.sealed,n.record FROM remote_credentials c
+               JOIN connections n ON n.workspace_id=c.workspace_id AND n.id=c.connection_id
+               WHERE c.workspace_id=%s""",
+            (self.workspace,),
+        ):
+            status = row["status"]
+            if status == "active":
+                value = self.readable(row["sealed"])
+                if (value is None or value.get("_signInGeneration")
+                        != row["record"].get("signInGeneration")):
+                    status = "sign_in_required"
+            result[row["connection_id"]] = status
+        return result
 
     def expiring(self, value):
         """Whether to refresh before use: within a minute of expiry, or within
@@ -381,63 +461,146 @@ class Remotes:
             form["client_secret"] = secret
         return headers
 
-    def renew(self, connection_id, stale):
-        """Refresh the access token, serialized with every other refresh of
-        this connection. Returns the new value, or None when the connection
-        needs a sign-in. A provider that can't be reached is not a refusal."""
+    def background_due(self, value):
+        """Refresh in the latter half of a useful lifetime, at most five minutes early."""
+        expires, lifetime = value.get("expiresAt"), value.get("lifetime")
+        if (value.get("kind") != "oauth" or not value.get("refresh")
+                or not isinstance(expires, (int, float))
+                or not isinstance(lifetime, (int, float))
+                or lifetime <= BACKGROUND_MIN_LIFETIME):
+            return False
+        retry = value.get("_refreshRetry", {})
+        now = self.clock()
+        return (now >= expires - min(BACKGROUND_MARGIN, lifetime / 2)
+                and now >= retry.get("after", 0))
+
+    def refresh_candidates(self):
+        """Find due enabled sign-ins. Credentials remain on the host."""
         with self.db() as conn:
-            row = conn.execute(
-                "SELECT sealed,status FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s FOR UPDATE",
-                (self.workspace, connection_id),
-            ).fetchone()
-            if not row or row["status"] != "active":
-                return None
-            value = self.unseal(row["sealed"])
-            if value["access"] != stale and not self.expiring(value):
-                # Another process refreshed it while this one waited.
-                return value
-            if value.get("kind") != "oauth" or not value.get("refresh"):
-                conn.execute(
-                    "UPDATE remote_credentials SET status='sign_in_required' WHERE workspace_id=%s AND connection_id=%s",
-                    (self.workspace, connection_id),
+            rows = conn.execute(
+                """SELECT c.connection_id,c.sealed,n.record FROM remote_credentials c
+                   JOIN connections n ON n.workspace_id=c.workspace_id AND n.id=c.connection_id
+                   WHERE c.workspace_id=%s AND c.status='active'
+                   AND n.record->>'kind'='remote' AND n.record->>'enabled'='true'
+                   AND COALESCE(n.record->>'removed','false') <> 'true'""",
+                (self.workspace,),
+            ).fetchall()
+        due = []
+        for row in rows:
+            value = self.readable(row["sealed"])
+            if (value is not None and value.get("_signInGeneration")
+                    == row["record"].get("signInGeneration")
+                    and self.background_due(value)):
+                due.append((value["expiresAt"], row["connection_id"]))
+        return [connection for _, connection in sorted(due)[:REFRESH_BATCH]]
+
+    def refresh_background(self):
+        """Process a bounded batch. Duplicate deliveries recheck eligibility under the lock."""
+        for connection_id in self.refresh_candidates():
+            self.renew(connection_id, None, background=True)
+
+    def save_refresh(self, connection_id, sealed, *, value=None, required=False):
+        """Compare and swap so a newer sign-in or deletion always wins."""
+        with self.db() as conn:
+            replacement = None if required else self.seal(value)
+            if required:
+                result = conn.execute(
+                    """UPDATE remote_credentials SET status='sign_in_required', updated=clock_timestamp()
+                       WHERE workspace_id=%s AND connection_id=%s AND sealed=%s AND status='active'""",
+                    (self.workspace, connection_id, sealed),
                 )
+            else:
+                result = conn.execute(
+                    """UPDATE remote_credentials SET sealed=%s, updated=clock_timestamp()
+                       WHERE workspace_id=%s AND connection_id=%s AND sealed=%s AND status='active'""",
+                    (replacement, self.workspace, connection_id, sealed),
+                )
+            return (sealed if required else replacement) if result.rowcount == 1 else None
+
+    def renew(self, connection_id, stale, *, background=False):
+        """Serialize refreshes across processes. Network I/O holds no transaction.
+
+        An encrypted compare-and-swap fences replacements and deletions. A
+        disconnect disables the connection before waiting for this lock, then
+        revokes the latest rotated credentials.
+        """
+        with self.refresh_lock(connection_id):
+            with self.db() as conn:
+                row = conn.execute(
+                    """SELECT c.sealed,c.status,n.record FROM remote_credentials c
+                       JOIN connections n ON n.workspace_id=c.workspace_id AND n.id=c.connection_id
+                       WHERE c.workspace_id=%s AND c.connection_id=%s""",
+                    (self.workspace, connection_id),
+                ).fetchone()
+            if (not row or row["status"] != "active" or not row["record"].get("enabled")
+                    or row["record"].get("removed")):
+                return None
+            value = self.readable(row["sealed"]) if background else self.unseal(row["sealed"])
+            if value is None:
+                return None
+            if value.get("_signInGeneration") != row["record"].get("signInGeneration"):
+                return None
+            if background and not self.background_due(value):
+                return value
+            version = self.credential_version(value)
+            if not background and version != stale:
+                # A refusal for an older request must never refresh or mark a
+                # replacement sign-in, even when its access token is identical.
+                if self.expiring(value) and not self.usable(value):
+                    return None
+                return {**value, "_credentialVersion": version}
+            if value.get("kind") != "oauth" or not value.get("refresh"):
+                if not background:
+                    self.save_refresh(connection_id, row["sealed"], required=True)
                 return None
             form = {
                 "grant_type": "refresh_token",
                 "refresh_token": value["refresh"],
                 "resource": value["resource"],
             }
-            headers = self.client_auth(value["client"], form)
-            status, answer = fetch(
-                "POST",
-                value["tokenEndpoint"],
-                server=value["resource"],
-                form=form,
-                headers=headers,
-            )
-            if status not in (200, 400, 401):
-                # Only an OAuth error answer refuses a refresh (RFC 6749
-                # section 5.2). An outage or rate limit keeps the sign-in.
-                raise Diagnostic("PROVIDER_UNAVAILABLE")
-            tokens = self.tokens(status, answer)
-            if tokens is None:
-                conn.execute(
-                    "UPDATE remote_credentials SET status='sign_in_required', updated=clock_timestamp() WHERE workspace_id=%s AND connection_id=%s",
-                    (self.workspace, connection_id),
+            try:
+                headers = self.client_auth(value["client"], form)
+                status, answer = fetch(
+                    "POST", value["tokenEndpoint"], server=value["resource"],
+                    form=form, headers=headers, timeout=10,
                 )
-                return None
+                refused = (status in (400, 401) and isinstance(answer, dict)
+                           and answer.get("error") in
+                           ("invalid_grant", "invalid_client", "unauthorized_client"))
+                if refused:
+                    self.save_refresh(connection_id, row["sealed"], required=True)
+                    return None
+                tokens = self.tokens(status, answer)
+                if tokens is None:
+                    raise Diagnostic("PROVIDER_UNAVAILABLE")
+            except Diagnostic:
+                if background:
+                    previous = value.get("_refreshRetry", {}).get("attempt", 0)
+                    attempt = min(previous + 1, 10)
+                    delay = min(RETRY_MAX, RETRY_BASE * 2 ** (attempt - 1))
+                    value["_refreshRetry"] = {"attempt": attempt, "after": self.clock() + delay}
+                    self.save_refresh(connection_id, row["sealed"], value=value)
+                    return None
+                raise
+            value.pop("_refreshRetry", None)
             value.update(
+                _credentialId=new_id(),
                 access=tokens["access"],
                 refresh=tokens.get("refresh") or value["refresh"],
                 expiresAt=tokens.get("expiresAt"),
                 lifetime=tokens.get("lifetime"),
                 scope=tokens.get("scope", value.get("scope")),
             )
-            conn.execute(
-                "UPDATE remote_credentials SET sealed=%s, updated=clock_timestamp() WHERE workspace_id=%s AND connection_id=%s",
-                (self.seal(value), self.workspace, connection_id),
-            )
-            return value
+            saved = self.save_refresh(connection_id, row["sealed"], value=value)
+            if saved:
+                return {**value, "_credentialVersion": self.credential_version(value)}
+            # A sign-in replaced this credential, or it was deleted.
+            try:
+                return self.load_credentials(connection_id)
+            except Diagnostic as exc:
+                if exc.data["code"] == "SIGN_IN_REQUIRED":
+                    return None
+                raise
 
     def tokens(self, status, answer):
         if (
@@ -797,7 +960,9 @@ class Remotes:
             self.check_names(conn, package, alias)
         # Seal the token before anything is stored, so a missing credential
         # key leaves no connection behind.
-        sealed = None if static is None else self.seal({"kind": "token", "access": static})
+        sealed = None if static is None else self.seal({
+            "kind": "token", "access": static, "_credentialId": new_id(),
+        })
         record = {
             "id": None,
             "kind": "remote",
@@ -1026,15 +1191,12 @@ class Remotes:
         }
 
     def existing(self, connection_id):
-        try:
-            with self.db() as conn:
-                row = conn.execute(
-                    "SELECT sealed FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
-                    (self.workspace, connection_id),
-                ).fetchone()
-            return self.unseal(row["sealed"]) if row else None
-        except Diagnostic:
-            return None
+        with self.db() as conn:
+            row = conn.execute(
+                "SELECT sealed FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
+                (self.workspace, connection_id),
+            ).fetchone()
+        return self.unseal(row["sealed"]) if row else None
 
     def begin_sign_in(self, token, connection_id):
         """Start OAuth for a connection. Returns the URL to send the
@@ -1048,6 +1210,9 @@ class Remotes:
             raise conflict("SIGN_IN_NOT_OFFERED")
         if self.cipher is None:
             raise Diagnostic("CREDENTIAL_KEY_REQUIRED", exit_code=1)
+        # A grant we cannot read cannot safely be replaced or revoked. Require
+        # explicit disconnect before starting a new authorization.
+        previous = self.existing(connection_id)
         redirect = self.callback_url()
         kind, value = probe(record["url"])
         challenge = value if kind == "oauth" else {}
@@ -1069,7 +1234,6 @@ class Remotes:
                 "kind": "configured",
             }
         else:
-            previous = self.existing(connection_id)
             client = self.register(
                 metadata, previous and previous.get("client"), record["url"]
             )
@@ -1103,25 +1267,33 @@ class Remotes:
             "resource": record["url"],
             "scope": scopes or None,
         }
-        with self.db() as conn:
-            conn.execute(
-                "DELETE FROM remote_sign_ins WHERE workspace_id=%s AND expires < clock_timestamp()",
-                (self.workspace,),
-            )
-            conn.execute(
-                """
-                INSERT INTO remote_sign_ins(workspace_id,state_hash,connection_id,binding,sealed,expires)
-                VALUES (%s,%s,%s,%s,%s,clock_timestamp() + make_interval(secs => %s))
-                """,
-                (
-                    self.workspace,
-                    hashed(state),
-                    connection_id,
-                    binding,
-                    self.seal(pending),
-                    SIGN_IN_SECONDS,
-                ),
-            )
+        # Discovery can outlive a disconnect or removal. Publish the attempt
+        # only while the connection still has the generation we observed.
+        with self.storage.lock():
+            with self.db() as conn:
+                self.service.authorize(conn, token, "administer")
+                current = self.remote(conn, connection_id)
+                if current.get("signInGeneration") != record.get("signInGeneration"):
+                    raise conflict("SIGN_IN_EXPIRED")
+                conn.execute(
+                    "DELETE FROM remote_sign_ins WHERE workspace_id=%s AND "
+                    "(connection_id=%s OR expires < clock_timestamp())",
+                    (self.workspace, connection_id),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO remote_sign_ins(workspace_id,state_hash,connection_id,binding,sealed,expires)
+                    VALUES (%s,%s,%s,%s,%s,clock_timestamp() + make_interval(secs => %s))
+                    """,
+                    (
+                        self.workspace,
+                        hashed(state),
+                        connection_id,
+                        binding,
+                        self.seal(pending),
+                        SIGN_IN_SECONDS,
+                    ),
+                )
         endpoint = metadata["authorization_endpoint"]
         separator = "&" if urlsplit(endpoint).query else "?"
         return {
@@ -1140,23 +1312,24 @@ class Remotes:
         with self.storage.transaction() as (conn, _, _):
             actor = self.service.authorize(conn, token, "administer")
             binding = self.binding(conn, token)
-        with self.db() as conn:
-            row = conn.execute(
-                """
-                SELECT connection_id, binding, sealed,
-                    consumed IS NULL AND expires > clock_timestamp() AS usable
-                FROM remote_sign_ins WHERE workspace_id=%s AND state_hash=%s FOR UPDATE
-                """,
-                (self.workspace, hashed(state)),
-            ).fetchone()
-            if not row or not row["usable"]:
-                raise conflict("SIGN_IN_EXPIRED")
-            if row["binding"] != binding:
-                raise conflict("SIGN_IN_STATE_MISMATCH")
-            conn.execute(
-                "UPDATE remote_sign_ins SET consumed=clock_timestamp() WHERE workspace_id=%s AND state_hash=%s",
-                (self.workspace, hashed(state)),
-            )
+        with self.storage.lock():
+            with self.db() as conn:
+                row = conn.execute(
+                    """
+                    SELECT connection_id, binding, sealed,
+                        consumed IS NULL AND expires > clock_timestamp() AS usable
+                    FROM remote_sign_ins WHERE workspace_id=%s AND state_hash=%s FOR UPDATE
+                    """,
+                    (self.workspace, hashed(state)),
+                ).fetchone()
+                if not row or not row["usable"]:
+                    raise conflict("SIGN_IN_EXPIRED")
+                if row["binding"] != binding:
+                    raise conflict("SIGN_IN_STATE_MISMATCH")
+                conn.execute(
+                    "UPDATE remote_sign_ins SET consumed=clock_timestamp() WHERE workspace_id=%s AND state_hash=%s",
+                    (self.workspace, hashed(state)),
+                )
         connection_id = row["connection_id"]
         pending = self.unseal(row["sealed"])
         if error is not None:
@@ -1176,61 +1349,96 @@ class Remotes:
             "resource": pending["resource"],
         }
         headers = self.client_auth(pending["client"], form)
-        status, answer = fetch(
-            "POST",
-            pending["tokenEndpoint"],
-            server=pending["resource"],
-            form=form,
-            headers=headers,
-        )
-        tokens = self.tokens(status, answer)
-        if tokens is None:
-            raise Diagnostic("SIGN_IN_FAILED")
-        value = {
-            "kind": "oauth",
-            **tokens,
-            "client": pending["client"],
-            "issuer": pending["issuer"],
-            "tokenEndpoint": pending["tokenEndpoint"],
-            "revocationEndpoint": pending["revocationEndpoint"],
-            "resource": pending["resource"],
-        }
-        # The previous tokens are replaced, not revoked: a provider may hand
-        # back the same refresh token, or end the whole grant for this
-        # client when one token is revoked, which would void the new ones.
-        try:
-            with self.storage.transaction() as (conn, _, _):
-                record = self.remote(conn, connection_id)
-            authority = None
-            protected_mail = mailbox_integration.protected(record["url"])
-            if record.get("mailboxPending") and not protected_mail:
-                mailbox_integration.denied()
-            if protected_mail:
-                authority = mailbox_integration.enroll(
-                    record["url"], "Bearer " + value["access"], self.workspace
-                )
-                if "mailbox" in record and record["mailbox"] != authority:
+        # Serialize with refresh and disconnect. The pending row is the
+        # single-use fence: disconnect or a newer attempt removes it even
+        # while the provider is exchanging this code.
+        # Hold the session lock across the exchange so a disconnect's
+        # revocation cannot race a newer provider exchange. No workspace
+        # transaction is held during the network request.
+        with self.refresh_lock(connection_id):
+            with self.db() as conn:
+                attempt = conn.execute(
+                    "SELECT 1 FROM remote_sign_ins WHERE workspace_id=%s AND state_hash=%s "
+                    "AND connection_id=%s AND consumed IS NOT NULL",
+                    (self.workspace, hashed(state), connection_id),
+                ).fetchone()
+            if not attempt:
+                raise conflict("SIGN_IN_EXPIRED")
+            # Recheck before exchanging the code: the stored grant may have
+            # changed since discovery. Do not issue tokens we cannot safely
+            # reconcile with an unreadable previous grant.
+            previous = self.existing(connection_id)
+            status, answer = fetch(
+                "POST",
+                pending["tokenEndpoint"],
+                server=pending["resource"],
+                form=form,
+                headers=headers,
+            )
+            tokens = self.tokens(status, answer)
+            if tokens is None:
+                raise Diagnostic("SIGN_IN_FAILED")
+            value = {
+                "kind": "oauth",
+                **tokens,
+                "client": pending["client"],
+                "issuer": pending["issuer"],
+                "tokenEndpoint": pending["tokenEndpoint"],
+                "revocationEndpoint": pending["revocationEndpoint"],
+                "resource": pending["resource"],
+            }
+            try:
+                # Verify mailbox authority outside the workspace transaction.
+                with self.storage.transaction() as (conn, _, _):
+                    enrollment_record = self.remote(conn, connection_id)
+                protected_mail = mailbox_integration.protected(enrollment_record["url"])
+                if enrollment_record.get("mailboxPending") and not protected_mail:
                     mailbox_integration.denied()
-            sealed = self.seal(value)
-            with self.storage.transaction(write=True) as (conn, _, _):
-                current = self.remote(conn, connection_id)
-                if current != record:
-                    raise conflict("SIGN_IN_STATE_MISMATCH")
-                if authority is not None and "mailbox" not in current:
-                    record = {**current, "mailbox": authority}
-                    record.pop("mailboxPending", None)
-                    conn.execute(
-                        "UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
-                        (Jsonb(record), self.workspace, connection_id),
+                authority = None
+                if protected_mail:
+                    authority = mailbox_integration.enroll(
+                        enrollment_record["url"], "Bearer " + value["access"], self.workspace
                     )
-                alias = self.alias(conn, connection_id)
-                self.write_credentials(conn, connection_id, sealed)
-        except Diagnostic as exc:
-            if exc.data["code"] == "CONNECTION_REMOVED":
-                # The provider issued these tokens after the connection was
-                # removed. Revoke them without storing them.
-                self.revoke(value)
-            raise
+                    if "mailbox" in enrollment_record and enrollment_record["mailbox"] != authority:
+                        mailbox_integration.denied()
+                with self.storage.transaction(write=True) as (conn, _, _):
+                    actor = self.service.authorize(conn, token, "administer")
+                    record = self.remote(conn, connection_id)
+                    if record != enrollment_record:
+                        raise conflict("SIGN_IN_STATE_MISMATCH")
+                    attempt = conn.execute(
+                        "DELETE FROM remote_sign_ins WHERE workspace_id=%s AND state_hash=%s "
+                        "AND connection_id=%s AND consumed IS NOT NULL RETURNING state_hash",
+                        (self.workspace, hashed(state), connection_id),
+                    ).fetchone()
+                    if not attempt:
+                        raise conflict("SIGN_IN_EXPIRED")
+                    if authority is not None and "mailbox" not in record:
+                        record = {**record, "mailbox": authority}
+                        record.pop("mailboxPending", None)
+                        conn.execute(
+                            "UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
+                            (Jsonb(record), self.workspace, connection_id),
+                        )
+                    alias = self.alias(conn, connection_id)
+                    value["_signInGeneration"] = record.get("signInGeneration")
+                    value["_credentialId"] = new_id()
+                    # Preserve previous grants as well as canceled exchanges.
+                    # Revoking here could end the provider's new grant.
+                    if previous:
+                        old = previous.copy()
+                        discarded = list(old.pop("_discarded", []))
+                        if old.get("kind") == "oauth":
+                            discarded.append(old)
+                        if discarded:
+                            value["_discarded"] = discarded
+                    self.write_credentials(conn, connection_id, self.seal(value))
+                    self.storage.audit(
+                        conn, actor, "remote-sign-in", connection=connection_id, alias=alias
+                    )
+            except Diagnostic:
+                self.discard_exchange(connection_id, state, value, previous)
+                raise
         listing = None
         snapshot = None
         try:
@@ -1238,15 +1446,58 @@ class Remotes:
         except Diagnostic as exc:
             listing = {"code": exc.data["code"]}
         with self.storage.transaction(write=True) as (conn, _, _):
+            current = self.remote(conn, connection_id)
+            if current.get("signInGeneration") != record.get("signInGeneration"):
+                raise conflict("SIGN_IN_EXPIRED")
             if snapshot is not None:
                 self.save_snapshot(conn, snapshot)
-            self.storage.audit(
-                conn, actor, "remote-sign-in", connection=connection_id, alias=alias
-            )
-            result = {"connection": self.view(conn, record)}
+            result = {"connection": self.view(conn, current)}
         if listing:
             result["listing"] = listing
         return result
+
+    def discard_exchange(self, connection_id, state, value, previous):
+        """Dispose of a canceled exchange while holding the connection session lock.
+
+        A disconnected credential can still be present until cleanup acquires
+        this lock. It is not a replacement. A valid credential or pending
+        attempt may share the provider grant, so defer revocation in that case.
+        """
+        with self.storage.lock():
+            with self.db() as conn:
+                record = self.service.connection(conn, connection_id)
+                row = conn.execute(
+                    "SELECT sealed,status FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
+                    (self.workspace, connection_id),
+                ).fetchone()
+                valid = (previous and row and row["status"] == "active" and not record.get("removed")
+                         and previous.get("_signInGeneration") == record.get("signInGeneration"))
+                pending = conn.execute(
+                    "SELECT 1 FROM remote_sign_ins WHERE workspace_id=%s AND connection_id=%s "
+                    "AND state_hash <> %s AND expires > clock_timestamp() LIMIT 1",
+                    (self.workspace, connection_id, hashed(state)),
+                ).fetchone()
+                if valid or (pending and not record.get("removed")):
+                    # An inactive placeholder holds only deferred grants when
+                    # there is no credential. It can never authenticate.
+                    saved = previous or {"kind": "discarded"}
+                    saved.setdefault("_discarded", []).append(value)
+                    sealed = self.seal(saved)
+                    if row:
+                        conn.execute(
+                            "UPDATE remote_credentials SET sealed=%s, updated=clock_timestamp() "
+                            "WHERE workspace_id=%s AND connection_id=%s",
+                            (sealed, self.workspace, connection_id),
+                        )
+                    else:
+                        conn.execute(
+                            "INSERT INTO remote_credentials(workspace_id,connection_id,sealed,status) "
+                            "VALUES (%s,%s,%s,'sign_in_required')",
+                            (self.workspace, connection_id, sealed),
+                        )
+                    return
+        # No workspace transaction or lock is held during provider calls.
+        self.revoke(value)
 
     def replace_token(self, token, connection_id, static):
         """Give a connection that uses an access token a new one. Its ID and
@@ -1262,31 +1513,40 @@ class Remotes:
         mailbox_integration.check_record(record, self.workspace)
         if "mailbox" in record:
             mailbox_integration.dispatch(record, self.workspace, "Bearer " + static)
-        sealed = self.seal({"kind": "token", "access": static})
         # Listed with the new token first, so a refused one replaces nothing.
         snapshot = self.listing(record, alias, StaticAuth(static))
-        with self.storage.transaction(write=True) as (conn, _, _):
-            actor = self.service.authorize(conn, token, "administer")
-            # It may have been removed while the server was listed.
-            self.remote(conn, connection_id)
-            self.save_snapshot(conn, snapshot)
-            self.write_credentials(conn, connection_id, sealed)
-            self.storage.audit(
-                conn,
-                actor,
-                "remote-token-replace",
-                connection=connection_id,
-                alias=alias,
-            )
-            return {"connection": self.view(conn, record)}
+        with self.refresh_lock(connection_id):
+            self.existing(connection_id)  # Do not overwrite an unreadable grant.
+            with self.storage.transaction(write=True) as (conn, _, _):
+                actor = self.service.authorize(conn, token, "administer")
+                current = self.remote(conn, connection_id)
+                if current.get("signInGeneration") != record.get("signInGeneration"):
+                    raise conflict("SIGN_IN_EXPIRED")
+                sealed = self.seal({
+                    "kind": "token", "access": static,
+                    "_credentialId": new_id(),
+                    "_signInGeneration": current.get("signInGeneration"),
+                })
+                self.save_snapshot(conn, snapshot)
+                self.write_credentials(conn, connection_id, sealed)
+                self.storage.audit(
+                    conn,
+                    actor,
+                    "remote-token-replace",
+                    connection=connection_id,
+                    alias=alias,
+                )
+                return {"connection": self.view(conn, current)}
 
     def revoke(self, value):
-        """Revoke tokens at the provider when it supports RFC 7009. Best
-        effort: the stored copy is deleted either way."""
+        """Try every token and confirm only if the provider accepted each one.
+
+        Cleanup deletes the stored copy even when revocation is unconfirmed.
+        """
         endpoint = value.get("revocationEndpoint")
-        if not isinstance(endpoint, str):
+        if not isinstance(endpoint, str) or not endpoint:
             return False
-        revoked = False
+        results = []
         for kind in ("refresh", "access"):
             if not value.get(kind):
                 continue
@@ -1301,10 +1561,19 @@ class Remotes:
                     headers=headers,
                     timeout=10,
                 )
-                revoked = revoked or status == 200
-            except Diagnostic:
-                pass
-        return revoked
+                results.append(status == 200)
+            except (Diagnostic, OSError, http.client.HTTPException):
+                results.append(False)
+        return bool(results) and all(results)
+
+    def revoke_stored(self, value):
+        """Revoke the current grant and any exchanges deferred to protect it."""
+        results = []
+        if value.get("kind") == "oauth":
+            results.append(self.revoke(value))
+        for discarded in value.get("_discarded", []):
+            results.append(self.revoke(discarded))
+        return all(results) if results else None
 
     # Changes
 
@@ -1468,33 +1737,82 @@ class Remotes:
                 return result
             if blocked and accept != impact:
                 raise conflict("IMPACT_ACCEPTANCE_REQUIRED", **result)
-            updated = {**record, "enabled": False}
+            updated = {**record, "enabled": False, "signInGeneration": new_id()}
             conn.execute(
                 "UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
                 (Jsonb(updated), self.workspace, connection_id),
             )
+            # Invalidate callbacks before waiting for a refresh already in flight.
+            conn.execute(
+                "DELETE FROM remote_sign_ins WHERE workspace_id=%s AND connection_id=%s",
+                (self.workspace, connection_id),
+            )
+            credential = conn.execute(
+                "SELECT sealed FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
+                (self.workspace, connection_id),
+            ).fetchone()
             self.storage.audit(conn, actor, "remote-disconnect", connection=connection_id)
-        revoked = bool(self.forget_sign_in(connection_id))
+        revoked = bool(self.forget_disconnected_sign_in(
+            connection_id, credential["sealed"] if credential else None
+        ))
         with self.storage.transaction() as (conn, _, _):
             return {**result, "revoked": revoked, "connection": self.view(conn, updated)}
+
+    def forget_disconnected_sign_in(self, connection_id, original_sealed):
+        """Remove the disconnected generation after any in-flight refresh.
+
+        A sign-in started after disconnect may already have completed while
+        this call waited for the refresh lock. Keep that newer credential.
+        """
+        with self.refresh_lock(connection_id):
+            with self.storage.lock():
+                with self.db() as conn:
+                    record = self.service.connection(conn, connection_id)
+                    row = conn.execute(
+                        "SELECT sealed FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
+                        (self.workspace, connection_id),
+                    ).fetchone()
+            if not row:
+                return None
+            value = self.readable(row["sealed"])
+            # An unreadable row may be a newer sign-in encrypted by another
+            # process. Only remove the exact ciphertext seen at disconnect.
+            if value is None and row["sealed"] != original_sealed:
+                return False
+            if (value and not record.get("removed") and record.get("signInGeneration")
+                    and value.get("_signInGeneration") == record["signInGeneration"]):
+                return None
+            # An unreadable grant cannot be revoked. Report this to the
+            # administrator so it can be revoked directly at the provider.
+            revoked = self.revoke_stored(value) if value else False
+            with self.db() as conn:
+                conn.execute(
+                    "DELETE FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
+                    (self.workspace, connection_id),
+                )
+            return revoked
 
     def forget_sign_in(self, connection_id):
         """Delete a connection's tokens and pending sign-ins, revoking an
         OAuth sign-in at its provider first. Returns whether the provider
         confirmed that, or None when there was nothing to revoke."""
-        value = self.existing(connection_id)
-        revoked = None
-        if value and value.get("kind") == "oauth":
-            revoked = self.revoke(value)
-        with self.db() as conn:
-            conn.execute(
-                "DELETE FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
-                (self.workspace, connection_id),
-            )
-            conn.execute(
-                "DELETE FROM remote_sign_ins WHERE workspace_id=%s AND connection_id=%s",
-                (self.workspace, connection_id),
-            )
+        with self.refresh_lock(connection_id):
+            with self.db() as conn:
+                row = conn.execute(
+                    "SELECT sealed FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
+                    (self.workspace, connection_id),
+                ).fetchone()
+            value = self.readable(row["sealed"]) if row else None
+            revoked = self.revoke_stored(value) if value else (False if row else None)
+            with self.db() as conn:
+                conn.execute(
+                    "DELETE FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
+                    (self.workspace, connection_id),
+                )
+                conn.execute(
+                    "DELETE FROM remote_sign_ins WHERE workspace_id=%s AND connection_id=%s",
+                    (self.workspace, connection_id),
+                )
         return revoked
 
     def holds_sign_in(self, conn, connection_id):

@@ -14,7 +14,7 @@ from orcheo.celery_app import (
     OAUTH_REFRESH_SECONDS, OAUTH_REFRESH_TASK, create_app, send_oauth_refresh, workspace_queue,
 )
 from orcheo.core import Diagnostic, digest
-from orcheo.remote import HTTPSession
+from orcheo.remote import HTTPSession, Unauthorized
 from orcheo.remotes import BACKGROUND_MIN_LIFETIME, RETRY_MAX, Credentials, Remotes
 from orcheo.worker import LiveExecutor
 
@@ -321,6 +321,49 @@ def test_cached_headers_are_fenced_at_send_after_disconnect(setup, monkeypatch):
     with pytest.raises(Diagnostic, match="MCP_VERIFICATION_INVALIDATED"):
         session.validate_call("tracker.read", {})
     assert auth.header() == "Bearer new-access"
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+@pytest.mark.parametrize("refused_attempt", [1, 2])
+def test_late_401_preserves_replacement_with_same_access(
+    setup, monkeypatch, disconnect, refused_attempt
+):
+    remotes, store, _, _, value = setup
+    store.generations["connection"] = "original"
+    remotes.put("connection", {**value, "_signInGeneration": "original"})
+    auth = Credentials(remotes, "connection")
+    monkeypatch.setattr(HTTPSession, "negotiate", lambda self: None)
+    session = HTTPSession("https://example.test/mcp", auth)
+    calls = []
+
+    def provider(*args, **kwargs):
+        return 200, {"access_token": value["access"], "refresh_token": "rotated-refresh",
+                     "expires_in": 600}
+
+    def post(message, *, authorization):
+        calls.append(authorization)
+        if len(calls) == refused_attempt:
+            generation = "replacement" if disconnect else "original"
+            store.generations["connection"] = generation
+            remotes.put("connection", {**value, "refresh": "replacement-refresh",
+                                       "_signInGeneration": generation})
+            # Another request can update the shared cache before the 401 arrives.
+            assert auth.header() == authorization
+            raise Unauthorized(None)
+        if len(calls) < refused_attempt:
+            raise Unauthorized(None)
+        return object()
+
+    monkeypatch.setattr("orcheo.remotes.fetch", provider)
+    monkeypatch.setattr(session, "post", post)
+    monkeypatch.setattr(session, "settle", lambda exchange, id: {"ok": True})
+    if refused_attempt == 1:
+        assert session.request("tools/list", {}) == {"ok": True}
+    else:
+        with pytest.raises(Diagnostic, match="SIGN_IN_REQUIRED"):
+            session.request("tools/list", {})
+    assert len(calls) == 2
+    assert remotes.load_credentials("connection")["refresh"] == "replacement-refresh"
 
 
 @pytest.mark.parametrize("rotate_before_send", [True, False])
@@ -679,6 +722,7 @@ def test_interrupted_disconnect_reenabled_connections_on_postgres(tmp_path, monk
 
 def test_background_and_on_demand_serialize_and_fence_new_sign_in(setup, monkeypatch):
     remotes, store, clock, _, value = setup
+    original_version = remotes.load_credentials("connection")["_credentialVersion"]
     clock[0] = 1550
     entered, release = threading.Event(), threading.Event()
     calls = []
@@ -694,7 +738,7 @@ def test_background_and_on_demand_serialize_and_fence_new_sign_in(setup, monkeyp
     with ThreadPoolExecutor(2) as pool:
         background = pool.submit(remotes.refresh_background)
         assert entered.wait(5)
-        demand = pool.submit(remotes.renew, "connection", value["access"])
+        demand = pool.submit(remotes.renew, "connection", original_version)
         release.set()
         background.result(timeout=5)
         assert demand.result(timeout=5)["refresh"] == "secret-refresh-2"

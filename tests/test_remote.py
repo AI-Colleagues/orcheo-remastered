@@ -2280,12 +2280,12 @@ def test_a_hand_registered_client_signs_in_where_nothing_can_register(
         stored = service.remotes.load_credentials(added["id"])
         assert "secret" not in stored["client"]
 
-        renewed = service.remotes.renew(added["id"], stored["access"])
+        renewed = service.remotes.renew(added["id"], stored["_credentialVersion"])
         assert renewed["access"] != stored["access"] and server.refresh_counter == 1
         # A process started without the settings keeps the sign-in.
         service.remotes.clients = ()
         with pytest.raises(Diagnostic, match="SERVICE_CONFIGURATION_REQUIRED"):
-            service.remotes.renew(added["id"], renewed["access"])
+            service.remotes.renew(added["id"], renewed["_credentialVersion"])
         assert service.remotes.load_credentials(added["id"]) == renewed
         output = capfd.readouterr()
         scan(service, server, started, finished, caplog.text, output.out, output.err)
@@ -3462,7 +3462,7 @@ def test_late_oauth_exchange_cannot_restore_or_replace_credentials(
             assert replacement["access"] in server.access
             # Revoking the obsolete exchange could revoke the replacement grant.
             assert server.revoked == []
-            renewed = service.remotes.renew(connection, replacement["access"])
+            renewed = service.remotes.renew(connection, replacement["_credentialVersion"])
             assert renewed["access"] in server.access
             assert server.revoked == []
             # Deferred tokens remain protected until the replacement is ended.

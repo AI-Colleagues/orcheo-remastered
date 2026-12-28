@@ -1025,6 +1025,10 @@ doubling up to 15 minutes. A definitive OAuth refusal changes **Sign-in** to
 expire or revoke a grant even when background refresh is running, so
 interactive sign-in may still be necessary.
 
+A late refusal from an older request leaves a replacement sign-in active,
+even if the provider reused the access token. Check the current connection's
+sign-in status before signing in again.
+
 If a refresh replaces the prepared credential before the HTTP request starts,
 the step fails with `MCP_VERIFICATION_INVALIDATED` and `sent: false`. Submit a
 new run after the sign-in is ready. If a write may have been sent and its

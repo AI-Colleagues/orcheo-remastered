@@ -1240,22 +1240,27 @@ class HTTPSession:
         self.next_id += 1
         id = self.next_id
         message = self.message(method, params, id)
+        versioned = getattr(self.auth, "header_with_version", None)
+        if versioned is None:
+            authorization, version = self.header(), None
+        else:
+            authorization, version = versioned()
         try:
-            exchange = self.post(message, authorization=self.header())
+            exchange = self.post(message, authorization=authorization)
             if method == "initialize":
                 self.session_id = exchange.response.getheader("Mcp-Session-Id")
             return self.settle(exchange, id)
         except Unauthorized:
-            if self.auth is None or not retry:
+            if self.auth is None:
                 raise
-            if not self.auth.refresh():
-                self.auth.required()
+            if not retry:
+                self.auth.required(version) if versioned else self.auth.required()
                 raise Diagnostic("SIGN_IN_REQUIRED") from None
-            try:
-                return self.request(method, params, retry=False)
-            except Unauthorized:
-                self.auth.required()
+            refreshed = self.auth.refresh(version) if versioned else self.auth.refresh()
+            if not refreshed:
+                self.auth.required(version) if versioned else self.auth.required()
                 raise Diagnostic("SIGN_IN_REQUIRED") from None
+            return self.request(method, params, retry=False)
 
     def notify(self, method, params=None):
         exchange = self.post(

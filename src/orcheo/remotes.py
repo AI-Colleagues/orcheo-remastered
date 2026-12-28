@@ -217,12 +217,21 @@ class Credentials:
     def header_with_generation(self):
         with self.lock:
             current = self.remotes.load_credentials(self.id)
-            if (self.value is None or self.value["access"] != current["access"]
-                    or self.value.get("_signInGeneration") != current.get("_signInGeneration")):
+            if self.value is None or self.value["_credentialVersion"] != current["_credentialVersion"]:
                 self.value = current
             if self.remotes.expiring(self.value) and not self.keep():
                 self.refresh_early()
             return "Bearer " + self.value["access"], self.value.get("_signInGeneration")
+
+    def header_with_version(self):
+        """Capture the version used by this request, even if another updates the cache."""
+        with self.lock:
+            current = self.remotes.load_credentials(self.id)
+            if self.value is None or self.value["_credentialVersion"] != current["_credentialVersion"]:
+                self.value = current
+            if self.remotes.expiring(self.value) and not self.keep():
+                self.refresh_early()
+            return "Bearer " + self.value["access"], self.value["_credentialVersion"]
 
     def validate_header(self, authorization, generation=...):
         """Check the prepared header against the current sign-in before sending."""
@@ -236,36 +245,37 @@ class Credentials:
         another: it has time left, and none can be had or asking just
         failed."""
         return self.remotes.usable(self.value) and (
-            not self.value.get("refresh") or self.put_off == self.value["access"]
+            not self.value.get("refresh") or self.put_off == self.value["_credentialVersion"]
         )
 
     def refresh_early(self):
         try:
-            value = self.remotes.renew(self.id, self.value["access"])
+            value = self.remotes.renew(self.id, self.value["_credentialVersion"])
         except Diagnostic as exc:
             # Checked after the attempt, which may have taken a while.
             if exc.data["code"] != "PROVIDER_UNAVAILABLE" or not self.remotes.usable(
                 self.value
             ):
                 raise
-            self.put_off = self.value["access"]
+            self.put_off = self.value["_credentialVersion"]
             return
         if value is None:
             raise Diagnostic("SIGN_IN_REQUIRED")
         self.value = value
 
-    def refresh(self):
+    def refresh(self, version=None):
         with self.lock:
-            stale = self.value["access"] if self.value else None
+            stale = version if version is not None else (self.value or {}).get("_credentialVersion")
             value = self.remotes.renew(self.id, stale)
             if value is None:
                 return False
             self.value = value
             return True
 
-    def required(self):
+    def required(self, version=None):
         with self.lock:
-            self.remotes.mark_required(self.id, self.value and self.value["access"])
+            stale = version if version is not None else (self.value or {}).get("_credentialVersion")
+            self.remotes.mark_required(self.id, stale)
 
 
 class Remotes:
@@ -341,7 +351,7 @@ class Remotes:
         value = self.unseal(row["sealed"])
         if value.get("_signInGeneration") != row["record"].get("signInGeneration"):
             raise Diagnostic("SIGN_IN_REQUIRED")
-        return value
+        return {**value, "_credentialVersion": hashed(row["sealed"])}
 
     @contextmanager
     def refresh_lock(self, connection_id):
@@ -369,10 +379,10 @@ class Remotes:
                     "SELECT sealed,status FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s FOR UPDATE",
                     (self.workspace, connection_id),
                 ).fetchone()
-                if row and row["status"] == "active" and self.unseal(row["sealed"])["access"] == stale:
+                if row and row["status"] == "active" and hashed(row["sealed"]) == stale:
                     conn.execute(
-                        "UPDATE remote_credentials SET status='sign_in_required', updated=clock_timestamp() WHERE workspace_id=%s AND connection_id=%s",
-                        (self.workspace, connection_id),
+                        "UPDATE remote_credentials SET status='sign_in_required', updated=clock_timestamp() WHERE workspace_id=%s AND connection_id=%s AND sealed=%s AND status='active'",
+                        (self.workspace, connection_id, row["sealed"]),
                     )
 
     def statuses(self, conn):
@@ -490,6 +500,7 @@ class Remotes:
     def save_refresh(self, connection_id, sealed, *, value=None, required=False):
         """Compare and swap so a newer sign-in or deletion always wins."""
         with self.db() as conn:
+            replacement = None if required else self.seal(value)
             if required:
                 result = conn.execute(
                     """UPDATE remote_credentials SET status='sign_in_required', updated=clock_timestamp()
@@ -500,9 +511,9 @@ class Remotes:
                 result = conn.execute(
                     """UPDATE remote_credentials SET sealed=%s, updated=clock_timestamp()
                        WHERE workspace_id=%s AND connection_id=%s AND sealed=%s AND status='active'""",
-                    (self.seal(value), self.workspace, connection_id, sealed),
+                    (replacement, self.workspace, connection_id, sealed),
                 )
-            return result.rowcount == 1
+            return (sealed if required else replacement) if result.rowcount == 1 else None
 
     def renew(self, connection_id, stale, *, background=False):
         """Serialize refreshes across processes. Network I/O holds no transaction.
@@ -529,10 +540,13 @@ class Remotes:
                 return None
             if background and not self.background_due(value):
                 return value
-            if not background and value["access"] != stale and (
-                not self.expiring(value) or self.usable(value)
-            ):
-                return value
+            version = hashed(row["sealed"])
+            if not background and version != stale:
+                # A refusal for an older request must never refresh or mark a
+                # replacement sign-in, even when its access token is identical.
+                if self.expiring(value) and not self.usable(value):
+                    return None
+                return {**value, "_credentialVersion": version}
             if value.get("kind") != "oauth" or not value.get("refresh"):
                 if not background:
                     self.save_refresh(connection_id, row["sealed"], required=True)
@@ -574,8 +588,9 @@ class Remotes:
                 lifetime=tokens.get("lifetime"),
                 scope=tokens.get("scope", value.get("scope")),
             )
-            if self.save_refresh(connection_id, row["sealed"], value=value):
-                return value
+            saved = self.save_refresh(connection_id, row["sealed"], value=value)
+            if saved:
+                return {**value, "_credentialVersion": hashed(saved)}
             # A sign-in replaced this credential, or it was deleted.
             try:
                 return self.load_credentials(connection_id)

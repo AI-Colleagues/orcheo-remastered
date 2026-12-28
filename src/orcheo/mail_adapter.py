@@ -32,6 +32,14 @@ class Refused(Exception):
     """A safe, non-sensitive failure."""
 
 
+class MutationUncertain(Exception):
+    """A batch contains a failed or uncertain provider mutation."""
+
+    def __init__(self, items):
+        super().__init__("Mailbox mutation did not complete reliably.")
+        self.items = items
+
+
 def address(value):
     if (not isinstance(value, str) or len(value) > 254
             or not ADDRESS.fullmatch(value) or ".." in value):
@@ -351,7 +359,12 @@ def create_app(grants, provider):
                 method = message.get("method")
                 params = message.get("params") or {}
                 if method == "tools/call":
-                    result = grants.call(token, provider, params.get("name"), params.get("arguments", {}))
+                    try:
+                        result = grants.call(token, provider, params.get("name"), params.get("arguments", {}))
+                    except MutationUncertain as exc:
+                        result = {"items": exc.items}
+                        return {"content": [{"type": "text", "text": json.dumps(result)}],
+                                "structuredContent": result, "isError": True}
                     return {"content": [{"type": "text", "text": json.dumps(result)}],
                             "structuredContent": result, "isError": False}
                 with grants.authorized(token) as grant:

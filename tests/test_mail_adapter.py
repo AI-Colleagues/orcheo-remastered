@@ -295,6 +295,8 @@ def test_read_only_peek_and_stale_generation():
             return "OK", [b"1"]
 
         def response(self, name):
+            if name == "UIDNEXT":
+                return name, [b"35"]
             return name, [self.generation]
 
         def uid(self, command, *args):

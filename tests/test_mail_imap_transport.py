@@ -60,7 +60,9 @@ def test_imap_tls_mailbox_workflows_and_peek(tmp_path, monkeypatch):
                         self.wfile.write(tag + b" NO missing folder\r\n")
                         continue
                     self.wfile.write(b"* " + str(len(folders[folder])).encode()
-                                     + b" EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n")
+                                     + b" EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n"
+                                     + b"* OK [UIDNEXT " + str(max(map(int, folders[folder]), default=0) + 1).encode()
+                                     + b"] next\r\n")
                 elif verb == b"APPEND":
                     target = command.split(b'"', 2)[1].decode()
                     length = int(command.rsplit(b"{", 1)[1].split(b"}", 1)[0])
@@ -73,7 +75,9 @@ def test_imap_tls_mailbox_workflows_and_peek(tmp_path, monkeypatch):
                     fields = command.split(b" ", 3)
                     uid = fields[2].decode() if len(fields) > 2 else ""
                     if b"SEARCH" in command:
-                        self.wfile.write(b"* SEARCH " + " ".join(folders[folder]).encode() + b"\r\n")
+                        low, high = map(int, command.rsplit(b" ", 1)[-1].split(b":"))
+                        self.wfile.write(b"* SEARCH " + " ".join(
+                            uid for uid in folders[folder] if low <= int(uid) <= high).encode() + b"\r\n")
                     elif b"RFC822.SIZE" in command:
                         raw = folders[folder][uid][0]
                         self.wfile.write(b"* 1 FETCH (UID " + uid.encode() + b" RFC822.SIZE " + str(len(raw)).encode() + b")\r\n")

@@ -2,9 +2,16 @@
 from contextlib import contextmanager
 from email import policy
 from email.message import EmailMessage
+from email.parser import BytesParser
+import imaplib
 
-from orcheo.mail_adapter import Grant, TOOLS, execute
+import pytest
+from starlette.testclient import TestClient
+
+from orcheo.core import Diagnostic
+from orcheo.mail_adapter import Grant, Grants, Refused, TOOLS, create_app, execute
 from orcheo.mail_provider import MailProvider
+from orcheo.remote import decode
 
 
 class Mailbox:
@@ -29,6 +36,8 @@ class Mailbox:
         return ("OK", [b"1"]) if self.folder in self.folders else ("NO", [])
 
     def response(self, name):
+        if name == "UIDNEXT":
+            return name, [str(max(map(int, self.folders[self.folder]), default=0) + 1).encode()]
         return name, [b"1"]
 
     def list(self):
@@ -44,7 +53,8 @@ class Mailbox:
         self.commands.append((command, *args))
         items = self.folders[self.folder]
         if command == "SEARCH":
-            return "OK", [" ".join(items).encode()]
+            low, high = map(int, args[-1].split(":"))
+            return "OK", [" ".join(uid for uid in items if low <= int(uid) <= high).encode()]
         uid = args[0]
         if uid not in items:
             return "NO", []
@@ -159,3 +169,176 @@ def test_published_mail_recipient_must_be_literal():
     with pytest.raises(Diagnostic) as exc:
         compile_source(dynamic, "mail_report.py", catalogs)
     assert exc.value.data["code"] == "LITERAL_ARGUMENT_REQUIRED"
+
+
+@pytest.mark.parametrize("command,action", [("STORE", "flag"), ("MOVE", "delete"),
+                                            ("EXPUNGE", "delete")])
+def test_uncertain_mutations_are_mcp_errors(tmp_path, command, action):
+    mailbox = Mailbox()
+    if command == "EXPUNGE":
+        mailbox.capabilities = ("UIDPLUS",)
+    original_uid = mailbox.uid
+
+    def disconnect(operation, *args):
+        result = original_uid(operation, *args)
+        if operation == command:
+            raise imaplib.IMAP4.abort("private provider detail")
+        return result
+
+    mailbox.uid = disconnect
+    provider = MailProvider({("ws", "box"): {"imap": {}, "trashFolder": "Trash"}}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+
+    @contextmanager
+    def imap(_):
+        yield mailbox
+
+    provider.imap = imap
+    grants = Grants(tmp_path / "grants.sqlite")
+    token = "a" * 40
+    grants.issue(token, grant)
+    ids = [provider.message_id(grant, "INBOX", "1", uid) for uid in ("1", "2")]
+    with TestClient(create_app(grants, provider)) as client:
+        response = client.post("/mcp", headers={"Authorization": "Bearer " + token}, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "manage_messages", "arguments": {"messageIds": ids, "action": action}},
+        })
+    assert response.status_code == 200 and "private provider detail" not in response.text
+    reply = response.json()["result"]
+    assert reply["isError"] is True
+    assert [item["status"] for item in reply["structuredContent"]["items"]] == [
+        "failed_or_unknown", "not_attempted"]
+    with pytest.raises(Diagnostic) as exc:
+        decode(reply)
+    assert exc.value.data["code"] == "MCP_TOOL_ERROR"
+
+
+def test_send_draft_preserves_html_and_attachments():
+    mailbox, smtp = Mailbox(), SMTP()
+    config = {"address": "owner@example.invalid", "imap": {}, "draftsFolder": "Drafts"}
+    provider = MailProvider({("ws", "box"): config}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS),
+                  ("allowed@example.invalid",))
+
+    @contextmanager
+    def imap(_):
+        yield mailbox
+
+    @contextmanager
+    def connect_smtp(_):
+        yield smtp
+
+    provider.imap, provider.smtp = imap, connect_smtp
+    execute(provider, grant, "save_draft", {
+        "to": ["allowed@example.invalid"], "subject": "Draft", "bodyText": "Plain",
+        "bodyHtml": "<p>Formatted only</p>", "attachments": [{"filename": "a.txt",
+        "contentType": "text/plain", "contentBase64": "YXR0YWNoZWQ="}],
+    })
+    draft = provider.message_id(grant, "Drafts", "1", "1")
+    execute(provider, grant, "send_draft", {"messageId": draft})
+    message = BytesParser(policy=policy.default).parsebytes(smtp.sent[0][0])
+    assert message.get_body(("plain",)).get_content().strip() == "Plain"
+    assert message.get_body(("html",)).get_content().strip() == "<p>Formatted only</p>"
+    assert next(message.iter_attachments()).get_payload(decode=True) == b"attached"
+
+
+def test_thread_from_reply_includes_ancestors_and_siblings():
+    mailbox = Mailbox()
+    provider = MailProvider({("ws", "box"): {"imap": {}, "sentFolder": "Sent"}}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+
+    def add(folder, uid, mid, refs=None, reply=None):
+        message = EmailMessage()
+        message["Message-ID"] = f"<{mid}@example.invalid>"
+        if refs:
+            message["References"] = " ".join(f"<{ref}@example.invalid>" for ref in refs)
+        if reply:
+            message["In-Reply-To"] = f"<{reply}@example.invalid>"
+        message.set_content("Synthetic")
+        mailbox.folders[folder][uid] = (message.as_bytes(policy=policy.SMTP), "")
+
+    add("INBOX", "2", "reply", reply="one")
+    add("Sent", "1", "sibling", refs=["one"])
+    add("Sent", "2", "unrelated")
+
+    @contextmanager
+    def imap(_):
+        yield mailbox
+
+    provider.imap = imap
+    reply = provider.message_id(grant, "INBOX", "1", "2")
+    messages = execute(provider, grant, "get_thread", {"messageId": reply, "limit": 10})["messages"]
+    assert {m["internetMessageId"] for m in messages} == {
+        "<one@example.invalid>", "<reply@example.invalid>", "<sibling@example.invalid>"}
+
+
+@pytest.mark.parametrize("recurrence", ["RECURRENCE-ID;VALUE=DATE:20261228",
+                                       "RECURRENCE-ID;TZID=Europe/Amsterdam:20261228T120000"])
+def test_invitation_reply_preserves_instance_and_sequence(recurrence):
+    mailbox, smtp = Mailbox(), SMTP()
+    provider = MailProvider({("ws", "box"): {"imap": {}, "address": "owner@example.invalid"}}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS),
+                  ("allowed@example.invalid",))
+    message = EmailMessage()
+    message.set_content("Invitation")
+    message.add_alternative(
+        "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:one@example.invalid\r\n"
+        "SEQUENCE:7\r\n" + recurrence + "\r\nORGANIZER:mailto:allowed@example.invalid\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n", subtype="calendar")
+    mailbox.folders["INBOX"]["2"] = (message.as_bytes(policy=policy.SMTP), "")
+
+    @contextmanager
+    def imap(_):
+        yield mailbox
+
+    @contextmanager
+    def connect_smtp(_):
+        yield smtp
+
+    provider.imap, provider.smtp = imap, connect_smtp
+    mid = provider.message_id(grant, "INBOX", "1", "2")
+    execute(provider, grant, "respond_invitation", {"messageId": mid, "response": "accepted"})
+    reply = BytesParser(policy=policy.default).parsebytes(smtp.sent[0][0])
+    calendar = next(p for p in reply.walk() if p.get_content_type() == "text/calendar").get_content()
+    assert "SEQUENCE:7" in calendar and recurrence in calendar
+
+    bad = message.as_bytes(policy=policy.SMTP).replace(b"SEQUENCE:7", b"SEQUENCE:invalid")
+    mailbox.folders["INBOX"]["2"] = (bad, "")
+    with pytest.raises(Refused):
+        execute(provider, grant, "respond_invitation", {"messageId": mid, "response": "accepted"})
+    assert len(smtp.sent) == 1
+
+
+def test_search_paginates_sparse_uids_and_handles_expunges():
+    mailbox = Mailbox()
+    raw = mailbox.folders["INBOX"]["1"]
+    mailbox.folders["INBOX"] = {uid: raw for uid in ("1", "4001", "10005", "20006")}
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    original_uid = mailbox.uid
+
+    def expunge(operation, *args):
+        if operation == "FETCH" and args == ("10005", "(RFC822.SIZE)"):
+            mailbox.folders["INBOX"].pop("10005", None)
+            return "NO", []
+        return original_uid(operation, *args)
+
+    mailbox.uid = expunge
+    found, cursor, pages = [], None, 0
+    while True:
+        args = {"folder": "INBOX", "limit": 2}
+        if cursor:
+            args["cursor"] = cursor
+        result = provider.search(mailbox, grant, args)
+        found.extend(provider.unseal(grant, item["messageId"], "message")[2] for item in result["items"])
+        cursor = result["nextCursor"]
+        pages += 1
+        assert pages < 10
+        if not cursor:
+            break
+    assert found == ["20006", "4001", "1"]
+    assert pages >= 2
+    for command, *args in mailbox.commands:
+        if command == "SEARCH":
+            low, high = map(int, args[-1].split(":"))
+            assert 0 < high - low + 1 <= 1000

@@ -24,11 +24,13 @@ from email.parser import BytesParser
 from email.utils import formatdate, getaddresses, make_msgid, parsedate_to_datetime
 from html.parser import HTMLParser
 
-from .mail_adapter import Refused, address
+from .mail_adapter import MutationUncertain, Refused, address
 
 MAX_MESSAGE = 4_000_000
 MAX_ATTACHMENT = 500_000
 TIMEOUT = 30
+UID_WINDOW = 1000
+MAX_UID_WINDOWS = 10
 
 
 def public_socket(host, port, timeout=TIMEOUT):
@@ -213,6 +215,38 @@ class MailProvider:
             raise Refused()
         return values[0].decode()
 
+    def uid_ceiling(self, client):
+        # UIDNEXT is stable for the selected generation. New arrivals can be
+        # read on a subsequent search without shifting an existing cursor.
+        _, values = client.response("UIDNEXT")
+        if not values or not values[0] or not values[0].isdigit():
+            raise Refused()
+        value = int(values[0])
+        if not 1 <= value <= 4294967295:
+            raise Refused()
+        return value - 1
+
+    def uid_window(self, client, high, criteria=()):
+        low = max(1, high - UID_WINDOW + 1)
+        data = ok(client.uid("SEARCH", None, *(criteria or ("ALL",)), "UID", f"{low}:{high}"))
+        values = (data[0] or b"").split()
+        if any(not uid.isdigit() or not low <= int(uid) <= high for uid in values):
+            raise Refused()
+        return low, sorted(set(values), key=int, reverse=True)
+
+    def latest_uids(self, client, limit):
+        high, count = self.uid_ceiling(client), 0
+        for _ in range(MAX_UID_WINDOWS):
+            if high < 1:
+                break
+            low, uids = self.uid_window(client, high)
+            for uid in uids[:limit - count]:
+                yield uid
+                count += 1
+            if count >= limit:
+                break
+            high = low - 1
+
     def resolve(self, client, grant, identifier):
         folder, generation, uid = self.unseal(grant, identifier, "message")
         if not isinstance(uid, str) or not uid.isdigit() or not isinstance(generation, str):
@@ -276,27 +310,36 @@ class MailProvider:
                 except (ValueError, OverflowError):
                     raise Refused() from None
                 criteria.extend((command, value.strftime("%d-%b-%Y")))
-        data = ok(client.uid("SEARCH", None, *(criteria or ["ALL"])))
-        uids = (data[0] or b"").split()[::-1]
+        high = self.uid_ceiling(client)
         if "cursor" in args:
             cursor = self.unseal(grant, args["cursor"], "cursor")
             if len(cursor) != 3 or cursor[:2] != [folder, generation] or not str(cursor[2]).isdigit():
                 raise Refused()
-            uids = [uid for uid in uids if int(uid) < int(cursor[2])]
+            high = min(high, int(cursor[2]) - 1)
         items, examined, skipped = [], 0, 0
-        for uid in uids[:200]:
-            examined += 1
-            try:
-                message = self.fetch(client, uid.decode(), "hasAttachment" not in args)
-            except Refused:
-                skipped += 1
-                continue
-            if "hasAttachment" in args and bool(self.parts(message)) != args["hasAttachment"]:
-                continue
-            items.append(self.summary(grant, folder, generation, uid.decode(), message))
-            if len(items) == args["limit"]:
+        next_before = None
+        for _ in range(MAX_UID_WINDOWS):
+            if high < 1:
                 break
-        cursor = self.seal(grant, ["cursor", folder, generation, uids[examined - 1].decode()]) if len(uids) > examined else None
+            low, uids = self.uid_window(client, high, criteria)
+            for index, uid in enumerate(uids):
+                examined += 1
+                try:
+                    message = self.fetch(client, uid.decode(), "hasAttachment" not in args)
+                except Refused:
+                    skipped += 1
+                else:
+                    if "hasAttachment" not in args or bool(self.parts(message)) == args["hasAttachment"]:
+                        items.append(self.summary(grant, folder, generation, uid.decode(), message))
+                if len(items) == args["limit"] or examined == 200:
+                    next_before = int(uid) if index + 1 < len(uids) else low
+                    break
+            else:
+                high = low - 1
+                next_before = low
+                continue
+            break
+        cursor = self.seal(grant, ["cursor", folder, generation, str(next_before)]) if next_before and next_before > 1 else None
         return {"items": items, "nextCursor": cursor, **({"skippedCount": skipped} if skipped else {})}
 
     def parts(self, message):
@@ -452,7 +495,7 @@ class MailProvider:
             groups.add((folder, generation))
         if len(groups) > 5:
             raise Refused()
-        for identifier in args["messageIds"]:
+        for index, identifier in enumerate(args["messageIds"]):
             folder, generation, uid = self.unseal(grant, identifier, "message")
             try:
                 if self.select(client, folder, readonly=False) != generation:
@@ -494,8 +537,17 @@ class MailProvider:
                 else:
                     raise Refused()
                 outcomes.append({"messageId": identifier, "status": "changed"})
-            except (Refused, imaplib.IMAP4.error):
+            except Refused:
                 outcomes.append({"messageId": identifier, "status": "failed_or_unknown"})
+            except (imaplib.IMAP4.error, OSError):
+                # The server may have applied the command before the connection
+                # failed. Do not send further commands on that connection.
+                outcomes.append({"messageId": identifier, "status": "failed_or_unknown"})
+                outcomes.extend({"messageId": pending, "status": "not_attempted"}
+                                for pending in args["messageIds"][index + 1:])
+                break
+        if any(item["status"] != "changed" for item in outcomes):
+            raise MutationUncertain(outcomes)
         return {"items": outcomes}
 
     def draft(self, client, config, message):
@@ -603,19 +655,37 @@ class MailProvider:
         if not calendar:
             raise Refused()
         text = calendar.get_content()
+        if len(text) > 100000:
+            raise Refused()
         text = re.sub(r"\r?\n[ \t]", "", text)
         if not re.search(r"(?im)^METHOD:REQUEST\r?$", text):
             raise Refused()
-        uid = re.search(r"(?im)^UID:([^\r\n]{1,250})\r?$", text)
-        organizer = re.search(r"(?im)^ORGANIZER(?:;[^:\r\n]*)?:mailto:([^\r\n]+)\r?$", text)
-        if not uid or not organizer or not re.fullmatch(r"[A-Za-z0-9._@+-]+", uid[1]):
+        events = re.findall(r"(?ims)^BEGIN:VEVENT\r?\n(.*?)^END:VEVENT\r?$", text)
+        if len(events) != 1:
             raise Refused()
-        recipients = self.recipients([organizer[1]], grant)
+        event = events[0]
+        uid = re.findall(r"(?im)^UID:([^\r\n]{1,250})\r?$", event)
+        organizer = re.findall(r"(?im)^ORGANIZER(?:;[^:\r\n]*)?:mailto:([^\r\n]+)\r?$", event)
+        if len(uid) != 1 or len(organizer) != 1 or not re.fullmatch(r"[A-Za-z0-9._@+-]+", uid[0]):
+            raise Refused()
+        sequence = re.findall(r"(?im)^SEQUENCE:([^\r\n]*)\r?$", event)
+        recurrence = re.findall(r"(?im)^(RECURRENCE-ID[^\r\n]*)\r?$", event)
+        if (len(sequence) > 1 or (sequence and not re.fullmatch(r"[0-9]{1,9}", sequence[0]))
+                or len(recurrence) > 1):
+            raise Refused()
+        if recurrence and not re.fullmatch(
+            r"RECURRENCE-ID(?:;VALUE=DATE|;TZID=[A-Za-z0-9_+./-]+)?"
+            r":(?:[0-9]{8}|[0-9]{8}T[0-9]{6}Z?)", recurrence[0], re.IGNORECASE
+        ):
+            # Never turn an unsupported instance response into a series response.
+            raise Refused()
+        recipients = self.recipients(organizer, grant)
         status = {"accepted": "ACCEPTED", "declined": "DECLINED", "tentative": "TENTATIVE"}[args["response"]]
         own = address(config["address"])
         ics = "\r\n".join(["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Orcheo//Mail//EN",
-                              "METHOD:REPLY", "BEGIN:VEVENT", "UID:" + uid[1],
+                              "METHOD:REPLY", "BEGIN:VEVENT", "UID:" + uid[0],
                               "DTSTAMP:" + datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ"),
+                              *(["SEQUENCE:" + sequence[0]] if sequence else []), *recurrence,
                               "ORGANIZER:mailto:" + recipients[0],
                               "ATTENDEE;PARTSTAT=" + status + ":mailto:" + own,
                               "END:VEVENT", "END:VCALENDAR", ""])
@@ -625,8 +695,7 @@ class MailProvider:
 
     def scan(self, client, grant, folder, limit=200):
         generation = self.select(client, folder)
-        uids = (ok(client.uid("SEARCH", None, "ALL"))[0] or b"").split()[::-1][:limit]
-        for uid in uids:
+        for uid in self.latest_uids(client, limit):
             yield self.summary(grant, folder, generation, uid.decode(), self.fetch(client, uid.decode(), True))
 
     def call(self, mailbox, operation, arguments, grant):
@@ -659,16 +728,20 @@ class MailProvider:
                 mid = str(original.get("Message-ID", ""))
                 if not mid:
                     raise Refused()
+                def thread_ids(message):
+                    headers = " ".join(str(message.get(k, ""))[:4000]
+                                       for k in ("Message-ID", "References", "In-Reply-To"))
+                    return set(re.findall(r"<[^<>\s]+>", headers))
+
+                identifiers = thread_ids(original)
                 folder = self.unseal(grant, args["messageId"], "message")[0]
                 folders = list(dict.fromkeys([folder, *([config["sentFolder"]] if config.get("sentFolder") else [])]))
                 items = []
                 for f in folders:
                     generation = self.select(client, f)
-                    uids = (ok(client.uid("SEARCH", None, "ALL"))[0] or b"").split()[::-1][:200]
-                    for uid in uids:
+                    for uid in self.latest_uids(client, 200):
                         msg = self.fetch(client, uid.decode(), True)
-                        refs = " ".join(str(msg.get(k, "")) for k in ("Message-ID", "References", "In-Reply-To"))
-                        if mid in re.findall(r"<[^<>\s]+>", refs):
+                        if identifiers & thread_ids(msg):
                             items.append(self.summary(grant, f, generation, uid.decode(), msg))
                 return {"messages": sorted(items, key=self.message_time)[:args["limit"]]}
             if operation == "find_contacts":
@@ -726,14 +799,19 @@ class MailProvider:
                 recipients = self.recipients([a for group in groups for a in group], grant)
                 if not groups[0]:
                     raise Refused()
-                body = original.get_body(preferencelist=("plain", "html")) if original.is_multipart() else original
-                if not body or body.get_content_maintype() != "text":
+                plain = original.get_body(preferencelist=("plain",)) if original.is_multipart() else original
+                html = original.get_body(preferencelist=("html",)) if original.is_multipart() else original
+                if plain and plain.get_content_type() != "text/plain":
+                    plain = None
+                if html and html.get_content_type() != "text/html":
+                    html = None
+                if not plain and not html:
                     raise Refused()
-                content = body.get_content()
-                if body.get_content_type() == "text/html":
-                    content = html_text(content)
+                content = plain.get_content() if plain else html_text(html.get_content())
                 subject = str(original.get("Subject", ""))[:200].replace("\r", "").replace("\n", "")
                 message = self.compose(config, groups[0], subject, content[:100000])
+                if html:
+                    message.add_alternative(html.get_content()[:100000], subtype="html")
                 if groups[1]:
                     message["Cc"] = ", ".join(groups[1])
                 parts = self.parts(original)

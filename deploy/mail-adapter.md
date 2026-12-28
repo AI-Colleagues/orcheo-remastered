@@ -160,6 +160,17 @@ Gmail labels require the X-GM-EXT-1 extension. Moving and permanent deletion
 require the appropriate server capabilities. Folder moves and batch operations
 can partially succeed. The adapter retains the draft after partial sending and
 only attempts removal after acceptance when UIDPLUS is available.
+An unsuccessful or uncertain batch mutation returns an MCP error. Orcheo marks
+the dispatched write unknown. Inspect the mailbox and per-item statuses before
+retrying. Thread reads include ancestors and related replies found in the
+bounded scan of the selected and sent folders. Saved drafts retain their
+plain-text and HTML alternatives when sent. Invitation replies preserve the
+event sequence and supported recurrence IDs. Unsupported or ambiguous
+instances are rejected before sending.
+Search may return an empty page with a continuation cursor when traversing
+sparse UID ranges. Follow the cursor to continue. Thread and contact scans
+cover at most ten windows of 1,000 UIDs and can omit older messages in sparse
+folders. New arrivals can be found with a fresh search.
 
 ## Legacy capability mapping
 

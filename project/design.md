@@ -1500,6 +1500,16 @@ stores token verifiers and immutable mailbox policy records. A database write
 lock fences revocation against provider operations. Durable claims prevent
 automatic replay of interrupted keyed sends and drafts. Signed IDs bind
 messages and attachments to the workspace, mailbox and UID generation.
+Batch IMAP mutations return an MCP error if any item fails or has an uncertain
+outcome. The error carries per-item statuses and stops the batch after a
+connection error. Orcheo records the dispatched write as unknown. Thread reads
+match the selected message's ID and its reference IDs within the bounded
+folder scan. Sending a saved draft retains its plain-text and HTML body
+alternatives and bounded attachments. Invitation replies preserve the event
+sequence and recurrence ID when present and reject unsupported instances.
+IMAP searches use bounded UID windows below UIDNEXT. Search cursors can
+continue through empty windows and remain valid across expunges in the same
+UID generation. Thread and contact scans stop after ten windows of 1,000 UIDs.
 
 The operator configures approved origins and mailbox IDs through
 `ORCHEO_MAILBOX_ADAPTERS`. Remote enrollment authenticates the binding over

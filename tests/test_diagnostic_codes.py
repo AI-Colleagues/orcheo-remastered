@@ -30,7 +30,7 @@ NOT_CODES = {
     # IMAP commands, flags and iCalendar participation values
     "ACCEPTED", "ANSWERED", "BEFORE", "COPY", "DECLINED", "EXPUNGE", "FETCH",
     "FLAGGED", "FROM", "INBOX", "MOVE", "REPLY", "SEARCH", "SEEN", "SINCE",
-    "STORE", "SUBJECT", "TENTATIVE", "TEXT", "UIDVALIDITY", "UNANSWERED",
+    "STORE", "SUBJECT", "TENTATIVE", "TEXT", "UIDNEXT", "UIDVALIDITY", "UNANSWERED",
     "UNFLAGGED", "UNSEEN", "UIDPLUS", "DTEND", "DTSTART", "LOCATION", "METHOD",
     "ORGANIZER", "STATUS", "SUMMARY",
     # What the console shows for a reply without a code

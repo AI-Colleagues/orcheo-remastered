@@ -885,6 +885,10 @@ the recorded tools of a remote connection. With administer permission, use
 The add tool detects the sign-in method by default. Supply `auth` as
 `oauth` or `token` to declare a connection without contacting it, then
 complete sign-in in the console. Never pass credentials through MCP.
+New connection URLs cannot contain a query, fragment or user information.
+This also applies to the console and `connections apply`. Existing connection
+views omit URL queries. If an earlier URL contained a credential, rotate it and
+replace the connection with a query-free URL.
 Use `update_remote_connection`, `refresh_remote_connection`,
 `disconnect_remote_connection` and `remove_remote_connection` to manage it.
 For changes that block revisions, review a `dry_run` and pass its

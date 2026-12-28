@@ -32,6 +32,7 @@ from .catalog import Catalog
 from .cli import api, api_url, local_catalog
 from .compiler import Compiler, compile_locked, compile_source, flat_steps, preview, write_set
 from .core import MAX_BYTES, Diagnostic, digest, new_id, parse_json
+from .remote import check_connection_url
 from .runtime import test_fixtures
 from .schemas import caller_checks
 from .service import RUN_STATES
@@ -810,11 +811,12 @@ def list_connection_tools(server, args, cancelled):
     "administer",
     "Contact a remote MCP server to identify its sign-in method and suggest a "
     "package name. This does not add a connection.",
-    {"url": {"type": "string", "minLength": 1}},
+    {"url": {"type": "string", "minLength": 1, "description": "Server URL without a query, fragment or credentials."}},
     ["url"],
     changes(destructive=False, idempotent=True, open_world=True),
 )
 def probe_remote_server(server, args, cancelled):
+    check_connection_url(args["url"])
     return server.api("POST", "/connections/remote/probe", args)
 
 
@@ -827,7 +829,7 @@ def probe_remote_server(server, args, cancelled):
     "connection without contacting the server. A person must then sign in or "
     "enter the token in the console. Never pass credentials here.",
     {
-        "url": {"type": "string", "minLength": 1},
+        "url": {"type": "string", "minLength": 1, "description": "Server URL without a query, fragment or credentials."},
         "package": {"type": "string", "minLength": 1},
         "alias": {"type": "string", "minLength": 1},
         "auth": {"type": "string", "enum": ["oauth", "token"]},
@@ -836,6 +838,7 @@ def probe_remote_server(server, args, cancelled):
     changes(destructive=False, idempotent=False, open_world=True),
 )
 def add_remote_connection(server, args, cancelled):
+    check_connection_url(args["url"])
     if "auth" not in args:
         result = server.api("POST", "/connections/remote", args)
     else:
@@ -1835,15 +1838,24 @@ class Server:
             )
         entry = TOOLS.get(name)
         if entry is None or entry not in self.visible():
-            raise ProtocolError(INVALID_PARAMS, f"Unknown tool: {name}")
+            raise ProtocolError(INVALID_PARAMS, "Unknown tool")
         problem = best_match(entry.validator.iter_errors(arguments))
         if problem is not None:
-            path = "".join(f"/{part}" for part in problem.absolute_path)
+            # Validation messages and nested paths can contain caller values.
+            # Only return a property name from the tool's own schema.
+            first = next(iter(problem.absolute_path), None)
+            path = f"/{first}" if first in entry.schema["properties"] else ""
+            message = {
+                "required": "Required arguments are missing.",
+                "additionalProperties": "Unexpected arguments were supplied.",
+                "type": "Argument has an incorrect type.",
+                "enum": "Argument is not one of the allowed values.",
+            }.get(problem.validator, "Argument does not match the input schema.")
             return failure(
                 {
                     "code": "INVALID_ARGUMENTS",
                     "path": "/arguments" + path,
-                    "message": problem.message[:300],
+                    "message": message,
                 }
             )
         try:

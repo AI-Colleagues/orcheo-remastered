@@ -1210,6 +1210,12 @@ without a credential, as [administration](#administration) describes.
   sign-in to list. Otherwise the form asks for a static token, such as a
   personal access token, or connects without one when the server lists tools
   without sign-in.
+  New connection URLs must have no query, fragment or user information.
+  This applies to probing, adding and declaring connections. Queries can carry
+  credentials and cannot be safely distinguished from ordinary parameters.
+  Existing connections retain their URLs for use, but their queries are omitted
+  from connection views. Replace such connections with query-free URLs and
+  rotate any credentials previously included in them.
 - **OAuth.** Discover the authorization server's metadata and register in
   the way it supports: with a client ID metadata document served at
   `ORCHEO_PUBLIC_URL/oauth/client-metadata.json`, or by dynamic
@@ -1290,7 +1296,9 @@ tools of a remote connection. With administer access, agents can probe and add
 remote servers, update their aliases, enabled state and disabled tools, refresh
 their listings, disconnect them or remove them. Adding with an explicit
 `oauth` or `token` auth mode declares the connection without contacting the
-server. Credentials and OAuth consent remain in the console. Updates,
+server. MCP checks the URL before forwarding it. Argument validation reports
+schema errors without including submitted values. Credentials and OAuth consent
+remain in the console. Updates,
 disconnects and removals support dry runs and require the current impact
 digest when revisions would be blocked. The remote removal endpoint rejects
 local connections.

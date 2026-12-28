@@ -44,7 +44,7 @@ from orcheo.remote import (
     inline_refs,
     manifest,
 )
-from orcheo.remotes import GITHUB_ISSUER, GITHUB_SERVER, configured_clients
+from orcheo.remotes import GITHUB_ISSUER, GITHUB_SERVER, Remotes, configured_clients, safe_remote
 from orcheo.runtime import check_arguments, check_result, resolve_value
 from orcheo.schemas import bounded_error, first_error, schema_validator
 from orcheo.service import MCPToken, Service, token_hash
@@ -81,6 +81,22 @@ needs_database = pytest.mark.skipif(
 
 
 # Without a database
+
+
+def test_remote_declaration_rejects_queries_and_legacy_views_hide_them():
+    record = {
+        "id": "conn_example", "kind": "remote", "package": "example",
+        "alias": "example", "url": "https://example.com/mcp?access_token=SYNTHETIC_SECRET",
+        "auth": "token", "enabled": True,
+    }
+    with pytest.raises(Diagnostic, match="INVALID_REMOTE_URL") as error:
+        Remotes.declared(None, None, record, {}, {})
+    assert "SYNTHETIC_SECRET" not in str(error.value)
+    legacy = {**record, "policyVersion": "v1", "disabledTools": []}
+    view = safe_remote(legacy)
+    assert view["url"] == "https://example.com/mcp"
+    assert "SYNTHETIC_SECRET" not in json.dumps(view)
+    assert "SYNTHETIC_SECRET" in legacy["url"]
 
 
 def test_fingerprints_ignore_descriptions_and_follow_hints_and_schemas():

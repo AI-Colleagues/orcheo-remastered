@@ -36,8 +36,8 @@ from .remote import (
     DEFAULT_TIMEOUT,
     PACKAGE,
     HTTPSession,
+    check_connection_url,
     check_provider_url,
-    check_url,
     fetch,
     manifest,
     probe,
@@ -109,7 +109,7 @@ def is_remote(record):
 
 
 def safe_remote(record):
-    return {
+    result = {
         key: record[key]
         for key in (
             "id",
@@ -122,6 +122,13 @@ def safe_remote(record):
             "disabledTools",
         )
     }
+    # Older connections may have been created with a query. Never expose it
+    # to readers, even while the existing connection remains usable.
+    parts = urlsplit(result["url"])
+    result["url"] = parts._replace(
+        netloc=parts.netloc.rsplit("@", 1)[-1], query="", fragment=""
+    ).geturl()
+    return result
 
 
 def b64(data):
@@ -673,7 +680,7 @@ class Remotes:
         with self.storage.transaction() as (conn, _, _):
             self.service.authorize(conn, token, "administer")
             taken = self.taken_packages(conn)
-        check_url(url)
+        check_connection_url(url)
         kind, value = probe(url)
         host = urlsplit(url).hostname
         if kind == "oauth":
@@ -732,7 +739,7 @@ class Remotes:
             )
         ):
             raise Diagnostic("INVALID_CONNECTION_CONFIG")
-        check_url(item["url"])
+        check_connection_url(item["url"])
         record = {
             "id": item["id"],
             "kind": "remote",
@@ -770,7 +777,7 @@ class Remotes:
     def add(self, token, url, package, alias, static=None):
         if static is not None:
             self.person(token)
-        check_url(url)
+        check_connection_url(url)
         if static is not None:
             self.check_token(static)
         with self.storage.transaction() as (conn, _, _):

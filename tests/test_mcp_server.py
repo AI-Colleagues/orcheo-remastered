@@ -37,6 +37,45 @@ def test_item_limit_hint_explains_both_bounds():
     assert all(text in HINTS["ITEM_LIMIT"] for text in ("100 items", "10,000", "Reduce"))
 
 
+@pytest.mark.parametrize("name,auth", [
+    ("probe_remote_server", None),
+    ("add_remote_connection", None),
+    ("add_remote_connection", "token"),
+    ("add_remote_connection", "oauth"),
+])
+@pytest.mark.parametrize("suffix", ["?access_token=SYNTHETIC_SECRET", "?x=1", "?"])
+def test_remote_tools_reject_queries_before_forwarding(monkeypatch, name, auth, suffix):
+    server = Server()
+    monkeypatch.setattr(server, "visible", lambda: list(TOOLS.values()))
+    monkeypatch.setattr(server, "api", lambda *a, **kw: pytest.fail("URL was forwarded"))
+    arguments = {"url": "https://example.com/mcp" + suffix}
+    if name == "add_remote_connection":
+        arguments.update(package="example", alias="example")
+    if auth:
+        arguments["auth"] = auth
+    result = call(server, name, arguments)
+    assert result["isError"]
+    assert result["structuredContent"]["diagnostics"][0]["code"] == "INVALID_REMOTE_URL"
+    assert "SYNTHETIC_SECRET" not in json.dumps(result)
+
+
+def test_remote_tool_validation_never_echoes_values(monkeypatch):
+    server = Server()
+    monkeypatch.setattr(server, "visible", lambda: list(TOOLS.values()))
+    monkeypatch.setattr(server, "api", lambda *a, **kw: pytest.fail("Invalid input was forwarded"))
+    secret = "SYNTHETIC_SECRET"
+    for fields, path in [({"auth": secret}, "/arguments/auth"),
+                         ({secret: "x"}, "/arguments"),
+                         ({"auth": {secret: 1}}, "/arguments/auth")]:
+        result = call(server, "add_remote_connection", {
+            "url": "https://example.com/mcp", "package": "example", "alias": "example", **fields,
+        })
+        detail = result["structuredContent"]["diagnostics"][0]
+        assert result["isError"] and detail["code"] == "INVALID_ARGUMENTS"
+        assert detail["path"] == path
+        assert secret not in json.dumps(result)
+
+
 EXAMPLE = ROOT / "project/examples/release.py"
 SOURCE = EXAMPLE.read_text()
 FIXTURES = {

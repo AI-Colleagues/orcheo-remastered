@@ -159,6 +159,7 @@ export function mount(root, ctx) {
                   t.state === "active"
                     ? button("Pause", { size: "sm", iconName: "pause", onClick: () => change(t, { paused: true }, "Paused") })
                     : button("Resume", { size: "sm", iconName: "play", onClick: () => resume(t) }),
+                  t.drainRun ? button("Hold queued run", { size: "sm", iconName: "pause", onClick: () => change(t, { paused: true }, "Queued run held") }) : null,
                   button("Edit", { size: "sm", onClick: () => form(t, editCard, saved) }),
                   button("Re-point", { size: "sm", iconName: "commit", onClick: () => form(t, repointCard, moved) }),
                   t.kind === "webhook" ? button("Rotate secret", { size: "sm", iconName: "key", onClick: () => rotate(t) }) : null,
@@ -449,10 +450,13 @@ function panel() {
 function pausedNote(trigger) {
   return [
     h("p", null, "It paused because of ", h("code", null, trigger.pausedReason), "."),
+    trigger.drainRun
+      ? h("p", null, "The accepted firing ", h("a", { href: href.run(trigger.drainRun) }, "may still run"), ". Pause again to hold it.")
+      : null,
     trigger.lastRun
       ? h("p", null, "Read ", h("a", { href: href.run(trigger.lastRun) }, "its last run"), " first. A run that ended with an unknown outcome may have written; resuming can repeat that write.")
       : null,
-    h("p", null, "Runs it has queued start once it resumes, with the revision they were queued for. Cancel first any that shouldn't run."),
+    h("p", null, "Other queued runs start once it resumes, with the revision they were queued for. Cancel first any that shouldn't run."),
     trigger.kind === "schedule" ? h("p", null, "Firings missed while paused aren't made up.") : null,
   ];
 }

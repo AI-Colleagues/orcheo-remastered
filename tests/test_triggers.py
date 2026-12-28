@@ -1261,10 +1261,74 @@ def test_calendar_limit_preserves_current_firing_and_pauses(tmp_path):
     current = service.triggers.get(TOKEN, trigger["id"])
     assert current["lastRun"] == firing["run"]
     assert current["state"] == "paused" and current["pausedReason"] == "INVALID_SCHEDULE"
+    assert current["drainRun"] == firing["run"]
     assert current["schedule"]["next"] is None
     assert service.triggers.fire_due() == []
     [event] = events(service)
     assert event["trigger"] == trigger["id"] and event["code"] == "INVALID_SCHEDULE"
+
+
+@needs_database
+def test_manual_pause_revokes_calendar_drain(tmp_path):
+    from orcheo.background import Publications
+
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    trigger = service.triggers.create(TOKEN, {
+        "recipe": RECIPE, "revision": published["revision"], "approval": reviewed,
+        "inputs": INPUTS,
+        "schedule": {"dtstart": "2026-12-21T09:00", "timezone": "UTC",
+                     "rrule": "FREQ=YEARLY;INTERVAL=101;COUNT=2"},
+    })
+    clock.moment = at("2026-12-21T09:00:01+00:00")
+    [firing] = service.triggers.fire_due()
+    publications = Publications(service.storage)
+    assert publications.lease()[0] == firing["run"]
+    paused = service.triggers.update(TOKEN, trigger["id"], {"paused": True})
+    assert paused["pausedReason"] == "PAUSED_BY_CALLER" and "drainRun" not in paused
+    worker = Worker(service, synthetic=True)
+    with worker.ownership():
+        assert not worker.run_once(firing["run"])
+    assert service.get_run(TOKEN, firing["run"])["state"] == "queued"
+
+
+@needs_database
+@pytest.mark.skipif(not os.environ.get("ORCHEO_TEST_REDIS_URL"), reason="requires disposable Redis")
+def test_calendar_limit_firing_executes_through_redis(tmp_path):
+    from orcheo.background import Publications
+    from orcheo.celery_app import BrokerSettings, TASK, create_app, send_run, workspace_queue
+
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    trigger = service.triggers.create(TOKEN, {
+        "recipe": RECIPE, "revision": published["revision"], "approval": reviewed,
+        "inputs": INPUTS,
+        "schedule": {"dtstart": "2026-12-21T09:00", "timezone": "UTC",
+                     "rrule": "FREQ=YEARLY;INTERVAL=101;COUNT=2"},
+    })
+    clock.moment = at("2026-12-21T09:00:01+00:00")
+    [firing] = service.triggers.fire_due()
+    worker = Worker(service, synthetic=True)
+    with worker.ownership():
+        app = create_app(BrokerSettings(os.environ["ORCHEO_TEST_REDIS_URL"]),
+                         run_handler=lambda workspace, run_id: worker.run_once(run_id))
+        app.conf.broker_transport_options = {
+            **app.conf.broker_transport_options, "global_keyprefix": "test_" + new_id() + ":"
+        }
+        publications = Publications(service.storage)
+        assert publications.publish_one(lambda *ids: send_run(app, *ids))
+        with app.connection_for_read() as conn:
+            with conn.SimpleQueue(workspace_queue(service.workspace)) as queue:
+                message = queue.get(block=False)
+                try:
+                    assert message.headers["task"] == TASK
+                    assert message.payload[0] == [service.workspace, firing["run"]]
+                    app.tasks[TASK].run(*message.payload[0])
+                finally:
+                    message.ack()
+        assert not worker.run_once(firing["run"])
+    assert service.get_run(TOKEN, firing["run"])["state"] == "succeeded"
+    assert service.triggers.get(TOKEN, trigger["id"])["state"] == "paused"
 
 
 @needs_database

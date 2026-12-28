@@ -387,7 +387,9 @@ def pause(conn, workspace, trigger, reason, run=None, event=True):
     """Pause a trigger in the caller's transaction. A pause the trigger
     makes itself records a trigger.paused event."""
     if trigger["state"] == "paused":
-        return
+        # A caller or safety pause also stops an automatically draining run.
+        if not trigger.pop("drainRun", None):
+            return
     moment = iso(now_utc())
     trigger.update(state="paused", pausedReason=reason, pausedAt=moment)
     save(conn, workspace, trigger)
@@ -432,7 +434,8 @@ def pause_for_run(conn, workspace, run):
 def pause_all(conn, workspace, reason):
     """Pause every active trigger, as acknowledging a loss does."""
     rows = conn.execute(
-        "SELECT record FROM triggers WHERE workspace_id=%s AND record->>'state'='active' ORDER BY id",
+        "SELECT record FROM triggers WHERE workspace_id=%s AND "
+        "(record->>'state'='active' OR record->>'drainRun' IS NOT NULL) ORDER BY id",
         (workspace,),
     ).fetchall()
     for row in rows:
@@ -472,6 +475,7 @@ def view(trigger):
             "writes",
             "approval",
             "lastRun",
+            "drainRun",
             "created",
             "updated",
         )
@@ -756,6 +760,7 @@ class Triggers:
                 trigger["state"] = "active"
                 trigger.pop("pausedReason", None)
                 trigger.pop("pausedAt", None)
+                trigger.pop("drainRun", None)
                 if trigger["kind"] == "schedule":
                     # Firings missed while paused are not made up.
                     trigger["schedule"] = self.schedule(
@@ -1079,6 +1084,10 @@ class Triggers:
                 )
             if limited and trigger["state"] == "active":
                 pause(conn, self.workspace, trigger, "INVALID_SCHEDULE")
+                if firing["outcome"] == "started":
+                    # Permit precisely this accepted run to reach the worker.
+                    # A subsequent explicit pause revokes the permission.
+                    trigger["drainRun"] = firing["run"]
             save(conn, self.workspace, trigger)
             return firing
 

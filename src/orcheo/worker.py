@@ -11,11 +11,13 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import bundled, github_pr
+from .background import TRIGGER_ELIGIBLE
 from .compiler import flat_steps, graph_path, invocation_key, invocation_path, write_limits
 from .core import Diagnostic, conflict
 from .mcp import StdioSession, launch
 from .runtime import Executor, check_result, execute
 from .service import now
+from .triggers import clear_drain
 
 
 def enforce_policy(binding, definition, args):
@@ -499,19 +501,14 @@ class Worker:
             with self.service.storage.transaction(
                 execution=True, session=self.session, locked=True
             ) as (conn, _, _):
-                # A trigger's queued runs wait while it is paused, so that no
-                # write is repeated before someone has looked. They don't hold
-                # back the runs queued after them.
+                # Paused triggers wait except for the one firing explicitly
+                # allowed to drain after a calendar evaluation limit.
                 row = conn.execute(
-                    """
+                    f"""
                     SELECT record FROM runs r WHERE workspace_id=%s
                       AND (%s::text IS NULL OR r.id=%s)
                       AND record->>'state'='queued'
-                      AND (record->>'trigger' IS NULL OR EXISTS (
-                        SELECT 1 FROM triggers t
-                        WHERE t.workspace_id=r.workspace_id
-                          AND t.id=r.record->>'trigger'
-                          AND t.record->>'state'='active'))
+                      AND {TRIGGER_ELIGIBLE}
                     ORDER BY created LIMIT 1
                     """,
                     (self.service.workspace, run_id, run_id),
@@ -522,6 +519,7 @@ class Worker:
                 write=True, execution=True, session=self.session, locked=True
             ) as (conn, _, _):
                 run = row["record"]
+                clear_drain(conn, self.service.workspace, run)
                 record = self.service.revision(conn, run["recipe"], run["revision"])
                 try:
                     if not self.service.grant_valid(conn, run["actor"]):

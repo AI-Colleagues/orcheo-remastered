@@ -138,7 +138,7 @@ export function mount(root, ctx) {
         label: "When",
         render: (t) =>
           t.kind === "schedule"
-            ? h("div", null, h("code", { class: "nowrap" }, t.schedule.cron), h("div", { class: "hint" }, t.schedule.timezone, t.state === "active" ? [" · next ", timeAgo(t.schedule.next)] : null))
+            ? h("div", null, h("code", null, t.schedule.cron ?? t.schedule.dtstart), h("div", { class: "hint" }, t.schedule.rrule ?? (t.schedule.dtstart ? "Once" : "Cron")), h("div", { class: "hint" }, t.schedule.timezone, t.state === "active" ? (t.schedule.next ? [" · next ", timeAgo(t.schedule.next)] : " · exhausted") : null))
             : h(
                 "div",
                 null,
@@ -159,6 +159,7 @@ export function mount(root, ctx) {
                   t.state === "active"
                     ? button("Pause", { size: "sm", iconName: "pause", onClick: () => change(t, { paused: true }, "Paused") })
                     : button("Resume", { size: "sm", iconName: "play", onClick: () => resume(t) }),
+                  t.drainRun ? button("Hold queued run", { size: "sm", iconName: "pause", onClick: () => change(t, { paused: true }, "Queued run held") }) : null,
                   button("Edit", { size: "sm", onClick: () => form(t, editCard, saved) }),
                   button("Re-point", { size: "sm", iconName: "commit", onClick: () => form(t, repointCard, moved) }),
                   t.kind === "webhook" ? button("Rotate secret", { size: "sm", iconName: "key", onClick: () => rotate(t) }) : null,
@@ -299,12 +300,28 @@ function inputsFields(current, text) {
 }
 
 function scheduleFields(current) {
-  const cron = h("input", { class: "input mono", value: current.cron, spellcheck: "false" });
+  const mode = h("select", { class: "select" }, h("option", { value: "calendar" }, "Calendar"), h("option", { value: "cron" }, "Legacy cron"));
+  if (current.cron) mode.append(h("option", { value: "convert" }, "Convert compatible cron"));
+  mode.value = current.cron ? "cron" : "calendar";
+  const cron = h("input", { class: "input mono", value: current.cron ?? "0 9 * * *", spellcheck: "false" });
+  const start = h("input", { class: "input mono", type: "datetime-local", step: "1", value: current.dtstart ?? "" });
+  const rule = h("input", { class: "input mono", value: current.rrule ?? "", spellcheck: "false" });
   const timezone = h("input", { class: "input mono", value: current.timezone, spellcheck: "false" });
+  const calendarFields = h("div", null, field("Local start", start, "The first occurrence in the selected timezone."), field("RRULE", rule, "Optional, for example FREQ=MONTHLY;BYDAY=1MO. Leave blank for one firing."));
+  const cronFields = h("div", null, field("Cron expression", cron, "Minute, hour, day of month, month, day of week."));
+  function showMode() {
+    calendarFields.hidden = mode.value !== "calendar";
+    cronFields.hidden = mode.value !== "cron";
+  }
+  mode.addEventListener("change", showMode);
+  showMode();
   return fieldSet(
-    h("div", null, field("Cron expression", cron, "Minute, hour, day of month, month, day of week. A firing is skipped while the previous run is unfinished."), field("Timezone", timezone, "IANA name. Times the clock skips aren't fired; repeated ones fire once.")),
-    [cron, timezone],
-    () => ({ schedule: { cron: cron.value.trim(), timezone: timezone.value.trim() } }),
+    h("div", null, field("Schedule format", mode), calendarFields, cronFields, field("Timezone", timezone, "IANA name. Skipped local times are omitted and repeated ones fire once.")),
+    [mode, cron, start, rule, timezone],
+    () => ({ schedule: mode.value === "cron"
+      ? { cron: cron.value.trim(), timezone: timezone.value.trim() }
+      : mode.value === "convert" ? { migrateCron: true }
+      : { dtstart: start.value, timezone: timezone.value.trim(), ...(rule.value.trim() ? { rrule: rule.value.trim() } : {}) } }),
   );
 }
 
@@ -351,7 +368,7 @@ function webhookFields(current) {
 const SETTINGS = {
   revision: (trigger) => trigger.revision,
   inputs: (trigger) => trigger.inputsText,
-  schedule: (trigger) => [trigger.schedule.cron, trigger.schedule.timezone],
+  schedule: (trigger) => [trigger.schedule.cron, trigger.schedule.dtstart, trigger.schedule.rrule, trigger.schedule.timezone],
   webhook: (trigger) => trigger.webhook,
   state: (trigger) => [trigger.state, trigger.pausedReason],
 };
@@ -433,10 +450,13 @@ function panel() {
 function pausedNote(trigger) {
   return [
     h("p", null, "It paused because of ", h("code", null, trigger.pausedReason), "."),
+    trigger.drainRun
+      ? h("p", null, "The accepted firing ", h("a", { href: href.run(trigger.drainRun) }, "may still run"), ". Pause again to hold it.")
+      : null,
     trigger.lastRun
       ? h("p", null, "Read ", h("a", { href: href.run(trigger.lastRun) }, "its last run"), " first. A run that ended with an unknown outcome may have written; resuming can repeat that write.")
       : null,
-    h("p", null, "Runs it has queued start once it resumes, with the revision they were queued for. Cancel first any that shouldn't run."),
+    h("p", null, "Other queued runs start once it resumes, with the revision they were queued for. Cancel first any that shouldn't run."),
     trigger.kind === "schedule" ? h("p", null, "Firings missed while paused aren't made up.") : null,
   ];
 }
@@ -655,7 +675,9 @@ function creatorCard(ctx, close, created) {
   const inputs = inputsFields({});
   const kind = h("select", { class: "select" }, h("option", { value: "schedule" }, "Schedule"), h("option", { value: "webhook" }, "Webhook"));
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-  const schedule = scheduleFields({ cron: "0 9 * * mon-fri", timezone: zone });
+  const localStart = new Date(Date.now() + 60000);
+  const localStamp = new Date(localStart.getTime() - localStart.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  const schedule = scheduleFields({ dtstart: localStamp, timezone: zone });
   const webhook = webhookFields(NEW_WEBHOOK);
   webhook.nodes.hidden = true;
   const review = h("div", { "aria-live": "polite" });

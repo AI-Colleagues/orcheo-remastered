@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from psycopg.types.json import Jsonb
 
+from .calendar import CalendarError, CalendarLimitError, CalendarSchedule
 from .compiler import approval as approval_for
 from .compiler import validate_inputs, write_set
 from .core import (
@@ -87,6 +88,13 @@ WEEKDAYS = {
 
 def invalid_schedule(reason):
     return Diagnostic("INVALID_SCHEDULE", reason=reason)
+
+
+class ScheduleLimit(Diagnostic):
+    """The following calendar occurrence exceeds the evaluation limit."""
+
+    def __init__(self, reason):
+        super().__init__("INVALID_SCHEDULE", reason=reason)
 
 
 def parse_field(text, low, high, names):
@@ -186,6 +194,43 @@ def zone(name):
         return ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError):
         raise invalid_schedule(f"Unknown timezone {name!r}") from None
+
+
+def migrate_cron(schedule):
+    """Convert a stored cron schedule only when its wall-time semantics match.
+
+    Preserve the pending UTC due time, including a due time awaiting dispatch.
+    Other expressions remain on the legacy cron path.
+    """
+    if not isinstance(schedule, dict) or "cron" not in schedule:
+        raise invalid_schedule("Only a cron schedule can be converted")
+    cron = Cron(schedule["cron"])
+    tz = zone(schedule["timezone"])
+    minute, hour, day, month, weekday = cron.expression.split()
+    if not minute.isdecimal() or not hour.isdecimal() or month != "*":
+        raise invalid_schedule("This cron expression cannot be converted faithfully")
+    if day == "*" and weekday == "*":
+        rule = "FREQ=DAILY"
+    elif day == "*":
+        names = ("SU", "MO", "TU", "WE", "TH", "FR", "SA")
+        rule = "FREQ=WEEKLY;BYDAY=" + ",".join(names[n] for n in sorted(cron.weekdays))
+    elif day.isdecimal() and weekday == "*":
+        rule = "FREQ=MONTHLY;BYMONTHDAY=" + day
+    else:
+        raise invalid_schedule("This cron expression cannot be converted faithfully")
+    try:
+        due = datetime.fromisoformat(schedule["next"])
+        local = due.astimezone(tz).replace(tzinfo=None)
+        if due.utcoffset() is None or local.second or local.microsecond or cron.next_after(due - timedelta(microseconds=1), tz) != due:
+            raise ValueError
+        calendar = CalendarSchedule.from_config({
+            "dtstart": local.isoformat(), "timezone": tz.key, "rrule": rule
+        })
+        if calendar.next_after(due - timedelta(microseconds=1)) != due:
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise invalid_schedule("The pending cron occurrence cannot be converted") from None
+    return {**calendar.config, "next": iso(due)}
 
 
 # Webhook deliveries
@@ -342,7 +387,9 @@ def pause(conn, workspace, trigger, reason, run=None, event=True):
     """Pause a trigger in the caller's transaction. A pause the trigger
     makes itself records a trigger.paused event."""
     if trigger["state"] == "paused":
-        return
+        # A caller or safety pause also stops an automatically draining run.
+        if not trigger.pop("drainRun", None):
+            return
     moment = iso(now_utc())
     trigger.update(state="paused", pausedReason=reason, pausedAt=moment)
     save(conn, workspace, trigger)
@@ -357,6 +404,16 @@ def load(conn, workspace, trigger_id, lock=False):
         (workspace, trigger_id),
     ).fetchone()
     return row["record"] if row else None
+
+
+def clear_drain(conn, workspace, run):
+    """Consume only this run's drain permission in the caller's transaction."""
+    if not run.get("trigger"):
+        return
+    trigger = load(conn, workspace, run["trigger"], lock=True)
+    if trigger and trigger.get("drainRun") == run["id"]:
+        trigger.pop("drainRun")
+        save(conn, workspace, trigger)
 
 
 def pause_for_run(conn, workspace, run):
@@ -387,7 +444,8 @@ def pause_for_run(conn, workspace, run):
 def pause_all(conn, workspace, reason):
     """Pause every active trigger, as acknowledging a loss does."""
     rows = conn.execute(
-        "SELECT record FROM triggers WHERE workspace_id=%s AND record->>'state'='active' ORDER BY id",
+        "SELECT record FROM triggers WHERE workspace_id=%s AND "
+        "(record->>'state'='active' OR record->>'drainRun' IS NOT NULL) ORDER BY id",
         (workspace,),
     ).fetchall()
     for row in rows:
@@ -427,6 +485,7 @@ def view(trigger):
             "writes",
             "approval",
             "lastRun",
+            "drainRun",
             "created",
             "updated",
         )
@@ -494,15 +553,40 @@ class Triggers:
                 raise Diagnostic("INVALID_INPUT", path=f"/inputs/{name}")
 
     def schedule(self, config, after):
-        if not isinstance(config, dict) or set(config) - {"cron", "timezone"}:
-            raise invalid_schedule("A schedule has cron and timezone")
-        cron = Cron(config.get("cron"))
-        tz = zone(config.get("timezone", "UTC"))
-        return {
-            "cron": cron.expression,
-            "timezone": tz.key,
-            "next": iso(cron.next_after(after, tz)),
-        }
+        if not isinstance(config, dict):
+            raise invalid_schedule("A schedule has cron or dtstart and a timezone")
+        if "cron" in config:
+            if set(config) - {"cron", "timezone"}:
+                raise invalid_schedule("A cron schedule cannot contain calendar fields")
+            cron = Cron(config.get("cron"))
+            tz = zone(config.get("timezone", "UTC"))
+            return {
+                "cron": cron.expression,
+                "timezone": tz.key,
+                "next": iso(cron.next_after(after, tz)),
+            }
+        try:
+            calendar = CalendarSchedule.from_config(config)
+            due = calendar.next_after(after - timedelta(microseconds=1))
+        except CalendarError as exc:
+            raise invalid_schedule(str(exc)) from None
+        return {**calendar.config, "next": iso(due) if due else None}
+
+    @staticmethod
+    def schedule_config(schedule):
+        return {key: value for key, value in schedule.items() if key != "next"}
+
+    @staticmethod
+    def next_due(schedule, after):
+        if "cron" in schedule:
+            return Cron(schedule["cron"]).next_after(after, zone(schedule["timezone"]))
+        try:
+            calendar = CalendarSchedule.from_config(Triggers.schedule_config(schedule))
+            return calendar.next_after(after)
+        except CalendarLimitError as exc:
+            raise ScheduleLimit(str(exc)) from None
+        except CalendarError as exc:
+            raise invalid_schedule(str(exc)) from None
 
     @staticmethod
     def mcp_caller(token):
@@ -665,7 +749,10 @@ class Triggers:
             if "schedule" in body:
                 if trigger["kind"] != "schedule":
                     raise Diagnostic("INVALID_TRIGGER")
-                trigger["schedule"] = self.schedule(body["schedule"], self.clock())
+                if body["schedule"] == {"migrateCron": True}:
+                    trigger["schedule"] = migrate_cron(trigger["schedule"])
+                else:
+                    trigger["schedule"] = self.schedule(body["schedule"], self.clock())
             if "inputs" in body:
                 trigger["inputs"] = body["inputs"]
             if {"inputs", "schedule", "webhook"} & body.keys():
@@ -683,13 +770,11 @@ class Triggers:
                 trigger["state"] = "active"
                 trigger.pop("pausedReason", None)
                 trigger.pop("pausedAt", None)
+                trigger.pop("drainRun", None)
                 if trigger["kind"] == "schedule":
                     # Firings missed while paused are not made up.
                     trigger["schedule"] = self.schedule(
-                        {
-                            key: trigger["schedule"][key]
-                            for key in ("cron", "timezone")
-                        },
+                        self.schedule_config(trigger["schedule"]),
                         self.clock(),
                     )
             save(conn, self.workspace, trigger)
@@ -974,11 +1059,20 @@ class Triggers:
             if trigger is None or trigger["state"] != "active":
                 return None
             schedule = trigger["schedule"]
+            if schedule["next"] is None:
+                return None
             due = datetime.fromisoformat(schedule["next"])
             if due > moment:
                 return None
-            cron, tz = Cron(schedule["cron"]), zone(schedule["timezone"])
-            schedule["next"] = iso(cron.next_after(max(due, moment), tz))
+            limited = False
+            try:
+                following = self.next_due(schedule, max(due, moment))
+            except ScheduleLimit:
+                # The stored due time remains valid even when we cannot find
+                # its successor within the bounded calendar evaluation.
+                following = None
+                limited = True
+            schedule["next"] = iso(following) if following else None
             key = "at:" + iso(due)
             details = {"due": iso(due)}
             existing = self.existing(conn, trigger, key)
@@ -998,6 +1092,12 @@ class Triggers:
                 firing = self.start(
                     conn, state, trigger, key, dict(trigger["inputs"]), details
                 )
+            if limited and trigger["state"] == "active":
+                pause(conn, self.workspace, trigger, "INVALID_SCHEDULE")
+                if firing["outcome"] == "started":
+                    # Permit precisely this accepted run to reach the worker.
+                    # A subsequent explicit pause revokes the permission.
+                    trigger["drainRun"] = firing["run"]
             save(conn, self.workspace, trigger)
             return firing
 

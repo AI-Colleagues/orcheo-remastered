@@ -1069,7 +1069,7 @@ every stored sign-in, without contacting the servers.
 
 ## Schedules and webhooks
 
-A trigger runs one published revision on a cron schedule or on each verified
+A trigger runs one published revision on a calendar or legacy cron schedule or on each verified
 webhook delivery, acting as the person who created it. It stores that
 revision's write approval, so creating one needs execute access; publishing a
 new revision never moves it. Create schedules and webhooks with **New
@@ -1077,9 +1077,46 @@ trigger** on the console's Triggers page: choose the revision, its fixed
 inputs and the schedule or webhook settings, review the write steps and
 authorize them.
 
-When the day of month and day of week are both restricted, a schedule fires
-on either. A field that starts with `*`, such as `*/2`, isn't restricted, so
-`0 9 */2 * mon` fires only on Mondays with odd dates.
+For a calendar schedule, choose **Calendar**, enter the first local date and
+time and an IANA timezone, and optionally enter an RFC 5545 rule. Leave the
+rule blank for one firing. For example, `FREQ=MONTHLY;BYDAY=1MO` runs on the
+first Monday of each month. The start must match the rule. `COUNT=12` limits
+the number of firings, or `UNTIL=20271231T235959Z` sets an inclusive UTC
+end. The two limits cannot be combined. Daily, weekly, monthly and yearly
+rules are supported with intervals up to 366. See the [design](../project/design.md#schedules-and-webhooks)
+for supported fields and bounds.
+
+For weekly rules with `BYSETPOS`, positions in the first week are selected
+from the dates on or after DTSTART. Subsequent weeks use the full week
+starting on `WKST` (Monday by default).
+
+A skipped local time or invalid date, such as 31 February, produces no
+firing and does not count toward COUNT. A repeated local time fires once
+at its first occurrence. An exhausted schedule has no next time. Calendar
+evaluation is limited to 100 years from the start. Choose a new start if
+that limit is reached. If the next occurrence exceeds the limit, the current
+due firing is handled normally and the trigger pauses with `INVALID_SCHEDULE`.
+If the firing queued a run, that run may still execute. The trigger shows it
+as `drainRun`. Pause the trigger again to hold the queued run, or cancel it
+before it starts to clear the drain permission. Edit the schedule with a new
+start before resuming it.
+
+Existing cron schedules remain available under **Legacy cron**. Select
+**Convert compatible cron** when editing one to preserve its pending due
+time and convert a simple daily, weekday or monthly expression. Expressions
+that cannot be converted stay on cron. When both cron day fields are
+restricted, a schedule fires on either. A field starting with `*`, such as
+`*/2`, is unrestricted, so `0 9 */2 * mon` fires only on Mondays with odd
+dates.
+
+API clients can POST a schedule such as
+`{"dtstart":"2027-01-04T09:00","timezone":"Europe/Amsterdam","rrule":"FREQ=MONTHLY;BYDAY=1MO"}`
+in the `schedule` field of `POST /triggers`. Omit `rrule` for one firing.
+The response includes `schedule.next` in UTC, or null when exhausted.
+To convert a stored cron, PATCH `{"schedule":{"migrateCron":true}}` to
+`/triggers/{id}`. MCP clients can use `dtstart`, `timezone` and optional
+`rrule` with `create_schedule`, or `migrate_cron` with `update_trigger`.
+Legacy clients can continue to send `cron` and `timezone`.
 
 A webhook verifies each delivery with an HMAC-SHA256 signature of the body,
 as GitHub sends, or with the secret as a bearer token. The console generates

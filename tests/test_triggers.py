@@ -1222,3 +1222,181 @@ def test_the_console_does_not_save_over_a_newer_trigger_setting(hooks, tmp_path)
     assert current["webhook"]["conditions"] == GITHUB["conditions"]
     assert current["webhook"]["queueLimit"] == 7
     assert current["state"] == "paused"
+
+
+@needs_database
+def test_calendar_firings_exhaustion_and_restart(tmp_path):
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    trigger = service.triggers.create(TOKEN, {
+        "recipe": RECIPE, "revision": published["revision"], "approval": reviewed,
+        "inputs": INPUTS,
+        "schedule": {"dtstart": "2026-12-21T09:00", "timezone": "UTC", "rrule": "FREQ=DAILY;COUNT=2"},
+    })
+    clock.moment = at("2026-12-21T09:00:02+00:00")
+    [first] = service.triggers.fire_due()
+    assert first["outcome"] == "started"
+    assert service.triggers.fire_due() == []
+    clock.moment = at("2026-12-22T09:00:02+00:00")
+    [second] = service.triggers.fire_due()
+    assert second["code"] == "PREVIOUS_RUN_UNFINISHED"
+    assert service.triggers.get(TOKEN, trigger["id"])["schedule"]["next"] is None
+    assert service.triggers.fire_due() == []
+
+
+@needs_database
+def test_calendar_limit_preserves_current_firing_and_pauses(tmp_path):
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    trigger = service.triggers.create(TOKEN, {
+        "recipe": RECIPE, "revision": published["revision"], "approval": reviewed,
+        "inputs": INPUTS,
+        "schedule": {"dtstart": "2026-12-21T09:00", "timezone": "UTC",
+                     "rrule": "FREQ=YEARLY;INTERVAL=101;COUNT=2"},
+    })
+    clock.moment = at("2026-12-21T09:00:01+00:00")
+    [firing] = service.triggers.fire_due()
+    assert firing["outcome"] == "started" and firing["due"] == "2026-12-21T09:00:00+00:00"
+    assert service.get_run(TOKEN, firing["run"])["state"] == "queued"
+    current = service.triggers.get(TOKEN, trigger["id"])
+    assert current["lastRun"] == firing["run"]
+    assert current["state"] == "paused" and current["pausedReason"] == "INVALID_SCHEDULE"
+    assert current["drainRun"] == firing["run"]
+    assert current["schedule"]["next"] is None
+    assert service.triggers.fire_due() == []
+    [event] = events(service)
+    assert event["trigger"] == trigger["id"] and event["code"] == "INVALID_SCHEDULE"
+
+
+@needs_database
+def test_cancel_queued_calendar_drain_clears_permission(tmp_path):
+    from orcheo.background import Publications
+
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    trigger = service.triggers.create(TOKEN, {
+        "recipe": RECIPE, "revision": published["revision"], "approval": reviewed,
+        "inputs": INPUTS,
+        "schedule": {"dtstart": "2026-12-21T09:00", "timezone": "UTC",
+                     "rrule": "FREQ=YEARLY;INTERVAL=101;COUNT=2"},
+    })
+    clock.moment = at("2026-12-21T09:00:01+00:00")
+    [firing] = service.triggers.fire_due()
+    current = service.triggers.get(TOKEN, trigger["id"])
+    assert current["drainRun"] == firing["run"]
+    reader = "reader-token-" + new_id()
+    service.change_grant(TOKEN, "reader", ["read"], reader)
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        service.cancel(reader, firing["run"])
+    assert service.triggers.get(TOKEN, trigger["id"])["drainRun"] == firing["run"]
+
+    assert service.cancel(TOKEN, firing["run"])["state"] == "cancelled"
+    paused = service.triggers.get(TOKEN, trigger["id"])
+    assert paused["state"] == "paused" and paused["pausedReason"] == "INVALID_SCHEDULE"
+    assert "drainRun" not in paused
+    assert Publications(service.storage).lease() is None
+    worker = Worker(service, synthetic=True)
+    with worker.ownership():
+        assert not worker.run_once(firing["run"])
+
+
+@needs_database
+def test_manual_pause_revokes_calendar_drain(tmp_path):
+    from orcheo.background import Publications
+
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    trigger = service.triggers.create(TOKEN, {
+        "recipe": RECIPE, "revision": published["revision"], "approval": reviewed,
+        "inputs": INPUTS,
+        "schedule": {"dtstart": "2026-12-21T09:00", "timezone": "UTC",
+                     "rrule": "FREQ=YEARLY;INTERVAL=101;COUNT=2"},
+    })
+    clock.moment = at("2026-12-21T09:00:01+00:00")
+    [firing] = service.triggers.fire_due()
+    publications = Publications(service.storage)
+    assert publications.lease()[0] == firing["run"]
+    paused = service.triggers.update(TOKEN, trigger["id"], {"paused": True})
+    assert paused["pausedReason"] == "PAUSED_BY_CALLER" and "drainRun" not in paused
+    worker = Worker(service, synthetic=True)
+    with worker.ownership():
+        assert not worker.run_once(firing["run"])
+    assert service.get_run(TOKEN, firing["run"])["state"] == "queued"
+
+
+@needs_database
+@pytest.mark.skipif(not os.environ.get("ORCHEO_TEST_REDIS_URL"), reason="requires disposable Redis")
+def test_calendar_limit_firing_executes_through_redis(tmp_path):
+    from orcheo.background import Publications
+    from orcheo.celery_app import BrokerSettings, TASK, create_app, send_run, workspace_queue
+
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    trigger = service.triggers.create(TOKEN, {
+        "recipe": RECIPE, "revision": published["revision"], "approval": reviewed,
+        "inputs": INPUTS,
+        "schedule": {"dtstart": "2026-12-21T09:00", "timezone": "UTC",
+                     "rrule": "FREQ=YEARLY;INTERVAL=101;COUNT=2"},
+    })
+    clock.moment = at("2026-12-21T09:00:01+00:00")
+    [firing] = service.triggers.fire_due()
+    worker = Worker(service, synthetic=True)
+    with worker.ownership():
+        app = create_app(BrokerSettings(os.environ["ORCHEO_TEST_REDIS_URL"]),
+                         run_handler=lambda workspace, run_id: worker.run_once(run_id))
+        app.conf.broker_transport_options = {
+            **app.conf.broker_transport_options, "global_keyprefix": "test_" + new_id() + ":"
+        }
+        publications = Publications(service.storage)
+        assert publications.publish_one(lambda *ids: send_run(app, *ids))
+        with app.connection_for_read() as conn:
+            with conn.SimpleQueue(workspace_queue(service.workspace)) as queue:
+                message = queue.get(block=False)
+                try:
+                    assert message.headers["task"] == TASK
+                    assert message.payload[0] == [service.workspace, firing["run"]]
+                    app.tasks[TASK].run(*message.payload[0])
+                finally:
+                    message.ack()
+        assert not worker.run_once(firing["run"])
+    assert service.get_run(TOKEN, firing["run"])["state"] == "succeeded"
+    assert service.triggers.get(TOKEN, trigger["id"])["state"] == "paused"
+
+
+@needs_database
+def test_calendar_one_off_and_explicit_cron_conversion(tmp_path):
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    trigger = schedule(service, published, reviewed)
+    converted = service.triggers.update(TOKEN, trigger["id"], {"schedule": {"migrateCron": True}})
+    assert converted["schedule"]["next"] == trigger["schedule"]["next"]
+    assert converted["schedule"]["rrule"] == "FREQ=DAILY"
+    once = service.triggers.create(TOKEN, {
+        "recipe": RECIPE, "revision": published["revision"], "approval": reviewed, "inputs": INPUTS,
+        "schedule": {"dtstart": "2026-12-21T08:30", "timezone": "UTC"},
+    })
+    clock.moment = at("2026-12-21T08:30:01+00:00")
+    [firing] = service.triggers.fire_due()
+    assert firing["outcome"] == "started"
+    assert service.triggers.get(TOKEN, once["id"])["schedule"]["next"] is None
+    service.triggers.update(TOKEN, once["id"], {"paused": True})
+    resumed = service.triggers.update(TOKEN, once["id"], {"paused": False})
+    assert resumed["schedule"]["next"] is None
+
+
+@needs_database
+def test_mcp_calendar_schedule_and_updates(hooks):
+    service, published, reviewed, server = hooks
+    service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    failed, created = tool(server, "create_schedule", {
+        "recipe": RECIPE, "revision": published["revision"], "approval": reviewed,
+        "inputs": INPUTS, "dtstart": "2026-12-21T09:00", "timezone": "UTC",
+        "rrule": "FREQ=MONTHLY;BYDAY=3MO",
+    })
+    assert not failed and created["schedule"]["rrule"] == "FREQ=MONTHLY;BYDAY=3MO"
+    failed, changed = tool(server, "update_trigger", {
+        "trigger_id": created["id"], "rrule": None,
+    })
+    assert not failed and "rrule" not in changed["schedule"]
+    failed, _ = tool(server, "update_trigger", {"trigger_id": created["id"], "migrate_cron": True})
+    assert failed

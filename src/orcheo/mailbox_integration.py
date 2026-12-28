@@ -112,10 +112,12 @@ def enroll(url, authorization, workspace):
 
 
 def check_record(record, workspace):
+    if record.get("mailboxPending"):
+        denied()
     origin = protected(record["url"])
     if not origin and "mailbox" not in record:
         return
-    if not origin or record.get("auth") != "token":
+    if not origin or record.get("auth") not in ("token", "oauth"):
         denied()
     parts = urlsplit(record["url"])
     authority = record_authority(record)

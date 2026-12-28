@@ -649,7 +649,7 @@ class MailProvider:
 
     def reply_or_forward(self, client, config, grant, name, args):
         original = self.get_original(client, grant, args["messageId"])
-        if name == "reply_message":
+        if name == "reply_to_email":
             headers = [str(original.get("Reply-To") or original.get("From") or "")]
             if args.get("replyAll"):
                 headers.extend(str(original.get(key, "")) for key in ("To", "Cc"))
@@ -708,7 +708,7 @@ class MailProvider:
                     message.add_attachment(data, maintype=part.get_content_maintype(),
                                            subtype=part.get_content_subtype(), filename=filename)
         result = self.send_composed(client, config, grant, message, recipients, args.get("saveAsDraft", False))
-        if name == "reply_message" and result["status"] == "accepted":
+        if name == "reply_to_email" and result["status"] == "accepted":
             result["originalMarkedAnswered"] = False
             try:
                 folder, generation, uid = self.resolve(client, grant, args["messageId"])
@@ -775,7 +775,7 @@ class MailProvider:
         config = self.config(grant)
         args = arguments
         self.preflight(grant, args)
-        if operation == "send_message":
+        if operation == "send_email":
             message, recipients = self.compose_fields(config, grant, args)
             result = self.send(config, grant, message, recipients)
             if config.get("sentFolder"):
@@ -788,13 +788,13 @@ class MailProvider:
                     result["sentCopy"] = "unknown"
             return result
         with self.imap(config["imap"]) as client:
-            if operation == "list_folders":
+            if operation == "list_email_folders":
                 return {"folders": self.folders(client)}
-            if operation == "search_messages":
+            if operation == "search_emails":
                 return self.search(client, grant, args)
-            if operation == "get_message":
+            if operation == "get_email":
                 return self.read_message(client, grant, args["messageId"], args)
-            if operation == "get_thread":
+            if operation == "get_email_thread":
                 original = self.get_original(client, grant, args["messageId"])
                 mid = str(original.get("Message-ID", ""))
                 if not mid:
@@ -814,7 +814,7 @@ class MailProvider:
                         if identifiers & thread_ids(msg):
                             items.append(self.summary(grant, f, generation, uid.decode(), msg))
                 return {"messages": sorted(items, key=self.message_time)[:args["limit"]]}
-            if operation == "find_contacts":
+            if operation == "find_email_contacts":
                 contacts = {}
                 folders = list(dict.fromkeys(["INBOX", *([config["sentFolder"]] if config.get("sentFolder") else [])]))
                 for f in folders:
@@ -823,7 +823,7 @@ class MailProvider:
                             if args["query"].lower() in (name + " " + addr).lower():
                                 contacts.setdefault(addr, {"email": addr, "name": name, "messages": 0})["messages"] += 1
                 return {"contacts": list(contacts.values())[:args["limit"]]}
-            if operation == "event_details":
+            if operation == "get_email_event_details":
                 message = self.get_original(client, grant, args["messageId"])
                 body = message.get_body(preferencelist=("plain", "html")) if message.is_multipart() else message
                 value = body.get_content() if body and body.get_content_maintype() == "text" else ""
@@ -833,10 +833,10 @@ class MailProvider:
                     if part.get_content_type() == "text/calendar":
                         invites.append(calendar_fields(part.get_content()))
                 return {"urls": urls, "calendarInvites": invites[:5]}
-            if operation in ("read_attachment", "download_attachment"):
+            if operation in ("read_email_attachment", "download_email_attachment"):
                 part, data = self.attachment(client, grant, args["attachmentId"])
                 result = {"filename": str(part.get_filename() or "attachment")[:255], "contentType": part.get_content_type()}
-                if operation == "download_attachment":
+                if operation == "download_email_attachment":
                     result["contentBase64"] = base64.b64encode(data).decode()
                 else:
                     limit = args.get("maxChars", 20000)
@@ -851,12 +851,13 @@ class MailProvider:
                         value = html_text(value)
                     result.update(text=value[:limit], truncated=len(value) > limit)
                 return result
-            if operation in ("mark_messages", "manage_messages"):
-                return self.change_messages(client, config, grant, args, args.get("read") if operation == "mark_messages" else None)
-            if operation == "save_draft":
+            if operation in ("mark_emails_read", "mark_emails_unread", "manage_email_messages"):
+                mark = None if operation == "manage_email_messages" else operation == "mark_emails_read"
+                return self.change_messages(client, config, grant, args, mark)
+            if operation == "save_email_draft":
                 message, _ = self.compose_fields(config, grant, args, draft=True)
                 return self.draft(client, config, message)
-            if operation == "send_draft":
+            if operation == "send_email_draft":
                 folder, _, uid = self.resolve(client, grant, args["messageId"])
                 if folder != config.get("draftsFolder"):
                     raise Refused()
@@ -906,8 +907,8 @@ class MailProvider:
                     except Exception:
                         result["draftRemoved"] = "unknown"
                 return result
-            if operation in ("reply_message", "forward_message"):
+            if operation in ("reply_to_email", "forward_email"):
                 return self.reply_or_forward(client, config, grant, operation, args)
-            if operation == "respond_invitation":
+            if operation == "respond_to_email_invitation":
                 return self.invitation(client, config, grant, args)
         raise Refused()

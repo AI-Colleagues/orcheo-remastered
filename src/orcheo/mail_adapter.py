@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Protocol
@@ -23,6 +24,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from .mailbox_binding import _id, _origin
+from .mail_oauth import MailOAuth, OAuthDenied, OAuthSubject
 
 MAX_REQUEST = 1024 * 1024
 ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", re.ASCII)
@@ -94,6 +96,10 @@ class Grants:
             db.execute("CREATE TABLE IF NOT EXISTS claims (workspace TEXT, mailbox TEXT, "
                        "operation TEXT, key TEXT, digest TEXT NOT NULL, result TEXT, "
                        "PRIMARY KEY(workspace,mailbox,operation,key))")
+            db.execute("CREATE TABLE IF NOT EXISTS oauth_bindings "
+                       "(key TEXT PRIMARY KEY, not_before INTEGER NOT NULL, fresh_auth INTEGER NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS oauth_policies "
+                       "(key TEXT, policy TEXT, PRIMARY KEY(key,policy))")
 
     @contextmanager
     def transaction(self):
@@ -109,9 +115,27 @@ class Grants:
             db.close()
 
     def issue(self, token, grant):
+        self.issue_key(verifier(token), grant)
+
+    def bind(self, subject, grant):
+        self.issue_key(subject.key(), grant, oauth=True)
+
+    def issue_key(self, digest, grant, oauth=False):
         grant.validate()
         record = json.dumps(grant.__dict__, sort_keys=True)
         with self.transaction() as db:
+            previous = None
+            if oauth:
+                previous = db.execute("SELECT record,revoked FROM grants WHERE verifier=?",
+                                      (digest,)).fetchone()
+                if previous:
+                    old = json.loads(previous[0])
+                    if (not previous[1] or (old["workspace"], old["mailbox"], _origin(old["origin"]))
+                            != (grant.workspace, grant.mailbox, _origin(grant.origin))):
+                        raise Refused()
+                if db.execute("SELECT 1 FROM oauth_policies WHERE key=? AND policy=?",
+                              (digest, grant.policy)).fetchone():
+                    raise Refused()
             history = []
             for stored, revoked in db.execute("SELECT record,revoked FROM grants ORDER BY rowid"):
                 old = json.loads(stored)
@@ -134,18 +158,29 @@ class Grants:
             ):
                 raise Refused()
             # A policy change invalidates every older token for this mailbox.
-            for digest, stored in db.execute("SELECT verifier,record FROM grants WHERE revoked=0"):
+            for old_digest, stored in db.execute("SELECT verifier,record FROM grants WHERE revoked=0"):
                 old = json.loads(stored)
                 if ((old["workspace"], old["mailbox"]) == (grant.workspace, grant.mailbox)
                         and old["policy"] != grant.policy):
-                    db.execute("UPDATE grants SET revoked=1 WHERE verifier=?", (digest,))
-            # A token is never reused, including after revocation.
-            db.execute("INSERT INTO grants(verifier,record) VALUES (?,?)",
-                       (verifier(token), record))
+                    db.execute("UPDATE grants SET revoked=1 WHERE verifier=?", (old_digest,))
+            # Keep the latest policy last in history. Only a revoked OAuth
+            # subject can be rebound, and its earlier policies remain recorded.
+            if previous:
+                db.execute("DELETE FROM grants WHERE verifier=?", (digest,))
+            db.execute("INSERT INTO grants(verifier,record) VALUES (?,?)", (digest, record))
+            if oauth:
+                # A rebind must not grant new authority to an older access token.
+                db.execute("INSERT OR REPLACE INTO oauth_bindings VALUES (?,?,?)",
+                           (digest, int(time.time()) + 1, int(previous is not None)))
+                db.execute("INSERT INTO oauth_policies VALUES (?,?)", (digest, grant.policy))
 
     def revoke(self, token):
         with self.transaction() as db:
             db.execute("UPDATE grants SET revoked=1 WHERE verifier=?", (verifier(token),))
+
+    def unbind(self, subject):
+        with self.transaction() as db:
+            db.execute("UPDATE grants SET revoked=1 WHERE verifier=?", (subject.key(),))
 
     @contextmanager
     def authorized(self, token):
@@ -153,8 +188,14 @@ class Grants:
             yield self.lookup(db, token)
 
     def lookup(self, db, token):
-        row = db.execute("SELECT record,revoked FROM grants WHERE verifier=?",
-                         (verifier(token),)).fetchone()
+        key = token.key() if isinstance(token, OAuthSubject) else verifier(token)
+        if isinstance(token, OAuthSubject):
+            binding = db.execute("SELECT not_before,fresh_auth FROM oauth_bindings WHERE key=?", (key,)).fetchone()
+            if not binding or type(token.issued_at) is not int or token.issued_at < binding[0]:
+                raise Refused()
+            if binding[1] and (type(token.authenticated_at) is not int or token.authenticated_at < binding[0]):
+                raise Refused()
+        row = db.execute("SELECT record,revoked FROM grants WHERE verifier=?", (key,)).fetchone()
         if not row or row[1]:
             raise Refused()
         data = json.loads(row[0])
@@ -162,6 +203,8 @@ class Grants:
         data["recipients"] = tuple(data["recipients"])
         grant = Grant(**data)
         grant.validate()
+        if isinstance(token, OAuthSubject) and token.origin and _origin(grant.origin) != token.origin:
+            raise Refused()
         return grant
 
     def call(self, token, provider, name, args):
@@ -174,7 +217,7 @@ class Grants:
         with self.transaction() as db:
             grant = self.lookup(db, token)
             validate_call(grant, name, args)
-            if name not in ("send_message", "save_draft"):
+            if name not in ("send_email", "save_email_draft"):
                 raise Refused()
             scope = (grant.workspace, grant.mailbox, name, key)
             fingerprint = hashlib.sha256(json.dumps(args, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -224,8 +267,8 @@ COMPOSE = {
     "idempotencyKey": {"type": "string", "minLength": 1, "maxLength": 128},
 }
 TOOLS = {
-    "list_folders": (obj({}), True),
-    "search_messages": (obj({"folder": FOLDER, "limit": LIMIT, "cursor": ID,
+    "list_email_folders": (obj({}), True),
+    "search_emails": (obj({"folder": FOLDER, "limit": LIMIT, "cursor": ID,
                              "unread": {"type": "boolean"}, "text": {"type": "string", "maxLength": 200},
                              "hasAttachment": {"type": "boolean"},
                              "subject": {"type": "string", "maxLength": 200},
@@ -234,39 +277,40 @@ TOOLS = {
                              "flagged": {"type": "boolean"}, "answered": {"type": "boolean"},
                              "after": {"type": "string", "format": "date"},
                              "before": {"type": "string", "format": "date"}}, ("folder", "limit")), True),
-    "get_message": (obj({"messageId": ID, "includeHtml": {"type": "boolean"},
+    "get_email": (obj({"messageId": ID, "includeHtml": {"type": "boolean"},
                          "maxBodyChars": {"type": "integer", "minimum": 500, "maximum": 100000}},
                         ("messageId",)), True),
-    "get_thread": (obj({"messageId": ID, "limit": LIMIT}, ("messageId", "limit")), True),
-    "find_contacts": (obj({"query": {"type": "string", "minLength": 2, "maxLength": 200},
+    "get_email_thread": (obj({"messageId": ID, "limit": LIMIT}, ("messageId", "limit")), True),
+    "find_email_contacts": (obj({"query": {"type": "string", "minLength": 2, "maxLength": 200},
                            "limit": LIMIT}, ("query", "limit")), True),
-    "event_details": (obj({"messageId": ID}, ("messageId",)), True),
-    "read_attachment": (obj({"attachmentId": ID, "maxChars": {"type": "integer", "minimum": 500, "maximum": 100000}},
+    "get_email_event_details": (obj({"messageId": ID}, ("messageId",)), True),
+    "read_email_attachment": (obj({"attachmentId": ID, "maxChars": {"type": "integer", "minimum": 500, "maximum": 100000}},
                             ("attachmentId",)), True),
-    "download_attachment": (obj({"attachmentId": ID}, ("attachmentId",)), True),
-    "mark_messages": (obj({"messageIds": {"type": "array", "items": ID, "minItems": 1, "maxItems": 100,
-                                          "uniqueItems": True}, "read": {"type": "boolean"}},
-                          ("messageIds", "read")), False),
-    "manage_messages": (obj({"messageIds": {"type": "array", "items": ID, "minItems": 1, "maxItems": 100,
+    "download_email_attachment": (obj({"attachmentId": ID}, ("attachmentId",)), True),
+    "mark_emails_read": (obj({"messageIds": {"type": "array", "items": ID, "minItems": 1,
+                                             "maxItems": 100, "uniqueItems": True}}, ("messageIds",)), False),
+    "mark_emails_unread": (obj({"messageIds": {"type": "array", "items": ID, "minItems": 1,
+                                               "maxItems": 100, "uniqueItems": True}}, ("messageIds",)), False),
+    "manage_email_messages": (obj({"messageIds": {"type": "array", "items": ID, "minItems": 1, "maxItems": 100,
                                             "uniqueItems": True},
                              "action": {"enum": ["archive", "move", "copy", "flag", "unflag", "delete",
                                                   "junk", "not_junk", "add_labels", "remove_labels", "mark_answered"]},
                              "targetFolder": FOLDER, "labels": {"type": "array", "items": FOLDER, "maxItems": 20},
                              "permanent": {"type": "boolean"}}, ("messageIds", "action")), False),
-    "send_message": (obj(COMPOSE, ("to", "subject", "bodyText")), False),
-    "save_draft": (obj(COMPOSE, ("to", "subject", "bodyText")), False),
-    "send_draft": (obj({"messageId": ID}, ("messageId",)), False),
-    "reply_message": (obj({"messageId": ID, "bodyText": TEXT, "replyAll": {"type": "boolean"},
+    "send_email": (obj(COMPOSE, ("to", "subject", "bodyText")), False),
+    "save_email_draft": (obj(COMPOSE, ("to", "subject", "bodyText")), False),
+    "send_email_draft": (obj({"messageId": ID}, ("messageId",)), False),
+    "reply_to_email": (obj({"messageId": ID, "bodyText": TEXT, "replyAll": {"type": "boolean"},
                             "attachments": ATTACHMENTS, "includeSignature": {"type": "boolean"},
                             "quoteOriginal": {"type": "boolean"}, "saveAsDraft": {"type": "boolean"}},
                            ("messageId", "bodyText")), False),
-    "forward_message": (obj({"messageId": ID, "to": {**RECIPIENTS, "x-literal": True}, "bodyText": TEXT,
+    "forward_email": (obj({"messageId": ID, "to": {**RECIPIENTS, "x-literal": True}, "bodyText": TEXT,
                               "cc": {**RECIPIENTS, "x-literal": True},
                               "bcc": {**RECIPIENTS, "x-literal": True},
                               "includeSignature": {"type": "boolean"},
                               "includeAttachments": {"type": "boolean"}, "saveAsDraft": {"type": "boolean"}},
                              ("messageId", "to")), False),
-    "respond_invitation": (obj({"messageId": ID, "response": {"enum": ["accepted", "declined", "tentative"]},
+    "respond_to_email_invitation": (obj({"messageId": ID, "response": {"enum": ["accepted", "declined", "tentative"]},
                                  "comment": {"type": "string", "maxLength": 1000}},
                                 ("messageId", "response")), False),
 }
@@ -286,12 +330,12 @@ def validate_call(grant, name, args):
     schema, _ = TOOLS[name]
     if not Draft202012Validator(schema, format_checker=FormatChecker()).is_valid(args):
         raise Refused()
-    if name == "manage_messages":
+    if name == "manage_email_messages":
         if args.get("permanent") and args["action"] != "delete":
             raise Refused()
         if args["action"] in ("add_labels", "remove_labels") and not args.get("labels"):
             raise Refused()
-    if name in ("send_message", "save_draft"):
+    if name in ("send_email", "save_email_draft"):
         if any(c in args["subject"] for c in "\r\n"):
             raise Refused()
     if "attachments" in args:
@@ -310,7 +354,7 @@ def validate_call(grant, name, args):
             total += len(data)
             if len(data) > 500000 or total > 500000:
                 raise Refused()
-    if "to" in args and name in ("send_message", "save_draft", "forward_message"):
+    if "to" in args and name in ("send_email", "save_email_draft", "forward_email"):
         allowed = {address(a) for a in grant.recipients}
         if any(address(a) not in allowed for field in ("to", "cc", "bcc") for a in args.get(field, [])):
             raise Refused()
@@ -322,12 +366,24 @@ def execute(provider, grant, name, args):
     return provider.call(grant.mailbox, name, args, grant)
 
 
-def create_app(grants, provider):
+def create_app(grants, provider, oauth=None):
     def token_from(request):
         value = request.headers.get("authorization", "")
         if not value.startswith("Bearer "):
+            if oauth:
+                raise OAuthDenied()
             raise Refused()
-        return value[7:]
+        token = value[7:]
+        return oauth.identity(token) if oauth else token
+
+    def unauthorized():
+        headers = {"Cache-Control": "no-store"}
+        if oauth:
+            headers["WWW-Authenticate"] = oauth.challenge()
+        return Response(status_code=401, headers=headers)
+
+    async def metadata(request):
+        return JSONResponse(oauth.metadata()) if oauth else Response(status_code=404)
 
     async def binding(request: Request):
         from starlette.concurrency import run_in_threadpool
@@ -338,7 +394,7 @@ def create_app(grants, provider):
             value = await run_in_threadpool(read_binding)
             return JSONResponse(value, headers={"Cache-Control": "no-store"})
         except Exception:
-            return Response(status_code=401)
+            return unauthorized()
 
     async def rpc(request: Request):
         # The provider is synchronous. Run it in the thread pool so revocation
@@ -346,7 +402,8 @@ def create_app(grants, provider):
         from starlette.concurrency import run_in_threadpool
 
         try:
-            token = token_from(request)
+            # Introspection is synchronous network I/O. Run it off the event loop.
+            token = await run_in_threadpool(token_from, request)
             body = bytearray()
             async for chunk in request.stream():
                 body.extend(chunk)
@@ -385,26 +442,39 @@ def create_app(grants, provider):
                 return Response(status_code=202)
             return JSONResponse({"jsonrpc": "2.0", "id": message["id"], "result": result},
                                 headers={"Cache-Control": "no-store"})
+        except OAuthDenied:
+            return unauthorized()
         except Refused:
             return Response(status_code=403)
         except Exception:
             # Never include provider exceptions or message content in errors.
             return Response(status_code=503)
 
-    return Starlette(routes=[Route("/.well-known/orcheo-mailbox-binding", binding, methods=["GET"]),
-                             Route("/mcp", rpc, methods=["POST"])])
+    return Starlette(routes=[
+        Route("/.well-known/oauth-protected-resource/mcp", metadata, methods=["GET"]),
+        Route("/.well-known/oauth-protected-resource", metadata, methods=["GET"]),
+        Route("/.well-known/orcheo-mailbox-binding", binding, methods=["GET"]),
+        Route("/mcp", rpc, methods=["POST"]),
+    ])
 
 
 def main():
     parser = argparse.ArgumentParser(description="Operate a separate mailbox adapter")
     parser.add_argument("--grants", required=True, help="Private SQLite grant database")
     commands = parser.add_subparsers(dest="command", required=True)
-    issue = commands.add_parser("issue")
-    for field in ("workspace", "mailbox", "origin", "policy"):
-        issue.add_argument("--" + field, required=True)
-    issue.add_argument("--operation", action="append", required=True, choices=sorted(TOOLS))
-    issue.add_argument("--recipient", action="append", default=[])
+    for command in ("issue", "oauth-bind"):
+        issue = commands.add_parser(command)
+        for field in ("workspace", "mailbox", "origin", "policy"):
+            issue.add_argument("--" + field, required=True)
+        issue.add_argument("--operation", action="append", required=True, choices=sorted(TOOLS))
+        issue.add_argument("--recipient", action="append", default=[])
+        if command == "oauth-bind":
+            issue.add_argument("--issuer", required=True)
+            issue.add_argument("--subject", required=True)
     commands.add_parser("revoke")
+    unbind = commands.add_parser("oauth-unbind")
+    unbind.add_argument("--issuer", required=True)
+    unbind.add_argument("--subject", required=True)
     accounts = commands.add_parser("accounts")
     accounts.add_argument("--config", required=True)
     test = commands.add_parser("test")
@@ -418,6 +488,14 @@ def main():
     serve.add_argument("--port", type=int, default=8750)
     args = parser.parse_args()
     grants = Grants(args.grants)
+    if args.command in ("oauth-bind", "oauth-unbind"):
+        subject = OAuthSubject(args.issuer, args.subject)
+        if args.command == "oauth-bind":
+            grants.bind(subject, Grant(args.workspace, args.mailbox, args.origin, args.policy,
+                                      tuple(args.operation), tuple(args.recipient)))
+        else:
+            grants.unbind(subject)
+        return
     if args.command in ("issue", "revoke"):
         # Enter a high-entropy token generated by the operator's secret manager.
         token = getpass.getpass("Mailbox access token: ")
@@ -444,7 +522,8 @@ def main():
         result = provider.test(settings, args.protocol)
         print(json.dumps(result))
         return
-    uvicorn.run(create_app(grants, provider), host=args.host, port=args.port,
+    oauth = MailOAuth(config["oauth"]) if config.get("oauth") else None
+    uvicorn.run(create_app(grants, provider, oauth), host=args.host, port=args.port,
                 access_log=False, proxy_headers=False)
 
 

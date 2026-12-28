@@ -135,8 +135,8 @@ def test_imap_tls_mailbox_workflows_and_peek(tmp_path, monkeypatch):
                                "usernameEnv": "TEST_IMAP_USER", "passwordEnv": "TEST_IMAP_PASSWORD"}}
             provider = MailProvider({("ws", "box"): config}, b"k" * 32)
             grant = Grant("ws", "box", "https://mail.example.invalid", "v1",
-                          ("search_messages", "get_message", "get_thread", "read_attachment",
-                           "save_draft", "send_draft", "reply_message", "manage_messages"),
+                          ("search_emails", "get_email", "get_email_thread", "read_email_attachment",
+                           "save_email_draft", "send_email_draft", "reply_to_email", "manage_email_messages"),
                           ("sender@example.invalid",))
             sent = []
 
@@ -150,21 +150,21 @@ def test_imap_tls_mailbox_workflows_and_peek(tmp_path, monkeypatch):
                 yield SMTP()
 
             provider.smtp = smtp
-            search = provider.call("box", "search_messages", {"folder": "INBOX", "limit": 1}, grant)
+            search = provider.call("box", "search_emails", {"folder": "INBOX", "limit": 1}, grant)
             mid = search["items"][0]["messageId"]
-            read = provider.call("box", "get_message", {"messageId": mid}, grant)
+            read = provider.call("box", "get_email", {"messageId": mid}, grant)
             assert read["bodyText"].strip() == "Test body"
             assert b"EXAMINE" in commands and b"SELECT" not in commands
             assert len(peek_commands) >= 2
-            assert provider.call("box", "get_thread", {"messageId": mid, "limit": 10}, grant)["messages"]
+            assert provider.call("box", "get_email_thread", {"messageId": mid, "limit": 10}, grant)["messages"]
             attachment = read["attachments"][0]["attachmentId"]
-            assert provider.call("box", "read_attachment", {"attachmentId": attachment}, grant)["text"] == "Text attachment"
-            assert provider.call("box", "reply_message", {"messageId": mid, "bodyText": "Reply"}, grant)["status"] == "accepted"
-            assert provider.call("box", "save_draft", {"to": ["sender@example.invalid"],
+            assert provider.call("box", "read_email_attachment", {"attachmentId": attachment}, grant)["text"] == "Text attachment"
+            assert provider.call("box", "reply_to_email", {"messageId": mid, "bodyText": "Reply"}, grant)["status"] == "accepted"
+            assert provider.call("box", "save_email_draft", {"to": ["sender@example.invalid"],
                                  "subject": "Draft", "bodyText": "Body"}, grant)["status"] == "saved"
-            draft = provider.call("box", "search_messages", {"folder": "Drafts", "limit": 1}, grant)["items"][0]["messageId"]
-            assert provider.call("box", "send_draft", {"messageId": draft}, grant)["draftRemoved"] is True
-            assert provider.call("box", "manage_messages", {"messageIds": [mid], "action": "delete"}, grant)["items"][0]["status"] == "changed"
+            draft = provider.call("box", "search_emails", {"folder": "Drafts", "limit": 1}, grant)["items"][0]["messageId"]
+            assert provider.call("box", "send_email_draft", {"messageId": draft}, grant)["draftRemoved"] is True
+            assert provider.call("box", "manage_email_messages", {"messageIds": [mid], "action": "delete"}, grant)["items"][0]["status"] == "changed"
             assert len(sent) == 2 and folders["Trash"] and not folders["Drafts"]
         finally:
             server.shutdown()

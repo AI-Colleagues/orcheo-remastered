@@ -126,26 +126,27 @@ def test_read_draft_reply_send_and_organize():
     def call(name, **args):
         return execute(provider, grant, name, args)
 
-    assert len(call("list_folders")["folders"]) == 4
-    search = call("search_messages", folder="INBOX", limit=10)
+    assert len(call("list_email_folders")["folders"]) == 4
+    search = call("search_emails", folder="INBOX", limit=10)
     mid = search["items"][0]["messageId"]
-    message = call("get_message", messageId=mid)
+    message = call("get_email", messageId=mid)
     assert message["bodyText"].strip() == "Report text"
     attachment = message["attachments"][0]["attachmentId"]
-    assert call("read_attachment", attachmentId=attachment)["text"] == "attachment text"
-    assert call("download_attachment", attachmentId=attachment)["contentBase64"]
-    assert len(call("get_thread", messageId=mid, limit=10)["messages"]) == 1
+    assert call("read_email_attachment", attachmentId=attachment)["text"] == "attachment text"
+    assert call("download_email_attachment", attachmentId=attachment)["contentBase64"]
+    assert len(call("get_email_thread", messageId=mid, limit=10)["messages"]) == 1
     assert not smtp.sent
-    assert call("mark_messages", messageIds=[mid], read=True)["items"][0]["status"] == "changed"
-    assert call("reply_message", messageId=mid, bodyText="Reply")["status"] == "accepted"
+    assert call("mark_emails_read", messageIds=[mid])["items"][0]["status"] == "changed"
+    assert call("mark_emails_unread", messageIds=[mid])["items"][0]["status"] == "changed"
+    assert call("reply_to_email", messageId=mid, bodyText="Reply")["status"] == "accepted"
     assert len(smtp.sent) == 1
-    assert call("save_draft", to=["allowed@example.invalid"], subject="Draft",
+    assert call("save_email_draft", to=["allowed@example.invalid"], subject="Draft",
                 bodyText="Draft body")["status"] == "saved"
-    draft = call("search_messages", folder="Drafts", limit=10)["items"][0]["messageId"]
-    sent = call("send_draft", messageId=draft)
+    draft = call("search_emails", folder="Drafts", limit=10)["items"][0]["messageId"]
+    sent = call("send_email_draft", messageId=draft)
     assert sent["status"] == "accepted" and sent["draftRemoved"] is True
     assert len(smtp.sent) == 2 and not mailbox.folders["Drafts"]
-    assert call("forward_message", messageId=mid, to=["allowed@example.invalid"])["status"] == "accepted"
+    assert call("forward_email", messageId=mid, to=["allowed@example.invalid"])["status"] == "accepted"
     assert len(smtp.sent) == 3
     invitation = EmailMessage()
     invitation["From"] = "allowed@example.invalid"
@@ -157,10 +158,10 @@ def test_read_draft_reply_send_and_organize():
     )
     mailbox.folders["INBOX"]["2"] = (invitation.as_bytes(policy=policy.SMTP), "")
     invite_id = provider.message_id(grant, "INBOX", "1", "2")
-    assert call("event_details", messageId=invite_id)["calendarInvites"][0]["summary"] == "Meeting"
-    assert call("respond_invitation", messageId=invite_id, response="accepted")["status"] == "accepted"
+    assert call("get_email_event_details", messageId=invite_id)["calendarInvites"][0]["summary"] == "Meeting"
+    assert call("respond_to_email_invitation", messageId=invite_id, response="accepted")["status"] == "accepted"
     assert len(smtp.sent) == 4
-    assert call("manage_messages", messageIds=[mid], action="delete")["items"][0]["status"] == "changed"
+    assert call("manage_email_messages", messageIds=[mid], action="delete")["items"][0]["status"] == "changed"
     assert any("BODY.PEEK" in str(c) for c in mailbox.commands)
 
 
@@ -213,7 +214,7 @@ def test_uncertain_mutations_are_mcp_errors(tmp_path, command, action):
     with TestClient(create_app(grants, provider)) as client:
         response = client.post("/mcp", headers={"Authorization": "Bearer " + token}, json={
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "manage_messages", "arguments": {"messageIds": ids, "action": action}},
+            "params": {"name": "manage_email_messages", "arguments": {"messageIds": ids, "action": action}},
         })
     assert response.status_code == 200 and "private provider detail" not in response.text
     reply = response.json()["result"]
@@ -241,13 +242,13 @@ def test_send_draft_preserves_html_and_attachments():
         yield smtp
 
     provider.imap, provider.smtp = imap, connect_smtp
-    execute(provider, grant, "save_draft", {
+    execute(provider, grant, "save_email_draft", {
         "to": ["allowed@example.invalid"], "subject": "Draft", "bodyText": "Plain",
         "bodyHtml": "<p>Formatted only</p>", "attachments": [{"filename": "a.txt",
         "contentType": "text/plain", "contentBase64": "YXR0YWNoZWQ="}],
     })
     draft = provider.message_id(grant, "Drafts", "1", "1")
-    execute(provider, grant, "send_draft", {"messageId": draft})
+    execute(provider, grant, "send_email_draft", {"messageId": draft})
     message = BytesParser(policy=policy.default).parsebytes(smtp.sent[0][0])
     assert message.get_body(("plain",)).get_content().strip() == "Plain"
     assert message.get_body(("html",)).get_content().strip() == "<p>Formatted only</p>"
@@ -279,12 +280,12 @@ def test_thread_from_reply_includes_ancestors_and_siblings():
 
     provider.imap = imap
     reply = provider.message_id(grant, "INBOX", "1", "2")
-    messages = execute(provider, grant, "get_thread", {"messageId": reply, "limit": 10})["messages"]
+    messages = execute(provider, grant, "get_email_thread", {"messageId": reply, "limit": 10})["messages"]
     assert {m["internetMessageId"] for m in messages} == {
         "<one@example.invalid>", "<reply@example.invalid>", "<sibling@example.invalid>"}
 
 
-@pytest.mark.parametrize("operation", ["get_thread", "find_contacts"])
+@pytest.mark.parametrize("operation", ["get_email_thread", "find_email_contacts"])
 def test_scan_batches_headers_and_bounds_command_count(operation):
     mailbox = Mailbox()
     raw = mailbox.folders["INBOX"]["1"]
@@ -298,16 +299,16 @@ def test_scan_batches_headers_and_bounds_command_count(operation):
         yield mailbox
 
     provider.imap = imap
-    if operation == "get_thread":
+    if operation == "get_email_thread":
         args = {"messageId": provider.message_id(grant, "INBOX", "1", "1"), "limit": 1}
     else:
         args = {"query": "allowed", "limit": 1}
     result = execute(provider, grant, operation, args)
-    assert len(result["messages" if operation == "get_thread" else "contacts"]) == 1
-    if operation == "find_contacts":
+    assert len(result["messages" if operation == "get_email_thread" else "contacts"]) == 1
+    if operation == "find_email_contacts":
         assert result["contacts"][0]["messages"] == 400
     fetches = [c for c in mailbox.commands if c[0] == "FETCH"]
-    assert len(fetches) == 400 // HEADER_BATCH + (2 if operation == "get_thread" else 0)
+    assert len(fetches) == 400 // HEADER_BATCH + (2 if operation == "get_email_thread" else 0)
     batches = [c for c in fetches if "BODY.PEEK[HEADER]<" in c[2]]
     assert len(batches) == 400 // HEADER_BATCH
     assert all(len(c[1].split(",")) <= HEADER_BATCH for c in batches)
@@ -415,7 +416,7 @@ def test_invitation_reply_preserves_instance_and_sequence(recurrence):
 
     provider.imap, provider.smtp = imap, connect_smtp
     mid = provider.message_id(grant, "INBOX", "1", "2")
-    execute(provider, grant, "respond_invitation", {"messageId": mid, "response": "accepted"})
+    execute(provider, grant, "respond_to_email_invitation", {"messageId": mid, "response": "accepted"})
     reply = BytesParser(policy=policy.default).parsebytes(smtp.sent[0][0])
     calendar = next(p for p in reply.walk() if p.get_content_type() == "text/calendar").get_content()
     assert "SEQUENCE:7" in calendar and recurrence in calendar
@@ -423,7 +424,7 @@ def test_invitation_reply_preserves_instance_and_sequence(recurrence):
     bad = message.as_bytes(policy=policy.SMTP).replace(b"SEQUENCE:7", b"SEQUENCE:invalid")
     mailbox.folders["INBOX"]["2"] = (bad, "")
     with pytest.raises(Refused):
-        execute(provider, grant, "respond_invitation", {"messageId": mid, "response": "accepted"})
+        execute(provider, grant, "respond_to_email_invitation", {"messageId": mid, "response": "accepted"})
     assert len(smtp.sent) == 1
 
 

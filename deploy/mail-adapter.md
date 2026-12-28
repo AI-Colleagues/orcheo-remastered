@@ -7,11 +7,11 @@ reviewed Orcheo workflows. The sign-in email sender has no mailbox access.
 ## Configure an installation
 
 Run the adapter on a separate host or in an isolated service account. Terminate
-TLS at a trusted reverse proxy and expose only `/mcp` and
-`/.well-known/orcheo-mailbox-binding`. Forward the Authorization header without
-logging it. Restrict ingress to Orcheo and restrict egress to the reviewed mail
-servers. The adapter requires public mail-server addresses and validates TLS
-hostnames. It pins the checked address for each connection. Private mail
+TLS at a trusted reverse proxy and expose `/mcp`,
+`/.well-known/orcheo-mailbox-binding` and the OAuth protected-resource metadata
+routes. Forward the Authorization header without logging it. Restrict ingress
+to Orcheo and restrict egress to the reviewed mail and identity servers.
+The adapter requires public mail-server addresses and validates TLS hostnames. It pins the checked address for each connection. Private mail
 servers are unsupported.
 
 Create an operator-owned JSON configuration outside the repository. This example
@@ -55,37 +55,93 @@ changed provider account needs a new mailbox ID, token and reviewed connection.
 SMTP supports `ssl` and `starttls`. Folder names must match the provider.
 IMAP folder names and search terms currently require ASCII.
 
-The grant database contains token verifiers, policy records and write claims.
-Keep it on a private local filesystem with restrictive permissions and back it
-up securely. Use one database per installation. Do not copy it between active
-installations. Generate a high-entropy token in a secret manager and enter it
+## Connect with OAuth
+
+Configure a trusted OAuth authorization server for the adapter. Add an
+`oauth` object to the private configuration above, using your own issuer and
+introspection endpoint. These values are examples.
+
+```json
+{
+  "oauth": {
+    "origin": "https://mail.example.invalid",
+    "issuer": "https://identity.example.invalid/realm",
+    "introspectionEndpoint": "https://identity.example.invalid/introspect",
+    "clientId": "mail-resource",
+    "clientSecretEnv": "MAIL_INTROSPECTION_SECRET"
+  }
+}
+```
+
+The issuer must support authorization code with S256 PKCE, refresh tokens,
+and either dynamic client registration or Orcheo's client metadata document.
+Alternatively configure an OAuth client in Orcheo for this server. Configure
+the authorization server to issue access tokens for the exact `/mcp` resource
+with the `mailbox` scope. The authenticated RFC 7662 introspection response must
+include `active`, `iss`, `sub`, `aud`, `iat`, `exp` and `scope`. The
+introspection endpoint must share the issuer's HTTPS origin. Supply the
+introspection client secret through the named environment variable.
+
+An operator binds each issuer and subject to one workspace and mailbox on
+this adapter. Different subjects can connect different mailboxes through the
+same server. The subject comes from the authorization server, never from a
+workflow argument. The operator chooses the allowed tools and recipients.
+
+```sh
+uv run --locked orcheo-mail-adapter --grants /private/mail/grants.sqlite oauth-bind \
+  --issuer https://identity.example.invalid/realm --subject subject-one \
+  --workspace ws_demo --mailbox mbx_ops --origin https://mail.example.invalid \
+  --policy policy_v1 --operation search_emails --operation get_email \
+  --operation send_email --recipient reports@example.invalid
+
+uv run --locked orcheo-mail-adapter --grants /private/mail/grants.sqlite serve \
+  --config /private/mail/config.json
+```
+
+Bind before signing in. The adapter requires a token issued after binding.
+In the Orcheo console, add `https://mail.example.invalid/mcp` with a unique
+package and alias, then sign in through the usual OAuth flow. Orcheo stores
+and refreshes the encrypted token and verifies the mailbox binding before
+listing tools. Repeated connections to the same URL can sign in as different
+subjects. The same connection cannot be retargeted to a different mailbox.
+Select the connection explicitly in each workflow and review writes normally.
+
+The OAuth flow authorizes **Orcheo to the adapter**. The adapter still connects
+to the mail provider using the configured IMAP/SMTP credentials. Gmail or
+Outlook provider OAuth for those protocols is not implemented here.
+
+The grant database contains policy records and write claims. Keep it on a
+private local filesystem with restrictive permissions and back it up securely.
+Use one database per installation. Do not copy it between active installations.
+To revoke a subject, run `oauth-unbind --issuer ... --subject ...` against
+the same grant database. Revoke the authorization-server session as well when
+needed. Rebinding requires a new policy version and a newly issued token with
+`auth_time` after rebinding. Configure the issuer to include `auth_time` in
+introspection and sign in again with a fresh authentication when rebinding.
+Policy changes invalidate older grants for that mailbox and require a new
+Orcheo connection and reviewed revision.
+
+### Static token alternative
+
+Without the `oauth` configuration, the adapter accepts operator-issued static
+bearer tokens. Generate a high-entropy token in a secret manager and enter it
 at the prompt. The token must contain 32–256 URL-safe characters. Do not put
 it in shell history or a configuration file.
 
 ```sh
 uv run --locked orcheo-mail-adapter --grants /private/mail/grants.sqlite issue \
   --workspace ws_demo --mailbox mbx_ops --origin https://mail.example.invalid \
-  --policy policy_v1 --operation search_messages --operation get_message \
-  --operation send_message --recipient reports@example.invalid
-
-uv run --locked orcheo-mail-adapter --grants /private/mail/grants.sqlite serve \
-  --config /private/mail/config.json
+  --policy policy_v1 --operation search_emails --operation get_email \
+  --operation send_email --recipient reports@example.invalid
 ```
 
 Configure `ORCHEO_MAILBOX_ADAPTERS` on both the Orcheo API and worker before
-enrolling the connection. The value is operator configuration and must match
-the adapter's origin and the intended workspace and mailbox.
+enrolling either connection type. The value is operator configuration and must
+match the adapter's origin and intended workspace and mailbox.
 
 ```json
 {"https://mail.example.invalid": {"ws_demo": ["mbx_ops"]}}
 ```
-
-In the Orcheo console, add the remote server at the exact `/mcp` URL with the
-mailbox token and a unique package and alias. The API verifies the binding
-before storing the encrypted token. Review the listed tools and select the
-connection explicitly in each workflow step. Publish and authorize writes
-through the normal revision and run approval flow. Use synthetic fixtures for
-offline testing. No mail is sent by publication or fixture testing.
 
 ## Administer accounts and grants
 
@@ -107,7 +163,7 @@ connection and revoke its tokens before removing the account. There is no
 mutable default mailbox. Connection aliases are display names and cannot
 retarget an existing revision.
 
-For credential rotation, issue a new token with the same mailbox, policy
+For static token rotation, issue a new token with the same mailbox, policy
 version and permissions. Replace the token in the existing Orcheo connection,
 then revoke the old token. Changing permissions or recipients requires a new
 policy version. Issuing that version revokes older grants for the mailbox.
@@ -137,7 +193,7 @@ checked against the same allowlist. Review the message source and the entire
 allowlist before approving a derived-recipient operation. Forwarded attachments
 are size limited. Bcc is omitted from outgoing headers.
 
-Optional idempotency keys on `send_message` and `save_draft` are scoped to
+Optional idempotency keys on `send_email` and `save_email_draft` are scoped to
 workspace, mailbox and operation. An interrupted claim blocks replay. Claims
 are retained in the grant database until an operator reconciles them. Never
 remove a claim to retry an uncertain send without checking the provider.
@@ -178,22 +234,19 @@ scan to fail. New arrivals can be found with a fresh search.
 
 | Legacy tool | Remastered operation |
 | --- | --- |
-| `list_email_accounts` | `list_connections` shows enrolled mailbox IDs and aliases. The adapter's `accounts` command lists configured accounts. |
+| `list_email_accounts` | `list_connections` shows enrolled connections. The adapter's `accounts` command lists configured accounts. |
 | `open_email_settings`, `get_email_account_settings`, `save_email_account`, `test_email_account`, `delete_email_account` | Operator configuration, `accounts`, `test`, and grant revocation replace the private form. |
 | `set_default_email_account` | Select a connection explicitly in each workflow. Defaults are intentionally unavailable. |
-| `list_email_folders` | `list_folders` |
-| `search_emails` | `search_messages` |
-| `get_email`, `get_email_thread` | `get_message`, `get_thread` |
-| `find_email_contacts`, `get_email_event_details` | `find_contacts`, `event_details` |
-| `read_email_attachment`, `download_email_attachment` | `read_attachment`, `download_attachment` |
-| `mark_emails_read`, `mark_emails_unread` | `mark_messages` with `read` set to true or false |
-| `manage_email_messages` | `manage_messages` |
-| `save_email_draft`, `send_email_draft`, `send_email` | `save_draft`, `send_draft`, `send_message` |
-| `reply_to_email`, `forward_email`, `respond_to_email_invitation` | `reply_message`, `forward_message`, `respond_invitation` |
-| `list_scheduled_emails`, `cancel_scheduled_email` | List or pause the corresponding workflow trigger. Inspect and cancel any queued run separately. |
+| `list_email_folders`, `search_emails`, `get_email`, `get_email_thread` | Same names on the adapter. |
+| `find_email_contacts`, `get_email_event_details`, `read_email_attachment`, `download_email_attachment` | Same names on the adapter. |
+| `mark_emails_read`, `mark_emails_unread`, `manage_email_messages` | Same names on the adapter. |
+| `save_email_draft`, `send_email_draft`, `send_email`, `reply_to_email`, `forward_email`, `respond_to_email_invitation` | Same names on the adapter. |
+| `list_scheduled_emails` | List the corresponding workflow triggers. |
+| `cancel_scheduled_email` | Pause or delete the corresponding trigger. Inspect and cancel queued runs separately. |
 
-Tool names and result shapes differ from the legacy API. The adapter uses
-explicit connections and opaque IDs, and provides no account or workspace
-selector in tool arguments. A legacy scheduled message must be reconciled
-before an operator creates a replacement schedule. The adapter does not import
-legacy pending jobs or their idempotency keys.
+The 17 operation names are preserved. Argument and result shapes can differ
+from the legacy API. The adapter uses explicit connections and opaque IDs,
+and provides no account or workspace selector in tool arguments. A legacy
+scheduled message must be reconciled before an operator creates a replacement
+schedule. The adapter does not import legacy pending jobs or their idempotency
+keys.

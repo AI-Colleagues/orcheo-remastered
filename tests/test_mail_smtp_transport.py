@@ -74,7 +74,7 @@ def test_smtp_tls_delivers_only_to_approved_envelope(tmp_path, monkeypatch):
         monkeypatch.setattr("orcheo.mail_provider.public_socket",
                             lambda host, port, timeout: socket.create_connection(server.server_address, timeout))
         provider = MailProvider({}, b"k" * 32)
-        grant = Grant("ws", "box", "https://mail.example.invalid", "v1", ("send_message",),
+        grant = Grant("ws", "box", "https://mail.example.invalid", "v1", ("send_email",),
                       ("visible@example.invalid", "blind@example.invalid"))
         config = {"address": "owner@example.invalid",
                   "smtp": {"host": "127.0.0.1", "port": server.server_address[1], "tls": "ssl",

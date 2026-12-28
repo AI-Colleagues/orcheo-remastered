@@ -1496,8 +1496,16 @@ binding and revocation as described below. No direct mailbox facade is provided.
 
 The separately hosted [mailbox adapter](email-adapter-contract.md) exposes
 IMAP and SMTP operations over Streamable HTTP. Its SQLite grant database
-stores token verifiers and immutable mailbox policy records. A database write
-lock fences revocation against provider operations. Durable claims prevent
+stores token verifiers, OAuth subject bindings and immutable mailbox policy
+records. The adapter can advertise OAuth protected-resource metadata for a
+configured external authorization server. It validates each access token by
+authenticated introspection, checking issuer, audience, expiry, issue time,
+scope and subject. Operators bind each subject to a mailbox and policy before
+sign-in. A new binding requires a newly issued token. Orcheo uses its existing
+OAuth client flow and verifies the mailbox binding before saving credentials.
+Different subjects can connect to different mailboxes at the same origin.
+The 17 legacy mailbox operation names are preserved in the adapter catalog.
+A database write lock fences revocation against provider operations. Durable claims prevent
 automatic replay of interrupted keyed sends and drafts. Signed IDs bind
 messages and attachments to the workspace, mailbox and UID generation.
 Batch IMAP mutations return an MCP error if any item fails or has an uncertain

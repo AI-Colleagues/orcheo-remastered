@@ -56,13 +56,13 @@ def test_authenticated_binding_and_cross_workspace(setup):
                         headers={"Authorization": "Bearer " + TOKEN}).json()
     assert result == {"workspaceId": "ws_one", "mailboxId": "mb_one",
                       "adapterOrigin": ORIGIN, "adapterPolicyVersion": "v1"}
-    assert rpc(client, TOKEN, "search_messages", {"folder": "INBOX", "limit": 1,
+    assert rpc(client, TOKEN, "search_emails", {"folder": "INBOX", "limit": 1,
                                                  "account_id": "mb_two"}).status_code == 403
     assert not provider.calls
-    assert rpc(client, OTHER, "list_folders", {}).status_code == 200
+    assert rpc(client, OTHER, "list_email_folders", {}).status_code == 200
     assert provider.calls[0][:2] == ("ws_two", "mb_two")
     grants.revoke(OTHER)
-    assert rpc(client, OTHER, "list_folders", {}).status_code == 403
+    assert rpc(client, OTHER, "list_email_folders", {}).status_code == 403
     assert len(provider.calls) == 1
 
 
@@ -70,19 +70,19 @@ def test_recipient_checks_and_durable_claims(setup):
     grants, provider, client = setup
     args = {"to": ["allowed@example.invalid"], "subject": "Test", "bodyText": "Synthetic",
             "idempotencyKey": "request-1"}
-    assert rpc(client, TOKEN, "send_message", {**args, "bcc": ["other@example.invalid"]}).status_code == 403
-    assert rpc(client, TOKEN, "send_message", {**args, "subject": "bad\r\nBcc: x"}).status_code == 403
-    assert rpc(client, TOKEN, "send_message", args).status_code == 200
-    assert rpc(client, TOKEN, "send_message", args).status_code == 200
-    assert rpc(client, TOKEN, "send_message", {**args, "bodyText": "changed"}).status_code == 403
+    assert rpc(client, TOKEN, "send_email", {**args, "bcc": ["other@example.invalid"]}).status_code == 403
+    assert rpc(client, TOKEN, "send_email", {**args, "subject": "bad\r\nBcc: x"}).status_code == 403
+    assert rpc(client, TOKEN, "send_email", args).status_code == 200
+    assert rpc(client, TOKEN, "send_email", args).status_code == 200
+    assert rpc(client, TOKEN, "send_email", {**args, "bodyText": "changed"}).status_code == 403
     assert len(provider.calls) == 1
     provider.failure = True
     second = {**args, "idempotencyKey": "request-2"}
-    response = rpc(client, TOKEN, "send_message", second)
+    response = rpc(client, TOKEN, "send_email", second)
     assert response.status_code == 503
     assert "private provider failure" not in response.text
     provider.failure = False
-    assert rpc(client, TOKEN, "send_message", second).status_code == 403
+    assert rpc(client, TOKEN, "send_email", second).status_code == 403
     assert len(provider.calls) == 2
 
 
@@ -101,7 +101,7 @@ def test_revoke_waits_for_started_operation(setup):
         revoked.set()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        running = pool.submit(grants.call, TOKEN, Blocking(), "list_folders", {})
+        running = pool.submit(grants.call, TOKEN, Blocking(), "list_email_folders", {})
         assert started.wait(5)
         revoking = pool.submit(revoke)
         assert not revoked.wait(0.1)
@@ -109,7 +109,7 @@ def test_revoke_waits_for_started_operation(setup):
         running.result(5)
         revoking.result(5)
     with pytest.raises(Refused):
-        grants.call(TOKEN, Blocking(), "list_folders", {})
+        grants.call(TOKEN, Blocking(), "list_email_folders", {})
 
 
 def test_ids_are_bound_to_workspace_mailbox_and_kind():
@@ -137,7 +137,7 @@ def test_foreign_id_rejected_before_fetch():
         provider.resolve(NoCalls(), grant(), identifier)
     provider.imap = lambda *a: pytest.fail("foreign ID opened an IMAP connection")
     with pytest.raises(Refused):
-        provider.call("mb_one", "get_message", {"messageId": identifier}, grant())
+        provider.call("mb_one", "get_email", {"messageId": identifier}, grant())
 
 
 def test_binding_enrollment_and_dispatch(monkeypatch):
@@ -182,7 +182,7 @@ def test_private_dns_is_rejected(monkeypatch):
 
 
 @contextmanager
-def tls_adapter(tmp_path, monkeypatch, workspace, operations=("list_folders",), recipients=()):
+def tls_adapter(tmp_path, monkeypatch, workspace, operations=("list_email_folders",), recipients=(), oauth_factory=None):
     """Exercise the actual Orcheo HTTP client against the synthetic adapter."""
     import ipaddress
     import socket
@@ -214,7 +214,8 @@ def tls_adapter(tmp_path, monkeypatch, workspace, operations=("list_folders",), 
     grants = Grants(tmp_path / "grants.sqlite")
     grants.issue(TOKEN, Grant(workspace, "mb_one", origin, "v1", operations, recipients))
     provider = Fake()
-    server = uvicorn.Server(uvicorn.Config(create_app(grants, provider), ssl_certfile=str(pem),
+    oauth = oauth_factory(origin, grants) if oauth_factory else None
+    server = uvicorn.Server(uvicorn.Config(create_app(grants, provider, oauth), ssl_certfile=str(pem),
                                           log_config=None, access_log=False))
     thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
     thread.start()
@@ -243,11 +244,11 @@ def test_real_mcp_transport_with_local_tls(tmp_path, monkeypatch):
         session = HTTPSession(url, StaticAuth(TOKEN))
         try:
             tools = session.list_tools()
-            session.prepare({"mail.list_folders": fingerprint(tools["list_folders"])},
-                            {"mail.list_folders": {}})
-            handle = session.send_call("mail.list_folders", {})
-            assert session.call_result(handle, "mail.list_folders") == {"status": "accepted"}
-            assert provider.calls[0][:3] == ("ws_one", "mb_one", "list_folders")
+            session.prepare({"mail.list_email_folders": fingerprint(tools["list_email_folders"])},
+                            {"mail.list_email_folders": {}})
+            handle = session.send_call("mail.list_email_folders", {})
+            assert session.call_result(handle, "mail.list_email_folders") == {"status": "accepted"}
+            assert provider.calls[0][:3] == ("ws_one", "mb_one", "list_email_folders")
             grants.revoke(TOKEN)
             with pytest.raises(Diagnostic):
                 integration.dispatch(record, "ws_one", "Bearer " + TOKEN)
@@ -261,15 +262,15 @@ def test_policy_rotation_invalidates_old_tokens(tmp_path):
     grants.issue(TOKEN, first)
     grants.issue(OTHER, first)
     changed = Grant(first.workspace, first.mailbox, first.origin, "v2",
-                    ("list_folders",), ())
+                    ("list_email_folders",), ())
     grants.issue("c" * 40, changed)
     with pytest.raises(Refused):
-        grants.call(TOKEN, Fake(), "list_folders", {})
+        grants.call(TOKEN, Fake(), "list_email_folders", {})
     with pytest.raises(Refused):
         grants.issue("d" * 40, first)
     with pytest.raises(Refused):
         grants.issue("e" * 40, Grant(first.workspace, first.mailbox, first.origin, "v2",
-                                      ("send_message",), ()))
+                                      ("send_email",), ()))
     grants.revoke("c" * 40)
     with pytest.raises(Refused):
         grants.issue("f" * 40, changed)
@@ -333,7 +334,7 @@ def test_derived_recipient_rejected_before_send():
     provider.get_original = lambda *a: message
     with pytest.raises(Refused):
         provider.reply_or_forward(None, {"address": "own@example.invalid"}, grant(),
-                                  "reply_message", {"messageId": "id", "bodyText": "Reply"})
+                                  "reply_to_email", {"messageId": "id", "bodyText": "Reply"})
 
 
 def test_pdf_extraction_is_bounded():
@@ -362,7 +363,7 @@ def test_mailbox_workflow_with_database(tmp_path, monkeypatch):
     from pathlib import Path
     source = (Path(__file__).resolve().parents[1]
               / "project/examples/mail_report.py").read_text()
-    with tls_adapter(tmp_path, monkeypatch, service.workspace, ("send_message",),
+    with tls_adapter(tmp_path, monkeypatch, service.workspace, ("send_email",),
                      ("reports@example.invalid",)) as (origin, grants, provider):
         connection = service.remotes.add(operator, origin + "/mcp", "mail_ops", "ops-mail", TOKEN)
         candidate = service.resolve(operator, "mail-report", source, "new")
@@ -371,7 +372,7 @@ def test_mailbox_workflow_with_database(tmp_path, monkeypatch):
         fixture = {"success.json": {
             "inputs": {"summary": "Synthetic report"},
             "steps": {"notify": {
-                "expectTarget": {"tool": "mail_ops.send_message", "connection": "ops-mail",
+                "expectTarget": {"tool": "mail_ops.send_email", "connection": "ops-mail",
                                  "connectionId": connection["id"]},
                 "expectArgs": {"to": ["reports@example.invalid"], "subject": "Daily report",
                                "bodyText": "Synthetic report"},

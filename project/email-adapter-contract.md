@@ -1,5 +1,13 @@
 # Email adapter hosting and authorization contract
 
+The implemented interface preserves the 17 legacy mailbox operation names.
+OAuth enrollment uses an external authorization server and operator-bound
+subjects, as described in the [operator guide](../deploy/mail-adapter.md).
+Account administration and scheduled sends use the separate control and
+trigger interfaces. The sections below retain the original inventory and
+proposals for context.
+
+
 **Status** Implemented as a separately hosted adapter and integrated remote
 connection. The sections below retain the original design and acceptance
 criteria. See the [operator guide](../deploy/mail-adapter.md) for the actual
@@ -15,8 +23,9 @@ mailbox integration.
 Operate a separately deployed HTTPS Streamable HTTP MCP mailbox adapter.
 Its operator owns the provider connection, IMAP/SMTP or provider credentials,
 mailbox allowlist, recipient policy, protocol timeouts and secret storage.
-Orcheo is a client of that adapter, using a remote connection with a
-mailbox-specific static access token. The adapter does not share the Orcheo
+Orcheo is a client of that adapter, using a remote connection with OAuth or
+a mailbox-specific static access token. OAuth subjects are bound to mailboxes
+by the adapter operator. The adapter does not share the Orcheo
 database or host filesystem. Deploy it behind TLS with a fixed, reviewed
 origin and restrict egress to approved provider endpoints. The adapter must
 validate TLS identity and protect against private-address access and DNS
@@ -113,7 +122,8 @@ through the same authorization, revision and write gates, or define an
 equivalent per-operation approval and durable dispatch contract. It must not
 forward raw calls with a workspace credential.
 
-The following are proposed examples, not available tools or API routes.
+The following examples illustrate the adapter boundary. The operator guide
+describes the implemented enrollment commands.
 Non-secret enrollment metadata might look like this:
 
 ```json
@@ -123,7 +133,7 @@ Non-secret enrollment metadata might look like this:
   "adapterOrigin": "https://mail-adapter.example.invalid",
   "mailboxId": "mbx_ops",
   "policyVersion": "mail_policy_1",
-  "operations": ["search_messages", "get_message", "send_message"],
+  "operations": ["search_emails", "get_email", "send_email"],
   "allowedRecipients": ["reports@example.invalid"]
 }
 ```
@@ -154,7 +164,7 @@ caller-supplied header can select a different one.
   "id": 1,
   "method": "tools/call",
   "params": {
-    "name": "send_message",
+    "name": "send_email",
     "arguments": {
       "to": ["reports@example.invalid"],
       "subject": "Daily report",
@@ -164,13 +174,13 @@ caller-supplied header can select a different one.
 }
 ```
 
-This illustrates the future adapter interface. Agents cannot call this
+This illustrates the adapter interface. Agents cannot call this
 endpoint through Orcheo's MCP server directly.
 
 ```python
 from orcheo import END, START, Input, StateGraph, state, tool
 
-send = tool("mail_ops.send_message", connection="ops-mail")
+send = tool("mail_ops.send_email", connection="ops-mail")
 graph = StateGraph(inputs={"summary": Input(str, min_length=1)})
 graph.add_node("notify", send(
     to=["reports@example.invalid"], subject="Daily report", bodyText=state.summary
@@ -186,7 +196,7 @@ connection alias. A synthetic fixture step would contain the following fields.
 ```json
 {
   "expectTarget": {
-    "tool": "mail_ops.send_message",
+    "tool": "mail_ops.send_email",
     "connection": "ops-mail",
     "connectionId": "conn_mail_ops"
   },

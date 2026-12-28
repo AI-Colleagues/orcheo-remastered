@@ -82,6 +82,13 @@ MIRRORED = ("integer", "string", "boolean")
 SAFE_INTEGER = 2**53 - 1
 
 
+class CallNotSent(Diagnostic):
+    """The prepared call was rejected before the HTTP request began."""
+
+    def __init__(self, cause):
+        super().__init__(exit_code=cause.exit_code, **cause.data)
+
+
 class Unauthorized(Diagnostic):
     """The server answered 401. `challenge` is its WWW-Authenticate value,
     which stays out of the diagnostic."""
@@ -120,8 +127,8 @@ def check_url(url, *, code="INVALID_REMOTE_URL"):
         or len(url) > 2048
         or parts.scheme not in ("https", "http")
         or not parts.hostname
-        or parts.username
-        or parts.password
+        or parts.username is not None
+        or parts.password is not None
         or parts.fragment
         or any(c.isspace() for c in url)
     ):
@@ -129,6 +136,14 @@ def check_url(url, *, code="INVALID_REMOTE_URL"):
     if parts.scheme == "http" and not loopback(parts.hostname):
         raise Diagnostic("HTTPS_REQUIRED")
     del port
+    return parts
+
+
+def check_connection_url(url):
+    """Connection URLs are returned to readers, so they cannot carry queries."""
+    parts = check_url(url)
+    if "?" in url or "#" in url:
+        raise Diagnostic("INVALID_REMOTE_URL")
     return parts
 
 
@@ -987,6 +1002,7 @@ class HTTPSession:
         self.checked = {}
         self.call = None
         self.call_header = None
+        self.call_version = ...
         self.lock = threading.Lock()
         try:
             self.negotiate()
@@ -1046,12 +1062,18 @@ class HTTPSession:
     def header(self):
         return self.auth.header() if self.auth is not None else None
 
-    def send(self, conn, method, message, authorization, path=None):
-        """Begin one request. Raises before anything is sent only when the
-        connection is already unusable."""
+    def send(self, conn, method, message, authorization, path=None, *,
+             prepared_call=False, version=...):
+        """Begin one request, marking a rejected call preflight as unsent."""
         body = canonical(message) if message is not None else None
         if body is not None and len(body) > MAX_BYTES:
             raise Diagnostic("PAYLOAD_LIMIT")
+        try:
+            self.validate_header(authorization, version)
+        except Diagnostic as exc:
+            if prepared_call:
+                raise CallNotSent(exc) from None
+            raise
         try:
             headers = self.headers(authorization, message)
             conn.request(method, path or self.answered, body, headers)
@@ -1059,6 +1081,11 @@ class HTTPSession:
             raise Diagnostic("MCP_SEND_TIMEOUT") from None
         except (OSError, http.client.HTTPException):
             raise Diagnostic("MCP_TRANSPORT_LOST") from None
+
+    def validate_header(self, authorization, version=...):
+        validate = getattr(self.auth, "validate_header", None)
+        if validate is not None:
+            validate(authorization, version)
 
     def open(self, conn):
         """Read the status line and headers of the answer on `conn`."""
@@ -1213,22 +1240,27 @@ class HTTPSession:
         self.next_id += 1
         id = self.next_id
         message = self.message(method, params, id)
+        versioned = getattr(self.auth, "header_with_version", None)
+        if versioned is None:
+            authorization, version = self.header(), None
+        else:
+            authorization, version = versioned()
         try:
-            exchange = self.post(message, authorization=self.header())
+            exchange = self.post(message, authorization=authorization)
             if method == "initialize":
                 self.session_id = exchange.response.getheader("Mcp-Session-Id")
             return self.settle(exchange, id)
         except Unauthorized:
-            if self.auth is None or not retry:
+            if self.auth is None:
                 raise
-            if not self.auth.refresh():
-                self.auth.required()
+            if not retry:
+                self.auth.required(version) if versioned else self.auth.required()
                 raise Diagnostic("SIGN_IN_REQUIRED") from None
-            try:
-                return self.request(method, params, retry=False)
-            except Unauthorized:
-                self.auth.required()
+            refreshed = self.auth.refresh(version) if versioned else self.auth.refresh()
+            if not refreshed:
+                self.auth.required(version) if versioned else self.auth.required()
                 raise Diagnostic("SIGN_IN_REQUIRED") from None
+            return self.request(method, params, retry=False)
 
     def notify(self, method, params=None):
         exchange = self.post(
@@ -1390,7 +1422,11 @@ class HTTPSession:
             qualified: self.check_input(qualified, args)
             for qualified, args in (arguments or {}).items()
         }
-        self.call_header = self.header()
+        prepared_header = getattr(self.auth, "header_with_version", None)
+        if prepared_header is None:
+            self.call_header, self.call_version = self.header(), ...
+        else:
+            self.call_header, self.call_version = prepared_header()
         self.call = self.connect()
 
     def prepared_header(self):
@@ -1436,10 +1472,13 @@ class HTTPSession:
             raise Diagnostic("MCP_VERIFICATION_INVALIDATED")
         if time.monotonic() >= self.deadline:
             raise Diagnostic("MCP_SESSION_DEADLINE")
+        # The worker holds the workspace lock through the send. A disconnect
+        # committed since prepare must invalidate even an already prepared header.
+        self.validate_header(self.call_header, self.call_version)
 
     def send_call(self, qualified, args):
-        """Begin sending the call on the prepared connection. Anything that
-        fails from here on leaves a write's outcome unknown."""
+        """Begin sending on the prepared connection. A rejected header
+        preflight is unsent; other send failures may leave the outcome unknown."""
         self.next_id += 1
         id = self.next_id
         conn, self.call = self.call, None
@@ -1449,7 +1488,8 @@ class HTTPSession:
         # One deadline for sending the call and reading its reply.
         conn.deadline = self.until()
         try:
-            self.send(conn, "POST", message, self.call_header)
+            self.send(conn, "POST", message, self.call_header, prepared_call=True,
+                      version=self.call_version)
         except BaseException:
             conn.close()
             raise

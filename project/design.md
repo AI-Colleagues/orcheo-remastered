@@ -823,6 +823,10 @@ call as it does for any client. It has two transports:
 | `search_nodes`, `show_node` | `orcheo nodes search`, `orcheo nodes show`, including the workspace's remote tools when the server can reach the API |
 | `validate_workflow`, `preview_workflow`, `test_workflow` | `orcheo validate`, `orcheo preview`, `orcheo test` |
 | `workspace_status`, `list_connections` | `GET /workspace`, `GET /connections` |
+| `list_connection_tools` | `GET /connections/{connection}/tools` |
+| `probe_remote_server`, `add_remote_connection` | `POST /connections/remote/probe`, `POST /connections/remote` or `POST /connections` for credential-free declarations |
+| `update_remote_connection`, `refresh_remote_connection` | `PATCH /connections/{connection}`, `POST /connections/{connection}/refresh` |
+| `disconnect_remote_connection`, `remove_remote_connection` | `POST /connections/{connection}/disconnect`, `POST /connections/{connection}/remote/remove` |
 | `list_workflows`, `list_revisions`, `get_revision`, `preview_revision` | `GET /workflows`, `GET /workflows/{id}/revisions`, `GET /workflows/{id}/revisions/{revision}`, its `POST .../preview` |
 | `list_runs`, `get_run`, `cancel_run` | `GET /runs`, `GET /runs/{id}` with an optional wait of up to 60 seconds, `POST /runs/{id}/cancel` |
 | `list_events` | `GET /events` with an optional wait of up to 60 seconds |
@@ -842,8 +846,9 @@ the next step. The tool list follows the caller's permissions, so a
 read-only agent never sees publish or execute tools. The stdio server computes
 it once at startup, and the endpoint on each request. Fixture guidance tells
 agents to take expected connection IDs from the reviewed connections, never
-from the lock under test. Agents cannot add connections or sign in to
-remote servers, which need a person in the console. Grant changes, server
+from the lock under test. Agents with administer access can manage remote
+connections. Signing in to a remote server or entering a token requires a
+person in the console. Grant changes, server
 approval, loss acknowledgment, installation and migration stay with people, in
 the console or the CLI.
 
@@ -1014,6 +1019,10 @@ loopback port in `ORCHEO_PORT`, 8745 by default, which `orcheo serve` binds.
 | API operation | Responsibility |
 | --- | --- |
 | `GET /connections` | List accessible aliases, connection IDs, package IDs, capabilities and, for a remote connection, its URL and whether it needs sign-in. Omit credential references, sign-in tokens and launch settings. |
+| `GET /connections/{connection}/tools` | With read access, list a remote connection's recorded tools, their effects and pinned revisions. |
+| `POST /connections/remote/probe`, `POST /connections/remote` | With administer access, check a remote server or add it. Adding with a static token requires a person. |
+| `PATCH /connections/{connection}`, `POST /connections/{connection}/refresh`, `POST /connections/{connection}/disconnect` | With administer access, update a remote connection, refresh its tools or disconnect it. |
+| `POST /connections/{connection}/remote/remove` | With administer access, remove a remote connection. Reject local connections and require the impact digest when revisions are blocked. |
 | `GET /packages` | Return the workspace's catalog: the curated and registered packages, the generated package of each remote connection and the recommended versions, as `nodes search`, `nodes show` and `packages snapshot` use them. |
 | `GET /events`, `GET /events/stream` | With read access, return workspace events after a cursor, or stream them, as [notifications](#notifications) describes. |
 | `POST /workflows/{id}/resolve` | Check publish access and prepare a candidate lock and plan digest against the expected base, including `new`. Refresh every selector, named steps or only policy versions on request. Before resolving a remote step, fetch the connection's current tool list from its server, so an agent can adopt a changed tool without an administrator. Return the proposed pin changes for review. |
@@ -1188,10 +1197,10 @@ existing database, and follow the same rules.
 
 For a remote server, Orcheo is the OAuth client, following the
 [MCP authorization specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization).
-Only a person with administer access, signed in to the console, can add a
-connection or sign in to one, because the provider's consent page needs a
-browser. `connections apply` can declare one beforehand, without a
-credential, as [administration](#administration) describes.
+An administrator can add and manage a connection in the console or through
+MCP. Signing in requires a person in the console because the provider's
+consent page needs a browser. `connections apply` can declare one beforehand,
+without a credential, as [administration](#administration) describes.
 
 - **Add.** The administrator enters the server's HTTPS URL, a package name
   (proposed from the server's reported name, and distinct from every
@@ -1201,6 +1210,12 @@ credential, as [administration](#administration) describes.
   sign-in to list. Otherwise the form asks for a static token, such as a
   personal access token, or connects without one when the server lists tools
   without sign-in.
+  New connection URLs must have no query, fragment or user information.
+  This applies to probing, adding and declaring connections. Queries can carry
+  credentials and cannot be safely distinguished from ordinary parameters.
+  Existing connections retain their URLs for use, but their queries are omitted
+  from connection views. Replace such connections with query-free URLs and
+  rotate any credentials previously included in them.
 - **OAuth.** Discover the authorization server's metadata and register in
   the way it supports: with a client ID metadata document served at
   `ORCHEO_PUBLIC_URL/oauth/client-metadata.json`, or by dynamic
@@ -1255,8 +1270,11 @@ credential, as [administration](#administration) describes.
   connection ID or policy version, so existing revisions run again without
   republishing. It doesn't revoke the replaced tokens: a provider may return
   the same refresh token, or end the whole grant when one token is revoked.
-  Disconnecting revokes the tokens at the provider when it supports
-  [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009) and deletes them. A
+  Disconnecting attempts to revoke every token of the current and deferred
+  grants when the provider supports
+  [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009), then deletes the stored
+  credentials. Revocation is confirmed only when every token request succeeds.
+  A missing endpoint or any failed request leaves revocation unconfirmed. A
   restored database can hold refresh tokens the provider has since
   replaced; the first failed refresh then asks for a new sign-in.
 - **Replace a static token.** An administrator enters a new one on the
@@ -1276,11 +1294,23 @@ Administrative operations change what revisions may run, so each needs
 administer access, records its actor and time, and has a matching API
 operation.
 
+MCP exposes `list_connection_tools` with read access for the latest recorded
+tools of a remote connection. With administer access, agents can probe and add
+remote servers, update their aliases, enabled state and disabled tools, refresh
+their listings, disconnect them or remove them. Adding with an explicit
+`oauth` or `token` auth mode declares the connection without contacting the
+server. MCP checks the URL before forwarding it. Argument validation reports
+schema errors without including submitted values. Credentials and OAuth consent
+remain in the console. Updates,
+disconnects and removals support dry runs and require the current impact
+digest when revisions would be blocked. The remote removal endpoint rejects
+local connections.
+
 | Operation | Command | Rules |
 | --- | --- | --- |
 | Change connections | `orcheo connections apply connections.toml --dry-run` | Create connections, change secret handles, retarget aliases, enable or disable connections and issue policy versions from a reviewed file that holds no secrets. The dry run lists each change and the workflow heads and revisions it would block, with an impact digest. Applying a change that blocks anything requires `--accept-impact` with that digest, and the service rejects it if the impact has changed since. |
-| Manage remote connections | Console Connections page | Add a remote connection, sign in or sign in again, replace its access token, refresh its tool list, disable tools, rename its alias, or disable or disconnect it, as [signing in to remote servers](#signing-in-to-remote-servers) describes. Each change that issues a policy version or blocks revisions shows the same impact list and requires confirming it, as the dry run does. Refreshing the tool list changes no pin. `connections apply` can also declare remote connections without credentials, which then need a sign-in in the console: an entry with `kind = "remote"`, a new connection ID, an unused alias and package name, `url`, `auth` (`oauth`, or `token` for a static token), `enabled` and optionally `disabledTools`. Applying it contacts no server, so the connection lists no tools until someone signs in or enters its token there. An entry that matches an existing remote connection changes nothing, and any other entry for one is refused with `REMOTE_CONNECTION_IN_CONSOLE`. |
-| Remove a connection | Console Connections page | Take a remote or local connection out of the workspace for good, as [removing a connection](#removing-a-connection) describes. It is always allowed: the console first lists the published revisions that will never run again and the triggers on them, and the request must accept that impact. |
+| Manage remote connections | Console Connections page or MCP | Add, refresh, rename, enable, disable or disconnect a remote connection. Sign in or replace its access token in the console. Changes that block revisions require the impact digest. Refreshing the tool list changes no pin. `connections apply` can also declare remote connections without credentials, which then need sign-in in the console: an entry with `kind = "remote"`, a new connection ID, an unused alias and package name, `url`, `auth` (`oauth`, or `token` for a static token), `enabled` and optionally `disabledTools`. Applying it contacts no server, so the connection lists no tools until someone signs in or enters its token there. An entry that matches an existing remote connection changes nothing, and any other entry for one is refused with `REMOTE_CONNECTION_IN_CONSOLE`. |
+| Remove a connection | Console Connections page or MCP for remote connections | Take a remote or local connection out of the workspace for good, as [removing a connection](#removing-a-connection) describes. The request must accept the impact on published revisions and triggers. |
 | Approve a server build | `orcheo servers approve <profile> --build <digest>` | The digest must be the one the profiles the API read when it started produce, or the approval is refused with `SERVER_BUILD_MISMATCH`, or with `SERVER_PROFILE_MISSING` for a profile it lacks. Requires passing package contract tests with the active runtime against the candidate build and, for a profile that verifies once per process, a recorded fixed-list finding for that build. Rerun affected revisions' stored fixtures and report any that would be blocked before activation. |
 | Check a runtime | `orcheo runtime check` | Run from a candidate installation. Reruns stored fixtures and package contract tests with its runtime and the selected server builds, starts the [bundled browser server](#the-bundled-browser-server) where a revision uses it, records passing evidence for that combination and lists the revisions that would be blocked. |
 | Pause or resume execution | `orcheo workspace pause`, `orcheo workspace resume` | Pause closes dispatch under the send lock and remains set across restarts. The worker keeps running while paused, without claiming runs or recovering interrupted ones, and resumes claiming when execution resumes, so neither operation needs a restart. Unverified history still stops the worker. Resuming requires the database's history head to match the external state exactly, with no pending transaction. |
@@ -2866,6 +2896,88 @@ that introduces it.
 
 ### Remote servers and sign-in
 
+The worker refreshes enabled remote OAuth sign-ins in the background. Beat
+queues a workspace-only scan at startup and every 15 seconds. Each scan
+processes at most five due connections, ordered by expiry. A token is due
+within the last half of its provider-supplied lifetime, capped at five minutes
+before expiry. Tokens with lifetimes of 30 seconds or less, missing expiry
+information, static tokens and sign-ins without refresh tokens remain on the
+on-demand path. A busy solo worker can delay a scan.
+
+On-demand refresh and the single retry after a refused MCP request share a
+per-workspace, per-connection PostgreSQL session advisory lock with background
+refresh. Provider requests run outside workspace transactions. An encrypted
+compare-and-swap persists the access and rotated refresh tokens together
+without overwriting a replacement or deleted sign-in. Disconnect disables the
+connection and invalidates pending sign-ins in the same workspace transaction.
+It then waits for the refresh lock and revokes and deletes the disconnected
+generation's latest credentials. A sign-in started after disconnect can
+complete while cleanup waits and is preserved. A late refusal cannot invalidate
+a newer sign-in.
+
+Each refused request carries a version derived from the credential it used,
+excluding retry scheduling and deferred revocation metadata. Reauthorization
+and token rotation assign a fresh credential ID even when tokens are reused.
+Refresh and sign-in status updates compare the credential version under the
+refresh lock; writes still compare the exact stored ciphertext so a concurrent
+replacement or deletion wins. A background failure can therefore update retry
+timing without preventing an on-demand refresh after a 401. A prepared call
+captures the same credential version and checks it at validation and immediately
+before sending. Reauthorization invalidates the prepared call even when the
+access token and disconnect generation are unchanged. The version stays
+in memory and is never exposed in records or responses.
+
+OAuth callbacks consume a session-bound state once. The callback rechecks its
+pending attempt under the refresh lock and workspace transaction after the
+provider exchange. A newer attempt, disconnect or removal invalidates an
+older callback. Discovery started before disconnect cannot publish a pending
+attempt afterward. Static-token replacement checks the same disconnect
+generation after listing the server. Provider calls remain outside workspace
+transactions. The session lock also serializes token exchanges with revocation.
+A canceled exchange is revoked when no valid credential or pending attempt
+needs protection. A disconnected credential awaiting cleanup does not count
+as a replacement. When a grant must be protected, the canceled tokens are
+kept encrypted with the credential and carried through sign-in and refresh;
+disconnect or removal revokes them with the current grant. This avoids
+revoking a provider's entire grant while a replacement is in use.
+Successful reauthorization also retains the previous OAuth grant with the
+replacement for deferred revocation. A new sign-in finishing before
+disconnect cleanup retains the disconnected grant the same way until the
+replacement is ended. Refresh carries these deferred grants forward.
+Credential use checks the disconnect generation even if the connection is
+re-enabled before cleanup finishes. Background selection checks the same
+generation before ordering and limiting the batch. The console reports a
+stale generation as requiring sign-in. Its encrypted credentials remain
+available for safe revocation during cleanup.
+Cached transport headers are checked against the current credential before
+each send. The final dispatch gate checks the prepared header under the
+workspace lock, so a disconnect after preparation blocks the call. A changed
+credential invalidates the prepared call without changing the new sign-in.
+If the HTTP send preflight rejects the prepared credential, the reserved
+step is recorded as failed with `sent: false`. Once the request may have
+started, a write error remains unknown even if it has the same diagnostic.
+
+An unreadable credential also appears as requiring sign-in and is excluded
+from background selection. Other connections continue normally. The doctor
+reports missing or mismatched keys; credential use still reports the key error.
+OAuth checks the previous credential before starting and again before exchanging
+the code. An unreadable grant cannot be safely reconciled with a replacement,
+so restore its key or revoke it at the provider and explicitly disconnect before
+signing in again. Disconnect and removal report unconfirmed revocation when the
+stored grant cannot be read. They delete the local ciphertext after the
+administrator accepts the operation. Static token replacement likewise refuses
+to overwrite an unreadable credential. Disconnect compares an unreadable row
+with the ciphertext seen when disconnect committed, so delayed cleanup cannot
+delete a newer credential stored under a different key.
+
+An OAuth `invalid_grant`, `invalid_client` or `unauthorized_client` response
+marks the sign-in required, which administrators see on the connection.
+Network errors, rate limits, server errors and malformed replies retain the
+credentials. Background retries start after 30 seconds, double up to 15
+minutes, and survive restarts in the encrypted credential record. On-demand
+refresh remains available during backoff. Broker messages carry only workspace
+IDs. Provider-enforced grant expiry can still require interactive sign-in.
+
 | Code | Meaning |
 | --- | --- |
 | `INVALID_REMOTE_URL` | A server's address isn't a valid URL. |
@@ -2889,7 +3001,7 @@ that introduces it.
 | `PUBLIC_URL_REQUIRED` | OAuth needs `ORCHEO_PUBLIC_URL`. |
 | `CREDENTIAL_KEY_REQUIRED` | Storing or reading a sign-in needs `ORCHEO_CREDENTIAL_KEY`. |
 | `CREDENTIAL_KEY_MISMATCH` | The credential key isn't the one the sign-ins were stored with. |
-| `REMOTE_REQUIRES_CONSOLE` | Agents can't add, sign in to or change remote connections, or remove any connection. |
+| `REMOTE_REQUIRES_CONSOLE` | Sign-in, token entry or removal of a local connection requires a person. |
 
 ### Tool sessions and calls
 

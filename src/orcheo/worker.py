@@ -15,6 +15,7 @@ from .background import TRIGGER_ELIGIBLE
 from .compiler import flat_steps, graph_path, invocation_key, invocation_path, write_limits
 from .core import Diagnostic, conflict
 from .mcp import StdioSession, launch
+from .remote import CallNotSent
 from .runtime import Executor, check_result, execute
 from .service import now
 from .triggers import clear_drain
@@ -351,6 +352,10 @@ class LiveExecutor(Executor):
                 check_result(contract, result, step)
         except Diagnostic as exc:
             self.stop()
+            if isinstance(exc, CallNotSent):
+                # The transport rejected its final preflight before requesting
+                # anything. Other send errors may have reached the server.
+                sending = False
             if reserved:
                 outcome = (
                     "unknown"

@@ -25,6 +25,8 @@ RECOVER_TASK = "orcheo.worker.recover"
 RECOVERY_RETRY_SECONDS = 30
 MAINTENANCE_TASK = "orcheo.maintenance.expire"
 MAINTENANCE_SECONDS = 3600
+OAUTH_REFRESH_TASK = "orcheo.remote.refresh"
+OAUTH_REFRESH_SECONDS = 15
 QUEUE = "orcheo.runs"
 log = logging.getLogger(__name__)
 
@@ -40,7 +42,7 @@ def route_task(name, args, kwargs, options, **_):
     if name == TASK:
         workspace, _ = task_ids(*args, **kwargs)
         return {"queue": workspace_queue(workspace)}
-    if name in (MAINTENANCE_TASK, RECOVER_TASK):
+    if name in (MAINTENANCE_TASK, RECOVER_TASK, OAUTH_REFRESH_TASK):
         workspace, = args
         return {"queue": workspace_queue(workspace)}
     return None
@@ -85,7 +87,7 @@ def configure_service_logging():
 
 def create_app(settings=None, *, run_handler=None, maintenance_handler=None,
                schedule_handler=None, next_due=None, maintenance_interval=None,
-               recovery_handler=None):
+               recovery_handler=None, oauth_refresh_handler=None, oauth_refresh_interval=None):
     """Build the transport. A handler must own supervision and atomic ID claims.
 
     The default handler fails closed. It never invokes a workflow. Duplicate
@@ -128,6 +130,7 @@ def create_app(settings=None, *, run_handler=None, maintenance_handler=None,
     if next_due is not None:
         app.orcheo_next_due = next_due
     app.orcheo_maintenance_interval = maintenance_interval
+    app.orcheo_oauth_refresh_interval = oauth_refresh_interval
 
     @app.task(name=TASK, ignore_result=True, shared=False, lazy=False)
     def dispatch(workspace, run_id):
@@ -170,6 +173,17 @@ def create_app(settings=None, *, run_handler=None, maintenance_handler=None,
             raise SystemExit(1) from None
         return None
 
+    @app.task(name=OAUTH_REFRESH_TASK, ignore_result=True, shared=False, lazy=False)
+    def refresh_oauth(workspace):
+        workspace_queue(workspace)
+        if oauth_refresh_handler is None:
+            raise RuntimeError("OAuth refresh is not enabled")
+        try:
+            oauth_refresh_handler(workspace)
+        except Exception:
+            raise RuntimeError("OAuth refresh failed") from None
+        return None
+
     return app
 
 
@@ -184,6 +198,12 @@ def send_maintenance(app, workspace):
     if not isinstance(workspace, str) or not WORKSPACE_ID.fullmatch(workspace):
         raise ValueError("Invalid workspace ID")
     app.send_task(MAINTENANCE_TASK, args=[workspace], queue=workspace_queue(workspace), retry=False)
+
+
+def send_oauth_refresh(app, workspace):
+    """Queue a scan using only the workspace ID."""
+    app.send_task(OAUTH_REFRESH_TASK, args=[workspace], queue=workspace_queue(workspace),
+                  expires=OAUTH_REFRESH_SECONDS, retry=False)
 
 
 def send_recovery(app, workspace, *, countdown=0):
@@ -214,6 +234,7 @@ class OrcheoBeat(Scheduler):
         self.publications = Publications(self.storage)
         self.reconcile_at = 0
         self.maintenance_at = 0
+        self.oauth_refresh_at = 0
 
     def tick(self, *args, **kwargs):
         try:
@@ -255,9 +276,18 @@ class OrcheoBeat(Scheduler):
                     self.maintenance_at = monotonic + min(60, interval)
                 else:
                     self.maintenance_at = monotonic + interval
+            refresh_interval = getattr(self.app, "orcheo_oauth_refresh_interval", None)
+            if refresh_interval and monotonic >= self.oauth_refresh_at:
+                try:
+                    send_oauth_refresh(self.app, self.storage.workspace)
+                except Exception:
+                    log.warning("Orcheo OAuth refresh publication unavailable")
+                self.oauth_refresh_at = monotonic + refresh_interval
             deadlines = [now + timedelta(seconds=max(0, self.reconcile_at - monotonic))]
             if interval:
                 deadlines.append(now + timedelta(seconds=max(0, self.maintenance_at - monotonic)))
+            if refresh_interval:
+                deadlines.append(now + timedelta(seconds=max(0, self.oauth_refresh_at - monotonic)))
             if handler is not None and due is not None:
                 # A busy leader or unverified history must not cause a hot loop.
                 deadlines.append(due if due > now else now + timedelta(seconds=2))

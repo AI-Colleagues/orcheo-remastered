@@ -1122,3 +1122,25 @@ notifications.
       broker failures, restart and schedule wakeups on disposable services.
 - [x] Add Redis health checks and document broker isolation, recovery and
       operator procedures. See the acceptance report.
+
+
+## ORCH-131 · Fence remote sign-in completion
+
+- [x] Fence OAuth callbacks and token replacement against disconnect and
+      removal. Invalidate older pending attempts and preserve a sign-in
+      started after disconnect. Verify with a synthetic provider and
+      deterministic concurrent PostgreSQL tests.
+- [x] Revoke canceled exchanges when only a disconnected credential remains;
+      preserve canceled tokens until cleanup when a replacement needs protection.
+- [x] Exclude disconnected generations from refresh batches and report them
+      as requiring sign-in after interrupted cleanup. Verify re-enablement
+      and healthy refresh with synthetic PostgreSQL and in-memory tests.
+- [x] Isolate unreadable credentials from connection views and refresh scans.
+      Verify key diagnostics and explicit disconnect recovery before a new
+      authorization with mixed synthetic keys (2026-12-28).
+- [x] Report revocation as confirmed only when every current and deferred
+      token is accepted. Verify partial failures and best-effort cleanup
+      with synthetic providers and PostgreSQL (2026-12-28).
+- [x] Fence cached and prepared credentials after disconnect, and retain
+      replaced OAuth grants for deferred revocation. Verify concurrent
+      dispatch and both provider revocation modes (2026-12-28).

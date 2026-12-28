@@ -125,13 +125,14 @@ export function mount(root, ctx) {
           button("Tools", { size: "sm", onClick: () => showTools(connection, details) }),
           admin
             ? [
-                connection.auth === "oauth" ? button(connection.signIn === "active" ? "Sign in again" : "Sign in", { size: "sm", kind: connection.signIn === "active" ? "default" : "primary", iconName: "key", onClick: () => signIn(connection) }) : null,
-                connection.auth === "token" ? button("Replace token", { size: "sm", kind: connection.signIn === "active" ? "default" : "primary", iconName: "key", onClick: () => replaceToken(connection) }) : null,
+                connection.auth === "oauth" ? button(connection.signIn === "active" ? "Sign in again" : "Sign in", { size: "sm", kind: connection.signIn === "active" ? "default" : "primary", iconName: "key", onClick: () => signIn(connection, details) }) : null,
+                connection.auth === "token" ? button("Replace token", { size: "sm", kind: connection.signIn === "active" ? "default" : "primary", iconName: "key", onClick: () => replaceToken(connection, details) }) : null,
                 button("List again", { size: "sm", iconName: "refresh", onClick: () => relist(connection, details) }),
                 button("Rename", { size: "sm", onClick: () => rename(connection) }),
                 connection.enabled
                   ? button("Disconnect", { size: "sm", kind: "danger", onClick: () => disconnect(connection) })
-                  : button("Enable", { size: "sm", onClick: () => update(connection, { enabled: true }, "Connection enabled") }),
+                  : [button("Enable", { size: "sm", onClick: () => update(connection, { enabled: true }, "Connection enabled") }),
+                     button("Disconnect", { size: "sm", kind: "danger", onClick: () => disconnect(connection) })],
                 button("Remove", { size: "sm", kind: "danger", onClick: () => remove(connection) }),
               ]
             : null,
@@ -141,17 +142,17 @@ export function mount(root, ctx) {
     });
   }
 
-  async function signIn(connection) {
+  async function signIn(connection, details = adder) {
     try {
       const { authorizationUrl } = await api.beginSignIn(connection.id, { signal: ctx.signal });
       // The provider returns this tab to Orcheo, which hands the answer back.
       location.assign(authorizationUrl);
     } catch (error) {
-      if (ctx.alive()) toast(error.code, "danger");
+      if (ctx.alive()) replace(details, errorCallout(error));
     }
   }
 
-  async function replaceToken(connection) {
+  async function replaceToken(connection, details) {
     const input = h("input", { class: "input mono", type: "password", autocomplete: "off", id: uid("token") });
     const ok = await confirmDialog({
       title: `Replace the access token for ${connection.alias}?`,
@@ -164,7 +165,10 @@ export function mount(root, ctx) {
       toast("Token replaced", "success");
       load();
     } catch (error) {
-      if (ctx.alive()) toast(error.code === "SIGN_IN_REQUIRED" ? "The server refused that token. Nothing changed." : error.code, "danger");
+      if (ctx.alive()) {
+        if (error.code === "SIGN_IN_REQUIRED") toast("The server refused that token. Nothing changed.", "danger");
+        else replace(details, errorCallout(error));
+      }
     }
   }
 
@@ -306,7 +310,7 @@ export function mount(root, ctx) {
         body: h(
           "div",
           null,
-          h("p", null, "The connection is disabled and its sign-in or token is deleted, after revoking a sign-in at the provider. Signing in again or replacing the token, then enabling it, reconnects."),
+          h("p", null, "The connection is disabled and its sign-in or token is deleted. Orcheo attempts to revoke OAuth access at the provider. If the stored sign-in cannot be read, revoke access at the provider yourself. Signing in again or replacing the token, then enabling it, reconnects."),
           preview.blocked.length ? impactBody(preview.blocked, "These revisions can't run while it's disconnected.") : null,
         ),
         confirmLabel: "Disconnect",

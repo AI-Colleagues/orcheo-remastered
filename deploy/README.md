@@ -874,16 +874,29 @@ required synthetic checks and the limits of workspace-wide access.
 ## Remote MCP servers
 
 Workflows can call the tools of remote MCP servers, such as Linear, Gmail or
-Supabase, that speak Streamable HTTP. Remote connections are added, signed
-in to and changed in the console's Connections page; agents can find and
-use their tools but can't change them. One can also be declared from the
-host, as below, and then signed in to there.
+Supabase, that speak Streamable HTTP. Administrators can manage remote
+connections in the console or through Orcheo MCP. Sign in or enter access
+tokens on the console's Connections page. Connections can also be declared
+from the host, as below.
 
-The offline mailbox binding checks are not connected to enrollment or dispatch.
-Adding a generic remote connection does not authorize mailbox access. Do not
-enable a mailbox adapter until its protected enrollment, revocation and dispatch
-checks described in the [proposed adapter contract](../project/email-adapter-contract.md)
-are integrated.
+Through MCP, use `list_connections` for IDs and `list_connection_tools` for
+the recorded tools of a remote connection. With administer permission, use
+`probe_remote_server` and `add_remote_connection` to add a server.
+The add tool detects the sign-in method by default. Supply `auth` as
+`oauth` or `token` to declare a connection without contacting it, then
+complete sign-in in the console. Never pass credentials through MCP.
+New connection URLs cannot contain a query, fragment or user information.
+This also applies to the console and `connections apply`. Existing connection
+views omit URL queries. If an earlier URL contained a credential, rotate it and
+replace the connection with a query-free URL.
+Use `update_remote_connection`, `refresh_remote_connection`,
+`disconnect_remote_connection` and `remove_remote_connection` to manage it.
+For changes that block revisions, review a `dry_run` and pass its
+`impactDigest` as `accept_impact` to apply the change.
+
+Generic remote connections do not authorize mailbox access. For a protected
+mailbox adapter, configure the operator allowlist and follow the enrollment,
+revocation and dispatch guidance in [mailbox adapter operations](mail-adapter.md).
 
 Set `ORCHEO_CREDENTIAL_KEY` in the workspace's environment file first, and
 restart the API, worker and Beat. It encrypts sign-ins and access tokens, kept
@@ -1001,6 +1014,38 @@ A tool whose schema takes more than five seconds, or more than 224 MiB of
 address space, to check a value against fails with `SCHEMA_CHECK_LIMIT`. Before
 a call, nothing is sent. On a reply, the step stays succeeded and the run fails.
 
+Keep Beat and the worker running for background OAuth refresh. Beat queues a
+scan every 15 seconds and the worker processes up to five due connections per
+scan. Refresh begins in the last half of the provider's token lifetime, at
+most five minutes before expiry. Tokens with lifetimes of 30 seconds or less
+or without a reported expiry use on-demand refresh. A busy worker can delay
+scans. Temporary failures retain the sign-in and retry after 30 seconds,
+doubling up to 15 minutes. A definitive OAuth refusal changes **Sign-in** to
+**required** on the connection. Sign in again to recover. A provider can
+expire or revoke a grant even when background refresh is running, so
+interactive sign-in may still be necessary.
+
+A late refusal from an older request leaves a replacement sign-in active,
+even if the provider reused the access token. Check the current connection's
+sign-in status before signing in again.
+
+A background retry delay does not prevent a refused request from refreshing
+the same sign-in on demand when the provider recovers.
+
+If a refresh or reauthorization replaces the prepared credential before the
+HTTP request starts,
+the step fails with `MCP_VERIFICATION_INVALIDATED` and `sent: false`. Submit a
+new run after the sign-in is ready. If a write may have been sent and its
+outcome is `unknown`, check the destination before submitting another run.
+
+If **Sign-in** is **required** after a credential key change, run
+`orcheo doctor --json` to check the credential key. Restore the original key
+when possible. If it is lost, revoke the affected grant directly at the
+provider, then **Disconnect** the connection and sign in again. For a static
+token, revoke it at the provider, disconnect, then replace it. Enable the
+connection afterward if it is disabled. Orcheo cannot revoke an unreadable
+grant and reports revocation as unconfirmed when deleting its local copy.
+
 Orcheo refreshes access tokens before they expire and once after a refused
 request. If the provider refuses the refresh, runs that use the connection
 fail with `SIGN_IN_REQUIRED` before sending; sign in again, and the same
@@ -1022,9 +1067,25 @@ require it fails its steps with `MCP_UNAUTHORIZED`; to use it again, add it
 under a new package name. A server whose tool schemas refer outside
 themselves can't be listed, because Orcheo never fetches a reference.
 
-**Disconnect** disables the connection, revokes its tokens at the provider
-and deletes them; signing in again or replacing the token, then choosing
-**Enable**, reconnects it.
+**Disconnect** disables the connection, cancels pending sign-ins, revokes
+its tokens at the provider when supported and deletes them locally. Revocation
+is confirmed only when the provider accepts every token for the current and
+deferred grants. If the console reports that the provider didn't confirm
+revocation, revoke any remaining grants directly at the provider. A callback
+or token replacement started before disconnect cannot restore the credentials.
+Signing in again or
+replacing the token, then choosing **Enable**, reconnects it. A sign-in started
+after disconnect is preserved if cleanup is still waiting for a refresh.
+If cleanup was interrupted, re-enabling the connection leaves **Sign-in**
+as **required**. Sign in again to restore access, or disconnect again to
+finish revocation and cleanup.
+If an earlier sign-in finishes after cancellation, Orcheo revokes its tokens
+when safe. When a replacement needs protection from provider wide revocation,
+Orcheo keeps the canceled tokens encrypted and revokes them on disconnect or
+removal with the replacement. Signing in again also keeps the previous OAuth
+grant encrypted for revocation with the replacement. Orcheo checks prepared
+credentials again before sending a call, so a disconnect blocks a call
+prepared before the connection was re-enabled.
 Disabling a tool, disabling the connection or disconnecting it blocks the
 published revisions that use it, and asks you to accept that first.
 

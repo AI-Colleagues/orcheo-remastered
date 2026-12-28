@@ -364,10 +364,13 @@ def test_connections_apply_refuses_remote_entries_it_could_not_keep(tmp_path):
             service.connections_apply(
                 token, [declaration(service, url), other], False
             )
-    with pytest.raises(Diagnostic, match="REMOTE_REQUIRES_CONSOLE"):
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
         service.connections_apply(
-            MCPToken(token), [declaration(service, url)], False
+            MCPToken(remote_tests.READER), [declaration(service, url)], False
         )
+    assert service.connections_apply(
+        MCPToken(token), [declaration(service, url)], True
+    )["changes"]
     assert remote_tests.own_connections(service, token) == []
     # A declared alias is the connection's own.
     service.connections_apply(token, [declaration(service, url)], False)

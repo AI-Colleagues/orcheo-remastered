@@ -1,0 +1,23 @@
+# Foundation example. Install only after a supervised run handler is integrated.
+[Unit]
+Description=Orcheo Celery worker (%i)
+After=network.target
+
+[Service]
+Type=simple
+User=orcheo
+Group=orcheo
+EnvironmentFile=/etc/orcheo/%i.env
+Environment=ORCHEO_WORKSPACE=%i
+WorkingDirectory=/opt/orcheo
+ExecStart=/opt/orcheo/.venv/bin/celery -A orcheo.celery_app:app worker --pool=solo --concurrency=1 --without-gossip --without-mingle --without-heartbeat --loglevel=WARNING
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=15
+SendSIGKILL=yes
+UMask=0077
+NoNewPrivileges=yes
+MemoryMax=2G
+TasksMax=512
+CPUQuota=200%

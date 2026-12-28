@@ -626,8 +626,10 @@ def command(args):
         return data, diagnostics, code
     service = local_service()
     if name == "migrate":
+        from .storage import SCHEMA_VERSION
+
         service.storage.migrate()
-        return {"schemaVersion": 7}, [], 0
+        return {"schemaVersion": SCHEMA_VERSION}, [], 0
     if name == "init":
         from .service import check_grant_token, token_hash
 

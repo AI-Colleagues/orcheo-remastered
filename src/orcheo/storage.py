@@ -14,12 +14,15 @@ from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from .background import SCHEMA as BACKGROUND_SCHEMA
 from .core import Diagnostic, canonical, conflict, new_id, parse_json
 from .events import SCHEMA as EVENTS_SCHEMA
 from .events import record_event, run_finished
 from .remotes import SCHEMA as REMOTES_SCHEMA
 from .triggers import SCHEMA as TRIGGERS_SCHEMA
 from .triggers import pause_all as pause_triggers
+
+SCHEMA_VERSION = 8
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -164,7 +167,7 @@ TABLES = (
     "package_contracts", "packages", "auth_challenges", "auth_sessions",
     "auth_used_refresh_tokens", "oauth_clients", "oauth_requests", "events",
     "triggers", "firings", "remote_snapshots", "remote_credentials",
-    "remote_sign_ins",
+    "remote_sign_ins", "run_publications",
 )
 # Roles used by hosted PostgreSQL web APIs such as Supabase.
 WEB_API_ROLES = ("anon", "authenticated", "service_role")
@@ -335,6 +338,7 @@ class Storage:
             conn.execute(EVENTS_SCHEMA)
             conn.execute(TRIGGERS_SCHEMA)
             conn.execute(REMOTES_SCHEMA)
+            conn.execute(BACKGROUND_SCHEMA)
             protect_tables(conn)
             conn.execute(
                 "INSERT INTO schema_migrations(version) VALUES (1), (2), (3), (4), (5), (6) ON CONFLICT DO NOTHING"
@@ -366,7 +370,10 @@ class Storage:
                             (Jsonb(current), self.workspace, row["id"]),
                         )
         with self.connect() as conn:
-            conn.execute("INSERT INTO schema_migrations(version) VALUES (7) ON CONFLICT DO NOTHING")
+            conn.execute(
+                "INSERT INTO schema_migrations(version) VALUES (7), (%s) ON CONFLICT DO NOTHING",
+                (SCHEMA_VERSION,),
+            )
 
     def initialize(self, actor, token_hash, permissions):
         self.migrate()
@@ -516,6 +523,9 @@ class Storage:
                     "UPDATE runs SET record=record || %s WHERE workspace_id=%s AND id=%s",
                     (Jsonb(run), self.workspace, row["id"]),
                 )
+            conn.execute(
+                "DELETE FROM run_publications WHERE workspace_id=%s", (self.workspace,)
+            )
             self.audit(conn, actor, "acknowledge-loss", reason=reason)
             conn.execute(
                 "UPDATE workspaces SET head=%s WHERE workspace_id=%s",

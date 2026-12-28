@@ -2500,6 +2500,49 @@ requires the receiving workspace to bind its own connections and publish
 its own revision. No run history, provider credentials or permissions travel
 with the file.
 
+## Celery and Redis foundation
+
+Schema 8 adds `run_publications` and a schedule change notification trigger.
+`orcheo migrate --json` reports the installed build's schema version in
+`data.schemaVersion` after the migration succeeds.
+PostgreSQL remains authoritative for runs, schedules, approvals and history.
+The API scheduler and existing supervised worker continue to execute work.
+Celery execution and schedule ownership are disabled until ORCH-128.
+
+`background.Publications` stores an intent in the same fenced transaction as
+run creation. A publisher leases one eligible queued run, commits, then sends
+only the workspace and run IDs to Redis. It records the next attempt in a
+separate fenced transaction. Failed or uncertain sends retry with bounded
+exponential backoff. Successful sends are repeated after 60 seconds while
+the run remains queued, covering broker data loss. Expired leases recover
+publisher crashes. A completion with an old lease cannot overwrite a newer
+one. `reconcile` backfills pre-upgrade queued runs in bounded batches.
+Taking a run out of queued removes its intent. Paused triggers wait.
+
+`celery_app.create_app` accepts a `run_handler(workspace, run_id)`, a
+`schedule_handler(storage, now)` and an optional `next_due(storage)`.
+The default handler rejects execution. The future run handler must acquire
+the existing execution slot and PostgreSQL ownership lock, check history,
+pause and authorization, and claim the specific queued ID under the fence.
+`Worker.claim(run_id)` and `Worker.run_once(run_id)` support that claim
+inside `Worker.ownership()`. Duplicate or stale IDs do nothing. Interrupted
+running writes retain the existing unknown-outcome recovery rules. The handler
+returns no workflow data to Celery.
+
+The `OrcheoBeat` adapter listens on `orcheo_schedule_changed` before
+scanning PostgreSQL. Schedule changes notify at commit with an empty payload.
+Each reconnect is followed by a full scan. A bounded wait covers missed
+notifications and wakes at the next due time. An overdue schedule that makes
+no progress waits for a notification or a bounded retry. The future schedule
+handler must retain the scheduler advisory lock and idempotent firing
+transactions. The default app has no schedule handler.
+
+Celery uses JSON, a dedicated queue, late acknowledgment, rejection on worker
+loss, one prefetched task per worker and no result backend. Failed tasks are
+acknowledged to avoid poison-message loops. Queued work is retried by the
+PostgreSQL publisher. Redis visibility timeout is 7200 seconds. A redelivery
+never authorizes replay of a dispatched write.
+
 ## Diagnostic codes
 
 A diagnostic code is the stable name of a failure, a warning or a reason.

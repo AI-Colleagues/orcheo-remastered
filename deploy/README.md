@@ -47,6 +47,13 @@ the [restore checklist](#interrupted-runs-backups-and-restoration).
 Never manually replay an unknown write or delete publication records to
 resolve a backlog.
 
+## Upgrade to schema 8
+
+Run `orcheo migrate --json` for each workspace as described below. A successful
+response reports `data.schemaVersion` as `8` for this build. Schema 8 adds
+publication intents and schedule notifications while the existing worker and
+API scheduler retain execution ownership.
+
 ## Upgrade to schema 7
 
 Stop the API and worker for each workspace before installing this build.

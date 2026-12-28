@@ -40,5 +40,8 @@ def test_candidate_launcher_starts_supervised_worker(monkeypatch):
         orcheo.workflow_tasks, "serve_worker",
         lambda value, **options: calls.append((value, options)),
     )
-    exec(m6_candidate_upgrade.WORKER_LAUNCHER, {})
+    worker, beat = m6_candidate_upgrade.candidate_worker_commands("python")
+    assert worker[:2] == ["python", "-c"]
+    assert beat == ["python", "-m", "orcheo.cli", "beat"]
+    exec(worker[2], {})
     assert calls == [(service, {"synthetic": True})]

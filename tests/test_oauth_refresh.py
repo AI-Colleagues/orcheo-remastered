@@ -27,6 +27,9 @@ class Cursor:
     def fetchall(self):
         return self.rows
 
+    def __iter__(self):
+        return iter(self.rows)
+
 
 class MemoryStore:
     """A small SQL double for the credential queries, with shared lock ownership."""
@@ -34,9 +37,14 @@ class MemoryStore:
     def __init__(self):
         self.rows = {}
         self.enabled = {}
+        self.generations = {}
         self.mutex = threading.RLock()
         self.locks = {}
         self.local = threading.local()
+
+    def record(self, connection):
+        return {"kind": "remote", "enabled": self.enabled.get(connection),
+                "signInGeneration": self.generations.get(connection)}
 
 
 class MemoryRemotes(Remotes):
@@ -65,16 +73,21 @@ class MemoryRemotes(Remotes):
             rows = self.store.rows
             if q.startswith("SELECT c.connection_id,c.sealed"):
                 return Cursor(
-                    {"connection_id": k, "sealed": r["sealed"]}
+                    {"connection_id": k, "sealed": r["sealed"], "record": self.store.record(k)}
                     for k, r in rows.items()
                     if r["status"] == "active" and self.store.enabled.get(k)
                 )
+            if q.startswith("SELECT c.connection_id,c.status,c.sealed"):
+                return Cursor(
+                    {"connection_id": k, **r, "record": self.store.record(k)}
+                    for k, r in rows.items()
+                )
             if q.startswith("SELECT c.sealed,c.status,n.record"):
                 row = rows.get(args[1])
-                return Cursor([{**row, "record": {"enabled": self.store.enabled[args[1]]}}] if row else [])
+                return Cursor([{**row, "record": self.store.record(args[1])}] if row else [])
             if q.startswith("SELECT sealed,status"):
                 row = rows.get(args[1])
-                return Cursor([{**row, "record": {"enabled": self.store.enabled.get(args[1])}}] if row else [])
+                return Cursor([{**row, "record": self.store.record(args[1])}] if row else [])
             if q.startswith("SELECT sealed FROM"):
                 row = rows.get(args[1])
                 return Cursor([row.copy()] if row else [])
@@ -181,6 +194,94 @@ def test_retry_survives_restart_and_refusal_requires_sign_in(setup, monkeypatch)
     with pytest.raises(Diagnostic, match="SIGN_IN_REQUIRED"):
         restarted.load_credentials("connection")
     assert restarted.refresh_candidates() == []
+
+
+def test_interrupted_disconnects_do_not_starve_refresh_or_report_active(setup, monkeypatch):
+    remotes, store, clock, _, value = setup
+    clock[0] = 1400
+    # Model the committed disconnect generation change, interrupted cleanup,
+    # and subsequent re-enable. These credentials expire before the healthy one.
+    for i in range(7):
+        connection = f"stale-{i}"
+        remotes.put(connection, {**value, "expiresAt": 1350, "_signInGeneration": "old"})
+        store.enabled[connection] = False
+        store.generations[connection] = "disconnected"
+        store.enabled[connection] = True
+    remotes.put("connection", {**value, "_signInGeneration": "current"})
+    store.generations["connection"] = "current"
+    monkeypatch.setattr(remotes, "alias", lambda conn, id: id)
+    monkeypatch.setattr(remotes, "latest", lambda conn, id: None)
+    calls = []
+
+    def provider(*args, **kwargs):
+        assert not getattr(store.local, "in_db", False)
+        calls.append(kwargs["form"]["refresh_token"])
+        return 200, {"access_token": "rotated", "refresh_token": "rotated-refresh",
+                     "expires_in": 600}
+
+    monkeypatch.setattr("orcheo.remotes.fetch", provider)
+    with remotes.db() as conn:
+        statuses = remotes.statuses(conn)
+        for i in range(7):
+            connection = f"stale-{i}"
+            record = {**store.record(connection), "id": connection, "package": "test",
+                      "url": "https://example.test/mcp", "auth": "oauth",
+                      "policyVersion": "test", "disabledTools": []}
+            assert remotes.view(conn, record, statuses)["signIn"] == "required"
+    for _ in range(3):
+        remotes.refresh_background()
+    assert calls == ["secret-refresh-1"]
+    assert remotes.load_credentials("connection")["refresh"] == "rotated-refresh"
+    assert remotes.refresh_candidates() == []
+    with pytest.raises(Diagnostic, match="SIGN_IN_REQUIRED"):
+        remotes.load_credentials("stale-0")
+
+
+def test_interrupted_disconnect_reenabled_connections_on_postgres(tmp_path, monkeypatch):
+    import os
+    import time
+
+    if not os.environ.get("ORCHEO_TEST_DSN"):
+        pytest.skip("requires disposable PostgreSQL")
+    from remote_server import RemoteServer
+    from test_remote import TOKEN, sign_in, store_test_credentials, workspace
+
+    service = workspace(tmp_path)
+    remotes = service.remotes
+    with RemoteServer(auth="oauth") as server:
+        stale = []
+        for i in range(7):
+            connection = remotes.add(TOKEN, server.url, f"stale_{i}", f"stale_{i}")["id"]
+            sign_in(service, connection)
+            value = remotes.load_credentials(connection)
+            value["expiresAt"] = time.time() + 50
+            store_test_credentials(remotes, connection, value)
+            # The disconnect commits before cleanup starts. Simulate a process
+            # interruption at that boundary, then enable the connection again.
+            with monkeypatch.context() as patch:
+                def interrupted_cleanup(*args):
+                    raise RuntimeError("interrupted cleanup")
+                patch.setattr(remotes, "forget_disconnected_sign_in", interrupted_cleanup)
+                with pytest.raises(RuntimeError, match="interrupted cleanup"):
+                    remotes.disconnect(TOKEN, connection)
+            remotes.update(TOKEN, connection, {"enabled": True})
+            stale.append(connection)
+        healthy = remotes.add(TOKEN, server.url, "healthy", "healthy")["id"]
+        sign_in(service, healthy)
+        value = remotes.load_credentials(healthy)
+        value["expiresAt"] = time.time() + 100
+        store_test_credentials(remotes, healthy, value)
+        views = {item["id"]: item for item in service.connections(TOKEN)}
+        assert all(views[id]["signIn"] == "required" for id in stale)
+        assert views[healthy]["signIn"] == "active"
+        assert remotes.refresh_candidates() == [healthy]
+        for _ in range(3):
+            remotes.refresh_background()
+        assert server.refresh_counter == 1
+        assert remotes.load_credentials(healthy)["refresh"] != value["refresh"]
+        for connection in stale:
+            with pytest.raises(Diagnostic, match="SIGN_IN_REQUIRED"):
+                remotes.load_credentials(connection)
 
 
 def test_background_and_on_demand_serialize_and_fence_new_sign_in(setup, monkeypatch):

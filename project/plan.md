@@ -1118,3 +1118,6 @@ notifications.
       deterministic concurrent PostgreSQL tests.
 - [x] Revoke canceled exchanges when only a disconnected credential remains;
       preserve canceled tokens until cleanup when a replacement needs protection.
+- [x] Exclude disconnected generations from refresh batches and report them
+      as requiring sign-in after interrupted cleanup. Verify re-enablement
+      and healthy refresh with synthetic PostgreSQL and in-memory tests.

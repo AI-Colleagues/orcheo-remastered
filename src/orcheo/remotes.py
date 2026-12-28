@@ -340,13 +340,21 @@ class Remotes:
                     )
 
     def statuses(self, conn):
-        return {
-            row["connection_id"]: row["status"]
-            for row in conn.execute(
-                "SELECT connection_id,status FROM remote_credentials WHERE workspace_id=%s",
-                (self.workspace,),
-            )
-        }
+        """Report active sign-ins only when they belong to the current generation."""
+        result = {}
+        for row in conn.execute(
+            """SELECT c.connection_id,c.status,c.sealed,n.record FROM remote_credentials c
+               JOIN connections n ON n.workspace_id=c.workspace_id AND n.id=c.connection_id
+               WHERE c.workspace_id=%s""",
+            (self.workspace,),
+        ):
+            status = row["status"]
+            if status == "active":
+                value = self.unseal(row["sealed"])
+                if value.get("_signInGeneration") != row["record"].get("signInGeneration"):
+                    status = "sign_in_required"
+            result[row["connection_id"]] = status
+        return result
 
     def expiring(self, value):
         """Whether to refresh before use: within a minute of expiry, or within
@@ -421,7 +429,7 @@ class Remotes:
         """Find due enabled sign-ins. Credentials remain on the host."""
         with self.db() as conn:
             rows = conn.execute(
-                """SELECT c.connection_id,c.sealed FROM remote_credentials c
+                """SELECT c.connection_id,c.sealed,n.record FROM remote_credentials c
                    JOIN connections n ON n.workspace_id=c.workspace_id AND n.id=c.connection_id
                    WHERE c.workspace_id=%s AND c.status='active'
                    AND n.record->>'kind'='remote' AND n.record->>'enabled'='true'
@@ -431,7 +439,8 @@ class Remotes:
         due = []
         for row in rows:
             value = self.unseal(row["sealed"])
-            if self.background_due(value):
+            if (value.get("_signInGeneration") == row["record"].get("signInGeneration")
+                    and self.background_due(value)):
                 due.append((value["expiresAt"], row["connection_id"]))
         return [connection for _, connection in sorted(due)[:REFRESH_BATCH]]
 

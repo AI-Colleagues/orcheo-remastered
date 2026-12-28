@@ -2842,7 +2842,10 @@ revoking a provider's entire grant while a replacement is in use.
 If a new sign-in finishes before disconnect cleanup, the disconnected grant
 is retained the same way until the replacement is ended.
 Credential use checks the disconnect generation even if the connection is
-re-enabled before cleanup finishes.
+re-enabled before cleanup finishes. Background selection checks the same
+generation before ordering and limiting the batch. The console reports a
+stale generation as requiring sign-in. Its encrypted credentials remain
+available for safe revocation during cleanup.
 
 An OAuth `invalid_grant`, `invalid_client` or `unauthorized_client` response
 marks the sign-in required, which administrators see on the connection.

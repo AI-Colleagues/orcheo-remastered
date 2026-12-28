@@ -328,3 +328,13 @@ Eight focused PostgreSQL tests passed, including provider-wide revocation,
 subsequent refresh and a new sign-in completing before disconnect cleanup.
 The LangGraph semantics check passed 9 tests, and Ruff F/E9 and the diff check
 passed. Physical restore and platform dependent checks remain skipped.
+
+## ORCH-131 · Interrupted disconnect recovery
+
+On 2026-12-28, the locked Python 3.12 suite passed 960 tests, skipped 75 and
+deselected the environment example on disposable PostgreSQL 17.12 and Redis 7.
+All eight focused OAuth refresh tests passed. The regression interrupts
+cleanup after disconnect, re-enables seven connections and verifies their
+sign-ins are required while a healthy due connection refreshes. LangGraph
+semantics passed 9 tests, and Ruff F/E9 and the diff check passed. Physical
+restore, Chromium and platform-dependent checks remain skipped.

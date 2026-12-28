@@ -2600,6 +2600,9 @@ the run remains queued, covering broker data loss. Expired leases recover
 publisher crashes. A completion with an old lease cannot overwrite a newer
 one. `reconcile` backfills pre-upgrade queued runs in bounded batches.
 Taking a run out of queued removes its intent. Paused triggers wait.
+When workspace execution is paused, publication leaves intents untouched and
+returns without sending. Beat can still run retention cleanup, and publication
+resumes when execution is enabled. Other lease diagnostics propagate to Beat.
 
 `celery_app.create_app` accepts a `run_handler(workspace, run_id)`, a
 `schedule_handler(storage, now)` and an optional `next_due(storage)`.

@@ -176,6 +176,36 @@ def test_interrupted_target_is_unknown_and_redelivery_cannot_claim_it(tmp_path):
 
 
 @needs_database
+def test_beat_publishes_maintenance_while_paused_and_resumes_dispatch(tmp_path, monkeypatch):
+    from orcheo import celery_app
+
+    service, _, _ = environment(tmp_path)
+    published = publish(service)
+    compatibility(service)
+    queued, _, _ = submit(service, published)
+    admin = lambda conn: service.authorize(conn, TOKEN, "administer")  # noqa: E731
+    service.storage.pause(admin, True)
+    monkeypatch.setenv("ORCHEO_DSN", os.environ["ORCHEO_TEST_DSN"])
+    monkeypatch.setenv("ORCHEO_WORKSPACE", service.workspace)
+    monkeypatch.setenv("ORCHEO_STATE_DIR", str(service.storage.directory))
+    sent = []
+    monkeypatch.setattr(celery_app, "send_run", lambda app, *ids: sent.append(("run", *ids)))
+    monkeypatch.setattr(celery_app, "send_maintenance", lambda app, workspace: sent.append(("maintenance", workspace)))
+    app = celery_app.create_app(maintenance_interval=celery_app.MAINTENANCE_SECONDS)
+    beat = celery_app.OrcheoBeat(app=app, lazy=True)
+    monkeypatch.setattr(beat.signal, "wait", lambda *args, **kwargs: None)
+    try:
+        beat.tick()
+        assert sent == [("maintenance", service.workspace)]
+        assert service.get_run(TOKEN, queued["id"])["state"] == "queued"
+        service.storage.pause(admin, False)
+        beat.tick()
+        assert sent[-1] == ("run", service.workspace, queued["id"])
+    finally:
+        beat.close()
+
+
+@needs_database
 @pytest.mark.skipif(
     not os.environ.get("ORCHEO_TEST_REDIS_URL"), reason="requires disposable Redis"
 )

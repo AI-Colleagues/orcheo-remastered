@@ -484,7 +484,16 @@ class Worker:
                 )
                 self.service.update_run(conn, run)
 
-    def claim(self):
+    def claim(self, run_id=None):
+        """Claim the next run, or one specific queued run for ID delivery.
+
+        The caller must hold worker ownership. A duplicate or stale ID
+        returns None without changing history.
+        """
+        if run_id is not None:
+            from .background import task_ids
+
+            task_ids(self.service.workspace, run_id)
         # Avoid advancing the history when the queue is empty.
         with self.service.storage.lock():
             with self.service.storage.transaction(
@@ -496,6 +505,7 @@ class Worker:
                 row = conn.execute(
                     """
                     SELECT record FROM runs r WHERE workspace_id=%s
+                      AND (%s::text IS NULL OR r.id=%s)
                       AND record->>'state'='queued'
                       AND (record->>'trigger' IS NULL OR EXISTS (
                         SELECT 1 FROM triggers t
@@ -504,7 +514,7 @@ class Worker:
                           AND t.record->>'state'='active'))
                     ORDER BY created LIMIT 1
                     """,
-                    (self.service.workspace,),
+                    (self.service.workspace, run_id, run_id),
                 ).fetchone()
             if not row:
                 return None
@@ -524,8 +534,8 @@ class Worker:
                 self.service.update_run(conn, run)
                 return run, record
 
-    def run_once(self):
-        claimed = self.claim()
+    def run_once(self, run_id=None):
+        claimed = self.claim(run_id)
         if not claimed:
             return False
         run, record = claimed

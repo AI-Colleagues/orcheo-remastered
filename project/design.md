@@ -1879,8 +1879,9 @@ failure.
   both must, as in Vixie cron. A field starting with `*` is unrestricted.
 - **Dispatch.** A firing is skipped while the trigger's previous run is
   unfinished, while execution is paused or history unverified, and while
-  the service is down. The scheduler looks for due schedules every five
-  seconds. A firing found more than a minute after its due time is recorded
+  the service is down. The shared Celery scheduler wakes at the next due
+  time or after a committed schedule change and rescans at bounded intervals.
+  A firing found more than a minute after its due time is recorded
   as missed. Missed firings are never made up. Resuming a paused schedule
   starts from the next due time after now. The UTC due time identifies each
   occurrence across restarts.
@@ -1936,8 +1937,11 @@ failure.
   it generated. The MCP server never returns a secret, so agents create only schedules, and can list, pause,
   resume, re-point and delete any trigger.
 
-The API process runs the scheduler, holding a PostgreSQL advisory lock so
-that only one instance fires. Firings and trigger changes are workspace
+Celery Beat runs the scheduler, holding the same PostgreSQL advisory lock
+used by the former API scheduler so that only one instance fires. The API
+does not schedule firings. Beat listens before scanning and rescans after
+reconnection, with a bounded fallback when notifications are lost. Firings
+and trigger changes are workspace
 mutations under the fenced history. A firing record holds the trigger, the
 due time or delivery ID, and the run it started or the reason it started
 none; records are kept 30 days.
@@ -2101,6 +2105,26 @@ every revision.
   version 5 build if it has to be rolled back.
 
 ### Worker and failure semantics
+
+Manual submissions, schedule firings and verified webhooks create the queued
+run and its publication intent in the same fenced transaction. Beat leases
+intents, commits the lease, and sends only workspace and run IDs to Redis
+through Celery. It retries publication until the run is claimed, including
+after a broker outage or a crash after commit. A lost send acknowledgment
+can produce duplicate messages. The worker claims the specific queued run
+under the history fence; stale, paused or already claimed messages cannot
+dispatch it. Paused triggers wait for a later publication after resumption.
+Celery acknowledges after processing and never automatically retries an
+execution or its external writes. Recovery marks interrupted reservations
+unknown for writes and never restarts the run. The database remains
+authoritative for run state, approvals and authorization.
+
+The supervised worker uses a single Celery solo consumer while holding the
+workspace execution slot and dedicated database session for its lifetime.
+The API scheduler and Celery Beat share the scheduler advisory lock during
+cutover. Stop the old API and worker before installing the new build and
+starting Beat and the new worker. A bounded backfill recovers queued runs
+created before the upgrade.
 
 In the MVP, run the workspace worker on one designated host under a local
 process supervisor. Use a host-local exclusive lock to serialize supervisor
@@ -2518,6 +2542,47 @@ The same connection alias can exist in many workspaces. Moving a workflow
 requires the receiving workspace to bind its own connections and publish
 its own revision. No run history, provider credentials or permissions travel
 with the file.
+
+## Celery and Redis foundation
+
+Schema 8 adds `run_publications` and a schedule change notification trigger.
+PostgreSQL remains authoritative for runs, schedules, approvals and history.
+The API accepts submissions and verified deliveries. Beat owns schedule
+evaluation and publication, and the supervised worker consumes run IDs.
+
+`background.Publications` stores an intent in the same fenced transaction as
+run creation. A publisher leases one eligible queued run, commits, then sends
+only the workspace and run IDs to Redis. It records the next attempt in a
+separate fenced transaction. Failed or uncertain sends retry with bounded
+exponential backoff. Successful sends are repeated after 60 seconds while
+the run remains queued, covering broker data loss. Expired leases recover
+publisher crashes. A completion with an old lease cannot overwrite a newer
+one. `reconcile` backfills pre-upgrade queued runs in bounded batches.
+Taking a run out of queued removes its intent. Paused triggers wait.
+
+`celery_app.create_app` accepts a `run_handler(workspace, run_id)`, a
+`schedule_handler(storage, now)` and an optional `next_due(storage)`.
+The default handler rejects execution. The supervised worker acquires
+the existing execution slot and PostgreSQL ownership lock, checks history,
+pause and authorization, and claim the specific queued ID under the fence.
+`Worker.claim(run_id)` and `Worker.run_once(run_id)` support that claim
+inside `Worker.ownership()`. Duplicate or stale IDs do nothing. Interrupted
+running writes retain the existing unknown-outcome recovery rules. The handler
+returns no workflow data to Celery.
+
+The `OrcheoBeat` adapter listens on `orcheo_schedule_changed` before
+scanning PostgreSQL. Schedule changes notify at commit with an empty payload.
+Each reconnect is followed by a full scan. A bounded wait covers missed
+notifications and wakes at the next due time. An overdue schedule that makes
+no progress waits for a notification or a bounded retry. The workflow schedule
+handler retains the scheduler advisory lock and idempotent firing
+transactions. The transport's default app has no schedule handler.
+
+Celery uses JSON, a dedicated queue, late acknowledgment, rejection on worker
+loss, one prefetched task per worker and no result backend. Failed tasks are
+acknowledged to avoid poison-message loops. Queued work is retried by the
+PostgreSQL publisher. Redis visibility timeout is 7200 seconds. A redelivery
+never authorizes replay of a dispatched write.
 
 ## Diagnostic codes
 

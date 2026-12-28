@@ -1,0 +1,201 @@
+"""Workflow delivery, scheduling and recovery at the Celery boundary."""
+
+import os
+
+import pytest
+
+from orcheo.background import Publications, next_schedule
+from orcheo.worker import Worker
+from orcheo import workflow_tasks
+from test_service import TOKEN, compatibility, environment, publish, submit
+from test_triggers import Clock, schedule
+
+needs_database = pytest.mark.skipif(
+    not os.environ.get("ORCHEO_TEST_DSN"), reason="requires disposable PostgreSQL"
+)
+
+
+@needs_database
+def test_redelivery_claims_only_the_named_run_and_never_repeats_a_write(tmp_path):
+    service, _, exports = environment(tmp_path)
+    published = publish(service)
+    compatibility(service)
+    first, _, _ = submit(service, published)
+    second, _, _ = submit(service, published)
+    worker = Worker(service, synthetic=True)
+    with worker.ownership():
+        assert worker.run_once(second["id"])
+        assert not worker.run_once(second["id"])
+        assert service.get_run(TOKEN, first["id"])["state"] == "queued"
+    assert service.get_run(TOKEN, second["id"])["state"] == "succeeded"
+    assert (exports / "latest.md").read_text() == "Improved search."
+    with service.storage.transaction() as (conn, _, _):
+        ids = conn.execute(
+            "SELECT run_id FROM run_publications WHERE workspace_id=%s",
+            (service.workspace,),
+        ).fetchall()
+    assert ids == [{"run_id": first["id"]}]
+
+
+@needs_database
+def test_broker_failure_leaves_intent_and_restart_republishes(tmp_path):
+    service, _, _ = environment(tmp_path)
+    published = publish(service)
+    compatibility(service)
+    run, _, _ = submit(service, published)
+    publications = Publications(service.storage)
+
+    def unavailable(*_):
+        raise OSError("private broker failure")
+
+    assert not publications.publish_one(unavailable)
+    assert service.get_run(TOKEN, run["id"])["state"] == "queued"
+    # Advance only the test's publication deadline. A publisher that crashed
+    # after send can produce the same ID again after its lease expires.
+    with service.storage.transaction(write=True) as (conn, _, _):
+        conn.execute(
+            "UPDATE run_publications SET next_attempt=clock_timestamp() "
+            "WHERE workspace_id=%s AND run_id=%s", (service.workspace, run["id"]),
+        )
+    sent = []
+    assert Publications(service.storage).publish_one(lambda *ids: sent.append(ids))
+    assert sent == [(service.workspace, run["id"])]
+    service.cancel(TOKEN, run["id"])
+    assert not publications.publish_one(lambda *ids: sent.append(ids))
+
+
+@needs_database
+def test_scheduler_shares_the_legacy_lock_and_fires_once(tmp_path, monkeypatch):
+    from orcheo.compiler import approval
+    from orcheo.triggers import Scheduler
+    from test_service import RECIPE
+
+    service, _, _ = environment(tmp_path)
+    published = publish(service)
+    compatibility(service)
+    reviewed = approval(service.workspace, RECIPE, published["revision"], published["planDigest"])
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    schedule(service, published, reviewed, cron="* * * * *")
+    monkeypatch.setattr(workflow_tasks, "configured_service", lambda: service)
+    due = next_schedule(service.storage)
+    clock.moment = due
+    legacy = Scheduler(service, clock=clock)
+    try:
+        assert legacy.leader()
+        assert workflow_tasks.workflow_schedule_handler(service.storage, due) == []
+    finally:
+        legacy.close()
+    [firing] = workflow_tasks.workflow_schedule_handler(service.storage, due)
+    assert firing["outcome"] == "started"
+    assert workflow_tasks.workflow_schedule_handler(service.storage, due) == []
+    assert next_schedule(service.storage) > due
+    with service.storage.transaction() as (conn, _, _):
+        assert conn.execute(
+            "SELECT run_id FROM run_publications WHERE workspace_id=%s", (service.workspace,),
+        ).fetchone()["run_id"] == firing["run"]
+
+
+@needs_database
+def test_interrupted_target_is_unknown_and_redelivery_cannot_claim_it(tmp_path):
+    service, _, _ = environment(tmp_path)
+    published = publish(service)
+    compatibility(service)
+    run, _, _ = submit(service, published)
+    worker = Worker(service, synthetic=True)
+    with worker.ownership():
+        claimed, _ = worker.claim(run["id"])
+        with service.storage.transaction(write=True, session=worker.session) as (conn, _, _):
+            claimed["steps"]["save"] = {"state": "dispatching", "effect": "write"}
+            service.update_run(conn, claimed)
+    with Worker(service, synthetic=True).ownership():
+        pass  # Ownership recovery ran before any new claim.
+    assert service.get_run(TOKEN, run["id"])["state"] == "unknown"
+    worker = Worker(service, synthetic=True)
+    with worker.ownership():
+        assert not worker.run_once(run["id"])
+
+
+@needs_database
+@pytest.mark.skipif(
+    not os.environ.get("ORCHEO_TEST_REDIS_URL"), reason="requires disposable Redis"
+)
+def test_real_beat_and_supervised_worker_execute_queued_and_scheduled_runs(tmp_path):
+    import json
+    import subprocess
+    import sys
+    import time
+    from datetime import datetime, timedelta, timezone
+
+    from cryptography.fernet import Fernet
+
+    from orcheo.service import runtime_id
+    from test_service import RECIPE
+
+    key = Fernet.generate_key()
+    service, _, exports = environment(tmp_path, key=key)
+    service.runtime = runtime_id()
+    published = publish(service)
+    compatibility(service)
+    manual, _, reviewed = submit(service, published)
+    service.triggers.clock = lambda: datetime.now(timezone.utc) - timedelta(minutes=1)
+    trigger = schedule(service, published, reviewed, cron="* * * * *")
+    profiles = tmp_path / "profiles.json"
+    profiles.write_text(json.dumps({"profiles": service.profiles}))
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": os.environ.get("HOME", ""),
+        "ORCHEO_DSN": os.environ["ORCHEO_TEST_DSN"],
+        "ORCHEO_WORKSPACE": service.workspace,
+        "ORCHEO_STATE_DIR": str(service.storage.directory),
+        "ORCHEO_PAYLOAD_KEY": key.decode(),
+        "ORCHEO_PROFILES": str(profiles),
+        "ORCHEO_BROKER_URL": os.environ["ORCHEO_TEST_REDIS_URL"],
+        "TEST_PREFIX": "test_" + service.workspace + ":",
+    }
+    # Prefix all Redis keys to keep this exercise isolated from other workers.
+    script = '''
+import os, sys
+from orcheo import celery_app
+original = celery_app.create_app
+def isolated(*args, **kwargs):
+    app = original(*args, **kwargs)
+    app.conf.broker_transport_options = {
+        **app.conf.broker_transport_options, "global_keyprefix": os.environ["TEST_PREFIX"]
+    }
+    return app
+celery_app.create_app = isolated
+from orcheo.workflow_tasks import configured_service, serve_worker, serve_beat
+if sys.argv[1] == "worker":
+    serve_worker(configured_service(), synthetic=True)
+else:
+    serve_beat()
+'''
+    processes = []
+    try:
+        for role in ("worker", "beat"):
+            processes.append(subprocess.Popen(
+                [sys.executable, "-c", script, role], env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ))
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline:
+            assert all(proc.poll() is None for proc in processes)
+            firings = service.triggers.firings(TOKEN, trigger["id"])["firings"]
+            if firings and service.get_run(TOKEN, firings[0]["run"])["state"] == "succeeded":
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail("Beat and worker did not complete the scheduled run")
+        assert service.get_run(TOKEN, manual["id"])["state"] == "succeeded"
+        assert firings[0]["outcome"] == "started"
+        assert (exports / "latest.md").read_text() == "Improved search."
+        assert service.get_run(TOKEN, firings[0]["run"])["recipe"] == RECIPE
+    finally:
+        for proc in processes:
+            proc.terminate()
+        for proc in processes:
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()

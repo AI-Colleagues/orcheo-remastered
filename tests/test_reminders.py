@@ -284,7 +284,7 @@ def test_stdio_subscription_ack_and_registration_are_atomic():
             assert (method, path) == ("GET", "/reminders/marker")
             return {"marker": int(threading.current_thread().name == "reminder-poll")}
 
-        def follow_reminders(self, marker):
+        def follow_reminders(self):
             pass
 
         def send(self, message):
@@ -302,7 +302,7 @@ def test_stdio_subscription_ack_and_registration_are_atomic():
     params = {"_meta": MODERN, "notifications": {"resourceSubscriptions": [REMINDERS_URI]}}
     server.listen(1, params, None)
     listener = threading.Thread(target=server.listen, args=(2, params, None))
-    poller = threading.Thread(target=server.poll_reminders, args=(0,), name="reminder-poll")
+    poller = threading.Thread(target=server.poll_reminders, name="reminder-poll")
     listener.start()
     try:
         assert ack_sent.wait(5)
@@ -325,3 +325,71 @@ def test_stdio_subscription_ack_and_registration_are_atomic():
         1: ["notifications/subscriptions/acknowledged", "notifications/resources/updated"],
         2: ["notifications/subscriptions/acknowledged", "notifications/resources/updated"],
     }
+
+
+def test_stdio_new_subscription_keeps_its_own_marker():
+    snapshot_taken = threading.Event()
+    register = threading.Event()
+    first_poll = threading.Event()
+    next_poll = threading.Event()
+    delivered = threading.Event()
+    messages = []
+
+    class PollStop(threading.Event):
+        def wait(self, timeout=None):
+            first_poll.set()
+            assert next_poll.wait(5)
+            return self.is_set()
+
+    class SyntheticServer(Server):
+        marker = 0
+
+        def visible(self):
+            return listing({"read"})
+
+        def api(self, method, path, body=None, *, timeout=120):
+            assert (method, path) == ("GET", "/reminders/marker")
+            marker = self.marker
+            if threading.current_thread().name == "second-listener":
+                snapshot_taken.set()
+                assert register.wait(5)
+            return {"marker": marker}
+
+        def follow_reminders(self):
+            pass
+
+        def send(self, message):
+            messages.append(message)
+            if (message["method"] == "notifications/resources/updated" and
+                    message["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == 2):
+                delivered.set()
+                self.stop_following.set()
+
+    server = SyntheticServer()
+    server.stop_following = PollStop()
+    params = {"_meta": MODERN, "notifications": {"resourceSubscriptions": [REMINDERS_URI]}}
+    server.listen(1, params, None)
+    listener = threading.Thread(target=server.listen, args=(2, params, None), name="second-listener")
+    poller = threading.Thread(target=server.poll_reminders)
+    listener.start()
+    try:
+        assert snapshot_taken.wait(5)
+        server.marker = 1
+        poller.start()
+        assert first_poll.wait(5)
+        register.set()
+        listener.join(timeout=5)
+        assert not listener.is_alive()
+        next_poll.set()
+        assert delivered.wait(5)
+    finally:
+        register.set()
+        next_poll.set()
+        server.stop_following.set()
+        listener.join(timeout=5)
+        if poller.ident is not None:
+            poller.join(timeout=5)
+    assert not poller.is_alive()
+    updates = [m["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"]
+               for m in messages if m["method"] == "notifications/resources/updated"]
+    assert updates == [1, 2]

@@ -942,8 +942,9 @@ and can be coalesced or missed.
 Modern resource lists and workspace resource reads carry private cache hints
 with a zero TTL. The static dialect and empty resource template list may be
 cached publicly. Legacy responses retain their original shape. Stdio holds the
-subscription lock through acknowledgment and registration so pollers cannot
-consume an update between those steps.
+subscription lock through acknowledgment and registration. Each reminder
+subscription keeps its own marker; a poll only updates subscriptions present
+when it began, so a new subscription cannot miss a change consumed by another.
 
 ## Components and trust boundaries
 

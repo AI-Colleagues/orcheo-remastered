@@ -1285,6 +1285,7 @@ class Server:
         self.slots = threading.Semaphore(CONCURRENCY)
         self.channel = False
         self.subscriptions = {}
+        self.reminder_markers = {}
         self.follower = None
         self.stop_following = threading.Event()
         self.cursor = "latest"
@@ -1474,28 +1475,34 @@ class Server:
             )
             self.follower.start()
 
-    def follow_reminders(self, marker):
+    def follow_reminders(self):
         """Stdio has no shared notifier. Poll only the caller's delivery marker."""
         with self.guard:
             if getattr(self, "reminder_follower", None) is not None:
                 return
             self.reminder_follower = threading.Thread(
-                target=self.poll_reminders, args=(marker,), daemon=True
+                target=self.poll_reminders, daemon=True
             )
             self.reminder_follower.start()
 
-    def poll_reminders(self, marker):
+    def poll_reminders(self):
         while not self.stop_following.is_set():
             try:
+                with self.guard:
+                    observed = self.reminder_markers.copy()
                 current = self.api("GET", "/reminders/marker", timeout=10)["marker"]
-                if marker is not None and current != marker:
-                    with self.guard:
-                        targets = [id for id, wanted in self.subscriptions.items()
-                                   if REMINDERS_URI in wanted.get("resourceSubscriptions", [])]
-                    for id in targets:
-                        self.send({"jsonrpc": "2.0", "method": "notifications/resources/updated",
-                                   "params": {"_meta": {SUBSCRIPTION_KEY: id}, "uri": REMINDERS_URI}})
-                marker = current
+                # Each subscription starts at its own acknowledged snapshot.
+                # A poll may have consumed an update before a new listener
+                # registers; a shared cursor would lose that listener's update.
+                with self.guard:
+                    targets = []
+                    for id, marker in observed.items():
+                        if self.reminder_markers.get(id) == marker and current != marker:
+                            targets.append(id)
+                            self.reminder_markers[id] = current
+                for id in targets:
+                    self.send({"jsonrpc": "2.0", "method": "notifications/resources/updated",
+                               "params": {"_meta": {SUBSCRIPTION_KEY: id}, "uri": REMINDERS_URI}})
             except Exception:
                 # A disconnected API is retried; never include private content in notifications.
                 pass
@@ -1570,11 +1577,15 @@ class Server:
             )
             if honored:
                 self.subscriptions[id] = honored
+            if REMINDERS_URI in allowed:
+                self.reminder_markers[id] = marker
+            else:
+                self.reminder_markers.pop(id, None)
         if honored:
             if EVENTS_URI in allowed:
                 self.follow()
             if REMINDERS_URI in allowed:
-                self.follow_reminders(marker)
+                self.follow_reminders()
 
     def can_read(self):
         return TOOLS["list_events"] in self.visible()
@@ -1678,6 +1689,7 @@ class Server:
             if valid_id(target):
                 with self.guard:
                     self.subscriptions.pop(target, None)
+                    self.reminder_markers.pop(target, None)
                     event = self.inflight.get(target)
                 if event is not None:
                     event.set()

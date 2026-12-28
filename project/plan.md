@@ -645,6 +645,10 @@ development and CI use it. M6 verifies a real provider.
       while paused and while the service is down are skipped and recorded,
       never made up, that two scheduler instances start one run per due
       time, and that clock changes for daylight saving fire as designed.
+- [x] Add [calendar schedules](design.md#schedules-and-webhooks) with
+      DTSTART, IANA zones and bounded RRULE evaluation. Verify recurrence,
+      daylight saving transitions, exhaustion and compatible cron conversion
+      with `pytest tests/test_calendar.py` and trigger integration tests.
 - [x] Accept webhooks with HMAC header schemes, including GitHub's, and the
       bearer scheme, with JSON pointer inputs, equality conditions,
       delivery IDs, the queue limit and `503` while paused. Verify that a

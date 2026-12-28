@@ -1222,3 +1222,62 @@ def test_the_console_does_not_save_over_a_newer_trigger_setting(hooks, tmp_path)
     assert current["webhook"]["conditions"] == GITHUB["conditions"]
     assert current["webhook"]["queueLimit"] == 7
     assert current["state"] == "paused"
+
+
+@needs_database
+def test_calendar_firings_exhaustion_and_restart(tmp_path):
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    trigger = service.triggers.create(TOKEN, {
+        "recipe": RECIPE, "revision": published["revision"], "approval": reviewed,
+        "inputs": INPUTS,
+        "schedule": {"dtstart": "2026-12-21T09:00", "timezone": "UTC", "rrule": "FREQ=DAILY;COUNT=2"},
+    })
+    clock.moment = at("2026-12-21T09:00:02+00:00")
+    [first] = service.triggers.fire_due()
+    assert first["outcome"] == "started"
+    assert service.triggers.fire_due() == []
+    clock.moment = at("2026-12-22T09:00:02+00:00")
+    [second] = service.triggers.fire_due()
+    assert second["code"] == "PREVIOUS_RUN_UNFINISHED"
+    assert service.triggers.get(TOKEN, trigger["id"])["schedule"]["next"] is None
+    assert service.triggers.fire_due() == []
+
+
+@needs_database
+def test_calendar_one_off_and_explicit_cron_conversion(tmp_path):
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    trigger = schedule(service, published, reviewed)
+    converted = service.triggers.update(TOKEN, trigger["id"], {"schedule": {"migrateCron": True}})
+    assert converted["schedule"]["next"] == trigger["schedule"]["next"]
+    assert converted["schedule"]["rrule"] == "FREQ=DAILY"
+    once = service.triggers.create(TOKEN, {
+        "recipe": RECIPE, "revision": published["revision"], "approval": reviewed, "inputs": INPUTS,
+        "schedule": {"dtstart": "2026-12-21T08:30", "timezone": "UTC"},
+    })
+    clock.moment = at("2026-12-21T08:30:01+00:00")
+    [firing] = service.triggers.fire_due()
+    assert firing["outcome"] == "started"
+    assert service.triggers.get(TOKEN, once["id"])["schedule"]["next"] is None
+    service.triggers.update(TOKEN, once["id"], {"paused": True})
+    resumed = service.triggers.update(TOKEN, once["id"], {"paused": False})
+    assert resumed["schedule"]["next"] is None
+
+
+@needs_database
+def test_mcp_calendar_schedule_and_updates(hooks):
+    service, published, reviewed, server = hooks
+    service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    failed, created = tool(server, "create_schedule", {
+        "recipe": RECIPE, "revision": published["revision"], "approval": reviewed,
+        "inputs": INPUTS, "dtstart": "2026-12-21T09:00", "timezone": "UTC",
+        "rrule": "FREQ=MONTHLY;BYDAY=3MO",
+    })
+    assert not failed and created["schedule"]["rrule"] == "FREQ=MONTHLY;BYDAY=3MO"
+    failed, changed = tool(server, "update_trigger", {
+        "trigger_id": created["id"], "rrule": None,
+    })
+    assert not failed and "rrule" not in changed["schedule"]
+    failed, _ = tool(server, "update_trigger", {"trigger_id": created["id"], "migrate_cron": True})
+    assert failed

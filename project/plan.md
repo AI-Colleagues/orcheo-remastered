@@ -1079,5 +1079,5 @@ handler and workflow schedule ownership.
 - [x] Add transport configuration, durable publication recovery and ID-only
       task boundaries with synthetic PostgreSQL and Redis checks.
 - [x] Add schedule notifications, bounded rescans and restart checks.
-- [ ] Switch execution and scheduling ownership in ORCH-128. Verify the
-      integration safeguards before marking this complete.
+- [x] Switch execution and scheduling ownership in ORCH-128. Verified with
+      disposable PostgreSQL and Redis, supervised execution and cutover tests.

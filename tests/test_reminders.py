@@ -60,7 +60,7 @@ def test_private_reminders_restart_cancel_and_history(tmp_path):
     service, _, _ = environment(tmp_path, key=key)
     now = datetime(2030, 1, 1, 8, tzinfo=UTC)
     service.reminders.clock = lambda: now
-    other = "another-synthetic-token"
+    other = "another-synthetic-token-for-reminder-tests"
     service.change_grant(TOKEN, "other", ["read", "execute"], other)
     once = {
         "message": "private synthetic reminder",
@@ -76,9 +76,10 @@ def test_private_reminders_restart_cancel_and_history(tmp_path):
     service.reminders.cancel(TOKEN, cancelled["id"])
     service.reminders.update(TOKEN, two["id"], {"message": "edited"})
     assert service.reminders.list(other) == {"reminders": []}
-    service.change_grant(TOKEN, "executeonly", ["execute"], "execute-only-synthetic")
+    execute_only = "execute-only-synthetic-token-for-reminder-tests"
+    service.change_grant(TOKEN, "executeonly", ["execute"], execute_only)
     with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
-        service.reminders.cancel("execute-only-synthetic", one["id"])
+        service.reminders.cancel(execute_only, one["id"])
     for action in (
         lambda: service.reminders.get(other, one["id"]),
         lambda: service.reminders.update(other, one["id"], {"message": "no"}),

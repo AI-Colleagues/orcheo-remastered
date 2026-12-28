@@ -1,0 +1,19 @@
+# Foundation example. Install only after schedule ownership is migrated.
+[Unit]
+Description=Orcheo Celery Beat (%i)
+After=network.target
+
+[Service]
+Type=simple
+User=orcheo
+Group=orcheo
+EnvironmentFile=/etc/orcheo/%i.env
+Environment=ORCHEO_WORKSPACE=%i
+WorkingDirectory=/opt/orcheo
+ExecStart=/opt/orcheo/.venv/bin/celery -A orcheo.celery_app:app beat --loglevel=WARNING
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=40
+UMask=0077
+NoNewPrivileges=yes

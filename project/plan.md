@@ -1072,3 +1072,17 @@ The [design](design.md#mailbox-binding-checks-offline-component) describes the
 trust boundary. Adapter authentication, protected storage, operator enrollment,
 generic connection exclusion and dispatch fencing remain deferred to the
 integration slice; no mailbox can be enrolled or called through this component.
+
+
+## ORCH-127 · Celery and Redis foundation
+
+2026-12-28: Added the pinned transport, fenced publication intents, ID-specific
+claims and notification-backed Beat adapter. Existing execution ownership
+remains active. ORCH-128 will integrate the supervised handler and schedule
+ownership, including the reminder due-time provider.
+
+- [x] Add transport configuration, durable publication recovery and ID-only
+      task boundaries with synthetic PostgreSQL and Redis checks.
+- [x] Add schedule notifications, bounded rescans and restart checks.
+- [ ] Switch execution and scheduling ownership in ORCH-128. Deferred
+      2026-12-28 until that integration passes its safeguards.

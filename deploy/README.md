@@ -1,5 +1,52 @@
 # Private MVP operator guide
 
+## Celery and Redis foundation
+
+Schema 8 adds publication intents and schedule notifications. Stop the API
+and worker before upgrading, run `orcheo migrate`, then use the existing
+supervised worker and API scheduler as before. Celery execution and schedule
+ownership remain disabled pending ORCH-128. The example Celery units are
+templates for that integration and must not replace the live worker yet.
+
+For an isolated local exercise, start a disposable Redis instance and use a
+disposable PostgreSQL workspace with its own state directory and synthetic
+credentials. Set `ORCHEO_BROKER_URL` to the Redis URL and supply
+`ORCHEO_DSN`, `ORCHEO_WORKSPACE` and `ORCHEO_STATE_DIR` to the processes.
+The default broker is `redis://127.0.0.1:6379/0`. Start the foundation
+processes in separate terminals only against that isolated workspace.
+
+```sh
+uv run --locked celery -A orcheo.celery_app:app worker --pool=solo --concurrency=1 --without-gossip --without-mingle --without-heartbeat --loglevel=WARNING
+uv run --locked celery -A orcheo.celery_app:app beat --loglevel=WARNING
+```
+
+The default worker rejects execution and Beat does not fire schedules.
+Beat can publish IDs for queued runs. Do not start these processes against
+a live workspace before the execution migration. The existing worker still
+owns execution. The [worker](orcheo-celery-worker@.service.example) and
+[Beat](orcheo-celery-beat@.service.example) templates illustrate separate
+process supervision. The migration must supply the supervised handler and
+review the execution slot and cgroup ownership before installation.
+
+For hosted Redis use a dedicated broker instance with private network access,
+authentication and TLS via `rediss://` with a trusted certificate. Supply
+the URL through the service's protected environment and keep it out of logs.
+Configure persistence and backups appropriate to the provider, preferably
+AOF with a reviewed fsync policy. Set `maxmemory-policy noeviction`, monitor
+memory and rejected writes, and reserve capacity for broker queues. Use a
+separate instance for any cache so cache eviction and resource pressure
+cannot affect delivery. Redis database numbers alone do not isolate eviction.
+PostgreSQL listeners need a session connection, including on hosted databases.
+
+During a broker outage, keep PostgreSQL and the existing execution path
+available. Restore Redis connectivity and capacity, then allow Beat to retry
+queued intents after the migration. Lost acknowledgments and broker restarts
+can produce duplicate messages. A queued ID is claimed once under the
+workspace fence. Inspect interrupted runs and reconcile unknown writes using
+the [restore checklist](#interrupted-runs-backups-and-restoration).
+Never manually replay an unknown write or delete publication records to
+resolve a backlog.
+
 ## Upgrade to schema 7
 
 Stop the API and worker for each workspace before installing this build.

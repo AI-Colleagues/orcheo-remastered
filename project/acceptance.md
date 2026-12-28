@@ -302,3 +302,33 @@ Chromium, platform-specific checks and opt-in physical restore drills.
 The LangGraph semantics check passed all 9 tests. Ruff F/E9 and the diff check
 passed. The focused workflow and background suites passed 22 tests.
 CI covers the documented Linux and restore prerequisites.
+
+## ORCH-120 · Mailbox migration
+
+On 2026-12-28, the locked Python 3.12 suite passed 962 tests and skipped 75
+against disposable PostgreSQL 17 and Redis containers. The containers were
+removed after the run. The skips cover optional browser, platform and physical
+restore prerequisites. The LangGraph semantics check passed all 9 tests.
+Ruff F/E9 and the diff check passed.
+
+The mailbox checks use a synthetic mailbox over loopback TLS for IMAP and
+SMTP, along with an in-memory provider for failure cases. They cover search,
+reading, threads, attachments, drafts, reply, forwarding, invitation responses,
+message organization, recipient policy, grant isolation, revocation and
+uncertain writes. A database-backed workflow test exercises enrollment,
+reviewed sending, encrypted scheduled inputs, one-off firing and revocation.
+No live provider mailbox was accessed. Provider-specific authentication,
+folder conventions and real delivery still need verification with a separately
+authorized disposable mailbox before deployment. See the
+[operator guide](../deploy/mail-adapter.md) for configuration and recovery.
+
+### Protected trigger review
+
+On 2026-12-28, synthetic tests verified that protected webhook previews withhold
+resolved inputs for read-only and execute grants. They also cover validation
+path redaction, rejection of re-pointing without fresh inputs and ordinary
+unprotected previews. The integrated locked Python 3.12 suite passed 1004 tests
+with 75 skipped against task-owned PostgreSQL 17 and Redis 7 containers.
+One environment-file test was deselected. The semantics check passed all 9
+tests, Ruff F/E9 and the diff check passed, and all 12 physical restore drills
+passed in an isolated Linux PostgreSQL 17 container.

@@ -1038,6 +1038,10 @@ its tokens at the provider and deletes them. A callback or token replacement
 started before disconnect cannot restore the credentials. Signing in again or
 replacing the token, then choosing **Enable**, reconnects it. A sign-in started
 after disconnect is preserved if cleanup is still waiting for a refresh.
+If an earlier sign-in finishes after cancellation, Orcheo revokes its tokens
+when safe. When a replacement needs protection from provider wide revocation,
+Orcheo keeps the canceled tokens encrypted and revokes them on disconnect or
+removal with the replacement.
 Disabling a tool, disabling the connection or disconnecting it blocks the
 published revisions that use it, and asks you to accept that first.
 

@@ -319,3 +319,12 @@ while disconnect, removal or a newer sign-in proceeds. They verify canceled
 credentials cannot return, newer grants survive, and re-enabling during cleanup
 cannot use the disconnected generation. Discovery and static-token replacement
 are also tested across disconnect.
+
+## ORCH-131 · Canceled reauthorization cleanup
+
+On 2026-12-28, the locked Python 3.12 suite passed 958 tests, skipped 75 and
+deselected the environment example on disposable PostgreSQL 17 and Redis 7.
+Eight focused PostgreSQL tests passed, including provider-wide revocation,
+subsequent refresh and a new sign-in completing before disconnect cleanup.
+The LangGraph semantics check passed 9 tests, and Ruff F/E9 and the diff check
+passed. Physical restore and platform dependent checks remain skipped.

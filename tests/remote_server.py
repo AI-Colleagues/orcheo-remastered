@@ -148,6 +148,7 @@ class RemoteServer:
         self.access = {}
         self.refresh = {}
         self.revoked = []
+        self.revoke_all = False
         self.access_seconds = 3600
         self.refresh_counter = 0
         self.refresh_delay = 0
@@ -641,8 +642,12 @@ class RemoteServer:
                     return self.reply(201, {"client_id": client, **metadata})
                 if path == "/as/revoke":
                     outer.revoked.append(form.get("token"))
-                    outer.refresh.pop(form.get("token"), None)
-                    outer.access.pop(form.get("token"), None)
+                    if outer.revoke_all:
+                        outer.refresh.clear()
+                        outer.access.clear()
+                    else:
+                        outer.refresh.pop(form.get("token"), None)
+                        outer.access.pop(form.get("token"), None)
                     return self.reply(200, {})
                 if path != "/as/token":
                     return self.reply(404, {"error": "not_found"})

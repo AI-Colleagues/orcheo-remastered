@@ -3374,13 +3374,21 @@ def test_a_removal_while_the_provider_answers_leaves_no_sign_in(tmp_path, monkey
 
 @needs_database
 @pytest.mark.parametrize("change", ["disconnect", "remove", "newer_sign_in"])
-def test_late_oauth_exchange_cannot_restore_or_replace_credentials(tmp_path, monkeypatch, change):
+@pytest.mark.parametrize("already_signed_in", [False, True])
+def test_late_oauth_exchange_cannot_restore_or_replace_credentials(
+    tmp_path, monkeypatch, change, already_signed_in
+):
     """The provider has issued tokens, but the callback has yet to store them."""
     import orcheo.remotes as remote_module
 
     service = workspace(tmp_path)
     with RemoteServer(auth="oauth") as server:
+        # Some providers revoke the whole grant when given any one token.
+        server.revoke_all = change == "newer_sign_in"
         connection = service.remotes.add(TOKEN, server.url, "tracker", "tracker")["id"]
+        if already_signed_in:
+            sign_in(service, connection)
+        previous_tokens = set(server.access) | set(server.refresh)
         started = service.remotes.begin_sign_in(TOKEN, connection)
         answer = authorize(started["authorizationUrl"])
         issued = threading.Event()
@@ -3412,6 +3420,8 @@ def test_late_oauth_exchange_cannot_restore_or_replace_credentials(tmp_path, mon
             )
             try:
                 assert issued.wait(10)
+                issued_tokens = (set(server.access) | set(server.refresh)) - previous_tokens
+                assert len(issued_tokens) == 2
                 if change in ("disconnect", "remove"):
                     operation = getattr(service.remotes, change)
                     transition = pool.submit(operation, TOKEN, connection)
@@ -3436,11 +3446,17 @@ def test_late_oauth_exchange_cannot_restore_or_replace_credentials(tmp_path, mon
             assert replacement["access"] in server.access
             # Revoking the obsolete exchange could revoke the replacement grant.
             assert server.revoked == []
+            renewed = service.remotes.renew(connection, replacement["access"])
+            assert renewed["access"] in server.access
+            assert server.revoked == []
+            # Deferred tokens remain protected until the replacement is ended.
+            service.remotes.disconnect(TOKEN, connection)
+            assert issued_tokens <= set(server.revoked)
         else:
             with pytest.raises(Diagnostic, match="SIGN_IN_REQUIRED"):
                 service.remotes.load_credentials(connection)
             # The late provider grant is discarded and revoked when possible.
-            assert len(server.revoked) == 2
+            assert issued_tokens | previous_tokens <= set(server.revoked)
         with service.remotes.db() as conn:
             assert conn.execute(
                 "SELECT count(*) AS n FROM remote_sign_ins WHERE workspace_id=%s AND connection_id=%s",
@@ -3485,8 +3501,10 @@ def test_discovery_started_before_disconnect_cannot_publish_an_attempt(tmp_path,
 def test_disconnect_cleanup_preserves_a_later_sign_in(tmp_path, monkeypatch):
     service = workspace(tmp_path)
     with RemoteServer(auth="oauth") as server:
+        server.revoke_all = True
         connection = service.remotes.add(TOKEN, server.url, "tracker", "tracker")["id"]
         sign_in(service, connection)
+        old_tokens = set(server.access) | set(server.refresh)
         disconnected = threading.Event()
         resume = threading.Event()
         cleanup = service.remotes.forget_disconnected_sign_in
@@ -3514,6 +3532,8 @@ def test_disconnect_cleanup_preserves_a_later_sign_in(tmp_path, monkeypatch):
             assert result.result(timeout=10)["revoked"] is False
         assert service.remotes.load_credentials(connection) == replacement
         assert server.revoked == []
+        service.remotes.disconnect(TOKEN, connection)
+        assert old_tokens <= set(server.revoked)
 
 
 @needs_database

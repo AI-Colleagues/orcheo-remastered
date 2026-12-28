@@ -1306,22 +1306,29 @@ class Remotes:
                         raise conflict("SIGN_IN_EXPIRED")
                     alias = self.alias(conn, connection_id)
                     value["_signInGeneration"] = record.get("signInGeneration")
+                    # Preserve grants deferred during a canceled exchange. Revoking
+                    # them here could also revoke this provider's new grant.
+                    previous = conn.execute(
+                        "SELECT sealed FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
+                        (self.workspace, connection_id),
+                    ).fetchone()
+                    if previous:
+                        old = self.unseal(previous["sealed"])
+                        discarded = old.pop("_discarded", [])
+                        # Cleanup may still be waiting for this lock after a
+                        # disconnect. Keep its old grant until it is safe to
+                        # revoke without ending the new provider grant.
+                        if (old.get("kind") == "oauth" and old.get("_signInGeneration")
+                                != record.get("signInGeneration")):
+                            discarded.append(old)
+                        if discarded:
+                            value["_discarded"] = discarded
                     self.write_credentials(conn, connection_id, self.seal(value))
                     self.storage.audit(
                         conn, actor, "remote-sign-in", connection=connection_id, alias=alias
                     )
             except Diagnostic:
-                # A canceled exchange may have minted tokens after disconnect.
-                # Do not revoke when a replacement is already stored: some
-                # providers revoke the entire grant with a single token.
-                with self.db() as conn:
-                    pending_replacement = conn.execute(
-                        "SELECT 1 FROM remote_sign_ins WHERE workspace_id=%s AND connection_id=%s "
-                        "AND state_hash <> %s AND expires > clock_timestamp() LIMIT 1",
-                        (self.workspace, connection_id, hashed(state)),
-                    ).fetchone()
-                if self.existing(connection_id) is None and not pending_replacement:
-                    self.revoke(value)
+                self.discard_exchange(connection_id, state, value)
                 raise
         listing = None
         snapshot = None
@@ -1339,6 +1346,50 @@ class Remotes:
         if listing:
             result["listing"] = listing
         return result
+
+    def discard_exchange(self, connection_id, state, value):
+        """Dispose of a canceled exchange while holding the connection session lock.
+
+        A disconnected credential can still be present until cleanup acquires
+        this lock. It is not a replacement. A valid credential or pending
+        attempt may share the provider grant, so defer revocation in that case.
+        """
+        with self.storage.lock():
+            with self.db() as conn:
+                record = self.service.connection(conn, connection_id)
+                row = conn.execute(
+                    "SELECT sealed,status FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
+                    (self.workspace, connection_id),
+                ).fetchone()
+                previous = self.unseal(row["sealed"]) if row else None
+                valid = (previous and row["status"] == "active" and not record.get("removed")
+                         and previous.get("_signInGeneration") == record.get("signInGeneration"))
+                pending = conn.execute(
+                    "SELECT 1 FROM remote_sign_ins WHERE workspace_id=%s AND connection_id=%s "
+                    "AND state_hash <> %s AND expires > clock_timestamp() LIMIT 1",
+                    (self.workspace, connection_id, hashed(state)),
+                ).fetchone()
+                if valid or (pending and not record.get("removed")):
+                    # An inactive placeholder holds only deferred grants when
+                    # there is no credential. It can never authenticate.
+                    saved = previous or {"kind": "discarded"}
+                    saved.setdefault("_discarded", []).append(value)
+                    sealed = self.seal(saved)
+                    if row:
+                        conn.execute(
+                            "UPDATE remote_credentials SET sealed=%s, updated=clock_timestamp() "
+                            "WHERE workspace_id=%s AND connection_id=%s",
+                            (sealed, self.workspace, connection_id),
+                        )
+                    else:
+                        conn.execute(
+                            "INSERT INTO remote_credentials(workspace_id,connection_id,sealed,status) "
+                            "VALUES (%s,%s,%s,'sign_in_required')",
+                            (self.workspace, connection_id, sealed),
+                        )
+                    return
+        # No workspace transaction or lock is held during provider calls.
+        self.revoke(value)
 
     def replace_token(self, token, connection_id, static):
         """Give a connection that uses an access token a new one. Its ID and
@@ -1399,6 +1450,15 @@ class Remotes:
             except Diagnostic:
                 pass
         return revoked
+
+    def revoke_stored(self, value):
+        """Revoke the current grant and any exchanges deferred to protect it."""
+        results = []
+        if value.get("kind") == "oauth":
+            results.append(self.revoke(value))
+        for discarded in value.get("_discarded", []):
+            results.append(self.revoke(discarded))
+        return any(results) if results else None
 
     # Changes
 
@@ -1600,7 +1660,7 @@ class Remotes:
             if (value and not record.get("removed") and record.get("signInGeneration")
                     and value.get("_signInGeneration") == record["signInGeneration"]):
                 return None
-            revoked = self.revoke(value) if value and value.get("kind") == "oauth" else None
+            revoked = self.revoke_stored(value) if value else None
             with self.db() as conn:
                 conn.execute(
                     "DELETE FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
@@ -1615,8 +1675,8 @@ class Remotes:
         with self.refresh_lock(connection_id):
             value = self.existing(connection_id)
             revoked = None
-            if value and value.get("kind") == "oauth":
-                revoked = self.revoke(value)
+            if value:
+                revoked = self.revoke_stored(value)
             with self.db() as conn:
                 conn.execute(
                     "DELETE FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",

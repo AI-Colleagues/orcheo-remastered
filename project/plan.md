@@ -1116,3 +1116,5 @@ notifications.
       removal. Invalidate older pending attempts and preserve a sign-in
       started after disconnect. Verify with a synthetic provider and
       deterministic concurrent PostgreSQL tests.
+- [x] Revoke canceled exchanges when only a disconnected credential remains;
+      preserve canceled tokens until cleanup when a replacement needs protection.

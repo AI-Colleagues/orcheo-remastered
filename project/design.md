@@ -2833,8 +2833,14 @@ older callback. Discovery started before disconnect cannot publish a pending
 attempt afterward. Static-token replacement checks the same disconnect
 generation after listing the server. Provider calls remain outside workspace
 transactions. The session lock also serializes token exchanges with revocation.
-A canceled exchange is revoked when no replacement credential or pending
-attempt exists, since revoking one grant can also invalidate its replacement.
+A canceled exchange is revoked when no valid credential or pending attempt
+needs protection. A disconnected credential awaiting cleanup does not count
+as a replacement. When a grant must be protected, the canceled tokens are
+kept encrypted with the credential and carried through sign-in and refresh;
+disconnect or removal revokes them with the current grant. This avoids
+revoking a provider's entire grant while a replacement is in use.
+If a new sign-in finishes before disconnect cleanup, the disconnected grant
+is retained the same way until the replacement is ended.
 Credential use checks the disconnect generation even if the connection is
 re-enabled before cleanup finishes.
 

@@ -32,6 +32,7 @@ from .catalog import Catalog
 from .cli import api, api_url, local_catalog
 from .compiler import Compiler, compile_locked, compile_source, flat_steps, preview, write_set
 from .core import MAX_BYTES, Diagnostic, digest, new_id, parse_json
+from .remote import check_connection_url
 from .runtime import test_fixtures
 from .schemas import caller_checks
 from .service import RUN_STATES
@@ -116,6 +117,12 @@ list_events reports runs that finished and triggers that paused. Keep the
 cursor it returns and pass it next time. An event is a prompt to look, not a
 source of truth: read the run with get_run before acting on it.
 
+Use list_connections to find connection IDs and list_connection_tools to list
+the tools of a remote connection. Administrators can add, update, refresh,
+disconnect and remove connections. Review dry-run impacts before accepting
+changes. OAuth sign-in and entering access tokens require a person in the
+console. Never send credentials in tool arguments.
+
 Locks are passed by handle (lock_...). A handle lasts as long as this server
 process. Tools that reach the workspace act with the token in ORCHEO_TOKEN and
 only its grant's permissions."""
@@ -182,6 +189,7 @@ HINTS = {
     "BROWSER_START_FAILED": "Chromium can't be started on the service host. Ask the operator to run orcheo doctor there and fix what it says of the browser, then run again.",
     "BUILTIN_CONNECTION": "The browser connection ships with Orcheo and can't be removed or renamed.",
     "CONNECTION_REMOVED": "A connection this revision uses was removed, for good. Resolve again with refresh_steps against a current connection from list_connections, then review and publish a new revision.",
+    "MAILBOX_BINDING_INVALID": "Ask an administrator to verify the approved mailbox, adapter origin and policy. Review a new revision after a policy change.",
     "PIN_CONFLICT": "A connection this revision uses changed or was disabled. Resolve with refresh_policies or refreshed pins, then review and publish a new revision.",
     "LOCK_BASE_MISMATCH": "The lock doesn't belong to this workflow and base. Use the lock from get_revision for the base revision, or resolve against the base.",
     "LOCK_NOT_ISSUED_BY_SERVICE": "Pass a lock exactly as resolve_workflow, get_revision or publish_workflow returned it.",
@@ -211,7 +219,7 @@ HINTS = {
     "STREAM_LIMIT": "Too many requests are already waiting. Call again without wait_seconds, or once another wait has ended.",
     "PROVIDER_UNAVAILABLE": "The remote connection's sign-in provider couldn't be reached or was temporarily unavailable, so the step wasn't sent. The sign-in is kept: run again later; the revision needs no change.",
     "REMOTE_TOOL_VERSION": "Remote tools have no package version. Select the tool without version=; the lock pins the server listing it was resolved from.",
-    "REMOTE_REQUIRES_CONSOLE": "Remote connections are added, signed in to and changed on the console's Connections page.",
+    "REMOTE_REQUIRES_CONSOLE": "An administrator must sign in or enter an access token on the console's Connections page. Never send credentials through MCP.",
     "WORKER_SLOT_HELD": "The check needs the host's execution slot. Stop the worker service on the host first (systemctl stop orcheo-worker@<workspace>) and start it again after resuming.",
 }
 
@@ -776,6 +784,170 @@ def list_connections(server, args, cancelled):
     return {"connections": server.api("GET", "/connections")}
 
 
+CONNECTION_ID = {
+    "type": "string",
+    "minLength": 1,
+    "description": "Connection ID from list_connections.",
+}
+CONNECTION_PATH = {"connection_id": CONNECTION_ID}
+
+
+@tool(
+    "list_connection_tools",
+    "List remote connection tools",
+    "read",
+    "List the latest recorded tools of a remote connection, including effects, "
+    "disabled status and pinned revisions. Use show_node for a tool's schemas. "
+    "For local connections, use search_nodes and show_node.",
+    CONNECTION_PATH,
+    ["connection_id"],
+)
+def list_connection_tools(server, args, cancelled):
+    return server.api("GET", f"/connections/{segment(args['connection_id'])}/tools")
+
+
+@tool(
+    "probe_remote_server",
+    "Check remote server",
+    "administer",
+    "Contact a remote MCP server to identify its sign-in method and suggest a "
+    "package name. This does not add a connection.",
+    {"url": {"type": "string", "minLength": 1, "description": "Server URL without a query, fragment or credentials."}},
+    ["url"],
+    changes(destructive=False, idempotent=True, open_world=True),
+)
+def probe_remote_server(server, args, cancelled):
+    check_connection_url(args["url"])
+    return server.api("POST", "/connections/remote/probe", args)
+
+
+@tool(
+    "add_remote_connection",
+    "Add remote connection",
+    "administer",
+    "Add a remote MCP server. Without auth, detect the sign-in method and list "
+    "tools if no sign-in is needed. With auth, declare an OAuth or token "
+    "connection without contacting the server. A person must then sign in or "
+    "enter the token in the console. Never pass credentials here.",
+    {
+        "url": {"type": "string", "minLength": 1, "description": "Server URL without a query, fragment or credentials."},
+        "package": {"type": "string", "minLength": 1},
+        "alias": {"type": "string", "minLength": 1},
+        "auth": {"type": "string", "enum": ["oauth", "token"]},
+    },
+    ["url", "package", "alias"],
+    changes(destructive=False, idempotent=False, open_world=True),
+)
+def add_remote_connection(server, args, cancelled):
+    check_connection_url(args["url"])
+    if "auth" not in args:
+        result = server.api("POST", "/connections/remote", args)
+    else:
+        connection_id = server.api("GET", "/connections/new-id")["id"]
+        result = server.api("POST", "/connections", {
+            "connections": [{**args, "id": connection_id, "kind": "remote", "enabled": True}]
+        })
+    server.forget_catalog()
+    return result
+
+
+IMPACT = {
+    "dry_run": {"type": "boolean", "description": "Return the impact without changing anything."},
+    "accept_impact": {
+        "type": "string",
+        "description": "Impact digest from a dry run, after reviewing affected revisions.",
+    },
+}
+
+
+@tool(
+    "update_remote_connection",
+    "Update remote connection",
+    "administer",
+    "Rename an alias, enable or disable a connection, or change its disabled "
+    "tools. First dry-run changes and review the blocked revisions. Pass the "
+    "impact digest to accept changes that block revisions.",
+    {
+        **CONNECTION_PATH,
+        "alias": {"type": "string", "minLength": 1},
+        "enabled": {"type": "boolean"},
+        "disabled_tools": {"type": "array", "items": {"type": "string"}},
+        **IMPACT,
+    },
+    ["connection_id"],
+    changes(destructive=True, idempotent=False),
+)
+def update_remote_connection(server, args, cancelled):
+    fields = {
+        target: args[source]
+        for source, target in (
+            ("alias", "alias"), ("enabled", "enabled"),
+            ("disabled_tools", "disabledTools"), ("dry_run", "dryRun"),
+            ("accept_impact", "acceptImpact"),
+        )
+        if source in args
+    }
+    result = server.api("PATCH", f"/connections/{segment(args['connection_id'])}", fields)
+    server.forget_catalog()
+    return result
+
+
+@tool(
+    "refresh_remote_connection",
+    "Refresh remote tools",
+    "administer",
+    "List the remote server's tools again and report changes and affected "
+    "pinned steps. This does not change workflow pins.",
+    CONNECTION_PATH,
+    ["connection_id"],
+    changes(destructive=False, idempotent=True, open_world=True),
+)
+def refresh_remote_connection(server, args, cancelled):
+    result = server.api("POST", f"/connections/{segment(args['connection_id'])}/refresh", {})
+    server.forget_catalog()
+    return result
+
+
+@tool(
+    "disconnect_remote_connection",
+    "Disconnect remote connection",
+    "administer",
+    "Disable a remote connection and delete its credentials, attempting to "
+    "revoke OAuth tokens. Dry-run and review blocked revisions first. Reconnect "
+    "by signing in or entering a token in the console.",
+    {**CONNECTION_PATH, **IMPACT},
+    ["connection_id"],
+    changes(destructive=True, idempotent=False, open_world=True),
+)
+def disconnect_remote_connection(server, args, cancelled):
+    body = {target: args[source] for source, target in (
+        ("dry_run", "dryRun"), ("accept_impact", "acceptImpact")
+    ) if source in args}
+    result = server.api("POST", f"/connections/{segment(args['connection_id'])}/disconnect", body)
+    server.forget_catalog()
+    return result
+
+
+@tool(
+    "remove_remote_connection",
+    "Remove remote connection",
+    "administer",
+    "Permanently remove a remote connection. Dry-run first and review "
+    "blocked revisions and triggers. Pass the impact digest to accept removal. "
+    "The bundled browser connection cannot be removed.",
+    {**CONNECTION_PATH, **IMPACT},
+    ["connection_id"],
+    changes(destructive=True, idempotent=False, open_world=True),
+)
+def remove_remote_connection(server, args, cancelled):
+    body = {target: args[source] for source, target in (
+        ("dry_run", "dryRun"), ("accept_impact", "acceptImpact")
+    ) if source in args}
+    result = server.api("POST", f"/connections/{segment(args['connection_id'])}/remote/remove", body)
+    server.forget_catalog()
+    return result
+
+
 @tool(
     "resolve_workflow",
     "Resolve pins",
@@ -1007,7 +1179,7 @@ RRULE = {
     "List triggers",
     "read",
     "List the workspace's schedules and webhooks: the revision each runs, "
-    "its owner, fixed inputs, whether it is active or paused and why, its "
+    "its owner, fixed inputs when unprotected, whether it is active or paused and why, its "
     "next due time or webhook settings, and its last run. Webhook secrets "
     "are never included.",
 )
@@ -1667,15 +1839,24 @@ class Server:
             )
         entry = TOOLS.get(name)
         if entry is None or entry not in self.visible():
-            raise ProtocolError(INVALID_PARAMS, f"Unknown tool: {name}")
+            raise ProtocolError(INVALID_PARAMS, "Unknown tool")
         problem = best_match(entry.validator.iter_errors(arguments))
         if problem is not None:
-            path = "".join(f"/{part}" for part in problem.absolute_path)
+            # Validation messages and nested paths can contain caller values.
+            # Only return a property name from the tool's own schema.
+            first = next(iter(problem.absolute_path), None)
+            path = f"/{first}" if first in entry.schema["properties"] else ""
+            message = {
+                "required": "Required arguments are missing.",
+                "additionalProperties": "Unexpected arguments were supplied.",
+                "type": "Argument has an incorrect type.",
+                "enum": "Argument is not one of the allowed values.",
+            }.get(problem.validator, "Argument does not match the input schema.")
             return failure(
                 {
                     "code": "INVALID_ARGUMENTS",
                     "path": "/arguments" + path,
-                    "message": problem.message[:300],
+                    "message": message,
                 }
             )
         try:

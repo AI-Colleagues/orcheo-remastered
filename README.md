@@ -134,11 +134,18 @@ checks every call:
 | --- | --- |
 | None | `search_nodes`, `show_node`, `validate_workflow`, `preview_workflow`, `test_workflow` |
 | Any grant | `workspace_status` |
-| read | `list_workflows`, `list_revisions`, `get_revision`, `preview_revision`, `list_runs`, `get_run`, `list_connections`, `list_reminders`, `get_reminder`, `list_due_reminders` |
+| read | `list_workflows`, `list_revisions`, `get_revision`, `preview_revision`, `list_runs`, `get_run`, `list_connections`, `list_connection_tools`, `list_reminders`, `get_reminder`, `list_due_reminders` |
 | publish | `resolve_workflow`, `publish_workflow` |
 | execute | `new_request_key`, `submit_run`, `cancel_run` |
 | read and execute | `create_reminder`, `update_reminder`, `cancel_reminder` |
-| administer | `pause_execution`, `resume_execution`, `check_runtime` |
+| administer | `pause_execution`, `resume_execution`, `check_runtime`, `probe_remote_server`, `add_remote_connection`, `update_remote_connection`, `refresh_remote_connection`, `disconnect_remote_connection`, `remove_remote_connection` |
+
+Use `list_connections` to find connection IDs and `list_connection_tools` with
+`connection_id` to inspect a remote server's recorded tools. Use `show_node`
+for a tool's schemas. `search_nodes` searches the combined catalog and returns
+up to 20 matches. Administrators can add and manage remote connections through
+MCP. Review dry-run impacts before accepting changes. OAuth sign-in and token
+entry still take place in the console. Never pass credentials to MCP tools.
 
 Read the `orcheo://dialect` MCP resource for the workflow language, graph rules
 and runnable examples. It is available without workspace permissions.
@@ -148,8 +155,8 @@ files. A lock comes back as a handle such as `lock_3f2a9c0d1e4b5a67`, which
 later calls accept while the server keeps it in memory. Publishing new pins needs
 the reviewed plan digest. A run that writes needs its write steps and the
 approval from `preview_revision`. `submit_run` is annotated as destructive so
-that a client can confirm it with the user. Agents can't change grants or
-connections, approve server builds, acknowledge a loss or install the service.
+that a client can confirm it with the user. Agents can't change grants, approve
+server builds, acknowledge a loss or install the service.
 Agents can also subscribe to `orcheo://reminders/due` with MCP 2026-07-28
 or inspect their private reminder history with list_due_reminders.
 The server implements MCP

@@ -823,6 +823,10 @@ call as it does for any client. It has two transports:
 | `search_nodes`, `show_node` | `orcheo nodes search`, `orcheo nodes show`, including the workspace's remote tools when the server can reach the API |
 | `validate_workflow`, `preview_workflow`, `test_workflow` | `orcheo validate`, `orcheo preview`, `orcheo test` |
 | `workspace_status`, `list_connections` | `GET /workspace`, `GET /connections` |
+| `list_connection_tools` | `GET /connections/{connection}/tools` |
+| `probe_remote_server`, `add_remote_connection` | `POST /connections/remote/probe`, `POST /connections/remote` or `POST /connections` for credential-free declarations |
+| `update_remote_connection`, `refresh_remote_connection` | `PATCH /connections/{connection}`, `POST /connections/{connection}/refresh` |
+| `disconnect_remote_connection`, `remove_remote_connection` | `POST /connections/{connection}/disconnect`, `POST /connections/{connection}/remote/remove` |
 | `list_workflows`, `list_revisions`, `get_revision`, `preview_revision` | `GET /workflows`, `GET /workflows/{id}/revisions`, `GET /workflows/{id}/revisions/{revision}`, its `POST .../preview` |
 | `list_runs`, `get_run`, `cancel_run` | `GET /runs`, `GET /runs/{id}` with an optional wait of up to 60 seconds, `POST /runs/{id}/cancel` |
 | `list_events` | `GET /events` with an optional wait of up to 60 seconds |
@@ -842,8 +846,9 @@ the next step. The tool list follows the caller's permissions, so a
 read-only agent never sees publish or execute tools. The stdio server computes
 it once at startup, and the endpoint on each request. Fixture guidance tells
 agents to take expected connection IDs from the reviewed connections, never
-from the lock under test. Agents cannot add connections or sign in to
-remote servers, which need a person in the console. Grant changes, server
+from the lock under test. Agents with administer access can manage remote
+connections. Signing in to a remote server or entering a token requires a
+person in the console. Grant changes, server
 approval, loss acknowledgment, installation and migration stay with people, in
 the console or the CLI.
 
@@ -1014,6 +1019,10 @@ loopback port in `ORCHEO_PORT`, 8745 by default, which `orcheo serve` binds.
 | API operation | Responsibility |
 | --- | --- |
 | `GET /connections` | List accessible aliases, connection IDs, package IDs, capabilities and, for a remote connection, its URL and whether it needs sign-in. Omit credential references, sign-in tokens and launch settings. |
+| `GET /connections/{connection}/tools` | With read access, list a remote connection's recorded tools, their effects and pinned revisions. |
+| `POST /connections/remote/probe`, `POST /connections/remote` | With administer access, check a remote server or add it. Adding with a static token requires a person. |
+| `PATCH /connections/{connection}`, `POST /connections/{connection}/refresh`, `POST /connections/{connection}/disconnect` | With administer access, update a remote connection, refresh its tools or disconnect it. |
+| `POST /connections/{connection}/remote/remove` | With administer access, remove a remote connection. Reject local connections and require the impact digest when revisions are blocked. |
 | `GET /packages` | Return the workspace's catalog: the curated and registered packages, the generated package of each remote connection and the recommended versions, as `nodes search`, `nodes show` and `packages snapshot` use them. |
 | `GET /events`, `GET /events/stream` | With read access, return workspace events after a cursor, or stream them, as [notifications](#notifications) describes. |
 | `POST /workflows/{id}/resolve` | Check publish access and prepare a candidate lock and plan digest against the expected base, including `new`. Refresh every selector, named steps or only policy versions on request. Before resolving a remote step, fetch the connection's current tool list from its server, so an agent can adopt a changed tool without an administrator. Return the proposed pin changes for review. |
@@ -1188,10 +1197,10 @@ existing database, and follow the same rules.
 
 For a remote server, Orcheo is the OAuth client, following the
 [MCP authorization specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization).
-Only a person with administer access, signed in to the console, can add a
-connection or sign in to one, because the provider's consent page needs a
-browser. `connections apply` can declare one beforehand, without a
-credential, as [administration](#administration) describes.
+An administrator can add and manage a connection in the console or through
+MCP. Signing in requires a person in the console because the provider's
+consent page needs a browser. `connections apply` can declare one beforehand,
+without a credential, as [administration](#administration) describes.
 
 - **Add.** The administrator enters the server's HTTPS URL, a package name
   (proposed from the server's reported name, and distinct from every
@@ -1201,6 +1210,12 @@ credential, as [administration](#administration) describes.
   sign-in to list. Otherwise the form asks for a static token, such as a
   personal access token, or connects without one when the server lists tools
   without sign-in.
+  New connection URLs must have no query, fragment or user information.
+  This applies to probing, adding and declaring connections. Queries can carry
+  credentials and cannot be safely distinguished from ordinary parameters.
+  Existing connections retain their URLs for use, but their queries are omitted
+  from connection views. Replace such connections with query-free URLs and
+  rotate any credentials previously included in them.
 - **OAuth.** Discover the authorization server's metadata and register in
   the way it supports: with a client ID metadata document served at
   `ORCHEO_PUBLIC_URL/oauth/client-metadata.json`, or by dynamic
@@ -1279,11 +1294,23 @@ Administrative operations change what revisions may run, so each needs
 administer access, records its actor and time, and has a matching API
 operation.
 
+MCP exposes `list_connection_tools` with read access for the latest recorded
+tools of a remote connection. With administer access, agents can probe and add
+remote servers, update their aliases, enabled state and disabled tools, refresh
+their listings, disconnect them or remove them. Adding with an explicit
+`oauth` or `token` auth mode declares the connection without contacting the
+server. MCP checks the URL before forwarding it. Argument validation reports
+schema errors without including submitted values. Credentials and OAuth consent
+remain in the console. Updates,
+disconnects and removals support dry runs and require the current impact
+digest when revisions would be blocked. The remote removal endpoint rejects
+local connections.
+
 | Operation | Command | Rules |
 | --- | --- | --- |
 | Change connections | `orcheo connections apply connections.toml --dry-run` | Create connections, change secret handles, retarget aliases, enable or disable connections and issue policy versions from a reviewed file that holds no secrets. The dry run lists each change and the workflow heads and revisions it would block, with an impact digest. Applying a change that blocks anything requires `--accept-impact` with that digest, and the service rejects it if the impact has changed since. |
-| Manage remote connections | Console Connections page | Add a remote connection, sign in or sign in again, replace its access token, refresh its tool list, disable tools, rename its alias, or disable or disconnect it, as [signing in to remote servers](#signing-in-to-remote-servers) describes. Each change that issues a policy version or blocks revisions shows the same impact list and requires confirming it, as the dry run does. Refreshing the tool list changes no pin. `connections apply` can also declare remote connections without credentials, which then need a sign-in in the console: an entry with `kind = "remote"`, a new connection ID, an unused alias and package name, `url`, `auth` (`oauth`, or `token` for a static token), `enabled` and optionally `disabledTools`. Applying it contacts no server, so the connection lists no tools until someone signs in or enters its token there. An entry that matches an existing remote connection changes nothing, and any other entry for one is refused with `REMOTE_CONNECTION_IN_CONSOLE`. |
-| Remove a connection | Console Connections page | Take a remote or local connection out of the workspace for good, as [removing a connection](#removing-a-connection) describes. It is always allowed: the console first lists the published revisions that will never run again and the triggers on them, and the request must accept that impact. |
+| Manage remote connections | Console Connections page or MCP | Add, refresh, rename, enable, disable or disconnect a remote connection. Sign in or replace its access token in the console. Changes that block revisions require the impact digest. Refreshing the tool list changes no pin. `connections apply` can also declare remote connections without credentials, which then need sign-in in the console: an entry with `kind = "remote"`, a new connection ID, an unused alias and package name, `url`, `auth` (`oauth`, or `token` for a static token), `enabled` and optionally `disabledTools`. Applying it contacts no server, so the connection lists no tools until someone signs in or enters its token there. An entry that matches an existing remote connection changes nothing, and any other entry for one is refused with `REMOTE_CONNECTION_IN_CONSOLE`. |
+| Remove a connection | Console Connections page or MCP for remote connections | Take a remote or local connection out of the workspace for good, as [removing a connection](#removing-a-connection) describes. The request must accept the impact on published revisions and triggers. |
 | Approve a server build | `orcheo servers approve <profile> --build <digest>` | The digest must be the one the profiles the API read when it started produce, or the approval is refused with `SERVER_BUILD_MISMATCH`, or with `SERVER_PROFILE_MISSING` for a profile it lacks. Requires passing package contract tests with the active runtime against the candidate build and, for a profile that verifies once per process, a recorded fixed-list finding for that build. Rerun affected revisions' stored fixtures and report any that would be blocked before activation. |
 | Check a runtime | `orcheo runtime check` | Run from a candidate installation. Reruns stored fixtures and package contract tests with its runtime and the selected server builds, starts the [bundled browser server](#the-bundled-browser-server) where a revision uses it, records passing evidence for that combination and lists the revisions that would be blocked. |
 | Pause or resume execution | `orcheo workspace pause`, `orcheo workspace resume` | Pause closes dispatch under the send lock and remains set across restarts. The worker keeps running while paused, without claiming runs or recovering interrupted ones, and resumes claiming when execution resumes, so neither operation needs a restart. Unverified history still stops the worker. Resuming requires the database's history head to match the external state exactly, with no pending transaction. |
@@ -1486,46 +1513,71 @@ are separate requests, so a change can still race with dispatch. A pinned
 server build, restricted access and conservative write outcome handling
 remain necessary.
 
-### Proposed email adapter
+### Email adapter
 
-[ORCH-125](email-adapter-contract.md) selects a separately operated HTTPS
+[ORCH-125](email-adapter-contract.md) defines the separately operated HTTPS
 mailbox adapter and one explicitly enrolled remote connection per workspace
-and mailbox. The proposed enrollment, policy binding and revocation checks
-are additional integration requirements. The generic remote client does not
-currently enforce them. Agents use reviewed workflows, with no direct mailbox
-facade in the first release. See the contract for examples, trust limits and
-synthetic acceptance scenarios.
+and mailbox. Agents use reviewed workflows. The adapter and Orcheo enforce
+binding and revocation as described below. No direct mailbox facade is provided.
 
 ### Remote servers
 
-#### Mailbox binding checks (offline component)
+#### Mailbox adapter and binding checks
 
-`mailbox_binding.py` provides pure, typed checks for the future mailbox
-integration described in the [proposed adapter contract](email-adapter-contract.md).
-Enrollment compares a server-owned connection with a binding obtained through
-an authenticated adapter control plane. When updating a connection, the caller
-must load its prior record, including disabled records; changing its workspace,
-immutable mailbox or HTTPS origin requires a new connection ID. Dispatch compares
-the revision pin with the current connection and a fresh trusted adapter binding.
-It checks both the Orcheo connection policy version and the separate adapter
-policy version, and rejects missing, disabled, revoked, mismatched and stale
-records. A changed adapter policy or reactivation also requires a changed
-connection policy version. The integration must prevent reuse of historical
-versions. Origin comparison accepts HTTPS origins only, normalizing host case,
-the default port and a trailing slash. Paths, credentials, queries and fragments
-are invalid. Diagnostics contain only a fixed code and reason, never input values.
-The internal `MAILBOX_BINDING_INVALID` code uses the reasons `missing`, `invalid`,
-`revoked`, `mismatch`, `stale` and `retarget`. It is not exposed by an API,
-console or agent tool yet.
+The separately hosted [mailbox adapter](email-adapter-contract.md) exposes
+IMAP and SMTP operations over Streamable HTTP. Its SQLite grant database
+stores token verifiers, OAuth subject bindings and immutable mailbox policy
+records. The adapter can advertise OAuth protected-resource metadata for a
+configured external authorization server. It validates each access token by
+authenticated introspection, checking issuer, audience, expiry, issue time,
+scope and subject. Operators bind each subject to a mailbox and policy before
+sign-in. A new binding requires a newly issued token. Orcheo uses its existing
+OAuth client flow and verifies the mailbox binding before saving credentials.
+Different subjects can connect to different mailboxes at the same origin.
+The 17 legacy mailbox operation names are preserved in the adapter catalog.
+A database write lock fences revocation against provider operations. Durable claims prevent
+automatic replay of interrupted keyed sends and drafts. Signed IDs bind
+messages and attachments to the workspace, mailbox and UID generation.
+Batch IMAP mutations return an MCP error if any item fails or has an uncertain
+outcome. The error carries per-item statuses and stops the batch after a
+connection error. Orcheo records the dispatched write as unknown. Thread reads
+match the selected message's ID and its reference IDs within the bounded
+folder scan. Sending a saved draft retains its plain-text and HTML body
+alternatives and bounded attachments. Invitation replies preserve the event
+sequence and recurrence ID when present and reject unsupported instances.
+IMAP searches use bounded UID windows below UIDNEXT. Search cursors can
+continue through empty windows and remain valid across expunges in the same
+UID generation. Thread and contact scans stop after ten windows of 1,000 UIDs.
+They fetch at most eight UIDs per command, requesting message size and a partial
+header with PEEK. Each returned literal must match a requested UID and size;
+headers exceeding the 4,000,000 byte message limit or malformed responses are
+refused.
 
-These functions do not establish trust in their inputs. Future integration must
-authenticate the adapter binding, verify token uniqueness and endpoint identity,
-persist protected metadata and immutable connection identity, authorize operator
-enrollment, create pins only from trusted records, and recognize and reject
-unbound access through generic remote connections. It must enforce fresh checks
-at dispatch with revocation fencing on both sides. No enrollment, transport,
-credential handling, provider operation or dispatch path currently calls these
-checks. Existing generic remote connections do not grant mailbox authorization.
+The operator configures approved origins and mailbox IDs through
+`ORCHEO_MAILBOX_ADAPTERS`. Remote enrollment authenticates the binding over
+HTTPS, checks the workspace and approved mailbox, and stores the binding
+metadata with the encrypted token. Generic unbound connections to configured
+origins are rejected. Revisions pin the binding and connection policy.
+The worker checks the current adapter binding before dispatch, and the adapter
+checks the grant again while holding its revocation fence. Token rotation
+preserves the binding. Policy changes require a new connection and revision.
+Webhook previews for mailbox revisions omit resolved inputs to protect fixed values.
+Triggers for mailbox revisions encrypt fixed inputs and omit them from
+responses. Replacing or reviewing those inputs requires entering them again
+in the console. Re-pointing a protected trigger requires fresh fixed inputs,
+so a new revision cannot expose previously stored values through its outputs.
+Validation diagnostics omit paths that could contain protected input keys,
+including in firing records. The scheduler decrypts fixed inputs to prepare an
+authorized run. Explicitly selected workflow outputs remain available through
+authorized run inspection.
+
+`mailbox_binding.py` validates the trusted records and rejects missing,
+invalid, revoked, mismatched and stale authority. `mailbox_integration.py`
+obtains the binding from the authenticated control endpoint. The adapter
+operator remains responsible for its build, provider credentials and policy.
+The [operator guide](../deploy/mail-adapter.md) describes deployment,
+limitations and recovery. No direct mailbox facade or legacy scheduled-message
+import is provided. Use a reviewed one-off workflow schedule for deferred sends.
 
 A remote server skips curation. Its provider runs and changes it, so there
 is no build to pin, sandbox or contract-test. The
@@ -2011,7 +2063,8 @@ approval covers whatever values arrive. Take destinations and other
 consequential arguments from fixed inputs or workflow literals, and map only
 fields that select what the workflow reads. **Preview delivery** in the
 console (`POST /triggers/{id}/map`) shows the inputs and condition results a sample delivery would
-produce, without starting a run.
+produce, without starting a run. Protected inputs and their validation paths
+are withheld from the preview.
 
 ### Persisted state
 
@@ -2774,7 +2827,7 @@ that introduces it.
 | `CONNECTION_REMOVED` | The connection was removed from the workspace, for good. |
 | `INVALID_CONNECTION_CONFIG` | The connections file doesn't have the required shape. |
 | `INVALID_CONNECTION_POLICY` | A connection's policy isn't valid for its package. |
-| `MAILBOX_BINDING_INVALID` | A future mailbox binding failed the offline identity, policy or revocation check; the reason contains no input values. |
+| `MAILBOX_BINDING_INVALID` | A mailbox binding failed the identity, policy or revocation check; the reason contains no input values. |
 | `INVALID_NEW_CONNECTION_ID` | A new connection's ID doesn't carry the current epoch. |
 | `CONNECTION_PACKAGE_IMMUTABLE` | A connection can't change its package. |
 | `SERVER_BUILD_APPROVAL_REQUIRED` | A connection's server build changes only through approval. |
@@ -2900,7 +2953,7 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | `PUBLIC_URL_REQUIRED` | OAuth needs `ORCHEO_PUBLIC_URL`. |
 | `CREDENTIAL_KEY_REQUIRED` | Storing or reading a sign-in needs `ORCHEO_CREDENTIAL_KEY`. |
 | `CREDENTIAL_KEY_MISMATCH` | The credential key isn't the one the sign-ins were stored with. |
-| `REMOTE_REQUIRES_CONSOLE` | Agents can't add, sign in to or change remote connections, or remove any connection. |
+| `REMOTE_REQUIRES_CONSOLE` | Sign-in, token entry or removal of a local connection requires a person. |
 
 ### Tool sessions and calls
 

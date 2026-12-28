@@ -18,7 +18,7 @@ from cryptography.fernet import Fernet
 import psycopg
 from psycopg.types.json import Jsonb
 
-from . import bundled, github_pr
+from . import bundled, github_pr, mailbox_integration
 from .background import enqueue, retire
 from .catalog import Catalog
 from .compiler import (
@@ -592,6 +592,7 @@ class Service:
             raise conflict("TOOL_NOT_PERMITTED", tool=selector["tool"])
         if not binding["enabled"]:
             raise conflict("CONNECTION_UNAVAILABLE", connection=alias)
+        mailbox_integration.check_record(binding, self.workspace)
         # The connection's own listing, which the catalog needn't recommend.
         latest = self.remotes.latest(conn, binding["id"])
         if not latest:
@@ -604,6 +605,7 @@ class Service:
             "connectionId": binding["id"],
             "policyVersion": binding["policyVersion"],
             "contractFingerprint": contract["upstreamFingerprint"],
+            **({"mailbox": binding["mailbox"]} if "mailbox" in binding else {}),
         }
 
     def check_pin(self, conn, step, *, allow_disabled=False):
@@ -618,8 +620,10 @@ class Service:
         if binding.get("removed"):
             raise conflict("CONNECTION_REMOVED", connectionId=binding["id"])
         if is_remote(binding):
+            mailbox_integration.check_record(binding, self.workspace)
             if (
                 binding["policyVersion"] != pin["policyVersion"]
+                or binding.get("mailbox") != pin.get("mailbox")
                 or binding["package"] != step["tool"].partition(".")[0]
                 or github_pr.oauth_disabled(binding, step["tool"])
                 or (not allow_disabled and not binding["enabled"])
@@ -1579,8 +1583,6 @@ class Service:
     def connections_apply(self, token, records, dry_run, impact=None):
         if not isinstance(records, list) or not records:
             raise Diagnostic("INVALID_CONNECTION_CONFIG")
-        if any(isinstance(x, dict) and x.get("kind") == "remote" for x in records):
-            self.remotes.person(token)
         with self.storage.transaction(write=not dry_run) as (conn, state, _):
             actor = self.authorize(conn, token, "administer")
             current = {

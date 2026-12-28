@@ -1,0 +1,914 @@
+"""IMAP and SMTP implementation for the separately hosted mailbox adapter.
+
+All message identifiers are authenticated, scoped to a workspace and mailbox,
+and checked against UIDVALIDITY on each use. No provider operation is retried.
+"""
+from __future__ import annotations
+
+import base64
+import hmac
+import imaplib
+import ipaddress
+import itertools
+import json
+import os
+import re
+import smtplib
+import socket
+import ssl
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from email import policy
+from email.message import EmailMessage
+from email.parser import BytesParser
+from email.utils import formatdate, getaddresses, make_msgid, parsedate_to_datetime
+from html.parser import HTMLParser
+
+from .mail_adapter import MutationUncertain, Refused, address
+
+MAX_MESSAGE = 4_000_000
+MAX_ATTACHMENT = 500_000
+TIMEOUT = 30
+UID_WINDOW = 1000
+MAX_UID_WINDOWS = 10
+HEADER_BATCH = 8
+MAX_HEADER = MAX_MESSAGE
+
+
+def public_socket(host, port, timeout=TIMEOUT):
+    """Connect only to a checked public address, without resolving it again."""
+    try:
+        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        def public(endpoint):
+            ip = ipaddress.ip_address(endpoint)
+            ip = getattr(ip, "ipv4_mapped", None) or ip
+            return ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_unspecified)
+        if not addresses or any(not public(a[4][0]) for a in addresses):
+            raise Refused()
+        family, kind, proto, _, endpoint = addresses[0]
+        sock = socket.socket(family, kind, proto)
+        try:
+            sock.settimeout(timeout)
+            sock.connect(endpoint)
+            return sock
+        except BaseException:
+            sock.close()
+            raise
+    except (OSError, ValueError):
+        raise Refused() from None
+
+
+class PinnedIMAP(imaplib.IMAP4_SSL):
+    literal_limit = MAX_MESSAGE
+    literal_budget = None
+
+    def read(self, size):
+        # imaplib reads literals before returning the FETCH response. Bound the
+        # allocation even if a server ignores a requested partial range.
+        if size > self.literal_limit or (self.literal_budget is not None and size > self.literal_budget):
+            try:
+                self.shutdown()
+            except OSError:
+                pass
+            raise self.abort("IMAP literal exceeds limit")
+        if self.literal_budget is not None:
+            self.literal_budget -= size
+        return super().read(size)
+
+    def _create_socket(self, timeout):
+        sock = public_socket(self.host, self.port, timeout)
+        try:
+            return self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+        except BaseException:
+            sock.close()
+            raise
+
+
+class PinnedSMTP(smtplib.SMTP):
+    def _get_socket(self, host, port, timeout):
+        return public_socket(host, port, timeout)
+
+
+class PinnedSMTPSSL(smtplib.SMTP_SSL):
+    def _get_socket(self, host, port, timeout):
+        sock = public_socket(host, port, timeout)
+        try:
+            return self.context.wrap_socket(sock, server_hostname=host)
+        except BaseException:
+            sock.close()
+            raise
+
+
+class TextHTML(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self.hidden += 1
+        elif tag in ("p", "br", "div", "li"):
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style") and self.hidden:
+            self.hidden -= 1
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def html_text(value):
+    parser = TextHTML()
+    parser.feed(value)
+    return "".join(parser.parts).strip()
+
+
+def calendar_fields(text):
+    """Extract bounded event fields without following links or interpreting text."""
+    text = re.sub(r"\r?\n[ \t]", "", text[:100000])
+    fields = {}
+    names = {"UID": "uid", "SUMMARY": "summary", "DTSTART": "start",
+             "DTEND": "end", "LOCATION": "location", "ORGANIZER": "organizer",
+             "METHOD": "method", "STATUS": "status"}
+    for line in text.splitlines():
+        key, sep, value = line.partition(":")
+        key = key.split(";", 1)[0].upper()
+        if sep and key in names and names[key] not in fields:
+            fields[names[key]] = value[:1000]
+    return fields
+
+
+def quoted(value):
+    if not isinstance(value, str) or not value.isascii() or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise Refused()
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def ok(result):
+    status, data = result
+    if status != "OK":
+        raise Refused()
+    return data
+
+
+class MailProvider:
+    def __init__(self, mailboxes, signing_key):
+        # Keys are (workspace ID, immutable mailbox ID). Config contains only
+        # environment variable names for passwords, never the passwords.
+        if len(signing_key) < 32:
+            raise ValueError("A signing key of at least 32 bytes is required")
+        self.mailboxes = mailboxes
+        self.key = signing_key
+        self.tls = ssl.create_default_context()
+
+    def config(self, grant):
+        try:
+            return self.mailboxes[(grant.workspace, grant.mailbox)]
+        except KeyError:
+            raise Refused() from None
+
+    def seal(self, grant, values):
+        body = json.dumps([grant.workspace, grant.mailbox, *values], separators=(",", ":")).encode()
+        mac = hmac.digest(self.key, body, "sha256")
+        return base64.urlsafe_b64encode(mac + body).decode().rstrip("=")
+
+    def unseal(self, grant, value, kind):
+        try:
+            raw = base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
+            mac, body = raw[:32], raw[32:]
+            if not hmac.compare_digest(mac, hmac.digest(self.key, body, "sha256")):
+                raise Refused()
+            fields = json.loads(body)
+            if fields[:3] != [grant.workspace, grant.mailbox, kind]:
+                raise Refused()
+            return fields[3:]
+        except (ValueError, TypeError, UnicodeError):
+            raise Refused() from None
+
+    def message_id(self, grant, folder, generation, uid):
+        return self.seal(grant, ["message", folder, str(generation), str(uid)])
+
+    def preflight(self, grant, args):
+        # Reject foreign or forged identifiers before opening a provider
+        # connection, including every member of a batch.
+        identifiers = [(value, "message") for value in args.get("messageIds", [])]
+        if "messageId" in args:
+            identifiers.append((args["messageId"], "message"))
+        if "attachmentId" in args:
+            identifiers.append((args["attachmentId"], "attachment"))
+        if "cursor" in args:
+            identifiers.append((args["cursor"], "cursor"))
+        for value, kind in identifiers:
+            fields = self.unseal(grant, value, kind)
+            if len(fields) != (4 if kind == "attachment" else 3):
+                raise Refused()
+            folder, generation, uid = fields[:3]
+            quoted(folder)
+            if not isinstance(generation, str) or not generation.isdigit() or not isinstance(uid, str) or not uid.isdigit():
+                raise Refused()
+            if kind == "attachment" and (type(fields[3]) is not int or fields[3] < 0):
+                raise Refused()
+            if kind == "cursor" and folder != args.get("folder"):
+                raise Refused()
+
+    @contextmanager
+    def imap(self, config):
+        client = PinnedIMAP(config["host"], config.get("port", 993), ssl_context=self.tls, timeout=TIMEOUT)
+        try:
+            ok(client.login(os.environ[config["usernameEnv"]], os.environ[config["passwordEnv"]]))
+            yield client
+        finally:
+            try:
+                client.logout()
+            except Exception:
+                pass
+
+    def select(self, client, folder, readonly=True):
+        ok(client.select(quoted(folder), readonly=readonly))
+        _, values = client.response("UIDVALIDITY")
+        if not values or not values[0] or not values[0].isdigit():
+            raise Refused()
+        return values[0].decode()
+
+    def uid_ceiling(self, client):
+        # UIDNEXT is stable for the selected generation. New arrivals can be
+        # read on a subsequent search without shifting an existing cursor.
+        _, values = client.response("UIDNEXT")
+        if not values or not values[0] or not values[0].isdigit():
+            raise Refused()
+        value = int(values[0])
+        if not 1 <= value <= 4294967295:
+            raise Refused()
+        return value - 1
+
+    def uid_window(self, client, high, criteria=()):
+        low = max(1, high - UID_WINDOW + 1)
+        data = ok(client.uid("SEARCH", None, *(criteria or ("ALL",)), "UID", f"{low}:{high}"))
+        values = (data[0] or b"").split()
+        if any(not uid.isdigit() or not low <= int(uid) <= high for uid in values):
+            raise Refused()
+        return low, sorted(set(values), key=int, reverse=True)
+
+    def latest_uids(self, client, limit):
+        high, count = self.uid_ceiling(client), 0
+        for _ in range(MAX_UID_WINDOWS):
+            if high < 1:
+                break
+            low, uids = self.uid_window(client, high)
+            for uid in uids[:limit - count]:
+                yield uid
+                count += 1
+            if count >= limit:
+                break
+            high = low - 1
+
+    def resolve(self, client, grant, identifier):
+        folder, generation, uid = self.unseal(grant, identifier, "message")
+        if not isinstance(uid, str) or not uid.isdigit() or not isinstance(generation, str):
+            raise Refused()
+        if self.select(client, folder) != generation:
+            raise Refused()
+        return folder, generation, uid
+
+    def fetch(self, client, uid, headers=False):
+        data = ok(client.uid("FETCH", uid, "(RFC822.SIZE)"))
+        metadata = b" ".join(x[0] if isinstance(x, tuple) else x for x in data if isinstance(x, (tuple, bytes)))
+        match = re.search(rb"RFC822.SIZE (\d+)", metadata)
+        if not match or int(match[1]) > MAX_MESSAGE:
+            raise Refused()
+        data = ok(client.uid("FETCH", uid, "(BODY.PEEK[HEADER])" if headers else "(BODY.PEEK[])"))
+        raw = next((x[1] for x in data if isinstance(x, tuple)), None)
+        if raw is None or len(raw) > MAX_MESSAGE:
+            raise Refused()
+        return BytesParser(policy=policy.default).parsebytes(raw)
+
+    def fetch_headers(self, client, uids):
+        """Fetch one bounded batch, binding each literal to its requested UID."""
+        if not uids or len(uids) > HEADER_BATCH or any(not uid.isdigit() for uid in uids):
+            raise Refused()
+        requested = set(uids)
+        if len(requested) != len(uids):
+            raise Refused()
+        previous_limit = getattr(client, "literal_limit", MAX_MESSAGE)
+        previous_budget = getattr(client, "literal_budget", None)
+        client.literal_limit = MAX_HEADER
+        client.literal_budget = len(uids) * MAX_HEADER
+        try:
+            data = ok(client.uid("FETCH", b",".join(uids).decode("ascii"),
+                                 f"(UID RFC822.SIZE BODY.PEEK[HEADER]<0.{MAX_HEADER}>)"))
+        finally:
+            client.literal_limit = previous_limit
+            client.literal_budget = previous_budget
+        found = {}
+        if len(data) % 2:
+            raise Refused()
+        for index in range(0, len(data), 2):
+            literal, trailer = data[index:index + 2]
+            if (not isinstance(literal, tuple) or len(literal) != 2
+                    or not isinstance(literal[0], bytes) or not isinstance(literal[1], bytes)
+                    or not isinstance(trailer, bytes)):
+                raise Refused()
+            prefix, raw = literal
+            match = re.fullmatch(rb"\d+ \((.*?)BODY\[HEADER\]<0> \{(\d+)\}", prefix, re.I)
+            if not match or not trailer.endswith(b")"):
+                raise Refused()
+            fields = (match[1] + trailer[:-1]).split()
+            if len(fields) != 4:
+                raise Refused()
+            metadata = dict(zip((x.upper() for x in fields[::2]), fields[1::2]))
+            if (set(metadata) != {b"UID", b"RFC822.SIZE"}
+                    or not all(v.isdigit() and len(v) <= 10 for v in metadata.values())
+                    or len(match[2]) > 10):
+                raise Refused()
+            uid, size = metadata[b"UID"], int(metadata[b"RFC822.SIZE"])
+            if (uid not in requested or uid in found or size > MAX_MESSAGE
+                    or len(raw) != int(match[2]) or len(raw) > min(size, MAX_HEADER)
+                    or (len(raw) == MAX_HEADER and not raw.endswith(b"\r\n\r\n"))):
+                raise Refused()
+            found[uid] = BytesParser(policy=policy.default).parsebytes(raw)
+        if set(found) != requested:
+            raise Refused()
+        return [(uid, found[uid]) for uid in uids]
+
+    def scan_headers(self, client, limit=200):
+        uids = self.latest_uids(client, limit)
+        while batch := list(itertools.islice(uids, HEADER_BATCH)):
+            yield from self.fetch_headers(client, batch)
+
+    def summary(self, grant, folder, generation, uid, message):
+        return {"messageId": self.message_id(grant, folder, generation, uid),
+                "subject": str(message.get("Subject", ""))[:1000],
+                "from": str(message.get("From", ""))[:1000],
+                "to": str(message.get("To", ""))[:2000],
+                "date": str(message.get("Date", ""))[:200],
+                "internetMessageId": str(message.get("Message-ID", ""))[:1000]}
+
+    def folders(self, client):
+        result = []
+        for line in ok(client.list())[:60]:
+            if not isinstance(line, bytes):
+                continue
+            match = re.fullmatch(rb'\(([^)]*)\) (?:NIL|"[^"]*") (.+)', line)
+            if not match:
+                continue
+            name = match[2].decode("ascii", "replace")
+            if name.startswith('"') and name.endswith('"'):
+                name = re.sub(r'\\(.)', r'\1', name[1:-1])
+            result.append({"name": name, "flags": match[1].decode("ascii", "replace").split()})
+        return result
+
+    def search(self, client, grant, args):
+        folder = args["folder"]
+        generation = self.select(client, folder)
+        criteria = []
+        for key, command in (("text", "TEXT"), ("subject", "SUBJECT"), ("from", "FROM"), ("to", "TO")):
+            if key in args:
+                criteria.extend((command, quoted(args[key])))
+        for key, yes, no in (("unread", "UNSEEN", "SEEN"), ("flagged", "FLAGGED", "UNFLAGGED"),
+                             ("answered", "ANSWERED", "UNANSWERED")):
+            if key in args:
+                criteria.append(yes if args[key] else no)
+        for key, command in (("after", "SINCE"), ("before", "BEFORE")):
+            if key in args:
+                from datetime import date, timedelta
+                try:
+                    value = date.fromisoformat(args[key])
+                    if key == "before":
+                        value += timedelta(days=1)
+                except (ValueError, OverflowError):
+                    raise Refused() from None
+                criteria.extend((command, value.strftime("%d-%b-%Y")))
+        high = self.uid_ceiling(client)
+        if "cursor" in args:
+            cursor = self.unseal(grant, args["cursor"], "cursor")
+            if len(cursor) != 3 or cursor[:2] != [folder, generation] or not str(cursor[2]).isdigit():
+                raise Refused()
+            high = min(high, int(cursor[2]) - 1)
+        items, examined, skipped = [], 0, 0
+        next_before = None
+        for _ in range(MAX_UID_WINDOWS):
+            if high < 1:
+                break
+            low, uids = self.uid_window(client, high, criteria)
+            for index, uid in enumerate(uids):
+                examined += 1
+                try:
+                    message = self.fetch(client, uid.decode(), "hasAttachment" not in args)
+                except Refused:
+                    skipped += 1
+                else:
+                    if "hasAttachment" not in args or bool(self.parts(message)) == args["hasAttachment"]:
+                        items.append(self.summary(grant, folder, generation, uid.decode(), message))
+                if len(items) == args["limit"] or examined == 200:
+                    next_before = int(uid) if index + 1 < len(uids) else low
+                    break
+            else:
+                high = low - 1
+                next_before = low
+                continue
+            break
+        cursor = self.seal(grant, ["cursor", folder, generation, str(next_before)]) if next_before and next_before > 1 else None
+        return {"items": items, "nextCursor": cursor, **({"skippedCount": skipped} if skipped else {})}
+
+    def parts(self, message):
+        parts = (part for part in message.walk() if not part.is_multipart() and
+                 (part.get_content_disposition() == "attachment" or part.get_filename()))
+        return list(itertools.islice(parts, 100))
+
+    @staticmethod
+    def message_time(item):
+        try:
+            return parsedate_to_datetime(item["date"]).timestamp()
+        except (ValueError, TypeError, OverflowError, OSError):
+            return 0
+
+    def read_message(self, client, grant, identifier, args):
+        folder, generation, uid = self.resolve(client, grant, identifier)
+        message = self.fetch(client, uid)
+        result = self.summary(grant, folder, generation, uid, message)
+        body = message.get_body(preferencelist=("plain", "html")) if message.is_multipart() else message
+        value = body.get_content() if body and body.get_content_maintype() == "text" else ""
+        if body and body.get_content_type() == "text/html":
+            value = html_text(value)
+        limit = args.get("maxBodyChars", 20000)
+        result.update(bodyText=value[:limit], truncated=len(value) > limit,
+                      replyTo=str(message.get("Reply-To", ""))[:1000],
+                      inReplyTo=str(message.get("In-Reply-To", ""))[:1000],
+                      references=str(message.get("References", ""))[:4000])
+        if args.get("includeHtml"):
+            body = message.get_body(preferencelist=("html",)) if message.is_multipart() else message
+            value = body.get_content() if body and body.get_content_type() == "text/html" else ""
+            result["bodyHtml"] = value[:limit]
+        result["attachments"] = [
+            {"attachmentId": self.seal(grant, ["attachment", folder, generation, uid, i]),
+             "filename": str(part.get_filename() or "attachment")[:255], "contentType": part.get_content_type()}
+            for i, part in enumerate(self.parts(message))]
+        return result
+
+    def attachment(self, client, grant, identifier):
+        fields = self.unseal(grant, identifier, "attachment")
+        if len(fields) != 4:
+            raise Refused()
+        folder, generation, uid, index = fields
+        mid = self.message_id(grant, folder, generation, uid)
+        self.resolve(client, grant, mid)
+        parts = self.parts(self.fetch(client, uid))
+        if type(index) is not int or not 0 <= index < len(parts):
+            raise Refused()
+        part = parts[index]
+        data = part.get_payload(decode=True) or b""
+        if len(data) > MAX_ATTACHMENT:
+            raise Refused()
+        return part, data
+
+    def recipients(self, values, grant):
+        allowed = {address(a) for a in grant.recipients}
+        result = []
+        for value in values:
+            value = address(value)
+            if value not in allowed:
+                raise Refused()
+            if value not in result:
+                result.append(value)
+        if not 1 <= len(result) <= 10:
+            raise Refused()
+        return result
+
+    def compose(self, config, recipients, subject, body):
+        if any(c in subject for c in "\r\n") or len(subject) > 200:
+            raise Refused()
+        message = EmailMessage(policy=policy.SMTP)
+        message["From"] = address(config["address"])
+        message["To"] = ", ".join(recipients)
+        message["Subject"] = subject
+        message["Date"] = formatdate(localtime=False)
+        message["Message-ID"] = make_msgid()
+        message.set_content(body, cte="quoted-printable")
+        return message
+
+    def compose_fields(self, config, grant, args, draft=False):
+        groups = [args.get(key, []) for key in ("to", "cc", "bcc")]
+        recipients = self.recipients([a for group in groups for a in group], grant)
+        if sum(map(len, groups)) != len(recipients):
+            raise Refused()
+        body = args["bodyText"]
+        if args.get("includeSignature", True) and config.get("signature"):
+            body += "\n\n" + config["signature"][:5000]
+        message = self.compose(config, groups[0], args["subject"], body)
+        if groups[1]:
+            message["Cc"] = ", ".join(groups[1])
+        if draft and groups[2]:
+            message["Bcc"] = ", ".join(groups[2])
+        if args.get("bodyHtml"):
+            message.add_alternative(args["bodyHtml"], subtype="html")
+        self.add_attachments(message, args.get("attachments", []))
+        return message, recipients
+
+    def add_attachments(self, message, attachments):
+        for item in attachments:
+            data = base64.b64decode(item["contentBase64"], validate=True)
+            main, sub = item["contentType"].split("/", 1)
+            message.add_attachment(data, maintype=main, subtype=sub, filename=item["filename"])
+
+    def send(self, config, grant, message, recipients):
+        recipients = self.recipients(recipients, grant)
+        with self.smtp(config) as client:
+            # No retry, even if the server disconnects after accepting DATA.
+            refused = client.send_message(message, from_addr=address(config["address"]), to_addrs=recipients)
+            return {"status": "partial" if refused else "accepted",
+                    "acceptedCount": len(recipients) - len(refused), "refusedCount": len(refused)}
+
+    @contextmanager
+    def smtp(self, config):
+        smtp = config["smtp"]
+        if smtp.get("tls", "ssl") not in ("ssl", "starttls"):
+            raise Refused()
+        cls = PinnedSMTPSSL if smtp.get("tls", "ssl") == "ssl" else PinnedSMTP
+        kwargs = {"context": self.tls} if cls is PinnedSMTPSSL else {}
+        client = cls(smtp["host"], smtp.get("port", 465), timeout=TIMEOUT, **kwargs)
+        try:
+            if cls is PinnedSMTP:
+                client.starttls(context=self.tls)
+            client.login(os.environ[smtp["usernameEnv"]], os.environ[smtp["passwordEnv"]])
+            yield client
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def test(self, config, protocol):
+        result = {}
+        for name, connect in (("imap", lambda: self.imap(config["imap"])),
+                              ("smtp", lambda: self.smtp(config))):
+            if protocol not in (name, "both"):
+                continue
+            try:
+                with connect():
+                    result[name] = "connected"
+            except Exception:
+                result[name] = "failed"
+        return result
+
+    def change_messages(self, client, config, grant, args, mark=None):
+        outcomes = []
+        groups = set()
+        for identifier in args["messageIds"]:
+            fields = self.unseal(grant, identifier, "message")
+            if len(fields) != 3:
+                raise Refused()
+            folder, generation, uid = fields
+            if not isinstance(uid, str) or not uid.isdigit():
+                raise Refused()
+            groups.add((folder, generation))
+        if len(groups) > 5:
+            raise Refused()
+        for index, identifier in enumerate(args["messageIds"]):
+            folder, generation, uid = self.unseal(grant, identifier, "message")
+            try:
+                if self.select(client, folder, readonly=False) != generation:
+                    raise Refused()
+                action = "mark" if mark is not None else args["action"]
+                flag = {"flag": ("+FLAGS.SILENT", r"(\Flagged)"),
+                        "unflag": ("-FLAGS.SILENT", r"(\Flagged)"),
+                        "mark_answered": ("+FLAGS.SILENT", r"(\Answered)"),
+                        "mark": ("+FLAGS.SILENT" if mark else "-FLAGS.SILENT", r"(\Seen)")}.get(action)
+                if flag:
+                    ok(client.uid("STORE", uid, *flag))
+                elif action in ("add_labels", "remove_labels"):
+                    if "X-GM-EXT-1" not in client.capabilities:
+                        raise Refused()
+                    labels = "(" + " ".join(quoted(label) for label in args["labels"]) + ")"
+                    operation = "+X-GM-LABELS.SILENT" if action == "add_labels" else "-X-GM-LABELS.SILENT"
+                    ok(client.uid("STORE", uid, operation, labels))
+                elif action in ("move", "copy", "archive", "delete", "junk", "not_junk"):
+                    setting = {"archive": "archiveFolder", "delete": "trashFolder",
+                               "junk": "junkFolder", "not_junk": "inboxFolder"}.get(action)
+                    target = args.get("targetFolder") or config.get(setting or "")
+                    if action == "delete" and args.get("permanent"):
+                        if "UIDPLUS" not in client.capabilities:
+                            raise Refused()
+                        ok(client.uid("STORE", uid, "+FLAGS.SILENT", r"(\Deleted)"))
+                        ok(client.uid("EXPUNGE", uid))
+                    elif not target:
+                        raise Refused()
+                    elif action == "copy":
+                        ok(client.uid("COPY", uid, quoted(target)))
+                    elif "MOVE" in client.capabilities:
+                        ok(client.uid("MOVE", uid, quoted(target)))
+                    elif "UIDPLUS" in client.capabilities:
+                        ok(client.uid("COPY", uid, quoted(target)))
+                        ok(client.uid("STORE", uid, "+FLAGS.SILENT", r"(\Deleted)"))
+                        ok(client.uid("EXPUNGE", uid))
+                    else:
+                        raise Refused()
+                else:
+                    raise Refused()
+                outcomes.append({"messageId": identifier, "status": "changed"})
+            except Refused:
+                outcomes.append({"messageId": identifier, "status": "failed_or_unknown"})
+            except (imaplib.IMAP4.error, OSError):
+                # The server may have applied the command before the connection
+                # failed. Do not send further commands on that connection.
+                outcomes.append({"messageId": identifier, "status": "failed_or_unknown"})
+                outcomes.extend({"messageId": pending, "status": "not_attempted"}
+                                for pending in args["messageIds"][index + 1:])
+                break
+        if any(item["status"] != "changed" for item in outcomes):
+            raise MutationUncertain(outcomes)
+        return {"items": outcomes}
+
+    def draft(self, client, config, message):
+        folder = config.get("draftsFolder")
+        if not folder:
+            raise Refused()
+        ok(client.append(quoted(folder), r"(\Draft)", None, message.as_bytes(policy=policy.SMTP)))
+        return {"status": "saved"}
+
+    def get_original(self, client, grant, identifier):
+        folder, generation, uid = self.resolve(client, grant, identifier)
+        return self.fetch(client, uid)
+
+    def send_composed(self, client, config, grant, message, recipients, save=False):
+        recipients = self.recipients(recipients, grant)
+        if save:
+            return self.draft(client, config, message)
+        result = self.send(config, grant, message, recipients)
+        # Sent-copy is optional and its failure never implies a failed send.
+        folder = config.get("sentFolder")
+        if folder:
+            try:
+                ok(client.append(quoted(folder), r"(\Seen)", None, message.as_bytes(policy=policy.SMTP)))
+                result["sentCopy"] = "saved"
+            except Exception:
+                result["sentCopy"] = "unknown"
+        return result
+
+    def reply_or_forward(self, client, config, grant, name, args):
+        original = self.get_original(client, grant, args["messageId"])
+        if name == "reply_to_email":
+            headers = [str(original.get("Reply-To") or original.get("From") or "")]
+            if args.get("replyAll"):
+                headers.extend(str(original.get(key, "")) for key in ("To", "Cc"))
+            own = address(config["address"])
+            recipients = [a for _, a in getaddresses(headers) if a and a.lower() != own.lower()]
+            recipients = self.recipients(recipients, grant)
+            subject = str(original.get("Subject", ""))[:195].replace("\r", "").replace("\n", "")
+            if not subject.lower().startswith("re:"):
+                subject = "Re: " + subject
+            body = args["bodyText"]
+            if args.get("includeSignature", True) and config.get("signature"):
+                body += "\n\n" + config["signature"][:5000]
+            if args.get("quoteOriginal", True):
+                part = original.get_body(preferencelist=("plain", "html")) if original.is_multipart() else original
+                if part and part.get_content_maintype() == "text":
+                    quoted_body = part.get_content()
+                    if part.get_content_type() == "text/html":
+                        quoted_body = html_text(quoted_body)
+                    body += "\n\n" + "\n".join("> " + line for line in quoted_body[:10000].splitlines())
+            message = self.compose(config, recipients, subject, body)
+            mid = str(original.get("Message-ID", ""))
+            if re.fullmatch(r"<[^<>\s]+@[^<>\s]+>", mid) and len(mid) <= 998:
+                message["In-Reply-To"] = mid
+                refs = re.findall(r"<[^<>\s]+@[^<>\s]+>", str(original.get("References", "")))[:20]
+                message["References"] = " ".join([*refs, mid])[:4000]
+            self.add_attachments(message, args.get("attachments", []))
+        else:
+            groups = [args.get(key, []) for key in ("to", "cc", "bcc")]
+            recipients = self.recipients([a for group in groups for a in group], grant)
+            if sum(map(len, groups)) != len(recipients):
+                raise Refused()
+            subject = str(original.get("Subject", ""))[:195].replace("\r", "").replace("\n", "")
+            if not subject.lower().startswith("fwd:"):
+                subject = "Fwd: " + subject
+            part = original.get_body(preferencelist=("plain", "html")) if original.is_multipart() else original
+            body = args.get("bodyText", "") + "\n\n"
+            if part and part.get_content_maintype() == "text":
+                content = part.get_content()
+                body += (html_text(content) if part.get_content_type() == "text/html" else content)[:10000]
+            if args.get("includeSignature", True) and config.get("signature"):
+                body += "\n\n" + config["signature"][:5000]
+            message = self.compose(config, groups[0], subject, body)
+            if groups[1]:
+                message["Cc"] = ", ".join(groups[1])
+            if groups[2] and args.get("saveAsDraft"):
+                message["Bcc"] = ", ".join(groups[2])
+            if args.get("includeAttachments", True):
+                parts = self.parts(original)
+                if len(parts) > 3:
+                    raise Refused()
+                for part in parts:
+                    data = part.get_payload(decode=True) or b""
+                    if len(data) > MAX_ATTACHMENT:
+                        raise Refused()
+                    filename = re.sub(r"[^A-Za-z0-9._ -]", "_", str(part.get_filename() or "attachment"))[:200]
+                    message.add_attachment(data, maintype=part.get_content_maintype(),
+                                           subtype=part.get_content_subtype(), filename=filename)
+        result = self.send_composed(client, config, grant, message, recipients, args.get("saveAsDraft", False))
+        if name == "reply_to_email" and result["status"] == "accepted":
+            result["originalMarkedAnswered"] = False
+            try:
+                folder, generation, uid = self.resolve(client, grant, args["messageId"])
+                if self.select(client, folder, readonly=False) != generation:
+                    raise Refused()
+                ok(client.uid("STORE", uid, "+FLAGS.SILENT", r"(\Answered)"))
+                result["originalMarkedAnswered"] = True
+            except Exception:
+                result["originalMarkedAnswered"] = "unknown"
+        return result
+
+    def invitation(self, client, config, grant, args):
+        original = self.get_original(client, grant, args["messageId"])
+        calendar = next((p for p in original.walk() if p.get_content_type() == "text/calendar"), None)
+        if not calendar:
+            raise Refused()
+        text = calendar.get_content()
+        if len(text) > 100000:
+            raise Refused()
+        text = re.sub(r"\r?\n[ \t]", "", text)
+        if not re.search(r"(?im)^METHOD:REQUEST\r?$", text):
+            raise Refused()
+        events = re.findall(r"(?ims)^BEGIN:VEVENT\r?\n(.*?)^END:VEVENT\r?$", text)
+        if len(events) != 1:
+            raise Refused()
+        event = events[0]
+        uid = re.findall(r"(?im)^UID:([^\r\n]{1,250})\r?$", event)
+        organizer = re.findall(r"(?im)^ORGANIZER(?:;[^:\r\n]*)?:mailto:([^\r\n]+)\r?$", event)
+        if len(uid) != 1 or len(organizer) != 1 or not re.fullmatch(r"[A-Za-z0-9._@+-]+", uid[0]):
+            raise Refused()
+        sequence = re.findall(r"(?im)^SEQUENCE:([^\r\n]*)\r?$", event)
+        recurrence = re.findall(r"(?im)^(RECURRENCE-ID[^\r\n]*)\r?$", event)
+        if (len(sequence) > 1 or (sequence and not re.fullmatch(r"[0-9]{1,9}", sequence[0]))
+                or len(recurrence) > 1):
+            raise Refused()
+        if recurrence and not re.fullmatch(
+            r"RECURRENCE-ID(?:;VALUE=DATE|;TZID=[A-Za-z0-9_+./-]+)?"
+            r":(?:[0-9]{8}|[0-9]{8}T[0-9]{6}Z?)", recurrence[0], re.IGNORECASE
+        ):
+            # Never turn an unsupported instance response into a series response.
+            raise Refused()
+        recipients = self.recipients(organizer, grant)
+        status = {"accepted": "ACCEPTED", "declined": "DECLINED", "tentative": "TENTATIVE"}[args["response"]]
+        own = address(config["address"])
+        ics = "\r\n".join(["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Orcheo//Mail//EN",
+                              "METHOD:REPLY", "BEGIN:VEVENT", "UID:" + uid[0],
+                              "DTSTAMP:" + datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ"),
+                              *(["SEQUENCE:" + sequence[0]] if sequence else []), *recurrence,
+                              "ORGANIZER:mailto:" + recipients[0],
+                              "ATTENDEE;PARTSTAT=" + status + ":mailto:" + own,
+                              "END:VEVENT", "END:VCALENDAR", ""])
+        message = self.compose(config, recipients, "Invitation response", args.get("comment") or status)
+        message.add_alternative(ics, subtype="calendar", params={"method": "REPLY"})
+        return self.send_composed(client, config, grant, message, recipients)
+
+    def scan(self, client, grant, folder, limit=200):
+        generation = self.select(client, folder)
+        for uid, message in self.scan_headers(client, limit):
+            yield self.summary(grant, folder, generation, uid.decode(), message)
+
+    def call(self, mailbox, operation, arguments, grant):
+        if mailbox != grant.mailbox:
+            raise Refused()
+        config = self.config(grant)
+        args = arguments
+        self.preflight(grant, args)
+        if operation == "send_email":
+            message, recipients = self.compose_fields(config, grant, args)
+            result = self.send(config, grant, message, recipients)
+            if config.get("sentFolder"):
+                try:
+                    with self.imap(config["imap"]) as client:
+                        ok(client.append(quoted(config["sentFolder"]), r"(\Seen)", None,
+                                         message.as_bytes(policy=policy.SMTP)))
+                    result["sentCopy"] = "saved"
+                except Exception:
+                    result["sentCopy"] = "unknown"
+            return result
+        with self.imap(config["imap"]) as client:
+            if operation == "list_email_folders":
+                return {"folders": self.folders(client)}
+            if operation == "search_emails":
+                return self.search(client, grant, args)
+            if operation == "get_email":
+                return self.read_message(client, grant, args["messageId"], args)
+            if operation == "get_email_thread":
+                original = self.get_original(client, grant, args["messageId"])
+                mid = str(original.get("Message-ID", ""))
+                if not mid:
+                    raise Refused()
+                def thread_ids(message):
+                    headers = " ".join(str(message.get(k, ""))[:4000]
+                                       for k in ("Message-ID", "References", "In-Reply-To"))
+                    return set(re.findall(r"<[^<>\s]+>", headers))
+
+                identifiers = thread_ids(original)
+                folder = self.unseal(grant, args["messageId"], "message")[0]
+                folders = list(dict.fromkeys([folder, *([config["sentFolder"]] if config.get("sentFolder") else [])]))
+                items = []
+                for f in folders:
+                    generation = self.select(client, f)
+                    for uid, msg in self.scan_headers(client):
+                        if identifiers & thread_ids(msg):
+                            items.append(self.summary(grant, f, generation, uid.decode(), msg))
+                return {"messages": sorted(items, key=self.message_time)[:args["limit"]]}
+            if operation == "find_email_contacts":
+                contacts = {}
+                folders = list(dict.fromkeys(["INBOX", *([config["sentFolder"]] if config.get("sentFolder") else [])]))
+                for f in folders:
+                    for item in self.scan(client, grant, f):
+                        for name, addr in getaddresses([item["from"], item["to"]]):
+                            if args["query"].lower() in (name + " " + addr).lower():
+                                contacts.setdefault(addr, {"email": addr, "name": name, "messages": 0})["messages"] += 1
+                return {"contacts": list(contacts.values())[:args["limit"]]}
+            if operation == "get_email_event_details":
+                message = self.get_original(client, grant, args["messageId"])
+                body = message.get_body(preferencelist=("plain", "html")) if message.is_multipart() else message
+                value = body.get_content() if body and body.get_content_maintype() == "text" else ""
+                urls = list(dict.fromkeys(re.findall(r"https://[^\s<>\"]{1,1000}", value)))[:10]
+                invites = []
+                for part in message.walk():
+                    if part.get_content_type() == "text/calendar":
+                        invites.append(calendar_fields(part.get_content()))
+                return {"urls": urls, "calendarInvites": invites[:5]}
+            if operation in ("read_email_attachment", "download_email_attachment"):
+                part, data = self.attachment(client, grant, args["attachmentId"])
+                result = {"filename": str(part.get_filename() or "attachment")[:255], "contentType": part.get_content_type()}
+                if operation == "download_email_attachment":
+                    result["contentBase64"] = base64.b64encode(data).decode()
+                else:
+                    limit = args.get("maxChars", 20000)
+                    if part.get_content_type() == "application/pdf":
+                        from .mail_pdf import extract
+                        value = extract(data, limit + 1)
+                    elif part.get_content_maintype() == "text" or part.get_content_type() in ("application/json", "application/xml"):
+                        value = data.decode(part.get_content_charset() or "utf-8", errors="replace")
+                    else:
+                        raise Refused()
+                    if part.get_content_type() == "text/html":
+                        value = html_text(value)
+                    result.update(text=value[:limit], truncated=len(value) > limit)
+                return result
+            if operation in ("mark_emails_read", "mark_emails_unread", "manage_email_messages"):
+                mark = None if operation == "manage_email_messages" else operation == "mark_emails_read"
+                return self.change_messages(client, config, grant, args, mark)
+            if operation == "save_email_draft":
+                message, _ = self.compose_fields(config, grant, args, draft=True)
+                return self.draft(client, config, message)
+            if operation == "send_email_draft":
+                folder, _, uid = self.resolve(client, grant, args["messageId"])
+                if folder != config.get("draftsFolder"):
+                    raise Refused()
+                flags = ok(client.uid("FETCH", uid, "(FLAGS)"))
+                if not any(isinstance(x, bytes) and b"\\Draft" in x for x in flags):
+                    raise Refused()
+                original = self.fetch(client, uid)
+                groups = [[a for _, a in getaddresses([str(original.get(k, ""))]) if a]
+                          for k in ("To", "Cc", "Bcc")]
+                recipients = self.recipients([a for group in groups for a in group], grant)
+                if not groups[0]:
+                    raise Refused()
+                plain = original.get_body(preferencelist=("plain",)) if original.is_multipart() else original
+                html = original.get_body(preferencelist=("html",)) if original.is_multipart() else original
+                if plain and plain.get_content_type() != "text/plain":
+                    plain = None
+                if html and html.get_content_type() != "text/html":
+                    html = None
+                if not plain and not html:
+                    raise Refused()
+                content = plain.get_content() if plain else html_text(html.get_content())
+                subject = str(original.get("Subject", ""))[:200].replace("\r", "").replace("\n", "")
+                message = self.compose(config, groups[0], subject, content[:100000])
+                if html:
+                    message.add_alternative(html.get_content()[:100000], subtype="html")
+                if groups[1]:
+                    message["Cc"] = ", ".join(groups[1])
+                parts = self.parts(original)
+                if len(parts) > 3:
+                    raise Refused()
+                for part in parts:
+                    data = part.get_payload(decode=True) or b""
+                    if len(data) > MAX_ATTACHMENT:
+                        raise Refused()
+                    filename = re.sub(r"[^A-Za-z0-9._ -]", "_", str(part.get_filename() or "attachment"))[:200]
+                    message.add_attachment(data, maintype=part.get_content_maintype(),
+                                           subtype=part.get_content_subtype(), filename=filename)
+                result = self.send_composed(client, config, grant, message, recipients)
+                result["draftRemoved"] = False
+                if result["status"] == "accepted" and "UIDPLUS" in client.capabilities:
+                    try:
+                        if self.select(client, folder, readonly=False) != self.unseal(grant, args["messageId"], "message")[1]:
+                            raise Refused()
+                        ok(client.uid("STORE", uid, "+FLAGS.SILENT", r"(\Deleted)"))
+                        ok(client.uid("EXPUNGE", uid))
+                        result["draftRemoved"] = True
+                    except Exception:
+                        result["draftRemoved"] = "unknown"
+                return result
+            if operation in ("reply_to_email", "forward_email"):
+                return self.reply_or_forward(client, config, grant, operation, args)
+            if operation == "respond_to_email_invitation":
+                return self.invitation(client, config, grant, args)
+        raise Refused()

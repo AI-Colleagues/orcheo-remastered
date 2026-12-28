@@ -1,6 +1,6 @@
 """Remote connections: adding them, signing in, tool snapshots and tokens.
 
-An administrator adds a remote server in the console. Orcheo lists its tools
+An administrator adds a remote server in the console or through MCP. Orcheo lists its tools
 into an immutable snapshot, a generated package that recipes compile
 against, and signs in with OAuth as the client or stores a static token.
 
@@ -31,14 +31,15 @@ from psycopg.types.json import Jsonb
 
 from . import bundled
 from . import github_pr
+from . import mailbox_integration
 from .compiler import flat_steps
 from .core import Diagnostic, canonical, conflict, digest, new_id, parse_json
 from .remote import (
     DEFAULT_TIMEOUT,
     PACKAGE,
     HTTPSession,
+    check_connection_url,
     check_provider_url,
-    check_url,
     fetch,
     manifest,
     probe,
@@ -117,7 +118,7 @@ def is_remote(record):
 
 
 def safe_remote(record):
-    return {
+    result = {
         key: record[key]
         for key in (
             "id",
@@ -130,6 +131,15 @@ def safe_remote(record):
             "disabledTools",
         )
     }
+    # Older connections may have been created with a query. Never expose it
+    # to readers, even while the existing connection remains usable.
+    parts = urlsplit(result["url"])
+    result["url"] = parts._replace(
+        netloc=parts.netloc.rsplit("@", 1)[-1], query="", fragment=""
+    ).geturl()
+    if "mailbox" in record:
+        result["mailbox"] = record["mailbox"]
+    return result
 
 
 def b64(data):
@@ -620,6 +630,7 @@ class Remotes:
 
     @staticmethod
     def snapshot(record, alias, tools, session):
+        mailbox_integration.check_session(record, session)
         generated = manifest(
             record["package"], alias, tools,
             github_triage=github_pr.oauth_connection(record),
@@ -815,14 +826,18 @@ class Remotes:
     def probe(self, token, url):
         """What adding this server needs: sign-in with OAuth, a static token,
         or nothing, and a proposed package name."""
-        self.person(token)
         with self.storage.transaction() as (conn, _, _):
             self.service.authorize(conn, token, "administer")
             taken = self.taken_packages(conn)
-        check_url(url)
+        check_connection_url(url)
+        if mailbox_integration.protected(url):
+            offered = self.protected_resource(url, {}) is not None
+            return {"url": url, "signIn": "oauth" if offered else "token",
+                    "package": propose(None, urlsplit(url).hostname, taken)}
         kind, value = probe(url)
         host = urlsplit(url).hostname
         if kind == "oauth":
+            mailbox_integration.check_challenge(value)
             offered = self.protected_resource(url, value) is not None
             return {
                 "url": url,
@@ -830,6 +845,7 @@ class Remotes:
                 "package": propose(None, host, taken),
             }
         try:
+            mailbox_integration.check_session({}, value)
             name = value.server_info.get("name")
             tools = len(value.tools)
         finally:
@@ -878,7 +894,9 @@ class Remotes:
             )
         ):
             raise Diagnostic("INVALID_CONNECTION_CONFIG")
-        check_url(item["url"])
+        check_connection_url(item["url"])
+        if mailbox_integration.protected(item["url"]):
+            mailbox_integration.denied()
         record = {
             "id": item["id"],
             "kind": "remote",
@@ -914,8 +932,9 @@ class Remotes:
         )
 
     def add(self, token, url, package, alias, static=None):
-        self.person(token)
-        check_url(url)
+        if static is not None:
+            self.person(token)
+        check_connection_url(url)
         if static is not None:
             self.check_token(static)
         with self.storage.transaction() as (conn, _, _):
@@ -933,13 +952,26 @@ class Remotes:
             "disabledTools": [],
             "timeout": DEFAULT_TIMEOUT,
         }
+        protected_mail = mailbox_integration.protected(url)
+        if protected_mail and static is not None:
+            record["mailbox"] = mailbox_integration.enroll(
+                url, "Bearer " + static, self.workspace
+            )
         snapshot = None
         if static is not None:
             record["auth"] = "token"
             snapshot = self.listing(record, alias, StaticAuth(static))
+        elif protected_mail:
+            if self.protected_resource(url, {}) is None:
+                mailbox_integration.denied()
+            # Remember the protected origin even if the allowlist changes
+            # while the browser is completing sign-in.
+            record["auth"] = "oauth"
+            record["mailboxPending"] = True
         else:
             kind, value = probe(url)
             if kind == "oauth":
+                mailbox_integration.check_challenge(value)
                 if self.protected_resource(url, value) is None:
                     raise Diagnostic("TOKEN_REQUIRED")
                 record["auth"] = "oauth"
@@ -1336,9 +1368,24 @@ class Remotes:
                 "resource": pending["resource"],
             }
             try:
+                # Verify mailbox authority outside the workspace transaction.
+                with self.storage.transaction() as (conn, _, _):
+                    enrollment_record = self.remote(conn, connection_id)
+                protected_mail = mailbox_integration.protected(enrollment_record["url"])
+                if enrollment_record.get("mailboxPending") and not protected_mail:
+                    mailbox_integration.denied()
+                authority = None
+                if protected_mail:
+                    authority = mailbox_integration.enroll(
+                        enrollment_record["url"], "Bearer " + value["access"], self.workspace
+                    )
+                    if "mailbox" in enrollment_record and enrollment_record["mailbox"] != authority:
+                        mailbox_integration.denied()
                 with self.storage.transaction(write=True) as (conn, _, _):
                     actor = self.service.authorize(conn, token, "administer")
                     record = self.remote(conn, connection_id)
+                    if record != enrollment_record:
+                        raise conflict("SIGN_IN_STATE_MISMATCH")
                     attempt = conn.execute(
                         "DELETE FROM remote_sign_ins WHERE workspace_id=%s AND state_hash=%s "
                         "AND connection_id=%s AND consumed IS NOT NULL RETURNING state_hash",
@@ -1346,6 +1393,13 @@ class Remotes:
                     ).fetchone()
                     if not attempt:
                         raise conflict("SIGN_IN_EXPIRED")
+                    if authority is not None and "mailbox" not in record:
+                        record = {**record, "mailbox": authority}
+                        record.pop("mailboxPending", None)
+                        conn.execute(
+                            "UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
+                            (Jsonb(record), self.workspace, connection_id),
+                        )
                     alias = self.alias(conn, connection_id)
                     value["_signInGeneration"] = record.get("signInGeneration")
                     # Preserve previous grants as well as canceled exchanges.
@@ -1435,6 +1489,9 @@ class Remotes:
             alias = self.alias(conn, connection_id)
         if record["auth"] != "token":
             raise conflict("TOKEN_NOT_OFFERED")
+        mailbox_integration.check_record(record, self.workspace)
+        if "mailbox" in record:
+            mailbox_integration.dispatch(record, self.workspace, "Bearer " + static)
         # Listed with the new token first, so a refused one replaces nothing.
         snapshot = self.listing(record, alias, StaticAuth(static))
         with self.refresh_lock(connection_id):
@@ -1501,7 +1558,6 @@ class Remotes:
     def refresh(self, token, connection_id):
         """List the server's tools again. Changes no pin: report which pinned
         steps would now fail their check before sending."""
-        self.person(token)
         with self.storage.transaction() as (conn, _, _):
             self.service.authorize(conn, token, "administer")
             record = self.remote(conn, connection_id)
@@ -1555,7 +1611,6 @@ class Remotes:
         """Disable tools, enable or disable the connection, or rename its
         alias. A change that issues a policy version or blocks revisions
         needs its impact accepted, as `connections apply` does."""
-        self.person(token)
         allowed = {"disabledTools", "enabled", "alias", "dryRun", "acceptImpact"}
         if not isinstance(fields, dict) or set(fields) - allowed:
             raise Diagnostic("INVALID_REQUEST")
@@ -1585,7 +1640,10 @@ class Remotes:
                     raise Diagnostic("INVALID_ALIAS")
                 if new_alias in self.service.aliases(conn):
                     raise conflict("ALIAS_IN_USE", alias=new_alias)
-            policy_changed = updated["disabledTools"] != record["disabledTools"]
+            policy_changed = (
+                updated["disabledTools"] != record["disabledTools"]
+                or ("mailbox" in record and not record["enabled"] and updated["enabled"])
+            )
             blocked = (
                 self.pinned(conn, connection_id)
                 if policy_changed or (record["enabled"] and not updated["enabled"])
@@ -1645,7 +1703,6 @@ class Remotes:
         """Disable the connection, revoke its tokens at the provider and
         delete them. Signing in again, or replacing its access token, and
         enabling it reconnects."""
-        self.person(token)
         if not isinstance(dry_run, bool):
             raise Diagnostic("INVALID_REQUEST")
         with self.storage.transaction(write=not dry_run) as (conn, _, _):
@@ -1756,19 +1813,22 @@ class Remotes:
             if (row["record"]["recipe"], row["record"]["revision"]) in revisions
         ]
 
-    def remove(self, token, connection_id, dry_run=False, accept=None):
+    def remove(self, token, connection_id, dry_run=False, accept=None, *, remote_only=False):
         """Take a connection, remote or local, out of the workspace for good:
         free its alias and package name and delete its sign-in. Its record
         stays, so revisions and runs that name it can still be read, but no
         revision pinned to it runs again. The record is changed first, so
         removing again finishes a removal that stopped before the sign-in
         was deleted."""
-        self.person(token)
         if not isinstance(dry_run, bool):
             raise Diagnostic("INVALID_REQUEST")
         with self.storage.transaction(write=not dry_run) as (conn, _, _):
             actor = self.service.authorize(conn, token, "administer")
             record = self.service.connection(conn, connection_id)
+            if remote_only and not is_remote(record):
+                raise conflict("REMOTE_CONNECTION_REQUIRED")
+            if not is_remote(record):
+                self.person(token)
             if bundled.is_builtin(record):
                 raise conflict("BUILTIN_CONNECTION", connection=connection_id)
             removed = record.get("removed")

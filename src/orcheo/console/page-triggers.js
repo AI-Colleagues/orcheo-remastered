@@ -425,7 +425,9 @@ function editCard(ctx, trigger, close, saved, reload) {
     title: h("span", null, "Edit ", h("span", { class: "mono" }, trigger.id)),
     subtitle: h("span", null, "It runs ", recipeRef(trigger.recipe, trigger.revision), ". Changing it makes you its owner, so its runs act as you. A paused trigger stays paused."),
     actions: button("Close", { size: "sm", onClick: close }),
-    body: h("div", { class: "input-form" }, inputs.nodes, when.nodes, h("div", { class: "form-actions" }, save), feedback),
+    body: h("div", { class: "input-form" },
+      trigger.inputsProtected ? callout("info", "Fixed inputs are protected", "Leave the field blank to keep them. Enter a JSON object to replace them.") : null,
+      inputs.nodes, when.nodes, h("div", { class: "form-actions" }, save), feedback),
   });
 }
 
@@ -526,6 +528,9 @@ function repointCard(ctx, trigger, close, moved, reload) {
     let fixed;
     try {
       patch = { ...inputs.patch(), ...mapping?.patch() };
+      if (trigger.inputsProtected && !patch.inputs) {
+        throw new Error("Enter the protected fixed inputs again to review this revision.");
+      }
       fixed = patch.inputs ?? new Exact(trigger.inputsText);
     } catch (error) {
       replace(review, callout("danger", error.message));
@@ -563,6 +568,7 @@ function repointCard(ctx, trigger, close, moved, reload) {
       "div",
       { class: "input-form" },
       trigger.state === "paused" ? callout("warning", "Re-pointing resumes this trigger", pausedNote(trigger)) : null,
+      trigger.inputsProtected ? callout("info", "Enter protected inputs again", "Provide the fixed inputs to review the new revision.") : null,
       field("Revision", revision, "Change the inputs or mapping below too if the new revision needs different ones."),
       listing,
       inputs.nodes,
@@ -604,6 +610,7 @@ function deliveryResult(trigger, { outcome, conditions, inputs, diagnostics }) {
       ],
       ["Inputs", inputs ? jsonView(inputs, { label: "Inputs from the delivery" }) : undefined],
     ]),
+    trigger.inputsProtected ? callout("info", "Fixed inputs are protected", "Resolved inputs are withheld from this preview.") : null,
   ];
 }
 

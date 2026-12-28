@@ -120,8 +120,8 @@ def check_url(url, *, code="INVALID_REMOTE_URL"):
         or len(url) > 2048
         or parts.scheme not in ("https", "http")
         or not parts.hostname
-        or parts.username
-        or parts.password
+        or parts.username is not None
+        or parts.password is not None
         or parts.fragment
         or any(c.isspace() for c in url)
     ):
@@ -129,6 +129,14 @@ def check_url(url, *, code="INVALID_REMOTE_URL"):
     if parts.scheme == "http" and not loopback(parts.hostname):
         raise Diagnostic("HTTPS_REQUIRED")
     del port
+    return parts
+
+
+def check_connection_url(url):
+    """Connection URLs are returned to readers, so they cannot carry queries."""
+    parts = check_url(url)
+    if "?" in url or "#" in url:
+        raise Diagnostic("INVALID_REMOTE_URL")
     return parts
 
 
@@ -1403,6 +1411,12 @@ class HTTPSession:
         else:
             self.call_header, self.call_generation = prepared_header()
         self.call = self.connect()
+
+    def prepared_header(self):
+        """The exact credential frozen for the prepared call."""
+        if self.call is None or not self.call_header:
+            raise Diagnostic("MCP_TOOL_NOT_VERIFIED")
+        return self.call_header
 
     def drop_call(self):
         if self.call is not None:

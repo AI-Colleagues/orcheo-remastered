@@ -273,6 +273,15 @@ def _remove_connection(call):
     )
 
 
+@API("POST", "/connections/{connection}/remote/remove")
+def _remove_remote_connection(call):
+    body = only(call.body, {"dryRun", "acceptImpact"})
+    return call.service.remotes.remove(
+        call.token, call["connection"], body.get("dryRun", False),
+        body.get("acceptImpact"), remote_only=True,
+    )
+
+
 @API("POST", "/connections")
 def _apply_connections(call):
     body = call.body
@@ -571,7 +580,7 @@ def _trigger(call):
     result = call.service.triggers.get(call.token, call["trigger"])
     if query.get("text"):
         # As for a revision: a form that sends these back must keep 1.0 as 1.0.
-        result["inputsText"] = editable(result["inputs"])
+        result["inputsText"] = "" if result.get("inputsProtected") else editable(result["inputs"])
         if "webhook" in result:
             conditions = result["webhook"].get("conditions", {})
             result["webhook"]["conditionsText"] = editable(conditions)

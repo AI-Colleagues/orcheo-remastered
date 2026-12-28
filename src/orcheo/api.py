@@ -273,6 +273,15 @@ def _remove_connection(call):
     )
 
 
+@API("POST", "/connections/{connection}/remote/remove")
+def _remove_remote_connection(call):
+    body = only(call.body, {"dryRun", "acceptImpact"})
+    return call.service.remotes.remove(
+        call.token, call["connection"], body.get("dryRun", False),
+        body.get("acceptImpact"), remote_only=True,
+    )
+
+
 @API("POST", "/connections")
 def _apply_connections(call):
     body = call.body

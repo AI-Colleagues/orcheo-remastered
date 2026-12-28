@@ -874,10 +874,21 @@ required synthetic checks and the limits of workspace-wide access.
 ## Remote MCP servers
 
 Workflows can call the tools of remote MCP servers, such as Linear, Gmail or
-Supabase, that speak Streamable HTTP. Remote connections are added, signed
-in to and changed in the console's Connections page; agents can find and
-use their tools but can't change them. One can also be declared from the
-host, as below, and then signed in to there.
+Supabase, that speak Streamable HTTP. Administrators can manage remote
+connections in the console or through Orcheo MCP. Sign in or enter access
+tokens on the console's Connections page. Connections can also be declared
+from the host, as below.
+
+Through MCP, use `list_connections` for IDs and `list_connection_tools` for
+the recorded tools of a remote connection. With administer permission, use
+`probe_remote_server` and `add_remote_connection` to add a server.
+The add tool detects the sign-in method by default. Supply `auth` as
+`oauth` or `token` to declare a connection without contacting it, then
+complete sign-in in the console. Never pass credentials through MCP.
+Use `update_remote_connection`, `refresh_remote_connection`,
+`disconnect_remote_connection` and `remove_remote_connection` to manage it.
+For changes that block revisions, review a `dry_run` and pass its
+`impactDigest` as `accept_impact` to apply the change.
 
 The offline mailbox binding checks are not connected to enrollment or dispatch.
 Adding a generic remote connection does not authorize mailbox access. Do not

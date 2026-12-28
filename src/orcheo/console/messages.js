@@ -103,7 +103,7 @@ const MESSAGES = {
   PKCE_UNSUPPORTED: ["The provider can't sign in safely", "Its authorization server doesn't support PKCE with S256, which Orcheo requires."],
   PROVIDER_UNAVAILABLE: ["The provider didn't answer", "Its sign-in or token service couldn't be reached. Try again shortly."],
   PUBLIC_URL_REQUIRED: ["Sign-in needs a public address", "The host has no ORCHEO_PUBLIC_URL, so a provider can't send a sign-in back to it. An operator sets it in the workspace's environment file."],
-  REMOTE_REQUIRES_CONSOLE: ["Use the console for this", "Remote connections are added, signed in to and changed in the console, not by agents, and only a person can remove a connection."],
+  REMOTE_REQUIRES_CONSOLE: ["Use the console for this", "A person must sign in, enter an access token or remove a local connection in the console."],
   REMOTE_TOOL_VERSION: ["Remote tools have no version", "Select the tool without version=; the lock pins the server listing it was resolved from."],
   SIGN_IN_DENIED: ["Sign-in was declined", "The provider didn't grant access. Start the sign-in again to retry."],
   SIGN_IN_EXPIRED: ["This sign-in expired", "It was already finished, or more than ten minutes passed. Start it again from Connections."],

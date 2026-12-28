@@ -68,6 +68,7 @@ READ = [
     "list_due_reminders",
     "list_events",
     "list_connections",
+    "list_connection_tools",
 ]
 # Registered after the run tools, so listed after them.
 TRIGGERS_READ = ["list_triggers"]

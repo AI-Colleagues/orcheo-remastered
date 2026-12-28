@@ -1,6 +1,6 @@
 """Remote connections: adding them, signing in, tool snapshots and tokens.
 
-An administrator adds a remote server in the console. Orcheo lists its tools
+An administrator adds a remote server in the console or through MCP. Orcheo lists its tools
 into an immutable snapshot, a generated package that recipes compile
 against, and signs in with OAuth as the client or stores a static token.
 
@@ -670,7 +670,6 @@ class Remotes:
     def probe(self, token, url):
         """What adding this server needs: sign-in with OAuth, a static token,
         or nothing, and a proposed package name."""
-        self.person(token)
         with self.storage.transaction() as (conn, _, _):
             self.service.authorize(conn, token, "administer")
             taken = self.taken_packages(conn)
@@ -769,7 +768,8 @@ class Remotes:
         )
 
     def add(self, token, url, package, alias, static=None):
-        self.person(token)
+        if static is not None:
+            self.person(token)
         check_url(url)
         if static is not None:
             self.check_token(static)
@@ -1253,7 +1253,6 @@ class Remotes:
     def refresh(self, token, connection_id):
         """List the server's tools again. Changes no pin: report which pinned
         steps would now fail their check before sending."""
-        self.person(token)
         with self.storage.transaction() as (conn, _, _):
             self.service.authorize(conn, token, "administer")
             record = self.remote(conn, connection_id)
@@ -1307,7 +1306,6 @@ class Remotes:
         """Disable tools, enable or disable the connection, or rename its
         alias. A change that issues a policy version or blocks revisions
         needs its impact accepted, as `connections apply` does."""
-        self.person(token)
         allowed = {"disabledTools", "enabled", "alias", "dryRun", "acceptImpact"}
         if not isinstance(fields, dict) or set(fields) - allowed:
             raise Diagnostic("INVALID_REQUEST")
@@ -1397,7 +1395,6 @@ class Remotes:
         """Disable the connection, revoke its tokens at the provider and
         delete them. Signing in again, or replacing its access token, and
         enabling it reconnects."""
-        self.person(token)
         if not isinstance(dry_run, bool):
             raise Diagnostic("INVALID_REQUEST")
         with self.storage.transaction(write=not dry_run) as (conn, _, _):
@@ -1459,19 +1456,22 @@ class Remotes:
             if (row["record"]["recipe"], row["record"]["revision"]) in revisions
         ]
 
-    def remove(self, token, connection_id, dry_run=False, accept=None):
+    def remove(self, token, connection_id, dry_run=False, accept=None, *, remote_only=False):
         """Take a connection, remote or local, out of the workspace for good:
         free its alias and package name and delete its sign-in. Its record
         stays, so revisions and runs that name it can still be read, but no
         revision pinned to it runs again. The record is changed first, so
         removing again finishes a removal that stopped before the sign-in
         was deleted."""
-        self.person(token)
         if not isinstance(dry_run, bool):
             raise Diagnostic("INVALID_REQUEST")
         with self.storage.transaction(write=not dry_run) as (conn, _, _):
             actor = self.service.authorize(conn, token, "administer")
             record = self.service.connection(conn, connection_id)
+            if remote_only and not is_remote(record):
+                raise conflict("REMOTE_CONNECTION_REQUIRED")
+            if not is_remote(record):
+                self.person(token)
             if bundled.is_builtin(record):
                 raise conflict("BUILTIN_CONNECTION", connection=connection_id)
             removed = record.get("removed")

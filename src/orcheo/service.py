@@ -1579,8 +1579,6 @@ class Service:
     def connections_apply(self, token, records, dry_run, impact=None):
         if not isinstance(records, list) or not records:
             raise Diagnostic("INVALID_CONNECTION_CONFIG")
-        if any(isinstance(x, dict) and x.get("kind") == "remote" for x in records):
-            self.remotes.person(token)
         with self.storage.transaction(write=not dry_run) as (conn, state, _):
             actor = self.authorize(conn, token, "administer")
             current = {

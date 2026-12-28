@@ -1,8 +1,4 @@
-"""Celery transport and Beat adapters. Execution is deliberately not enabled yet.
-
-ORCH-128 supplies a supervised, fenced run handler and schedule callbacks.
-Importing this module never connects to Redis or PostgreSQL.
-"""
+"""Celery transport and Beat adapters. Importing never connects to services."""
 
 from __future__ import annotations
 

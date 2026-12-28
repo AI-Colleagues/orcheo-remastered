@@ -2528,8 +2528,8 @@ with the file.
 
 Schema 8 adds `run_publications` and a schedule change notification trigger.
 PostgreSQL remains authoritative for runs, schedules, approvals and history.
-The API scheduler and existing supervised worker continue to execute work.
-Celery execution and schedule ownership are disabled until ORCH-128.
+The API accepts submissions and verified deliveries. Beat owns schedule
+evaluation and publication, and the supervised worker consumes run IDs.
 
 `background.Publications` stores an intent in the same fenced transaction as
 run creation. A publisher leases one eligible queued run, commits, then sends
@@ -2543,8 +2543,8 @@ Taking a run out of queued removes its intent. Paused triggers wait.
 
 `celery_app.create_app` accepts a `run_handler(workspace, run_id)`, a
 `schedule_handler(storage, now)` and an optional `next_due(storage)`.
-The default handler rejects execution. The future run handler must acquire
-the existing execution slot and PostgreSQL ownership lock, check history,
+The default handler rejects execution. The supervised worker acquires
+the existing execution slot and PostgreSQL ownership lock, checks history,
 pause and authorization, and claim the specific queued ID under the fence.
 `Worker.claim(run_id)` and `Worker.run_once(run_id)` support that claim
 inside `Worker.ownership()`. Duplicate or stale IDs do nothing. Interrupted
@@ -2555,9 +2555,9 @@ The `OrcheoBeat` adapter listens on `orcheo_schedule_changed` before
 scanning PostgreSQL. Schedule changes notify at commit with an empty payload.
 Each reconnect is followed by a full scan. A bounded wait covers missed
 notifications and wakes at the next due time. An overdue schedule that makes
-no progress waits for a notification or a bounded retry. The future schedule
-handler must retain the scheduler advisory lock and idempotent firing
-transactions. The default app has no schedule handler.
+no progress waits for a notification or a bounded retry. The workflow schedule
+handler retains the scheduler advisory lock and idempotent firing
+transactions. The transport's default app has no schedule handler.
 
 Celery uses JSON, a dedicated queue, late acknowledgment, rejection on worker
 loss, one prefetched task per worker and no result backend. Failed tasks are

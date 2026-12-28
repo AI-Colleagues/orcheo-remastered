@@ -41,6 +41,7 @@ def test_redelivery_claims_only_the_named_run_and_never_repeats_a_write(tmp_path
 def test_broker_failure_leaves_intent_and_restart_republishes(tmp_path):
     service, _, _ = environment(tmp_path)
     published = publish(service)
+    compatibility(service)
     run, _, _ = submit(service, published)
     publications = Publications(service.storage)
 

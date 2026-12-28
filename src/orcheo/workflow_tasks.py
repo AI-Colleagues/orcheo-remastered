@@ -34,9 +34,9 @@ def workflow_schedule_handler(storage, now):
 
 # Beat imports this application. Execution is enabled only by the supervised
 # worker command, which supplies a handler while holding the workspace slot.
-app = create_app()
-app.orcheo_next_due = workflow_next_due
-app.orcheo_schedule_handler = workflow_schedule_handler
+app = create_app(
+    schedule_handler=workflow_schedule_handler, next_due=workflow_next_due
+)
 
 
 def serve_worker(service, *, synthetic=False, once=False):

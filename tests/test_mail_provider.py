@@ -10,7 +10,7 @@ from starlette.testclient import TestClient
 
 from orcheo.core import Diagnostic
 from orcheo.mail_adapter import Grant, Grants, Refused, TOOLS, create_app, execute
-from orcheo.mail_provider import MailProvider
+from orcheo.mail_provider import HEADER_BATCH, MAX_HEADER, MAX_MESSAGE, MailProvider, PinnedIMAP
 from orcheo.remote import decode
 
 
@@ -56,6 +56,18 @@ class Mailbox:
             low, high = map(int, args[-1].split(":"))
             return "OK", [" ".join(uid for uid in items if low <= int(uid) <= high).encode()]
         uid = args[0]
+        if command == "FETCH" and "BODY.PEEK[HEADER]<" in args[1]:
+            data = []
+            for value in uid.split(","):
+                if value not in items:
+                    continue
+                raw, _ = items[value]
+                header = raw.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n"
+                header = header[:MAX_HEADER]
+                prefix = (f"1 (UID {value} RFC822.SIZE {len(raw)} "
+                          f"BODY[HEADER]<0> {{{len(header)}}}").encode()
+                data.extend([(prefix, header), b")"])
+            return "OK", data
         if uid not in items:
             return "NO", []
         raw, flags = items[uid]
@@ -270,6 +282,112 @@ def test_thread_from_reply_includes_ancestors_and_siblings():
     messages = execute(provider, grant, "get_thread", {"messageId": reply, "limit": 10})["messages"]
     assert {m["internetMessageId"] for m in messages} == {
         "<one@example.invalid>", "<reply@example.invalid>", "<sibling@example.invalid>"}
+
+
+@pytest.mark.parametrize("operation", ["get_thread", "find_contacts"])
+def test_scan_batches_headers_and_bounds_command_count(operation):
+    mailbox = Mailbox()
+    raw = mailbox.folders["INBOX"]["1"]
+    mailbox.folders["INBOX"] = {str(i): raw for i in range(1, 201)}
+    mailbox.folders["Sent"] = {str(i): raw for i in range(1, 201)}
+    provider = MailProvider({("ws", "box"): {"imap": {}, "sentFolder": "Sent"}}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+
+    @contextmanager
+    def imap(_):
+        yield mailbox
+
+    provider.imap = imap
+    if operation == "get_thread":
+        args = {"messageId": provider.message_id(grant, "INBOX", "1", "1"), "limit": 1}
+    else:
+        args = {"query": "allowed", "limit": 1}
+    result = execute(provider, grant, operation, args)
+    assert len(result["messages" if operation == "get_thread" else "contacts"]) == 1
+    if operation == "find_contacts":
+        assert result["contacts"][0]["messages"] == 400
+    fetches = [c for c in mailbox.commands if c[0] == "FETCH"]
+    assert len(fetches) == 400 // HEADER_BATCH + (2 if operation == "get_thread" else 0)
+    batches = [c for c in fetches if "BODY.PEEK[HEADER]<" in c[2]]
+    assert len(batches) == 400 // HEADER_BATCH
+    assert all(len(c[1].split(",")) <= HEADER_BATCH for c in batches)
+    assert all(c[2] == f"(UID RFC822.SIZE BODY.PEEK[HEADER]<0.{MAX_HEADER}>)" for c in batches)
+    assert all(c[2] for c in mailbox.commands if c[0] == "select")
+    assert not any(c[0] in ("STORE", "EXPUNGE", "MOVE") for c in mailbox.commands)
+
+
+@pytest.mark.parametrize("fault", ["status", "missing", "duplicate", "foreign", "size",
+                                   "length", "oversize", "trailer", "metadata", "truncated"])
+def test_batched_headers_reject_invalid_responses(fault):
+    raw = b"Subject: synthetic\r\n\r\n"
+    size = len(raw)
+    uid = b"1"
+    declared = len(raw)
+    trailer = b")"
+    if fault == "foreign":
+        uid = b"2"
+    if fault == "size":
+        size = MAX_MESSAGE + 1
+    if fault == "length":
+        declared += 1
+    if fault == "oversize":
+        raw = b"x" * (MAX_HEADER + 1)
+        size = declared = len(raw)
+    if fault == "truncated":
+        raw = b"x" * MAX_HEADER
+        size = declared = len(raw)
+    if fault == "trailer":
+        trailer = b"broken"
+    prefix = b"1 (UID " + uid + b" RFC822.SIZE " + str(size).encode() + b" "
+    if fault == "metadata":
+        prefix = b"1 (UID 1 UID 1 "
+    prefix += b"BODY[HEADER]<0> {" + str(declared).encode() + b"}"
+    data = [(prefix, raw), trailer]
+    if fault == "missing":
+        data = []
+    if fault == "duplicate":
+        data *= 2
+
+    class Client:
+        def uid(self, *_):
+            return ("NO" if fault == "status" else "OK"), data
+
+    client = Client()
+    with pytest.raises(Refused):
+        MailProvider({}, b"k" * 32).fetch_headers(client, [b"1"])
+    assert client.literal_limit == MAX_MESSAGE
+
+
+def test_imap_literal_limit_applies_before_reading(monkeypatch):
+    client = PinnedIMAP.__new__(PinnedIMAP)
+    client.literal_limit = MAX_HEADER
+    client.literal_budget = 10
+    closed = []
+    monkeypatch.setattr(client, "shutdown", lambda: closed.append(True))
+    monkeypatch.setattr(imaplib.IMAP4, "read", lambda _, size: b"x" * size)
+    assert client.read(6) == b"xxxxxx"
+    assert client.literal_budget == 4
+    with pytest.raises(imaplib.IMAP4.abort):
+        client.read(5)
+    assert closed == [True]
+
+
+def test_batched_headers_preserve_order_and_large_supported_headers():
+    mailbox = Mailbox()
+    mailbox.folders["INBOX"]["2"] = (
+        b"X-Padding: " + b"x" * 100000 + b"\r\nSubject: second\r\n\r\nbody", "")
+    original_uid = mailbox.uid
+
+    def reversed_responses(*args):
+        status, data = original_uid(*args)
+        if args[0] == "FETCH":
+            data = [part for pair in reversed(list(zip(data[::2], data[1::2]))) for part in pair]
+        return status, data
+
+    mailbox.uid = reversed_responses
+    messages = MailProvider({}, b"k" * 32).fetch_headers(mailbox, [b"2", b"1"])
+    assert [uid for uid, _ in messages] == [b"2", b"1"]
+    assert messages[0][1]["Subject"] == "second"
 
 
 @pytest.mark.parametrize("recurrence", ["RECURRENCE-ID;VALUE=DATE:20261228",

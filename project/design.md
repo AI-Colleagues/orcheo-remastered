@@ -1510,6 +1510,10 @@ sequence and recurrence ID when present and reject unsupported instances.
 IMAP searches use bounded UID windows below UIDNEXT. Search cursors can
 continue through empty windows and remain valid across expunges in the same
 UID generation. Thread and contact scans stop after ten windows of 1,000 UIDs.
+They fetch at most eight UIDs per command, requesting message size and a partial
+header with PEEK. Each returned literal must match a requested UID and size;
+headers exceeding the 4,000,000 byte message limit or malformed responses are
+refused.
 
 The operator configures approved origins and mailbox IDs through
 `ORCHEO_MAILBOX_ADAPTERS`. Remote enrollment authenticates the binding over

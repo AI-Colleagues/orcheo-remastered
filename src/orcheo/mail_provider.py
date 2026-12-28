@@ -31,6 +31,8 @@ MAX_ATTACHMENT = 500_000
 TIMEOUT = 30
 UID_WINDOW = 1000
 MAX_UID_WINDOWS = 10
+HEADER_BATCH = 8
+MAX_HEADER = MAX_MESSAGE
 
 
 def public_socket(host, port, timeout=TIMEOUT):
@@ -57,6 +59,22 @@ def public_socket(host, port, timeout=TIMEOUT):
 
 
 class PinnedIMAP(imaplib.IMAP4_SSL):
+    literal_limit = MAX_MESSAGE
+    literal_budget = None
+
+    def read(self, size):
+        # imaplib reads literals before returning the FETCH response. Bound the
+        # allocation even if a server ignores a requested partial range.
+        if size > self.literal_limit or (self.literal_budget is not None and size > self.literal_budget):
+            try:
+                self.shutdown()
+            except OSError:
+                pass
+            raise self.abort("IMAP literal exceeds limit")
+        if self.literal_budget is not None:
+            self.literal_budget -= size
+        return super().read(size)
+
     def _create_socket(self, timeout):
         sock = public_socket(self.host, self.port, timeout)
         try:
@@ -266,6 +284,59 @@ class MailProvider:
         if raw is None or len(raw) > MAX_MESSAGE:
             raise Refused()
         return BytesParser(policy=policy.default).parsebytes(raw)
+
+    def fetch_headers(self, client, uids):
+        """Fetch one bounded batch, binding each literal to its requested UID."""
+        if not uids or len(uids) > HEADER_BATCH or any(not uid.isdigit() for uid in uids):
+            raise Refused()
+        requested = set(uids)
+        if len(requested) != len(uids):
+            raise Refused()
+        previous_limit = getattr(client, "literal_limit", MAX_MESSAGE)
+        previous_budget = getattr(client, "literal_budget", None)
+        client.literal_limit = MAX_HEADER
+        client.literal_budget = len(uids) * MAX_HEADER
+        try:
+            data = ok(client.uid("FETCH", b",".join(uids).decode("ascii"),
+                                 f"(UID RFC822.SIZE BODY.PEEK[HEADER]<0.{MAX_HEADER}>)"))
+        finally:
+            client.literal_limit = previous_limit
+            client.literal_budget = previous_budget
+        found = {}
+        if len(data) % 2:
+            raise Refused()
+        for index in range(0, len(data), 2):
+            literal, trailer = data[index:index + 2]
+            if (not isinstance(literal, tuple) or len(literal) != 2
+                    or not isinstance(literal[0], bytes) or not isinstance(literal[1], bytes)
+                    or not isinstance(trailer, bytes)):
+                raise Refused()
+            prefix, raw = literal
+            match = re.fullmatch(rb"\d+ \((.*?)BODY\[HEADER\]<0> \{(\d+)\}", prefix, re.I)
+            if not match or not trailer.endswith(b")"):
+                raise Refused()
+            fields = (match[1] + trailer[:-1]).split()
+            if len(fields) != 4:
+                raise Refused()
+            metadata = dict(zip((x.upper() for x in fields[::2]), fields[1::2]))
+            if (set(metadata) != {b"UID", b"RFC822.SIZE"}
+                    or not all(v.isdigit() and len(v) <= 10 for v in metadata.values())
+                    or len(match[2]) > 10):
+                raise Refused()
+            uid, size = metadata[b"UID"], int(metadata[b"RFC822.SIZE"])
+            if (uid not in requested or uid in found or size > MAX_MESSAGE
+                    or len(raw) != int(match[2]) or len(raw) > min(size, MAX_HEADER)
+                    or (len(raw) == MAX_HEADER and not raw.endswith(b"\r\n\r\n"))):
+                raise Refused()
+            found[uid] = BytesParser(policy=policy.default).parsebytes(raw)
+        if set(found) != requested:
+            raise Refused()
+        return [(uid, found[uid]) for uid in uids]
+
+    def scan_headers(self, client, limit=200):
+        uids = self.latest_uids(client, limit)
+        while batch := list(itertools.islice(uids, HEADER_BATCH)):
+            yield from self.fetch_headers(client, batch)
 
     def summary(self, grant, folder, generation, uid, message):
         return {"messageId": self.message_id(grant, folder, generation, uid),
@@ -695,8 +766,8 @@ class MailProvider:
 
     def scan(self, client, grant, folder, limit=200):
         generation = self.select(client, folder)
-        for uid in self.latest_uids(client, limit):
-            yield self.summary(grant, folder, generation, uid.decode(), self.fetch(client, uid.decode(), True))
+        for uid, message in self.scan_headers(client, limit):
+            yield self.summary(grant, folder, generation, uid.decode(), message)
 
     def call(self, mailbox, operation, arguments, grant):
         if mailbox != grant.mailbox:
@@ -739,8 +810,7 @@ class MailProvider:
                 items = []
                 for f in folders:
                     generation = self.select(client, f)
-                    for uid in self.latest_uids(client, 200):
-                        msg = self.fetch(client, uid.decode(), True)
+                    for uid, msg in self.scan_headers(client):
                         if identifiers & thread_ids(msg):
                             items.append(self.summary(grant, f, generation, uid.decode(), msg))
                 return {"messages": sorted(items, key=self.message_time)[:args["limit"]]}

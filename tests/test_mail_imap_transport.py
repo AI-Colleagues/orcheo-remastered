@@ -78,12 +78,21 @@ def test_imap_tls_mailbox_workflows_and_peek(tmp_path, monkeypatch):
                         low, high = map(int, command.rsplit(b" ", 1)[-1].split(b":"))
                         self.wfile.write(b"* SEARCH " + " ".join(
                             uid for uid in folders[folder] if low <= int(uid) <= high).encode() + b"\r\n")
-                    elif b"RFC822.SIZE" in command:
+                    elif b"RFC822.SIZE" in command and b"BODY.PEEK" not in command:
                         raw = folders[folder][uid][0]
                         self.wfile.write(b"* 1 FETCH (UID " + uid.encode() + b" RFC822.SIZE " + str(len(raw)).encode() + b")\r\n")
                     elif b"FLAGS" in command and b"FETCH" in command:
                         flags = folders[folder][uid][1].encode()
                         self.wfile.write(b"* 1 FETCH (UID " + uid.encode() + b" FLAGS (" + flags + b"))\r\n")
+                    elif b"BODY.PEEK[HEADER]<" in command:
+                        for value in uid.split(","):
+                            raw = folders[folder][value][0]
+                            part = raw.split(b"\r\n\r\n", 1)[0] + b"\r\n\r\n"
+                            peek_commands.append(command)
+                            # UID and size may follow the literal in an IMAP response.
+                            self.wfile.write(b"* 1 FETCH (BODY[HEADER]<0> {" + str(len(part)).encode()
+                                             + b"}\r\n" + part + b" UID " + value.encode()
+                                             + b" RFC822.SIZE " + str(len(raw)).encode() + b")\r\n")
                     elif b"BODY.PEEK" in command:
                         peek_commands.append(command)
                         raw = folders[folder][uid][0]

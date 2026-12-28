@@ -170,7 +170,9 @@ instances are rejected before sending.
 Search may return an empty page with a continuation cursor when traversing
 sparse UID ranges. Follow the cursor to continue. Thread and contact scans
 cover at most ten windows of 1,000 UIDs and can omit older messages in sparse
-folders. New arrivals can be found with a fresh search.
+folders. They fetch headers in batches of eight; a message over 4,000,000 bytes
+or a malformed response causes the
+scan to fail. New arrivals can be found with a fresh search.
 
 ## Legacy capability mapping
 

@@ -1906,6 +1906,8 @@ failure.
   not exhausted. Frequency and evaluation bounds protect the scheduler.
   The evaluator uses dateutil to advance unfiltered calendar periods and
   selects dates within each period with bounded calendar arithmetic.
+  For WEEKLY rules, the first period begins on DTSTART before BYSETPOS
+  selects positions. Later periods use full weeks aligned to WKST.
 - **Legacy cron.** Existing five-field cron schedules continue to work with
   their original Vixie day matching and timezone behavior. A caller may
   request `{"schedule":{"migrateCron":true}}` on PATCH to convert a compatible
@@ -2583,6 +2585,8 @@ with the file.
 ## Celery and Redis foundation
 
 Schema 8 adds `run_publications` and a schedule change notification trigger.
+`orcheo migrate --json` reports the installed build's schema version in
+`data.schemaVersion` after the migration succeeds.
 PostgreSQL remains authoritative for runs, schedules, approvals and history.
 The API accepts submissions and verified deliveries. Beat owns schedule
 evaluation and publication, and the supervised worker consumes run IDs.
@@ -2607,6 +2611,12 @@ inside `Worker.ownership()`. Duplicate or stale IDs do nothing. Interrupted
 running writes retain the existing unknown-outcome recovery rules. The handler
 returns no workflow data to Celery.
 
+Each workspace uses its own deterministic queue, derived from the SHA-256
+digest of its workspace ID. Producers route by that ID and each supervised
+worker subscribes only to its workspace queue. Workspaces can share a Redis
+database without consuming one another's messages. Broker access remains
+restricted to trusted service accounts.
+
 The `OrcheoBeat` adapter listens on `orcheo_schedule_changed` before
 scanning PostgreSQL. Schedule changes notify at commit with an empty payload.
 Each reconnect is followed by a full scan. A bounded wait covers missed
@@ -2615,7 +2625,12 @@ no progress waits for a notification or a bounded retry. The workflow schedule
 handler retains the scheduler advisory lock and idempotent firing
 transactions. The transport's default app has no schedule handler.
 
-Celery uses JSON, a dedicated queue, late acknowledgment, rejection on worker
+At startup and hourly thereafter, Beat expires finalized run payloads and
+prunes old events and firings using the workspace history fence. Cleanup is
+idempotent and failures retry after a bounded delay. This keeps retention
+active while the worker is idle or execution is paused.
+
+Celery uses JSON, workspace queues, late acknowledgment, rejection on worker
 loss, one prefetched task per worker and no result backend. Failed tasks are
 acknowledged to avoid poison-message loops. Queued work is retried by the
 PostgreSQL publisher. Redis visibility timeout is 7200 seconds. A redelivery

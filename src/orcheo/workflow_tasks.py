@@ -3,7 +3,7 @@
 from functools import lru_cache
 
 from .background import next_schedule
-from .celery_app import create_app
+from .celery_app import create_app, workspace_queue
 from .core import Diagnostic
 from .reminders import next_reminder_due
 from .triggers import Scheduler
@@ -35,10 +35,19 @@ def workflow_schedule_handler(storage, now):
         scheduler.close()
 
 
+def workflow_cleanup_handler(storage):
+    """Prune expired history using the workspace's ordinary history fence."""
+    service = configured_service()
+    if service.workspace != storage.workspace:
+        raise ValueError("Workspace mismatch")
+    service.expire_payloads()
+
+
 # Beat imports this application. Execution is enabled only by the supervised
 # worker command, which supplies a handler while holding the workspace slot.
 app = create_app(
-    schedule_handler=workflow_schedule_handler, next_due=workflow_next_due
+    schedule_handler=workflow_schedule_handler, next_due=workflow_next_due,
+    cleanup_handler=workflow_cleanup_handler,
 )
 
 
@@ -52,7 +61,7 @@ def serve_worker(service, *, synthetic=False, once=False):
 
     def handle(workspace, run_id):
         if workspace != service.workspace:
-            return
+            raise ValueError("Workspace mismatch")
         try:
             if worker.prepare():
                 worker.run_once(run_id)
@@ -73,6 +82,7 @@ def serve_worker(service, *, synthetic=False, once=False):
     with worker.ownership():
         celery.worker_main([
             "worker", "--pool=solo", "--concurrency=1", "--loglevel=WARNING",
+            "--queues=" + workspace_queue(service.workspace),
             "--without-gossip", "--without-mingle", "--without-heartbeat",
         ])
 

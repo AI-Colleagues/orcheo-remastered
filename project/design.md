@@ -1533,7 +1533,9 @@ markers or 128 Content-Type markers before parsing. It returns only summaries
 and attachment presence through pipes. A parse failure or timeout retains the
 unfinished UID for continuation, and fails the request if no progress was made.
 If a later SEARCH or FETCH times out, the page retains completed results and
-resumes before the unfinished work. A refused or malformed FETCH likewise retains
+resumes before the unfinished work. An IMAP abort or socket failure discards
+the connection immediately and follows the same boundary rule; without safe
+progress it fails the request. A refused or malformed FETCH likewise retains
 completed results and resumes before the failed UID; without progress it fails
 the request. Only validated oversized messages and missing UIDs are skipped.
 An expired deadline without cursor progress

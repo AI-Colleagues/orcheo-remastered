@@ -342,3 +342,10 @@ passed 90 tests. A resolver regression verifies that a failed checked public
 address leaves time to try the next address under the same deadline. All 9
 LangGraph semantics checks, Ruff F/E9 and the diff check passed. Physical
 restore and browser checks remain subject to their documented CI prerequisites.
+
+The subsequent transport recovery fix passed 1,057 tests with 75 skipped and
+the environment-file example deselected against task-owned PostgreSQL 17.12
+and Redis 7.4.12. The mailbox provider suite passed 72 tests, including literal
+limit aborts and later SEARCH failures. All 9 semantics checks, Ruff F/E9,
+the lockfile check and `git diff --check` passed. The suite used a copied
+Python 3.12 environment with `uv run --locked --no-sync --offline`.

@@ -407,7 +407,8 @@ class MailProvider:
                 if getattr(client, "search_connection", False):
                     # A timed-out buffered socket cannot be reused. Avoid an
                     # unbounded LOGOUT while the authorization fence is held.
-                    client.shutdown()
+                    if not getattr(client, "search_disconnected", False):
+                        client.shutdown()
                 else:
                     client.logout()
             except Exception:
@@ -570,6 +571,8 @@ class MailProvider:
         return result
 
     def search(self, client, grant, args):
+        if getattr(client, "search_disconnected", False):
+            raise Refused()
         sock = getattr(client, "sock", None)
         previous_timeout = sock.gettimeout() if sock else None
         existing_deadline = getattr(client, "search_deadline", None)
@@ -587,16 +590,31 @@ class MailProvider:
             if sock:
                 sock.settimeout(min(TIMEOUT, max(deadline - time.monotonic(), 0.000001)))
             return self.search_page(client, grant, args, remaining_time)
+        except (imaplib.IMAP4.abort, OSError):
+            self.discard_search_connection(client)
+            raise
         finally:
             if existing_deadline is None:
                 client.search_deadline = None
             client.inbound_bytes = None
             client.inbound_responses = None
-            if sock:
+            if sock and not getattr(client, "search_disconnected", False):
                 try:
                     sock.settimeout(previous_timeout)
                 except OSError:
                     pass
+
+    @staticmethod
+    def discard_search_connection(client):
+        # A partial IMAP response leaves the stream unusable, even if the
+        # socket still appears open. Never send another command on it.
+        shutdown = getattr(client, "shutdown", None)
+        if shutdown is not None and not getattr(client, "search_disconnected", False):
+            client.search_disconnected = True
+            try:
+                shutdown()
+            except (imaplib.IMAP4.error, OSError):
+                pass
 
     def search_page(self, client, grant, args, remaining_time):
         folder = args["folder"]
@@ -641,8 +659,9 @@ class MailProvider:
                 break
             try:
                 low, uids = self.uid_window(client, high, criteria)
-            except TimeoutError:
-                # Keep the last safe boundary if a later SEARCH times out.
+            except (imaplib.IMAP4.abort, OSError):
+                # Keep the last safe boundary if a later SEARCH loses its stream.
+                self.discard_search_connection(client)
                 if next_before == initial_before:
                     raise
                 break
@@ -674,10 +693,14 @@ class MailProvider:
                                 for uid, message, size, message_size in sections]
                     if remaining_time() <= 0:
                         raise TimeoutError("IMAP search deadline exceeded")
-                except TimeoutError:
-                    # The whole batch is still unprocessed. Resume at its first
-                    # UID, even if the socket timed out partway through FETCH.
-                    next_before = int(uid) + 1
+                except (imaplib.IMAP4.abort, OSError):
+                    # The whole batch is unprocessed. Discard the stream and
+                    # resume at its first UID only if the boundary advanced.
+                    self.discard_search_connection(client)
+                    retry_before = int(uid) + 1
+                    if retry_before == initial_before:
+                        raise
+                    next_before = retry_before
                     break
                 except Refused:
                     # A failed command or malformed response says nothing about

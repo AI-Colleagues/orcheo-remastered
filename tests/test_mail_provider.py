@@ -837,6 +837,91 @@ def test_search_window_timeout_preserves_completed_progress(monkeypatch, timeout
     assert resumed["nextCursor"] is None
 
 
+@pytest.mark.parametrize("failure", ["literal", "abort", "socket"])
+@pytest.mark.parametrize("first_fetch", [False, True])
+def test_search_discards_failed_fetch_connection_and_resumes(failure, first_fetch):
+    mailbox = Mailbox()
+    raw = b"Subject: synthetic\r\n\r\nBody", ""
+    mailbox.folders["INBOX"] = {str(i): raw for i in range(1, 4)}
+    original_uid = mailbox.uid
+    closed = []
+    mailbox.abort = imaplib.IMAP4.abort
+    mailbox.shutdown = lambda: closed.append(True)
+    failed_uid = "3" if first_fetch else "2"
+
+    def fail_fetch(command, *args):
+        assert not closed, "a failed connection must not be reused"
+        if command == "FETCH" and args[0] == failed_uid:
+            if failure == "literal":
+                # Exercise the actual literal limit before reading any bytes.
+                PinnedIMAP.read(mailbox, mailbox.literal_limit + 1)
+            if failure == "abort":
+                raise imaplib.IMAP4.abort("synthetic EOF")
+            raise ConnectionResetError("synthetic reset")
+        return original_uid(command, *args)
+
+    mailbox.uid = fail_fetch
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    args = {"folder": "INBOX", "limit": 10, "hasAttachment": False}
+    if first_fetch:
+        with pytest.raises((imaplib.IMAP4.abort, OSError)):
+            provider.search(mailbox, grant, args)
+    else:
+        page = provider.search(mailbox, grant, args)
+        assert [provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"]] == ["3"]
+        assert provider.unseal(grant, page["nextCursor"], "cursor")[2] == "3"
+        fresh = Mailbox()
+        fresh.folders = mailbox.folders
+        resumed = provider.search(fresh, grant, {**args, "cursor": page["nextCursor"]})
+        assert [provider.unseal(grant, item["messageId"], "message")[2] for item in resumed["items"]] == ["2", "1"]
+        assert resumed["nextCursor"] is None
+    assert closed
+    with pytest.raises(Refused):
+        provider.search(mailbox, grant, args)
+
+
+@pytest.mark.parametrize("failure", ["abort", "socket"])
+@pytest.mark.parametrize("first_window", [False, True])
+def test_search_discards_failed_window_connection_and_resumes(failure, first_window):
+    mailbox = Mailbox()
+    raw = mailbox.folders["INBOX"]["1"]
+    mailbox.folders["INBOX"] = {"1": raw, "1001": raw}
+    original_uid = mailbox.uid
+    closed = []
+    mailbox.shutdown = lambda: closed.append(True)
+    failed_window = "2:1001" if first_window else "1:1"
+
+    def fail_search(command, *args):
+        assert not closed, "a failed connection must not be reused"
+        if command == "SEARCH" and args[-1] == failed_window:
+            if failure == "abort":
+                raise imaplib.IMAP4.abort("synthetic malformed response")
+            raise ConnectionResetError("synthetic reset")
+        return original_uid(command, *args)
+
+    mailbox.uid = fail_search
+    provider = MailProvider({}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    args = {"folder": "INBOX", "limit": 10}
+    if first_window:
+        with pytest.raises((imaplib.IMAP4.abort, OSError)):
+            provider.search(mailbox, grant, args)
+    else:
+        page = provider.search(mailbox, grant, args)
+        assert [provider.unseal(grant, item["messageId"], "message")[2] for item in page["items"]] == ["1001"]
+        assert provider.unseal(grant, page["nextCursor"], "cursor")[2] == "2"
+        fresh = Mailbox()
+        fresh.folders = mailbox.folders
+        resumed = provider.search(fresh, grant, {**args, "cursor": page["nextCursor"]})
+        assert [provider.unseal(grant, item["messageId"], "message")[2] for item in resumed["items"]] == ["1"]
+        assert resumed["nextCursor"] is None
+        assert ("SEARCH", None, "ALL", "UID", "1:1") in fresh.commands
+    assert closed
+    with pytest.raises(Refused):
+        provider.search(mailbox, grant, args)
+
+
 @pytest.mark.parametrize("slow", [False, True])
 def test_search_closes_connection_without_waiting_for_logout(monkeypatch, slow):
     import orcheo.mail_provider as module
@@ -1014,7 +1099,15 @@ def test_unsolicited_responses_are_bounded_while_parsing(monkeypatch, phase, flo
     client = PinnedIMAP.__new__(PinnedIMAP)
     client._mode_ascii()
     client.file = io.BytesIO(wire)
-    client.sock = SimpleNamespace(gettimeout=lambda: 30, settimeout=lambda _: None)
+    client.sock = SimpleNamespace(gettimeout=lambda: 30, settimeout=lambda _: None,
+                                  shutdown=lambda _: None, close=lambda: None)
+    closed_at = []
+
+    def shutdown():
+        closed_at.append(client.file.tell())
+        PinnedIMAP.shutdown(client)
+
+    client.shutdown = shutdown
     client.debug = 0
     client._cmd_log, client._cmd_log_idx, client._cmd_log_len = {}, 0, 10
     client.tagre = re.compile(b"never matches")
@@ -1034,7 +1127,7 @@ def test_unsolicited_responses_are_bounded_while_parsing(monkeypatch, phase, flo
     grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
     with pytest.raises(imaplib.IMAP4.abort, match="response exceeds limit"):
         provider.search(client, grant, {"folder": "INBOX", "limit": 1})
-    assert client.file.tell() < len(wire)
+    assert closed_at and closed_at[0] < len(wire)
     assert len(client.untagged_responses.get("FETCH" if flood == "literals" else "EXISTS", [])) <= 4
 
 

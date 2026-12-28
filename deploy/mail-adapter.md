@@ -240,7 +240,8 @@ rejected before parsing. A failed parse keeps the message eligible for a later
 page. If it is the first message, the request fails. An administrator may need
 to correct the message before that search can continue.
 If a later search or fetch times out, the page returns completed results with a
-cursor before the unfinished work. A refused or malformed fetch also resumes
+cursor before the unfinished work. An IMAP abort or socket failure closes the
+connection and follows the same rule. A refused or malformed fetch also resumes
 before the failed UID when progress can be returned. Without progress the request
 fails; retry
 with the previous cursor when the provider is responsive. Search connections close

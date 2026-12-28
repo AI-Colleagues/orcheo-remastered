@@ -28,6 +28,10 @@ the API and worker. If Beat is stopped, schedules and queued work wait.
 Inspect the worker's run state before resubmitting anything. An interrupted
 write can be `unknown` and requires manual reconciliation.
 
+`orcheo worker --once` is a bounded recovery probe used by the execution-slot
+drill. It acquires the same slot and can execute one queued run directly.
+Use the supervised worker and Beat units for routine execution.
+
 ## Upgrade to schema 8
 
 Stop the API and worker for each workspace before installing this build.

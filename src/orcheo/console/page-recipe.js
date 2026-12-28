@@ -49,7 +49,7 @@ export function mount(root, ctx) {
 
   function revision(id) {
     if (!records.has(id)) {
-      const pending = api.revision(recipe, id, { signal: ctx.signal });
+      const pending = api.revisionText(recipe, id, { signal: ctx.signal });
       records.set(id, pending);
       pending.catch(() => records.delete(id));
     }
@@ -208,7 +208,7 @@ export function mount(root, ctx) {
   function planTab(record, onDiagram) {
     const lock = record.lock ?? {};
     const plan = lock.plan;
-    const diagram = diagramView(plan, ctx.signal);
+    const diagram = diagramView(plan, ctx.signal, record.lockText);
     onDiagram(diagram.dispose);
     let writes = null;
     let route = null;

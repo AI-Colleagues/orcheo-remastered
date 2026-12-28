@@ -650,20 +650,16 @@ class API:
                 [("Content-Security-Policy", DIAGRAM_POLICY), ("Cache-Control", "no-store")],
                 security_headers=headers,
             )
+        security_headers = SECURITY_HEADERS
         if path in {
             CONSOLE_PATH + name
             for name in ("diagram-frame.css", "diagram-frame.js", "mermaid-11-15-0.js")
         }:
             # The sandbox has an opaque origin. These public, static assets
             # must be loadable from it without granting access to the console.
-            headers = tuple(
+            security_headers = tuple(
                 (name, "cross-origin" if name == "Cross-Origin-Resource-Policy" else value)
                 for name, value in SECURITY_HEADERS
-            )
-            return Reply(
-                200, data, content_type,
-                [("Content-Security-Policy", CONSOLE_POLICY), ("Cache-Control", "no-cache"), ("ETag", tag)],
-                security_headers=headers,
             )
         cached = [
             ("Content-Security-Policy", CONSOLE_POLICY),
@@ -672,8 +668,8 @@ class API:
         ]
         match = headers.get("If-None-Match", "")
         if tag in (value.strip() for value in match.split(",")):
-            return Reply(304, b"", None, cached)
-        return Reply(200, data, content_type, cached)
+            return Reply(304, b"", None, cached, security_headers=security_headers)
+        return Reply(200, data, content_type, cached, security_headers=security_headers)
 
     def oauth(self, method, path, target_text, request, body):
         """The OAuth 2.1 authorization server and its metadata. None for

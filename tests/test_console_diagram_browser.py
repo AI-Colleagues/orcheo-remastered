@@ -130,6 +130,17 @@ def test_mermaid_renders_in_sandbox_and_replaces_old_revision(diagram_server):
             page.frame_locator("iframe").nth(1).locator("svg").wait_for(timeout=20000)
             assert "child" in page.frame_locator("iframe").nth(1).locator("svg").text_content()
 
+            page.evaluate("""async () => {
+              const { diagramView } = await import("./diagram-view.js");
+              const lockText = '{"plan":{"version":1,"route":["first"],"steps":{"first":{"tool":"demo.read","effect":"read"}},"graph":{"edges":[{"from":"__start__","to":"first"}],"branches":[{"from":"first","test":{"op":"eq","left":{"$state":["data","a.b",0]},"right":[1.0,9007199254740993]},"true":"__end__","false":"__end__"}]}}}';
+              const view = diagramView(JSON.parse(lockText).plan, undefined, lockText);
+              document.body.replaceChildren(view.element);
+            }""")
+            page.frame_locator("iframe").locator("svg").wait_for(timeout=20000)
+            labels = svg_labels(page.frame_locator("iframe"))
+            assert any('state.data["a.b"][0]==[1.0,9007199254740993]' in
+                       "".join(text.split()) for text in labels)
+
             page.route(
                 "**/ui/mermaid-11-15-0.js",
                 lambda route: route.fulfill(

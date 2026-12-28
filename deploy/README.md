@@ -564,7 +564,9 @@ there. Its pages are served with a content security policy that allows
 only the console's own scripts and styles and forbids framing the console.
 The Plan tab shows the selected revision's Mermaid diagram. Expand a child
 graph or the Mermaid source for details. Long labels are abbreviated in the
-diagram. The revision details retain the full plan. If rendering fails, the other
+diagram. Indexed paths and quoted keys use brackets, and branch numbers retain
+their stored precision. If numeric text is unavailable, the diagram marks it
+unavailable. The revision details retain the full plan. If rendering fails, the other
 revision tabs remain available. The diagram renderer is served locally in a
 sandboxed frame, so the console needs no external diagram service.
 

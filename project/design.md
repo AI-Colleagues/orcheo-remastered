@@ -1026,8 +1026,13 @@ Mermaid's measurement styles. Only allowlisted SVG elements and attributes
 are copied into the visible diagram. Generated IDs and escaped labels keep
 plan values out of Mermaid syntax. Decimal entities in SVG text are decoded
 into text nodes after parsing, including entities split across spans. Long
-labels are abbreviated for display. Each view owns and closes its message
-channels when the tab or revision changes. The main console retains its
+labels are abbreviated for display. State paths use brackets for indices and
+nonidentifier keys. Branch literals retain numeric tokens from the revision's
+canonical lock text, including numbers inside arrays and objects. When that
+text is unavailable, numeric literals are marked unavailable. Public renderer
+assets support ETag revalidation with their cross-origin resource policy intact.
+Each view owns and closes its message channels when the tab or revision
+changes. The main console retains its
 restrictive policy and the frame receives no session credentials.
 
 The publish page keeps an unpublished draft in the tab with the revision it

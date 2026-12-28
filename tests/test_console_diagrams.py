@@ -2,6 +2,7 @@
 from console_page import needs_node, run_page
 
 from orcheo.compiler import compile_source
+from orcheo.core import canonical
 
 pytestmark = needs_node
 
@@ -91,7 +92,7 @@ def test_selected_revision_and_fallback(tmp_path):
     result = run_page(tmp_path, PLAN + """
 const page = await import("./console/page-recipe.js");
 api.history = async () => [{ revision: "new" }, { revision: "old" }];
-api.revision = async (_, revision) => ({
+api.revisionText = async (_, revision) => ({
   revision, parent: "new", lock: { plan: revision === "new" ? simple("newstep") : simple("oldstep") },
 });
 let leave = dom.mount(page, { params: { recipe: "notes", revision: "new" } });
@@ -102,7 +103,7 @@ leave = dom.mount(page, { params: { recipe: "notes", revision: "old" } });
 await dom.settle();
 const second = dom.text();
 leave();
-api.revision = async () => ({ revision: "bad", parent: "new", lock: {} });
+api.revisionText = async () => ({ revision: "bad", parent: "new", lock: {} });
 dom.mount(page, { params: { recipe: "notes", revision: "bad" } });
 await dom.settle();
 report({ first, second, fallback: dom.text() });
@@ -111,3 +112,58 @@ report({ first, second, fallback: dom.text() });
     assert "oldstep" in result["second"] and "newstep" not in result["second"]
     assert "diagram is unavailable" in result["fallback"]
     assert "Source" in result["fallback"]
+
+
+def test_compiler_preserves_numeric_literals_and_state_paths(tmp_path):
+    source = '''from orcheo import StateGraph, START, END, node, state, each, item
+@node
+def identity(x: str) -> str:
+    return x
+child = StateGraph(inputs={"x": str})
+child.add_node("value", identity(x=state.x))
+child.add_edge(START, "value")
+child.add_edge("value", END)
+sub = child.compile(output=state.value)
+graph = StateGraph(inputs={"data": dict, "x": float})
+graph.add_node("first", identity(x="hello"))
+graph.add_node("rows", each(sub, over=state.data["a.b"], inputs={"x": item}, concurrency=2))
+graph.add_edge(START, "first")
+graph.add_conditional_edges("first", state.data["a.b"][0] == LITERAL, {True: "rows", False: END})
+graph.add_edge("rows", END)
+workflow = graph.compile(name="literal-paths", output=state.first)
+'''
+    literals = ["1.0", "9007199254740993", '{"values": [1.0, 9007199254740993, "1.0"]}']
+    for literal in literals:
+        compiled = compile_source(source.replace("LITERAL", literal))
+        lock_text = canonical({"plan": compiled.plan}).decode()
+        result = run_page(tmp_path, PLAN + '''
+const { exactPlan } = await import("./console/plan-diagram.js");
+const graph = planDiagrams(compiledPlan, exactPlan(lockText));
+report({ source: graph.source });
+''', compiledPlan=compiled.plan, lockText=lock_text)
+        diagram = result["source"]
+        assert 'state.data#91;#34;a.b#34;#93;#91;0#93;' in diagram
+        assert 'each over state.data#91;#34;a.b#34;#93;' in diagram
+        if literal == "1.0":
+            assert '#61;#61; 1.0' in diagram
+        elif literal == "9007199254740993":
+            assert '#61;#61; 9007199254740993' in diagram
+        else:
+            assert '1.0#44;9007199254740993#44;' in diagram
+
+    key = 'a"b' + chr(92) + 'c'
+    escaped = source.replace('["a.b"]', f"[{key!r}]")
+    compiled = compile_source(escaped.replace("LITERAL", "1.0"))
+    result = run_page(tmp_path, PLAN + """
+report({ source: planDiagrams(compiledPlan).source });
+""", compiledPlan=compiled.plan)
+    assert 'state.data#91;#34;a#92;#34;b#92;#92;c#34;#93;#91;0#93;' in result["source"]
+    assert "number unavailable" in result["source"]
+
+    indexed = source.replace("[0] == LITERAL", "[9007199254740993] == 1.0")
+    compiled = compile_source(indexed)
+    result = run_page(tmp_path, PLAN + '''
+const { exactPlan } = await import("./console/plan-diagram.js");
+report({ source: planDiagrams(compiledPlan, exactPlan(lockText)).source });
+''', compiledPlan=compiled.plan, lockText=canonical({"plan": compiled.plan}).decode())
+    assert '#91;9007199254740993#93;' in result["source"]

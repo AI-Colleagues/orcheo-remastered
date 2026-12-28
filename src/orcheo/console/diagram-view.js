@@ -1,15 +1,15 @@
-import { planDiagrams } from "./plan-diagram.js";
+import { exactPlan, planDiagrams } from "./plan-diagram.js";
 import { h, replace } from "./ui.js";
 
 const unavailable = () => h("p", { class: "muted", role: "status" }, "The diagram is unavailable for this plan. The revision details remain available below.");
 
 // Each revision owns its frames and message ports. Disposing closes every
 // channel before another tab or revision can display a result.
-export function diagramView(plan, signal) {
+export function diagramView(plan, signal, lockText) {
   const cleanups = [];
   let diagram;
   try {
-    diagram = planDiagrams(plan);
+    diagram = planDiagrams(plan, exactPlan(lockText));
   } catch {
     return { element: unavailable(), dispose() {} };
   }

@@ -3,6 +3,9 @@
 const NAME = /^[a-z][a-z0-9_]{0,63}$/;
 const START = "__start__";
 const END = "__end__";
+const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const KEYWORDS = new Set("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield".split(" "));
+const NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 
 function requireShape(condition) {
   if (!condition) throw new Error("Unsupported plan");
@@ -20,22 +23,56 @@ function label(value) {
     /[a-zA-Z0-9 _.-]/.test(char) ? char : `#${char.codePointAt(0)};`).join("");
 }
 
-function stateLabel(expr) {
+// Parse a second view of the lock with number tokens kept as text. Matching
+// strings first leaves quoted content untouched, including escaped quotes.
+export function exactPlan(lockText) {
+  if (typeof lockText !== "string") return null;
+  try {
+    const text = lockText.replace(/"(?:\\[\s\S]|[^"\\])*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
+      (token) => token.startsWith('"') ? token : JSON.stringify(token));
+    return JSON.parse(text).plan ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function stateLabel(expr, exact) {
   requireShape(object(expr) && Array.isArray(expr.$state) && expr.$state.length > 0);
-  requireShape(expr.$state.every((part) => typeof part === "string" || Number.isSafeInteger(part)));
-  return "state." + expr.$state.join(".");
+  requireShape(expr.$state.every((part) => typeof part === "string" ||
+    (typeof part === "number" && part >= 0 && (Number.isInteger(part) || part === Infinity))));
+  return "state" + expr.$state.map((part, i) => {
+    if (typeof part === "string") {
+      return IDENTIFIER.test(part) && !KEYWORDS.has(part) ? `.${part}` : `[${JSON.stringify(part)}]`;
+    }
+    const original = exact?.$state?.[i];
+    const index = typeof original === "string" && /^(?:0|[1-9]\d*)$/.test(original)
+      ? original : Number.isSafeInteger(part) ? String(part) : "index unavailable";
+    return `[${index}]`;
+  }).join("");
 }
 
-function testLabel(test) {
+function literalLabel(value, exact) {
+  if (typeof value === "number") {
+    return typeof exact === "string" && NUMBER.test(exact) ? exact : "number unavailable";
+  }
+  if (Array.isArray(value)) return `[${value.map((item, i) => literalLabel(item, exact?.[i])).join(",")}]`;
+  if (object(value)) {
+    return `{${Object.entries(value).map(([key, item]) =>
+      `${JSON.stringify(key)}:${literalLabel(item, exact?.[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function testLabel(test, exact) {
   requireShape(object(test) && ["eq", "ne"].includes(test.op) && "right" in test);
-  const right = JSON.stringify(test.right);
+  const right = literalLabel(test.right, exact?.right);
   requireShape(typeof right === "string");
-  return `${stateLabel(test.left)} ${test.op === "eq" ? "==" : "!="} ${right}`;
+  return `${stateLabel(test.left, exact?.left)} ${test.op === "eq" ? "==" : "!="} ${right}`;
 }
 
-export function planDiagrams(plan) {
+export function planDiagrams(plan, exact = null) {
   let total = 0;
-  function build(current, depth) {
+  function build(current, depth, exactCurrent) {
     requireShape(depth <= 5 && object(current) && current.version === 1);
     requireShape(object(current.steps) && Array.isArray(current.route));
     const names = current.route;
@@ -53,8 +90,9 @@ export function planDiagrams(plan) {
       if ("each" in step) {
         const each = step.each;
         requireShape(object(each) && Number.isInteger(each.concurrency) && each.concurrency >= 1 && each.concurrency <= 100);
-        title += ` · each over ${stateLabel(each.over)} · max 100 items · ${each.concurrency} concurrent`;
-        children.push({ name, diagram: build(each.plan, depth + 1) });
+        const exactEach = exactCurrent?.steps?.[name]?.each;
+        title += ` · each over ${stateLabel(each.over, exactEach?.over)} · max 100 items · ${each.concurrency} concurrent`;
+        children.push({ name, diagram: build(each.plan, depth + 1, exactEach?.plan) });
       } else {
         requireShape(typeof step.tool === "string" && ["read", "write"].includes(step.effect));
         title += ` · ${step.tool} · ${step.effect}`;
@@ -126,12 +164,12 @@ export function planDiagrams(plan) {
     }
     branches.forEach((branch, i) => {
       const id = `branch${i}`;
-      lines.push(`  ${id}{"${label(testLabel(branch.test))}"}`);
+      lines.push(`  ${id}{"${label(testLabel(branch.test, exactCurrent?.graph?.branches?.[i]?.test))}"}`);
       lines.push(`  ${endpoint(branch.from, true)} --> ${id}`);
       lines.push(`  ${id} -->|true| ${endpoint(branch.true, false)}`);
       lines.push(`  ${id} -->|false| ${endpoint(branch.false, false)}`);
     });
     return { source: lines.join("\n"), children };
   }
-  return build(plan, 0);
+  return build(plan, 0, exact);
 }

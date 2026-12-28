@@ -182,6 +182,18 @@ def test_unchanged_assets_revalidate(server):
     assert status == 200 and body
 
 
+@pytest.mark.parametrize("name", ["diagram-frame.css", "diagram-frame.js", "mermaid-11-15-0.js"])
+def test_sandbox_assets_revalidate_with_cross_origin_policy(server, name):
+    status, headers, body = request(server, "GET", f"/ui/{name}")
+    assert status == 200 and body
+    tag = headers["ETag"]
+    assert headers["Cross-Origin-Resource-Policy"] == "cross-origin"
+    status, headers, body = request(server, "GET", f"/ui/{name}", {"If-None-Match": tag})
+    assert status == 304 and body == b"" and headers["ETag"] == tag
+    assert headers["Cross-Origin-Resource-Policy"] == "cross-origin"
+    assert "Content-Length" not in headers
+
+
 @pytest.mark.parametrize(
     "path",
     [

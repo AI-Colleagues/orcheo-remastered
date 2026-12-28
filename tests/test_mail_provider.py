@@ -125,7 +125,7 @@ def test_read_draft_reply_send_and_organize():
                   ("allowed@example.invalid",))
 
     @contextmanager
-    def imap(_):
+    def imap(_, **kwargs):
         yield mailbox
 
     @contextmanager
@@ -790,7 +790,7 @@ def test_search_closes_connection_without_waiting_for_logout(monkeypatch, slow):
     grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
     def run():
         with provider.imap({"host": "example.invalid", "usernameEnv": "SYNTHETIC_USER",
-                            "passwordEnv": "SYNTHETIC_PASSWORD"}) as connection:
+                            "passwordEnv": "SYNTHETIC_PASSWORD"}, search=True) as connection:
             return provider.search(connection, grant, {"folder": "INBOX", "limit": 1})
     if slow:
         with pytest.raises(TimeoutError):
@@ -798,6 +798,58 @@ def test_search_closes_connection_without_waiting_for_logout(monkeypatch, slow):
     else:
         assert run()["items"]
     assert closed == [True]
+
+
+@pytest.mark.parametrize("login_seconds,select_seconds,expected", [(25, 8, "login"), (8, 4, "select"), (3, 4, "ok")])
+def test_search_connection_and_selection_share_deadline(monkeypatch, login_seconds, select_seconds, expected):
+    import orcheo.mail_provider as module
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setenv("SYNTHETIC_USER", "synthetic")
+    monkeypatch.setenv("SYNTHETIC_PASSWORD", "synthetic")
+    client = Mailbox()
+    stages, timeouts = [], []
+    client.sock = SimpleNamespace(gettimeout=lambda: 30, settimeout=timeouts.append)
+    prepare_deadline = PinnedIMAP.prepare_deadline
+    client.shutdown = lambda: stages.append("shutdown")
+    client.logout = lambda: pytest.fail("search must not wait for LOGOUT")
+    select = client.select
+
+    def advance(stage, seconds):
+        stages.append(stage)
+        client.prepare_deadline()
+        remaining = timeouts[-1]
+        clock.now += min(seconds, remaining)
+        client.prepare_deadline()
+
+    def login(*args):
+        advance("login", login_seconds)
+        return "OK", []
+
+    def slow_select(*args, **kwargs):
+        advance("select", select_seconds)
+        return select(*args, **kwargs)
+
+    def connect(*args, deadline, **kwargs):
+        assert deadline == SEARCH_SECONDS
+        client.search_deadline = deadline
+        return client
+
+    client.login, client.select = login, slow_select
+    monkeypatch.setattr(module, "PinnedIMAP", connect)
+    # Keep the fake's deadline enforcement using the real method after patching.
+    client.prepare_deadline = lambda: prepare_deadline(client)
+    provider = MailProvider({("ws", "box"): {"imap": {"host": "example.invalid", "usernameEnv": "SYNTHETIC_USER",
+                                                       "passwordEnv": "SYNTHETIC_PASSWORD"}}}, b"k" * 32)
+    grant = Grant("ws", "box", "https://mail.example.invalid", "v1", tuple(TOOLS), ())
+    if expected == "ok":
+        assert provider.call("box", "search_emails", {"folder": "INBOX", "limit": 1}, grant)["items"]
+    else:
+        with pytest.raises(TimeoutError):
+            provider.call("box", "search_emails", {"folder": "INBOX", "limit": 1}, grant)
+    assert stages == (["login", "shutdown"] if expected == "login" else ["login", "select", "shutdown"])
+    assert clock.now <= SEARCH_SECONDS
 
 
 @pytest.mark.parametrize("stage", ["dns", "connect", "tls", "success"])

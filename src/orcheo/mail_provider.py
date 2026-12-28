@@ -147,9 +147,9 @@ class PinnedIMAP(imaplib.IMAP4_SSL):
     inbound_responses = None
     search_deadline = None
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, deadline=None, **kwargs):
         # Bound greeting, capability discovery and login as well as searches.
-        self.search_deadline = time.monotonic() + TIMEOUT
+        self.search_deadline = deadline if deadline is not None else time.monotonic() + TIMEOUT
         self.inbound_bytes = SEARCH_BYTES
         self.inbound_responses = SEARCH_RESPONSES
         super().__init__(*args, **kwargs)
@@ -356,13 +356,23 @@ class MailProvider:
                 raise Refused()
 
     @contextmanager
-    def imap(self, config):
-        client = PinnedIMAP(config["host"], config.get("port", 993), ssl_context=self.tls, timeout=TIMEOUT)
+    def imap(self, config, *, search=False):
+        # Search shares one deadline with connection setup and login. Other
+        # operations retain their separate connection timeout.
+        deadline = time.monotonic() + SEARCH_SECONDS if search else None
+        options = {"deadline": deadline} if search else {}
+        client = PinnedIMAP(config["host"], config.get("port", 993), ssl_context=self.tls,
+                            timeout=TIMEOUT, **options)
+        if search:
+            client.search_connection = True
         try:
             ok(client.login(os.environ[config["usernameEnv"]], os.environ[config["passwordEnv"]]))
-            client.search_deadline = None
-            client.inbound_bytes = None
-            client.inbound_responses = None
+            if search:
+                time_left(deadline)
+            else:
+                client.search_deadline = None
+                client.inbound_bytes = None
+                client.inbound_responses = None
             yield client
         finally:
             try:
@@ -533,11 +543,13 @@ class MailProvider:
     def search(self, client, grant, args):
         sock = getattr(client, "sock", None)
         previous_timeout = sock.gettimeout() if sock else None
-        deadline = time.monotonic() + SEARCH_SECONDS
+        existing_deadline = getattr(client, "search_deadline", None)
+        deadline = existing_deadline if existing_deadline is not None else time.monotonic() + SEARCH_SECONDS
         client.search_deadline = deadline
         client.search_connection = True
-        client.inbound_bytes = SEARCH_BYTES
-        client.inbound_responses = SEARCH_RESPONSES
+        if existing_deadline is None:
+            client.inbound_bytes = SEARCH_BYTES
+            client.inbound_responses = SEARCH_RESPONSES
 
         def remaining_time():
             return deadline - time.monotonic()
@@ -547,7 +559,8 @@ class MailProvider:
                 sock.settimeout(min(TIMEOUT, max(deadline - time.monotonic(), 0.000001)))
             return self.search_page(client, grant, args, remaining_time)
         finally:
-            client.search_deadline = None
+            if existing_deadline is None:
+                client.search_deadline = None
             client.inbound_bytes = None
             client.inbound_responses = None
             if sock:
@@ -1040,11 +1053,12 @@ class MailProvider:
                 except Exception:
                     result["sentCopy"] = "unknown"
             return result
+        if operation == "search_emails":
+            with self.imap(config["imap"], search=True) as client:
+                return self.search(client, grant, args)
         with self.imap(config["imap"]) as client:
             if operation == "list_email_folders":
                 return {"folders": self.folders(client)}
-            if operation == "search_emails":
-                return self.search(client, grant, args)
             if operation == "get_email":
                 return self.read_message(client, grant, args["messageId"], args)
             if operation == "get_email_thread":

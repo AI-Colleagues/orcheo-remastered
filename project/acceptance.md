@@ -296,7 +296,7 @@ passed. CI covers the documented Linux and restore prerequisites.
 ## ORCH-130 · Celery background maintenance
 
 On 2026-12-28, the locked Python 3.12 suite on disposable PostgreSQL 17 and
-Redis passed 936 tests, skipped 75 and deselected one. The environment example
+Redis passed 941 tests, skipped 75 and deselected one. The environment example
 shell test was deselected to avoid reading environment files. The skips include
 Chromium, platform-specific checks and opt-in physical restore drills.
 The LangGraph semantics check passed all 9 tests. Ruff F/E9 and the diff check

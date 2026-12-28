@@ -22,6 +22,9 @@ NOT_CODES = {
     "CRON", "INPUT_JSON_FILE", "JSON_FILE", "JSON_FILE_OR_DIR", "VARIABLE",
     # Header, SQL, protocol and recipe words
     "DENY", "DESC", "PUBLIC", "S256", "SAMEORIGIN", "START", "UTF8",
+    # RFC 5545 recurrence fields and frequencies
+    "BYDAY", "BYMONTH", "BYMONTHDAY", "BYSETPOS", "COUNT", "DAILY",
+    "FREQ", "INTERVAL", "MONTHLY", "RRULE", "UNTIL", "WEEKLY", "WKST", "YEARLY",
     # GitHub pull request review states
     "APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING",
     # What the console shows for a reply without a code

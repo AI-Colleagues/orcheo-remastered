@@ -113,3 +113,89 @@ def test_interrupted_target_is_unknown_and_redelivery_cannot_claim_it(tmp_path):
     worker = Worker(service, synthetic=True)
     with worker.ownership():
         assert not worker.run_once(run["id"])
+
+
+@needs_database
+@pytest.mark.skipif(
+    not os.environ.get("ORCHEO_TEST_REDIS_URL"), reason="requires disposable Redis"
+)
+def test_real_beat_and_supervised_worker_execute_queued_and_scheduled_runs(tmp_path):
+    import json
+    import subprocess
+    import sys
+    import time
+    from datetime import datetime, timedelta, timezone
+
+    from cryptography.fernet import Fernet
+
+    from orcheo.service import runtime_id
+    from test_service import RECIPE
+
+    key = Fernet.generate_key()
+    service, _, exports = environment(tmp_path, key=key)
+    service.runtime = runtime_id()
+    published = publish(service)
+    compatibility(service)
+    manual, _, reviewed = submit(service, published)
+    service.triggers.clock = lambda: datetime.now(timezone.utc) - timedelta(minutes=1)
+    trigger = schedule(service, published, reviewed, cron="* * * * *")
+    profiles = tmp_path / "profiles.json"
+    profiles.write_text(json.dumps({"profiles": service.profiles}))
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": os.environ.get("HOME", ""),
+        "ORCHEO_DSN": os.environ["ORCHEO_TEST_DSN"],
+        "ORCHEO_WORKSPACE": service.workspace,
+        "ORCHEO_STATE_DIR": str(service.storage.directory),
+        "ORCHEO_PAYLOAD_KEY": key.decode(),
+        "ORCHEO_PROFILES": str(profiles),
+        "ORCHEO_BROKER_URL": os.environ["ORCHEO_TEST_REDIS_URL"],
+        "TEST_PREFIX": "test_" + service.workspace + ":",
+    }
+    # Prefix all Redis keys to keep this exercise isolated from other workers.
+    script = '''
+import os, sys
+from orcheo import celery_app
+original = celery_app.create_app
+def isolated(*args, **kwargs):
+    app = original(*args, **kwargs)
+    app.conf.broker_transport_options = {
+        **app.conf.broker_transport_options, "global_keyprefix": os.environ["TEST_PREFIX"]
+    }
+    return app
+celery_app.create_app = isolated
+from orcheo.workflow_tasks import configured_service, serve_worker, serve_beat
+if sys.argv[1] == "worker":
+    serve_worker(configured_service(), synthetic=True)
+else:
+    serve_beat()
+'''
+    processes = []
+    try:
+        for role in ("worker", "beat"):
+            processes.append(subprocess.Popen(
+                [sys.executable, "-c", script, role], env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ))
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline:
+            assert all(proc.poll() is None for proc in processes)
+            firings = service.triggers.firings(TOKEN, trigger["id"])["firings"]
+            if firings and service.get_run(TOKEN, firings[0]["run"])["state"] == "succeeded":
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail("Beat and worker did not complete the scheduled run")
+        assert service.get_run(TOKEN, manual["id"])["state"] == "succeeded"
+        assert firings[0]["outcome"] == "started"
+        assert (exports / "latest.md").read_text() == "Improved search."
+        assert service.get_run(TOKEN, firings[0]["run"])["recipe"] == RECIPE
+    finally:
+        for proc in processes:
+            proc.terminate()
+        for proc in processes:
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()

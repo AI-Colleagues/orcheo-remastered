@@ -36,6 +36,10 @@ the broker and restart Beat if an immediate retention pass is needed.
 `orcheo doctor --json` checks the broker with a read-only ping without
 printing its credentials.
 
+`orcheo worker --once` is a bounded recovery probe used by the execution-slot
+drill. It acquires the same slot and can execute one queued run directly.
+Use the supervised worker and Beat units for routine execution.
+
 ## Upgrade to schema 8
 
 Stop the API and worker for each workspace before installing this build.

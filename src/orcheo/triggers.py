@@ -21,7 +21,7 @@ from psycopg.types.json import Jsonb
 
 from .calendar import CalendarError, CalendarLimitError, CalendarSchedule
 from .compiler import approval as approval_for
-from .compiler import validate_inputs, write_set
+from .compiler import flat_steps, validate_inputs, write_set
 from .core import (
     Diagnostic,
     PermissionDenied,
@@ -500,7 +500,24 @@ def view(trigger):
             if key != "secret"
         }
         result["webhook"]["path"] = f"/hooks/{trigger['id']}"
+    if "sealedInputs" in trigger:
+        result["inputsProtected"] = True
     return result
+
+
+def trigger_inputs(service, trigger):
+    if "sealedInputs" in trigger:
+        return service.decrypt(trigger["sealedInputs"])
+    return trigger["inputs"]
+
+
+def protect_inputs(service, trigger):
+    if "inputs" in trigger:
+        trigger["sealedInputs"] = service.encrypt(trigger.pop("inputs"))
+
+
+def mailbox_plan(plan):
+    return any("mailbox" in step["pin"] for step in flat_steps(plan).values())
 
 
 class Triggers:
@@ -680,6 +697,8 @@ class Triggers:
                 secret = body.get("secret") or secrets.token_urlsafe(32)
                 webhook["secret"] = self.service.encrypt(secret)
                 trigger["webhook"] = webhook
+            if mailbox_plan(plan):
+                protect_inputs(self.service, trigger)
             conn.execute(
                 "INSERT INTO triggers(workspace_id,id,record) VALUES (%s,%s,%s)",
                 (self.workspace, trigger["id"], Jsonb(trigger)),
@@ -713,7 +732,7 @@ class Triggers:
             self.service.check_ahead(
                 current["recipe"],
                 body.get("revision", current["revision"]),
-                body.get("inputs", current["inputs"]),
+                body["inputs"] if "inputs" in body else trigger_inputs(self.service, current),
                 token,
             )
         with self.storage.transaction(write=True) as (conn, _, _):
@@ -753,15 +772,20 @@ class Triggers:
                     trigger["schedule"] = migrate_cron(trigger["schedule"])
                 else:
                     trigger["schedule"] = self.schedule(body["schedule"], self.clock())
-            if "inputs" in body:
-                trigger["inputs"] = body["inputs"]
+            fixed_inputs = body["inputs"] if "inputs" in body else trigger_inputs(self.service, trigger)
+            protected = "sealedInputs" in trigger or mailbox_plan(plan)
+            if protected:
+                trigger.pop("inputs", None)
+                trigger["sealedInputs"] = self.service.encrypt(fixed_inputs)
+            else:
+                trigger["inputs"] = fixed_inputs
             if {"inputs", "schedule", "webhook"} & body.keys():
                 # Each firing acts as the owner, so whoever changes what or
                 # when it runs becomes the owner, as a re-point does.
                 trigger["owner"] = actor
             if trigger["kind"] == "webhook" or rematches:
                 self.check_inputs(
-                    plan, trigger["kind"], trigger["inputs"], trigger.get("webhook")
+                    plan, trigger["kind"], fixed_inputs, trigger.get("webhook")
                 )
             resume = repoint or body.get("paused") is False
             if body.get("paused") is True:
@@ -847,7 +871,7 @@ class Triggers:
             raise Diagnostic("INVALID_REQUEST")
         webhook = trigger["webhook"]
         matched, conditions, inputs, problem = evaluate(
-            webhook, trigger["inputs"], body["delivery"]
+            webhook, trigger_inputs(self.service, trigger), body["delivery"]
         )
         if problem is None:
             try:
@@ -1052,7 +1076,7 @@ class Triggers:
         current = self.unlocked(trigger_id)
         if current is not None and current["state"] == "active":
             self.service.check_ahead(
-                current["recipe"], current["revision"], current["inputs"]
+                current["recipe"], current["revision"], trigger_inputs(self.service, current)
             )
         with self.storage.transaction(write=True) as (conn, state, _):
             trigger = load(conn, self.workspace, trigger_id, lock=True)
@@ -1090,7 +1114,7 @@ class Triggers:
                 )
             else:
                 firing = self.start(
-                    conn, state, trigger, key, dict(trigger["inputs"]), details
+                    conn, state, trigger, key, dict(trigger_inputs(self.service, trigger)), details
                 )
             if limited and trigger["state"] == "active":
                 pause(conn, self.workspace, trigger, "INVALID_SCHEDULE")
@@ -1128,7 +1152,7 @@ class Triggers:
         try:
             if delivery is not None and current["state"] == "active":
                 matched, _, inputs, problem = evaluate(
-                    webhook, current["inputs"], delivery
+                    webhook, trigger_inputs(self.service, current), delivery
                 )
                 if matched and problem is None:
                     self.service.check_ahead(
@@ -1157,7 +1181,7 @@ class Triggers:
                     )
                     return 503, firing
                 matched, _, inputs, problem = evaluate(
-                    trigger["webhook"], trigger["inputs"], delivery
+                    trigger["webhook"], trigger_inputs(self.service, trigger), delivery
                 )
                 if not matched:
                     firing = self.record(conn, trigger, key, "not-matching", **details)

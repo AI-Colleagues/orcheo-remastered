@@ -182,6 +182,7 @@ HINTS = {
     "BROWSER_START_FAILED": "Chromium can't be started on the service host. Ask the operator to run orcheo doctor there and fix what it says of the browser, then run again.",
     "BUILTIN_CONNECTION": "The browser connection ships with Orcheo and can't be removed or renamed.",
     "CONNECTION_REMOVED": "A connection this revision uses was removed, for good. Resolve again with refresh_steps against a current connection from list_connections, then review and publish a new revision.",
+    "MAILBOX_BINDING_INVALID": "Ask an administrator to verify the approved mailbox, adapter origin and policy. Review a new revision after a policy change.",
     "PIN_CONFLICT": "A connection this revision uses changed or was disabled. Resolve with refresh_policies or refreshed pins, then review and publish a new revision.",
     "LOCK_BASE_MISMATCH": "The lock doesn't belong to this workflow and base. Use the lock from get_revision for the base revision, or resolve against the base.",
     "LOCK_NOT_ISSUED_BY_SERVICE": "Pass a lock exactly as resolve_workflow, get_revision or publish_workflow returned it.",

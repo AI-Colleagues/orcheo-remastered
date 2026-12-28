@@ -1,0 +1,419 @@
+"""Synthetic mailbox adapter, authorization and dispatch checks."""
+import json
+import threading
+from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from starlette.testclient import TestClient
+
+from orcheo import mailbox_integration as integration
+from orcheo.core import Diagnostic
+from orcheo.mail_adapter import Grant, Grants, Refused, TOOLS, create_app
+from orcheo.mail_provider import MailProvider, public_socket
+
+
+TOKEN = "a" * 40
+OTHER = "b" * 40
+ORIGIN = "https://mail.example.invalid"
+
+
+def grant(workspace="ws_one", mailbox="mb_one"):
+    return Grant(workspace, mailbox, ORIGIN, "v1", tuple(TOOLS), ("allowed@example.invalid",))
+
+
+class Fake:
+    def __init__(self):
+        self.calls = []
+        self.failure = False
+
+    def call(self, mailbox, operation, arguments, binding):
+        self.calls.append((binding.workspace, mailbox, operation, arguments))
+        if self.failure:
+            raise OSError("private provider failure")
+        return {"status": "accepted"}
+
+
+@pytest.fixture
+def setup(tmp_path):
+    grants = Grants(tmp_path / "grants.sqlite")
+    grants.issue(TOKEN, grant())
+    grants.issue(OTHER, grant("ws_two", "mb_two"))
+    provider = Fake()
+    return grants, provider, TestClient(create_app(grants, provider))
+
+
+def rpc(client, token, name, args):
+    return client.post("/mcp", headers={"Authorization": "Bearer " + token},
+                       json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                             "params": {"name": name, "arguments": args}})
+
+
+def test_authenticated_binding_and_cross_workspace(setup):
+    grants, provider, client = setup
+    assert client.get("/.well-known/orcheo-mailbox-binding").status_code == 401
+    result = client.get("/.well-known/orcheo-mailbox-binding",
+                        headers={"Authorization": "Bearer " + TOKEN}).json()
+    assert result == {"workspaceId": "ws_one", "mailboxId": "mb_one",
+                      "adapterOrigin": ORIGIN, "adapterPolicyVersion": "v1"}
+    assert rpc(client, TOKEN, "search_messages", {"folder": "INBOX", "limit": 1,
+                                                 "account_id": "mb_two"}).status_code == 403
+    assert not provider.calls
+    assert rpc(client, OTHER, "list_folders", {}).status_code == 200
+    assert provider.calls[0][:2] == ("ws_two", "mb_two")
+    grants.revoke(OTHER)
+    assert rpc(client, OTHER, "list_folders", {}).status_code == 403
+    assert len(provider.calls) == 1
+
+
+def test_recipient_checks_and_durable_claims(setup):
+    grants, provider, client = setup
+    args = {"to": ["allowed@example.invalid"], "subject": "Test", "bodyText": "Synthetic",
+            "idempotencyKey": "request-1"}
+    assert rpc(client, TOKEN, "send_message", {**args, "bcc": ["other@example.invalid"]}).status_code == 403
+    assert rpc(client, TOKEN, "send_message", {**args, "subject": "bad\r\nBcc: x"}).status_code == 403
+    assert rpc(client, TOKEN, "send_message", args).status_code == 200
+    assert rpc(client, TOKEN, "send_message", args).status_code == 200
+    assert rpc(client, TOKEN, "send_message", {**args, "bodyText": "changed"}).status_code == 403
+    assert len(provider.calls) == 1
+    provider.failure = True
+    second = {**args, "idempotencyKey": "request-2"}
+    response = rpc(client, TOKEN, "send_message", second)
+    assert response.status_code == 503
+    assert "private provider failure" not in response.text
+    provider.failure = False
+    assert rpc(client, TOKEN, "send_message", second).status_code == 403
+    assert len(provider.calls) == 2
+
+
+def test_revoke_waits_for_started_operation(setup):
+    grants, _, _ = setup
+    started, release, revoked = threading.Event(), threading.Event(), threading.Event()
+
+    class Blocking:
+        def call(self, *args):
+            started.set()
+            assert release.wait(5)
+            return {"status": "accepted"}
+
+    def revoke():
+        grants.revoke(TOKEN)
+        revoked.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        running = pool.submit(grants.call, TOKEN, Blocking(), "list_folders", {})
+        assert started.wait(5)
+        revoking = pool.submit(revoke)
+        assert not revoked.wait(0.1)
+        release.set()
+        running.result(5)
+        revoking.result(5)
+    with pytest.raises(Refused):
+        grants.call(TOKEN, Blocking(), "list_folders", {})
+
+
+def test_ids_are_bound_to_workspace_mailbox_and_kind():
+    provider = MailProvider({}, b"k" * 32)
+    identifier = provider.message_id(grant(), "INBOX", "12", "34")
+    assert provider.unseal(grant(), identifier, "message") == ["INBOX", "12", "34"]
+    for binding in (grant("ws_two"), grant("ws_one", "mb_two")):
+        with pytest.raises(Refused):
+            provider.unseal(binding, identifier, "message")
+    with pytest.raises(Refused):
+        provider.unseal(grant(), identifier, "attachment")
+    with pytest.raises(Refused):
+        provider.unseal(grant(), "x" + identifier, "message")
+
+
+def test_foreign_id_rejected_before_fetch():
+    provider = MailProvider({("ws_one", "mb_one"): {}}, b"k" * 32)
+    identifier = provider.message_id(grant("ws_two", "mb_two"), "INBOX", "12", "34")
+
+    class NoCalls:
+        def __getattr__(self, name):
+            raise AssertionError("foreign ID reached IMAP")
+
+    with pytest.raises(Refused):
+        provider.resolve(NoCalls(), grant(), identifier)
+    provider.imap = lambda *a: pytest.fail("foreign ID opened an IMAP connection")
+    with pytest.raises(Refused):
+        provider.call("mb_one", "get_message", {"messageId": identifier}, grant())
+
+
+def test_binding_enrollment_and_dispatch(monkeypatch):
+    monkeypatch.setenv("ORCHEO_MAILBOX_ADAPTERS",
+                       json.dumps({ORIGIN: {"ws_one": ["mb_one"]}}))
+    binding = grant().binding()
+    monkeypatch.setattr(integration, "fetch", lambda *a, **k: (200, binding))
+    record = {"id": "conn_one", "url": ORIGIN + "/mcp", "auth": "token",
+              "enabled": True, "policyVersion": "conn_v1",
+              "mailbox": integration.enroll(ORIGIN + "/mcp", "Bearer " + TOKEN, "ws_one")}
+    integration.dispatch(record, "ws_one", "Bearer " + TOKEN)
+    with pytest.raises(Diagnostic):
+        integration.enroll(ORIGIN + "/mcp", "Bearer " + TOKEN, "ws_two")
+    with pytest.raises(Diagnostic):
+        integration.check_record({k: v for k, v in record.items() if k != "mailbox"}, "ws_one")
+    binding["adapterPolicyVersion"] = "v2"
+    with pytest.raises(Diagnostic):
+        integration.dispatch(record, "ws_one", "Bearer " + TOKEN)
+    monkeypatch.delenv("ORCHEO_MAILBOX_ADAPTERS")
+    with pytest.raises(Diagnostic):
+        integration.check_record(record, "ws_one")
+
+
+def test_compose_keeps_bcc_out_of_outgoing_headers():
+    provider = MailProvider({}, b"k" * 32)
+    binding = Grant("ws_one", "mb_one", ORIGIN, "v1", tuple(TOOLS),
+                    ("allowed@example.invalid", "blind@example.invalid"))
+    args = {"to": ["allowed@example.invalid"], "bcc": ["blind@example.invalid"],
+            "subject": "Synthetic", "bodyText": "Test"}
+    config = {"address": "sender@example.invalid"}
+    message, recipients = provider.compose_fields(config, binding, args)
+    assert "Bcc" not in message and len(recipients) == 2
+    draft, _ = provider.compose_fields(config, binding, args, draft=True)
+    assert draft["Bcc"] == "blind@example.invalid"
+
+
+def test_private_dns_is_rejected(monkeypatch):
+    monkeypatch.setattr("socket.getaddrinfo", lambda *a, **k:
+                        [(2, 1, 6, "", ("127.0.0.1", 993))])
+    with pytest.raises(Refused):
+        public_socket("example.invalid", 993)
+
+
+@contextmanager
+def tls_adapter(tmp_path, monkeypatch, workspace, operations=("list_folders",), recipients=()):
+    """Exercise the actual Orcheo HTTP client against the synthetic adapter."""
+    import ipaddress
+    import socket
+    import time
+    from datetime import UTC, datetime, timedelta
+
+    import uvicorn
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    origin = "https://127.0.0.1:" + str(sock.getsockname()[1])
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.now(UTC)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), False)
+            .sign(key, hashes.SHA256()))
+    pem = tmp_path / "server.pem"
+    pem.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                      serialization.NoEncryption()) + cert.public_bytes(serialization.Encoding.PEM))
+    monkeypatch.setenv("SSL_CERT_FILE", str(pem))
+    monkeypatch.setenv("ORCHEO_MAILBOX_ADAPTERS", json.dumps({origin: {workspace: ["mb_one"]}}))
+    grants = Grants(tmp_path / "grants.sqlite")
+    grants.issue(TOKEN, Grant(workspace, "mb_one", origin, "v1", operations, recipients))
+    provider = Fake()
+    server = uvicorn.Server(uvicorn.Config(create_app(grants, provider), ssl_certfile=str(pem),
+                                          log_config=None, access_log=False))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    try:
+        for _ in range(500):
+            if server.started:
+                break
+            time.sleep(0.01)
+        assert server.started
+        yield origin, grants, provider
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        sock.close()
+
+
+def test_real_mcp_transport_with_local_tls(tmp_path, monkeypatch):
+    from orcheo.remote import HTTPSession, fingerprint
+    from orcheo.remotes import StaticAuth
+
+    with tls_adapter(tmp_path, monkeypatch, "ws_one") as (origin, grants, provider):
+        url = origin + "/mcp"
+        record = {"id": "conn_one", "url": url, "auth": "token", "enabled": True,
+                  "policyVersion": "conn_v1", "mailbox": integration.enroll(url, "Bearer " + TOKEN, "ws_one")}
+        integration.dispatch(record, "ws_one", "Bearer " + TOKEN)
+        session = HTTPSession(url, StaticAuth(TOKEN))
+        try:
+            tools = session.list_tools()
+            session.prepare({"mail.list_folders": fingerprint(tools["list_folders"])},
+                            {"mail.list_folders": {}})
+            handle = session.send_call("mail.list_folders", {})
+            assert session.call_result(handle, "mail.list_folders") == {"status": "accepted"}
+            assert provider.calls[0][:3] == ("ws_one", "mb_one", "list_folders")
+            grants.revoke(TOKEN)
+            with pytest.raises(Diagnostic):
+                integration.dispatch(record, "ws_one", "Bearer " + TOKEN)
+        finally:
+            session.close()
+
+
+def test_policy_rotation_invalidates_old_tokens(tmp_path):
+    grants = Grants(tmp_path / "grants.sqlite")
+    first = grant()
+    grants.issue(TOKEN, first)
+    grants.issue(OTHER, first)
+    changed = Grant(first.workspace, first.mailbox, first.origin, "v2",
+                    ("list_folders",), ())
+    grants.issue("c" * 40, changed)
+    with pytest.raises(Refused):
+        grants.call(TOKEN, Fake(), "list_folders", {})
+    with pytest.raises(Refused):
+        grants.issue("d" * 40, first)
+    with pytest.raises(Refused):
+        grants.issue("e" * 40, Grant(first.workspace, first.mailbox, first.origin, "v2",
+                                      ("send_message",), ()))
+    grants.revoke("c" * 40)
+    with pytest.raises(Refused):
+        grants.issue("f" * 40, changed)
+
+
+def test_read_only_peek_and_stale_generation():
+    from email.message import EmailMessage
+
+    msg = EmailMessage()
+    msg["From"] = "sender@example.invalid"
+    msg["Subject"] = "Synthetic"
+    msg.set_content("Body")
+    raw = msg.as_bytes()
+
+    class IMAP:
+        generation = b"12"
+
+        def __init__(self):
+            self.commands = []
+
+        def select(self, folder, readonly):
+            self.commands.append(("select", folder, readonly))
+            return "OK", [b"1"]
+
+        def response(self, name):
+            return name, [self.generation]
+
+        def uid(self, command, *args):
+            self.commands.append((command, *args))
+            if command == "SEARCH":
+                return "OK", [b"34"]
+            if command == "FETCH":
+                if "HEADER" in args[1]:
+                    return "OK", [(f"1 (RFC822.SIZE {len(raw)} BODY[HEADER])".encode(), raw)]
+                if args[1] == "(RFC822.SIZE)":
+                    return "OK", [f"1 (RFC822.SIZE {len(raw)})".encode()]
+                return "OK", [(b"1 (BODY[])", raw)]
+            raise AssertionError("read attempted a write")
+
+    client = IMAP()
+    provider = MailProvider({}, b"k" * 32)
+    result = provider.search(client, grant(), {"folder": "INBOX", "limit": 1})
+    mid = result["items"][0]["messageId"]
+    assert provider.read_message(client, grant(), mid, {})["bodyText"].strip() == "Body"
+    assert all(c[2] for c in client.commands if c[0] == "select")
+    assert any("BODY.PEEK" in str(c) for c in client.commands)
+    client.generation = b"13"
+    with pytest.raises(Refused):
+        provider.read_message(client, grant(), mid, {})
+
+
+def test_derived_recipient_rejected_before_send():
+    from email.message import EmailMessage
+
+    message = EmailMessage()
+    message["From"] = "unapproved@example.invalid"
+    message.set_content("Synthetic")
+    provider = MailProvider({}, b"k" * 32)
+    provider.get_original = lambda *a: message
+    with pytest.raises(Refused):
+        provider.reply_or_forward(None, {"address": "own@example.invalid"}, grant(),
+                                  "reply_message", {"messageId": "id", "bodyText": "Reply"})
+
+
+def test_pdf_extraction_is_bounded():
+    import io
+    from pypdf import PdfWriter
+    from orcheo.mail_pdf import extract
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=100, height=100)
+    output = io.BytesIO()
+    writer.write(output)
+    assert extract(output.getvalue(), 500) == ""
+    with pytest.raises(Refused):
+        extract(b"invalid pdf", 500)
+
+
+def test_mailbox_workflow_with_database(tmp_path, monkeypatch):
+    import os
+    if not os.environ.get("ORCHEO_TEST_DSN"):
+        pytest.skip("requires disposable PostgreSQL")
+    from test_remote import TOKEN as operator, workspace, work
+    from orcheo.compiler import approval
+    from orcheo.core import new_id
+
+    service = workspace(tmp_path)
+    from pathlib import Path
+    source = (Path(__file__).resolve().parents[1]
+              / "project/examples/mail_report.py").read_text()
+    with tls_adapter(tmp_path, monkeypatch, service.workspace, ("send_message",),
+                     ("reports@example.invalid",)) as (origin, grants, provider):
+        connection = service.remotes.add(operator, origin + "/mcp", "mail_ops", "ops-mail", TOKEN)
+        candidate = service.resolve(operator, "mail-report", source, "new")
+        pin = candidate["lock"]["plan"]["steps"]["notify"]["pin"]
+        assert pin["mailbox"]["mailboxId"] == "mb_one"
+        fixture = {"success.json": {
+            "inputs": {"summary": "Synthetic report"},
+            "steps": {"notify": {
+                "expectTarget": {"tool": "mail_ops.send_message", "connection": "ops-mail",
+                                 "connectionId": connection["id"]},
+                "expectArgs": {"to": ["reports@example.invalid"], "subject": "Daily report",
+                               "bodyText": "Synthetic report"},
+                "returns": {"status": "accepted"},
+            }},
+            "expectCalls": ["notify"], "expectOutputs": {},
+        }}
+        published = service.publish(operator, "mail-report", source, "new", candidate["lock"],
+                                    candidate["planDigest"], fixture, candidate["planDigest"])
+        reviewed = approval(service.workspace, "mail-report", published["revision"], published["planDigest"])
+
+        def submit():
+            key = service.epoch(operator)["epoch"] + ":" + new_id()
+            return service.submit(operator, "mail-report", published["revision"],
+                                  {"summary": "Synthetic report"}, ["notify"], reviewed, key)
+
+        run = submit()
+        work(service)
+        assert service.get_run(operator, run["id"])["state"] == "succeeded"
+        assert len(provider.calls) == 1
+        from datetime import UTC, datetime, timedelta
+        clock = datetime(2030, 1, 1, tzinfo=UTC)
+        service.triggers.clock = lambda: clock
+        trigger = service.triggers.create(operator, {
+            "recipe": "mail-report", "revision": published["revision"], "approval": reviewed,
+            "inputs": {"summary": "Private synthetic report"},
+            "schedule": {"dtstart": "2030-01-01T00:01", "timezone": "UTC"},
+        })
+        assert trigger["inputsProtected"] and "inputs" not in trigger
+        with service.storage.transaction() as (conn, _, _):
+            stored = conn.execute("SELECT record FROM triggers WHERE workspace_id=%s AND id=%s",
+                                  (service.workspace, trigger["id"])).fetchone()["record"]
+        assert "Private synthetic report" not in json.dumps(stored)
+        service.triggers.update(operator, trigger["id"], {"inputs": {"summary": "Updated report"}})
+        clock += timedelta(minutes=1, seconds=1)
+        [firing] = service.triggers.fire_due()
+        assert firing["outcome"] == "started"
+        work(service)
+        assert service.get_run(operator, firing["run"])["state"] == "succeeded"
+        assert len(provider.calls) == 2
+        assert provider.calls[-1][3]["bodyText"] == "Updated report"
+        assert service.triggers.get(operator, trigger["id"])["schedule"]["next"] is None
+        pending = submit()
+        grants.revoke(TOKEN)
+        work(service)
+        assert service.get_run(operator, pending["id"])["state"] != "succeeded"
+        assert len(provider.calls) == 2

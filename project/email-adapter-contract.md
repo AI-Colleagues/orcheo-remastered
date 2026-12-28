@@ -1,9 +1,11 @@
 # Email adapter hosting and authorization contract
 
-**Status** Proposed design for ORCH-125, 2026-12-28. No mailbox adapter,
-email tools, enrollment checks or provider access are implemented by this
-document. The [legacy inventory](https://linear.app/ai-colleague/issue/ORCH-124) describes
-the source behavior and its risks. The [remote server design](design.md#remote-servers)
+**Status** Implemented as a separately hosted adapter and integrated remote
+connection. The sections below retain the original design and acceptance
+criteria. See the [operator guide](../deploy/mail-adapter.md) for the actual
+commands, supported operations and limitations. The [legacy inventory](legacy-email-inventory.md)
+documents the source behavior and intentional compatibility changes.
+The [remote server design](design.md#remote-servers)
 and [operator guide](../deploy/README.md#remote-mcp-servers) describe existing
 Orcheo capabilities. The additional controls below are release gates for the
 mailbox integration.

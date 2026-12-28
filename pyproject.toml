@@ -22,10 +22,12 @@ dependencies = [
   "micropython-wasm==0.1a2",
   "wasmtime==51.0.0",
   "python-dateutil>=2.9,<3",
+  "pypdf>=6,<7",
 ]
 
 [project.scripts]
 orcheo = "orcheo.cli:main"
+orcheo-mail-adapter = "orcheo.mail_adapter:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/orcheo"]

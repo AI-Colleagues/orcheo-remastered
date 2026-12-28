@@ -1049,30 +1049,40 @@ Verification is recorded in the acceptance report.
 
 ## ORCH-125 · Email adapter contract
 
-On 2026-12-28, the [proposed contract](email-adapter-contract.md) defines hosting,
-workspace and mailbox binding, revocation and workflow-only agent access.
-Implementation remains deferred to separate slices after this design review.
+On 2026-12-28, the [contract](email-adapter-contract.md) defined separate
+hosting, workspace and mailbox binding, revocation and workflow-only access.
+The adapter and integration now implement the following slices.
 
-- [ ] Enforce enrollment and dispatch binding with a synthetic adapter and
+- [x] Enforce enrollment and dispatch binding with synthetic adapter and
       revocation tests.
-- [ ] Add bounded read operations and synthetic provider tests.
-- [ ] Add attachment retrieval and separately reviewed organization and draft
+- [x] Add bounded read operations and synthetic provider tests.
+- [x] Add attachment retrieval and separately reviewed organization and draft
       writes.
-- [ ] Add send operations with recipient policy and partial or unknown outcome
-      tests.
-- [ ] Evaluate legacy scheduling and a direct facade separately. Deferred
-      2026-12-28 pending the workflow-based integration.
+- [x] Add send operations with recipient policy and partial or unknown outcome
+      handling.
+- [x] Use reviewed workflow schedules for deferred sends. Direct mailbox
+      facades and legacy pending-job imports remain outside this release.
 
 ## ORCH-126 · Mailbox binding validation
 
 2026-12-28: Implemented the offline validator for server-owned mailbox
-connections, trusted adapter bindings and revision pins. Synthetic tests cover
-identity, origin, both policy versions, revocation and safe diagnostics.
-The [design](design.md#mailbox-binding-checks-offline-component) describes the
-trust boundary. Adapter authentication, protected storage, operator enrollment,
-generic connection exclusion and dispatch fencing remain deferred to the
-integration slice; no mailbox can be enrolled or called through this component.
+connections, trusted adapter bindings and revision pins. The
+[design](design.md#mailbox-adapter-and-binding-checks) now also describes the
+authenticated integration. Synthetic tests cover identity, origin, policy
+versions, revocation and safe diagnostics.
 
+## ORCH-120 · Email migration
+
+2026-12-28: Implemented the separately hosted mailbox adapter, reviewed
+connection binding and operator guide. The legacy capability mapping and
+intentional interface changes are documented in the
+[operator guide](../deploy/mail-adapter.md).
+
+- [x] Inventory legacy tools and implement the reviewed workflow interface.
+- [x] Verify representative operations against a synthetic mailbox and exercise
+      loopback IMAP, SMTP and HTTPS transport, grant isolation and revocation.
+      Live provider verification requires a separately authorized disposable
+      mailbox and was not performed.
 
 ## ORCH-127 · Celery and Redis foundation
 

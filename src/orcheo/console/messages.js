@@ -115,6 +115,7 @@ const MESSAGES = {
   TOKEN_NOT_OFFERED: ["This connection uses no access token", "Only a connection added with an access token can have it replaced."],
   TOKEN_REQUIRED: ["The server needs an access token", "It requires authorization but publishes no sign-in metadata. Add it with an access token."],
   TOOL_CONTRACT_CHANGED: ["The remote tool changed", "Its schema or read-only hint changed since the revision pinned it, so the call wasn't sent. Resolve the workflow with refreshed pins and publish."],
+  MAILBOX_BINDING_INVALID: ["Mailbox binding could not be verified", "Ask an administrator to check the approved mailbox, adapter origin and policy. Review a new revision after a policy change."],
   PIN_CONFLICT: ["The revision's pins no longer match its connection", "The connection was disabled or its reviewed policy changed. Re-enable the connection or publish a revision against the current policy."],
   PREVIOUS_RUN_UNFINISHED: ["Previous run unfinished", "The schedule skipped this time because its last run was still queued or running."],
   QUEUE_FULL: ["Too many unfinished runs", "The webhook already has as many queued runs as its limit allows."],

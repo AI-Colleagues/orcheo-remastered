@@ -804,6 +804,23 @@ ending one of the browser's processes doesn't stop the worker. The
 [Linux browser verification](../project/evidence/browser-linux-2026-12-27.md)
 records a successful isolated cgroup OOM drill.
 
+## Proposed mailbox adapter
+
+The [email adapter contract](../project/email-adapter-contract.md) describes a
+planned separately operated service. Mailbox enrollment and enforcement are
+not available in this build. Do not connect a live mailbox through the generic
+remote connection path as a substitute for these checks.
+
+Before enabling a future implementation, an operator must verify the adapter
+origin and explicitly authorize each workspace and immutable mailbox pair.
+Issue a separate scoped token for each pair and confirm its binding through
+the adapter's protected administration channel. Review the allowed operations,
+recipient policy and connection ID before publishing a workflow. Rotate only
+within the same binding, revoke the old token at the adapter and disable the
+Orcheo connection when withdrawing access. Review queued runs and any
+uncertain writes before re-enabling or retrying. The contract lists the
+required synthetic checks and the limits of workspace-wide access.
+
 ## Remote MCP servers
 
 Workflows can call the tools of remote MCP servers, such as Linear, Gmail or

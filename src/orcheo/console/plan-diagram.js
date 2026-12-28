@@ -6,6 +6,10 @@ const END = "__end__";
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const KEYWORDS = new Set("False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield".split(" "));
 const NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+// Bound expanded connections separately from the visual rendering limit.
+const MAX_CONNECTIONS = 10500;
+const MAX_RENDER_CONNECTIONS = 300;
+const MAX_RENDER_SOURCE = 50000;
 
 function requireShape(condition) {
   if (!condition) throw new Error("Unsupported plan");
@@ -72,6 +76,7 @@ function testLabel(test, exact) {
 
 export function planDiagrams(plan, exact = null) {
   let total = 0;
+  let connections = 0;
   function build(current, depth, exactCurrent) {
     requireShape(depth <= 5 && object(current) && current.version === 1);
     requireShape(object(current.steps) && Array.isArray(current.route));
@@ -103,7 +108,7 @@ export function planDiagrams(plan, exact = null) {
     requireShape(graph === undefined || (object(graph) && Array.isArray(graph.edges) && Array.isArray(graph.branches)));
     const edges = graph ? graph.edges : [START, ...names].map((from, i) => ({ from, to: [...names, END][i] }));
     const branches = graph?.branches ?? [];
-    requireShape(edges.length <= 300 && branches.length <= 8);
+    requireShape(edges.length <= MAX_CONNECTIONS && branches.length <= 8);
     const outgoing = new Map();
     const links = [];
     const endpoint = (name, source) => {
@@ -113,13 +118,14 @@ export function planDiagrams(plan, exact = null) {
     function link(from, to) {
       endpoint(from, true);
       endpoint(to, false);
+      requireShape(++connections <= MAX_CONNECTIONS);
       links.push([from, to]);
       outgoing.set(from, (outgoing.get(from) ?? 0) + 1);
     }
     for (const edge of edges) {
       requireShape(object(edge));
       const sources = Array.isArray(edge.from) ? edge.from : [edge.from];
-      requireShape(sources.length > 0 && new Set(sources).size === sources.length);
+      requireShape(sources.length > 0 && sources.length <= names.length && new Set(sources).size === sources.length);
       if (Array.isArray(edge.from)) requireShape(sources.length >= 2 && !sources.includes(START) && edge.to !== END);
       for (const from of sources) link(from, edge.to);
     }
@@ -128,6 +134,7 @@ export function planDiagrams(plan, exact = null) {
       endpoint(branch.from, true);
       endpoint(branch.true, false);
       endpoint(branch.false, false);
+      requireShape((connections += 2) <= MAX_CONNECTIONS);
       links.push([branch.from, branch.true], [branch.from, branch.false]);
       outgoing.set(branch.from, 1);
     }
@@ -135,7 +142,10 @@ export function planDiagrams(plan, exact = null) {
     const visited = new Set();
     const visiting = new Set();
     const next = new Map();
-    for (const [from, to] of links) next.set(from, [...(next.get(from) ?? []), to]);
+    for (const [from, to] of links) {
+      if (!next.has(from)) next.set(from, []);
+      next.get(from).push(to);
+    }
     function visit(name) {
       requireShape(!visiting.has(name));
       if (visited.has(name)) return;
@@ -169,7 +179,30 @@ export function planDiagrams(plan, exact = null) {
       lines.push(`  ${id} -->|true| ${endpoint(branch.true, false)}`);
       lines.push(`  ${id} -->|false| ${endpoint(branch.false, false)}`);
     });
-    return { source: lines.join("\n"), children };
+    const source = lines.join("\n");
+    // Large layouts can block the browser for a long time. Keep every
+    // connection available in a grouped, text-only description instead.
+    let outline;
+    if (links.length > MAX_RENDER_CONNECTIONS || source.length > MAX_RENDER_SOURCE) {
+      const direct = new Map();
+      const rows = [];
+      for (const edge of edges) {
+        if (Array.isArray(edge.from)) {
+          rows.push(`Wait for all [${edge.from.join(", ")}] → ${edge.to}`);
+        } else {
+          if (!direct.has(edge.from)) direct.set(edge.from, []);
+          direct.get(edge.from).push(edge.to);
+        }
+      }
+      for (const [from, targets] of direct) rows.push(`${from} → ${targets.join(", ")}`);
+      for (const [i, branch] of branches.entries()) {
+        const test = Array.from(testLabel(branch.test, exactCurrent?.graph?.branches?.[i]?.test));
+        const display = test.length > 180 ? test.slice(0, 179).join("") + "…" : test.join("");
+        rows.push(`${branch.from}: ${display} → true: ${branch.true}, false: ${branch.false}`);
+      }
+      outline = rows.join("\n");
+    }
+    return { source, children, outline };
   }
   return build(plan, 0, exact);
 }

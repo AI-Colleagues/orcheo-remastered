@@ -20,6 +20,24 @@ export function diagramView(plan, signal, lockText) {
   signal?.addEventListener("abort", dispose, { once: true });
 
   function view(part, title) {
+    const source = h("details", { class: "details" }, h("summary", null, "Mermaid source"),
+      h("pre", { class: "diagram-source" }, part.source));
+    const children = part.children.map(({ name, diagram: child }) => {
+      const details = h("details", { class: "details diagram-child" }, h("summary", null, `Child graph for ${name}`));
+      let mounted = false;
+      details.addEventListener("toggle", () => {
+        if (details.open && !mounted) {
+          mounted = true;
+          details.append(view(child, `Child graph for ${name}`));
+        }
+      });
+      return details;
+    });
+    if (part.outline !== undefined) {
+      return h("div", { class: "plan-diagram" },
+        h("p", { class: "muted", role: "status" }, "This graph is too large to draw. Its connections are listed below."),
+        h("pre", { class: "diagram-source" }, part.outline), source, children);
+    }
     const status = h("p", { class: "muted", role: "status" }, "Rendering diagram…");
     const frame = h("iframe", { class: "plan-diagram-frame diagram-loading", title, "aria-hidden": "true", tabindex: "-1" });
     frame.setAttribute("sandbox", "allow-scripts");
@@ -71,20 +89,7 @@ export function diagramView(plan, signal, lockText) {
       port?.close();
       frame.remove();
     });
-    return h("div", { class: "plan-diagram" }, status, frame,
-      h("details", { class: "details" }, h("summary", null, "Mermaid source"),
-        h("pre", { class: "diagram-source" }, part.source)),
-      part.children.map(({ name, diagram: child }) => {
-        const details = h("details", { class: "details diagram-child" }, h("summary", null, `Child graph for ${name}`));
-        let mounted = false;
-        details.addEventListener("toggle", () => {
-          if (details.open && !mounted) {
-            mounted = true;
-            details.append(view(child, `Child graph for ${name}`));
-          }
-        });
-        return details;
-      }));
+    return h("div", { class: "plan-diagram" }, status, frame, source, children);
   }
   return { element: view(diagram, "Selected revision workflow diagram"), dispose };
 }

@@ -1031,8 +1031,12 @@ nonidentifier keys. Branch literals retain numeric tokens from the revision's
 canonical lock text, including numbers inside arrays and objects. When that
 text is unavailable, numeric literals are marked unavailable. Public renderer
 assets support ETag revalidation with their cross-origin resource policy intact.
-Each view owns and closes its message channels when the tab or revision
-changes. The main console retains its
+Diagrams with more than 300 expanded connections or 50,000 source characters
+use a grouped text list of all connections instead of invoking the renderer.
+The Mermaid source and child graphs remain available. Diagram conversion
+bounds expanded connections across the plan to 10,500, allowing for the
+compiler's 100-step graph limit. Each view owns and closes its message channels
+when the tab or revision changes. The main console retains its
 restrictive policy and the frame receives no session credentials.
 
 The publish page keeps an unpublished draft in the tab with the revision it

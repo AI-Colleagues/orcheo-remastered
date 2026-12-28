@@ -88,6 +88,84 @@ report({ source: graph.source });
     assert '#8230;' in result["source"]
 
 
+def test_compiler_accepted_dense_graph_uses_complete_text_fallback(tmp_path):
+    gates = [f"gate{i}" for i in range(8)]
+    sources = [f"source{i}" for i in range(9)]
+    targets = [f"target{i}" for i in range(40)]
+    lines = [
+        "from orcheo import StateGraph, START, END, node, state",
+        "@node",
+        "def step(x: bool) -> bool:",
+        "    return x",
+        'graph = StateGraph(inputs={"flag": bool})',
+    ]
+    for name in gates + sources + targets:
+        lines.append(f'graph.add_node("{name}", step(x=state.flag))')
+    lines.append('graph.add_edge(START, "gate0")')
+    for i, gate in enumerate(gates):
+        other = gates[i + 1] if i + 1 < len(gates) else sources[-1]
+        lines.append(
+            f'graph.add_conditional_edges("{gate}", state.flag == True, '
+            f'{{True: "{sources[i]}", False: "{other}"}})'
+        )
+    for source in sources:
+        for target in targets:
+            lines.append(f'graph.add_edge("{source}", "{target}")')
+    for target in targets:
+        lines.append(f'graph.add_edge("{target}", END)')
+    lines.append('workflow = graph.compile(name="dense", output=state.flag)')
+    plan = compile_source("\n".join(lines)).plan
+    assert len(plan["route"]) == 57
+    assert len(plan["graph"]["edges"]) == 401
+    assert len(plan["graph"]["branches"]) == 8
+    result = run_page(tmp_path, PLAN + """
+const { diagramView } = await import("./console/diagram-view.js");
+const diagram = planDiagrams(compiledPlan);
+const view = diagramView(compiledPlan);
+report({ outline: diagram.outline, source: diagram.source, text: view.element.textContent });
+""", compiledPlan=plan)
+    assert result["outline"].count(" → ") == 58
+    for source in sources:
+        assert f"{source} → {', '.join(targets)}" in result["outline"]
+    for target in targets:
+        assert f"{target} → __end__" in result["outline"]
+    assert "gate0: state.flag == true → true: source0, false: gate1" in result["outline"]
+    assert "source8" in result["source"] and "target39" in result["source"]
+    assert "too large to draw" in result["text"]
+    assert result["outline"] in result["text"]
+
+
+def test_diagram_connection_limits_and_text_safety(tmp_path):
+    result = run_page(tmp_path, PLAN + """
+const oversized = simple();
+oversized.graph = { edges: Array(10501).fill({ from: "__start__", to: "fetch" }), branches: [] };
+let rejected = false;
+try { planDiagrams(oversized); } catch { rejected = true; }
+const attack = complex();
+attack.graph.branches[0].test.right = "<script>alert(1)</script>";
+const extra = Array.from({ length: 25 }, (_, i) => `extra${i}`);
+attack.route.push(...extra);
+for (const name of extra) attack.steps[name] = leaf();
+attack.graph.edges.push({ from: "ticket", to: extra[0] });
+extra.forEach((from, i) => {
+  for (const to of extra.slice(i + 1)) attack.graph.edges.push({ from, to });
+  attack.graph.edges.push({ from, to: "__end__" });
+});
+const diagram = planDiagrams(attack);
+const { diagramView } = await import("./console/diagram-view.js");
+const view = diagramView(attack);
+attack.graph.branches[0].test.right = 1;
+const exact = { graph: { branches: [{ test: { right: "1.0" } }] } };
+const precise = planDiagrams(attack, exact).outline;
+report({ rejected, outline: diagram.outline, text: view.element.textContent, precise });
+""")
+    assert result["rejected"]
+    # Labels in the outline are passed through DOM text nodes.
+    assert "<script>" in result["outline"]
+    assert result["outline"] in result["text"]
+    assert "state.verdict.status == 1.0" in result["precise"]
+
+
 def test_selected_revision_and_fallback(tmp_path):
     result = run_page(tmp_path, PLAN + """
 const page = await import("./console/page-recipe.js");

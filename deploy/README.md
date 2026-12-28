@@ -563,7 +563,8 @@ OAuth and webhook URLs need the API at the root of its origin, so serve it
 there. Its pages are served with a content security policy that allows
 only the console's own scripts and styles and forbids framing the console.
 The Plan tab shows the selected revision's Mermaid diagram. Expand a child
-graph or the Mermaid source for details. Long labels are abbreviated in the
+graph or the Mermaid source for details. Large graphs show a grouped list of
+connections to keep the console responsive. Long labels are abbreviated in the
 diagram. Indexed paths and quoted keys use brackets, and branch numbers retain
 their stored precision. If numeric text is unavailable, the diagram marks it
 unavailable. The revision details retain the full plan. If rendering fails, the other

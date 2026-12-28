@@ -1,4 +1,5 @@
 import { api } from "./api.js";
+import { diagramView } from "./diagram-view.js";
 import { describe } from "./messages.js";
 import {
   badge,
@@ -48,7 +49,7 @@ export function mount(root, ctx) {
 
   function revision(id) {
     if (!records.has(id)) {
-      const pending = api.revision(recipe, id, { signal: ctx.signal });
+      const pending = api.revisionText(recipe, id, { signal: ctx.signal });
       records.set(id, pending);
       pending.catch(() => records.delete(id));
     }
@@ -90,6 +91,7 @@ export function mount(root, ctx) {
     }
     let active = TABS.includes(ctx.query.get("tab")) ? ctx.query.get("tab") : "plan";
     const panel = h("div", { class: "tab-panel", role: "tabpanel", tabindex: "0" });
+    let disposeDiagram = () => {};
     const select = (id) => {
       active = id;
       ctx.setQuery({ tab: id === "plan" ? null : id });
@@ -109,8 +111,10 @@ export function mount(root, ctx) {
     );
 
     function renderTab() {
+      disposeDiagram();
+      disposeDiagram = () => {};
       panel.setAttribute("aria-labelledby", `tab-${active}`);
-      if (active === "plan") replace(panel, planTab(record));
+      if (active === "plan") replace(panel, planTab(record, (dispose) => { disposeDiagram = dispose; }));
       else if (active === "source") replace(panel, sourceTab(record));
       else if (active === "changes") changesTab(record);
       else if (active === "fixtures") replace(panel, fixturesTab(record));
@@ -201,9 +205,21 @@ export function mount(root, ctx) {
     });
   }
 
-  function planTab(record) {
-    const lock = record.lock;
+  function planTab(record, onDiagram) {
+    const lock = record.lock ?? {};
     const plan = lock.plan;
+    const diagram = diagramView(plan, ctx.signal, record.lockText);
+    onDiagram(diagram.dispose);
+    let writes = null;
+    let route = null;
+    try {
+      if (plan) {
+        writes = writeSet(plan);
+        route = routeFlow(plan);
+      }
+    } catch {
+      // An unavailable or unsupported plan must not hide the other revision tabs.
+    }
     return [
       card({
         title: "Summary",
@@ -213,7 +229,7 @@ export function mount(root, ctx) {
           ["Published", [formatDateTime(record.created), record.author ? h("span", { class: "muted" }, ` by ${record.author}`) : null]],
           ["Plan digest", idValue(lock.planDigest, { length: 16 })],
           ["Source digest", idValue(lock.sourceDigest, { length: 16 })],
-          ["Write steps", writeSetChips(writeSet(plan))],
+          ["Write steps", writes ? writeSetChips(writes) : h("span", { class: "muted" }, "Unavailable")],
           ["Toolchain", h("span", { class: "muted" }, `compiler ${lock.compilerVersion} · LangGraph ${lock.backendVersion}`)],
         ]),
       }),
@@ -236,8 +252,9 @@ export function mount(root, ctx) {
             ),
           )
         : null,
-      card({ title: "Inputs", body: schemaTable(plan.inputs, { empty: "This workflow takes no inputs." }) }),
-      card({ title: "Route", subtitle: "Steps run in this order. Write steps change external state and need explicit authorization for every run.", body: routeFlow(plan) }),
+      card({ title: "Workflow diagram", subtitle: "Routing for this published revision. Joins wait for all incoming steps.", body: diagram.element }),
+      plan?.inputs ? card({ title: "Inputs", body: schemaTable(plan.inputs, { empty: "This workflow takes no inputs." }) }) : null,
+      route ? card({ title: "Steps", subtitle: "Steps in compiler order. Branches may skip steps and forks may run steps together. Write steps require explicit authorization.", body: route }) : null,
     ];
   }
 

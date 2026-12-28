@@ -17,7 +17,9 @@ from celery.beat import Scheduler
 from .background import Publications, ScheduleSignal, WORKSPACE_ID, next_schedule, task_ids
 
 TASK = "orcheo.run.dispatch"
+RECOVER_TASK = "orcheo.worker.recover"
 QUEUE = "orcheo.runs"
+RECOVERY_RETRY_SECONDS = 30
 RETENTION_SECONDS = 3600
 RETENTION_RETRY_SECONDS = 30
 log = logging.getLogger(__name__)
@@ -63,7 +65,7 @@ class BrokerSettings:
 
 
 def create_app(settings=None, *, run_handler=None, schedule_handler=None, next_due=None,
-               cleanup_handler=None):
+               cleanup_handler=None, recovery_handler=None):
     """Build the transport. A handler must own supervision and atomic ID claims.
 
     The default handler fails closed. It never invokes a workflow. Duplicate
@@ -121,6 +123,22 @@ def create_app(settings=None, *, run_handler=None, schedule_handler=None, next_d
             raise RuntimeError("Run dispatch failed") from None
         return None
 
+    @app.task(name=RECOVER_TASK, ignore_result=True, shared=False, lazy=False)
+    def recover(workspace):
+        # This control task runs in the same solo consumer as dispatch. It
+        # cannot overlap a workflow or replace the worker's ownership slot.
+        workspace_queue(workspace)
+        if recovery_handler is None:
+            raise RuntimeError("Worker recovery is not enabled")
+        try:
+            if not recovery_handler(workspace):
+                send_recovery(app, workspace, countdown=RECOVERY_RETRY_SECONDS)
+        except Exception:
+            # A failed retry publication could strand recovery. Exit so the
+            # supervisor starts a new owner and schedules it again.
+            raise SystemExit(1) from None
+        return None
+
     return app
 
 
@@ -128,6 +146,12 @@ def send_run(app, workspace, run_id):
     """Send only validated IDs. Broker I/O must happen outside storage locks."""
     workspace, run_id = task_ids(workspace, run_id)
     app.send_task(TASK, args=[workspace, run_id], queue=workspace_queue(workspace), retry=False)
+
+
+def send_recovery(app, workspace, *, countdown=0):
+    """Schedule an idempotent recovery check on the owner's solo queue."""
+    app.send_task(RECOVER_TASK, args=[workspace], queue=workspace_queue(workspace),
+                  countdown=countdown, retry=False)
 
 
 class OrcheoBeat(Scheduler):

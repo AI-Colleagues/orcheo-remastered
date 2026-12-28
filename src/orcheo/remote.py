@@ -82,6 +82,13 @@ MIRRORED = ("integer", "string", "boolean")
 SAFE_INTEGER = 2**53 - 1
 
 
+class CallNotSent(Diagnostic):
+    """The prepared call was rejected before the HTTP request began."""
+
+    def __init__(self, cause):
+        super().__init__(exit_code=cause.exit_code, **cause.data)
+
+
 class Unauthorized(Diagnostic):
     """The server answered 401. `challenge` is its WWW-Authenticate value,
     which stays out of the diagnostic."""
@@ -1055,13 +1062,18 @@ class HTTPSession:
     def header(self):
         return self.auth.header() if self.auth is not None else None
 
-    def send(self, conn, method, message, authorization, path=None):
-        """Begin one request. Raises before anything is sent only when the
-        connection is already unusable."""
+    def send(self, conn, method, message, authorization, path=None, *,
+             prepared_call=False, generation=...):
+        """Begin one request, marking a rejected call preflight as unsent."""
         body = canonical(message) if message is not None else None
         if body is not None and len(body) > MAX_BYTES:
             raise Diagnostic("PAYLOAD_LIMIT")
-        self.validate_header(authorization)
+        try:
+            self.validate_header(authorization, generation)
+        except Diagnostic as exc:
+            if prepared_call:
+                raise CallNotSent(exc) from None
+            raise
         try:
             headers = self.headers(authorization, message)
             conn.request(method, path or self.answered, body, headers)
@@ -1460,9 +1472,8 @@ class HTTPSession:
         self.validate_header(self.call_header, self.call_generation)
 
     def send_call(self, qualified, args):
-        """Begin sending the call on the prepared connection. Anything that
-        fails from here on leaves a write's outcome unknown."""
-        self.validate_header(self.call_header, self.call_generation)
+        """Begin sending on the prepared connection. A rejected header
+        preflight is unsent; other send failures may leave the outcome unknown."""
         self.next_id += 1
         id = self.next_id
         conn, self.call = self.call, None
@@ -1472,7 +1483,8 @@ class HTTPSession:
         # One deadline for sending the call and reading its reply.
         conn.deadline = self.until()
         try:
-            self.send(conn, "POST", message, self.call_header)
+            self.send(conn, "POST", message, self.call_header, prepared_call=True,
+                      generation=self.call_generation)
         except BaseException:
             conn.close()
             raise

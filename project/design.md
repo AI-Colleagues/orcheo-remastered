@@ -2908,6 +2908,9 @@ Cached transport headers are checked against the current credential before
 each send. The final dispatch gate checks the prepared header under the
 workspace lock, so a disconnect after preparation blocks the call. A changed
 credential invalidates the prepared call without changing the new sign-in.
+If the HTTP send preflight rejects the prepared credential, the reserved
+step is recorded as failed with `sent: false`. Once the request may have
+started, a write error remains unknown even if it has the same diagnostic.
 
 An unreadable credential also appears as requiring sign-in and is excluded
 from background selection. Other connections continue normally. The doctor

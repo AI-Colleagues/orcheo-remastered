@@ -1025,6 +1025,11 @@ doubling up to 15 minutes. A definitive OAuth refusal changes **Sign-in** to
 expire or revoke a grant even when background refresh is running, so
 interactive sign-in may still be necessary.
 
+If a refresh replaces the prepared credential before the HTTP request starts,
+the step fails with `MCP_VERIFICATION_INVALIDATED` and `sent: false`. Submit a
+new run after the sign-in is ready. If a write may have been sent and its
+outcome is `unknown`, check the destination before submitting another run.
+
 If **Sign-in** is **required** after a credential key change, run
 `orcheo doctor --json` to check the credential key. Restore the original key
 when possible. If it is lost, revoke the affected grant directly at the

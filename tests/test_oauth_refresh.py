@@ -3,7 +3,7 @@
 import http.client
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +16,7 @@ from orcheo.celery_app import (
 from orcheo.core import Diagnostic, digest
 from orcheo.remote import HTTPSession
 from orcheo.remotes import BACKGROUND_MIN_LIFETIME, RETRY_MAX, Credentials, Remotes
+from orcheo.worker import LiveExecutor
 
 
 class Cursor:
@@ -320,6 +321,64 @@ def test_cached_headers_are_fenced_at_send_after_disconnect(setup, monkeypatch):
     with pytest.raises(Diagnostic, match="MCP_VERIFICATION_INVALIDATED"):
         session.validate_call("tracker.read", {})
     assert auth.header() == "Bearer new-access"
+
+
+@pytest.mark.parametrize("rotate_before_send", [True, False])
+def test_write_preflight_rotation_and_possible_send_are_distinguished(
+    setup, monkeypatch, rotate_before_send
+):
+    remotes, store, _, _, value = setup
+    store.generations["connection"] = "original"
+    remotes.put("connection", {**value, "_signInGeneration": "original"})
+    auth = Credentials(remotes, "connection")
+    monkeypatch.setattr(HTTPSession, "negotiate", lambda self: None)
+    session = HTTPSession("https://example.test/mcp", auth)
+    session.call_header, session.call_generation = auth.header_with_generation()
+    session.expected = {"tracker.write": "fingerprint"}
+    session.tools = {"write": {}}
+    session.checked = {"tracker.write": digest({})}
+    wire = []
+
+    def request(*args):
+        wire.append(args)
+        # Even the same diagnostic after request begins must stay unknown.
+        raise Diagnostic("MCP_VERIFICATION_INVALIDATED")
+
+    session.call = SimpleNamespace(request=request, close=lambda: None)
+    validate = session.validate_call
+
+    def validate_then_rotate(tool, args):
+        validate(tool, args)
+        if rotate_before_send:
+            # A new generation can reuse the same token.
+            store.generations["connection"] = "replacement"
+            remotes.put("connection", {**value, "_signInGeneration": "replacement"})
+
+    monkeypatch.setattr(session, "validate_call", validate_then_rotate)
+    run = {"writeSet": ["file"], "steps": {}}
+    storage = SimpleNamespace(
+        lock=lambda: nullcontext(),
+        transaction=lambda **kwargs: nullcontext((None, None, None)),
+    )
+    service = SimpleNamespace(
+        storage=storage, run_timeout=60, run_record=lambda *args: run,
+        check_pin=lambda *args: {"kind": "remote"}, update_run=lambda *args: None,
+    )
+    executor = LiveExecutor(SimpleNamespace(service=service, session=None), {"id": "run"}, {})
+    monkeypatch.setattr(executor, "prepare", lambda *args: session)
+    monkeypatch.setattr(executor, "gate", lambda *args: None)
+    definition = {"tool": "tracker.write", "effect": "write"}
+    with pytest.raises(Diagnostic) as exc:
+        executor.dispatch_locked("file", definition, {}, {})
+    item = run["steps"]["file"]
+    assert exc.value.data["code"] == (
+        "MCP_VERIFICATION_INVALIDATED" if rotate_before_send else "WRITE_OUTCOME_UNKNOWN"
+    )
+    assert item["state"] == ("failed" if rotate_before_send else "unknown")
+    assert item["sent"] is (not rotate_before_send)
+    assert len(wire) == (0 if rotate_before_send else 1)
+    assert value["access"] not in str(item)
+    assert value["refresh"] not in str(item)
 
 
 @pytest.mark.parametrize("provider_wide", [False, True])

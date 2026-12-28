@@ -47,10 +47,10 @@ BEGIN
         IF OLD.record->>'kind' = 'schedule' THEN
             PERFORM pg_notify('orcheo_schedule_changed', '');
         END IF;
-    ELSIF (OLD.record->>'kind' = 'schedule' OR NEW.record->>'kind' = 'schedule')
-      AND (OLD.record->'schedule' IS DISTINCT FROM NEW.record->'schedule'
-        OR OLD.record->>'state' IS DISTINCT FROM NEW.record->>'state'
-        OR OLD.record->>'kind' IS DISTINCT FROM NEW.record->>'kind') THEN
+    ELSIF OLD.record->>'state' IS DISTINCT FROM NEW.record->>'state'
+      OR ((OLD.record->>'kind' = 'schedule' OR NEW.record->>'kind' = 'schedule')
+        AND (OLD.record->'schedule' IS DISTINCT FROM NEW.record->'schedule'
+          OR OLD.record->>'kind' IS DISTINCT FROM NEW.record->>'kind')) THEN
         PERFORM pg_notify('orcheo_schedule_changed', '');
     END IF;
     RETURN NULL;
@@ -77,6 +77,7 @@ def enqueue(conn, workspace, run_id):
         "INSERT INTO run_publications(workspace_id, run_id) VALUES (%s,%s) "
         "ON CONFLICT DO NOTHING", (workspace, run_id),
     )
+    conn.execute("SELECT pg_notify(%s, '')", (CHANNEL,))
 
 
 def retire(conn, workspace, run_id):
@@ -98,6 +99,20 @@ class Publications:
     def __init__(self, storage):
         self.storage = storage
         self.workspace = storage.workspace
+
+    def next_due(self):
+        """Return the next eligible publication time, including outstanding leases."""
+        with self.storage.transaction() as (conn, state, _):
+            if state["paused"]:
+                return None
+            return conn.execute(
+                f"""SELECT min(greatest(p.next_attempt, coalesce(p.lease_until, p.next_attempt))) AS due
+                   FROM run_publications p JOIN runs r
+                     ON r.workspace_id=p.workspace_id AND r.id=p.run_id
+                   WHERE p.workspace_id=%s AND r.record->>'state'='queued'
+                     AND {TRIGGER_ELIGIBLE}""",
+                (self.workspace,),
+            ).fetchone()["due"]
 
     def reconcile(self, limit=100):
         """Backfill pre-upgrade queued runs in bounded, fenced batches."""

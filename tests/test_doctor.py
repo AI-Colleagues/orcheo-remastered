@@ -17,6 +17,7 @@ from cryptography.fernet import Fernet
 
 from orcheo import doctor
 from orcheo.core import canonical
+from orcheo.doctor import check_broker
 from orcheo.mcp import build_digest
 
 FAKE = Path(__file__).with_name("fake_mcp.py")
@@ -27,6 +28,31 @@ database = pytest.mark.skipif(
 
 def by_name(checks):
     return {item["check"]: item for item in checks}
+
+
+@pytest.fixture(autouse=True)
+def isolate_broker(monkeypatch):
+    # Other doctor tests never contact a host's default Redis instance.
+    monkeypatch.setattr(doctor, "check_broker", lambda report, env: report.add("broker", "pass"))
+
+
+def test_broker_check_redacts_credentials_and_errors():
+    url = "redis://user:private-password@localhost:6379/0"
+    report = doctor.Report()
+    assert check_broker(report, {"ORCHEO_BROKER_URL": url},
+                        lambda _: SimpleNamespace(ping=lambda: True, close=lambda: None))
+    assert report.checks[0]["status"] == "pass"
+
+    def failed(_):
+        raise OSError(url)
+
+    report = doctor.Report()
+    assert not check_broker(report, {"ORCHEO_BROKER_URL": url}, failed)
+    assert report.checks[0]["code"] == "BROKER_UNAVAILABLE"
+    assert "private-password" not in repr(report.checks)
+    report = doctor.Report()
+    assert not check_broker(report, {"ORCHEO_BROKER_URL": "bad://private-password"}, failed)
+    assert "private-password" not in repr(report.checks)
 
 
 def test_configuration_reports_missing_and_invalid_settings():
@@ -386,6 +412,31 @@ def test_doctor_command_reports_through_the_envelope(monkeypatch):
     assert response["data"]["summary"]["fail"] == len(
         [item for item in response["diagnostics"] if item["severity"] == "error"]
     )
+
+
+def test_doctor_reports_invalid_process_broker_url_without_disclosing_it(tmp_path):
+    # Validate the process environment before initializing the Celery app.
+    url = "redis://synthetic-user:synthetic-password@localhost:invalid/0"
+    env = {
+        "ORCHEO_BROKER_URL": url,
+        "ORCHEO_DSN": "invalid_dsn",
+        "ORCHEO_STATE_DIR": str(tmp_path),
+        "ORCHEO_PAYLOAD_KEY": Fernet.generate_key().decode(),
+        "PLAYWRIGHT_BROWSERS_PATH": str(tmp_path / "no-browser"),
+    }
+    result = subprocess.run(
+        [sys.executable, "-m", "orcheo.cli", "doctor", "--json"],
+        env=env, capture_output=True, text=True, check=False, timeout=30,
+    )
+    response = json.loads(result.stdout)
+    assert result.returncode == 1 and response["ok"] is False
+    checks = by_name(response["data"]["checks"])
+    assert checks["configuration"]["status"] == "pass"
+    assert checks["broker"]["code"] == "SERVICE_CONFIGURATION_REQUIRED"
+    assert checks["broker"]["status"] == "fail"
+    assert "database" in checks and "profiles" in checks
+    for secret in (url, "synthetic-user", "synthetic-password"):
+        assert secret not in result.stdout and secret not in result.stderr
 
 
 def test_public_access_reports_the_address_and_limits_in_force():

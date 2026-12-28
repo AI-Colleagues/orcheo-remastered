@@ -1369,6 +1369,9 @@ history, so it is safe beside running services. It sends no credential to
 whatever holds the port. Each check passes, warns, fails or is skipped; a
 failure carries the diagnostic code the services would raise later and a
 repair hint, and any failure exits with code `1`.
+Broker URL validation is independent of Celery application initialization.
+An invalid URL produces a `SERVICE_CONFIGURATION_REQUIRED` broker check and
+the remaining checks still run without exposing the URL or credentials.
 
 ## Turning an MCP tool into a node
 
@@ -1915,7 +1918,8 @@ failure.
   a run, the trigger records its ID as `drainRun`. Publication and claiming
   permit that run alone while the trigger is paused for this reason. An
   explicit pause revokes the permission, and resuming or canceling the queued
-  run clears it. Frequency and
+  run clears it. Beat's publication deadline uses the same eligibility rule,
+  so an isolated drain run wakes publication after a restart. Frequency and
   evaluation bounds protect the scheduler.
   The evaluator uses dateutil to advance unfiltered calendar periods and
   selects dates within each period with bounded calendar arithmetic.
@@ -2173,9 +2177,9 @@ authoritative for run state, approvals and authorization.
 
 The supervised worker uses a single Celery solo consumer while holding the
 workspace execution slot and dedicated database session for its lifetime.
-The API scheduler and Celery Beat share the scheduler advisory lock during
-cutover. Stop the old API and worker before installing the new build and
-starting Beat and the new worker. A bounded backfill recovers queued runs
+The Beat scheduler takes the workspace advisory lock when firing schedules
+and reminders. Stop the old API and worker before installing the new build
+and starting Beat and the new worker. A bounded backfill recovers queued runs
 created before the upgrade.
 
 In the MVP, run the workspace worker on one designated host under a local
@@ -2643,21 +2647,33 @@ restricted to trusted service accounts.
 The `OrcheoBeat` adapter listens on `orcheo_schedule_changed` before
 scanning PostgreSQL. Schedule changes notify at commit with an empty payload.
 Each reconnect is followed by a full scan. A bounded wait covers missed
-notifications and wakes at the next due time. An overdue schedule that makes
-no progress waits for a notification or a bounded retry. The workflow schedule
+notifications and wakes at the next schedule or publication deadline.
+Queued runs, trigger state changes, reminder changes and execution pause
+changes notify Beat after commit. Idle scans and backfill run at most every
+30 seconds. An overdue schedule that makes no progress waits for a
+notification or a bounded retry. The workflow schedule
 handler retains the scheduler advisory lock and idempotent firing
 transactions. The transport's default app has no schedule handler.
-
-At startup and hourly thereafter, Beat expires finalized run payloads and
-prunes old events and firings using the workspace history fence. Cleanup is
-idempotent and failures retry after a bounded delay. This keeps retention
-active while the worker is idle or execution is paused.
 
 Celery uses JSON, workspace queues, late acknowledgment, rejection on worker
 loss, one prefetched task per worker and no result backend. Failed tasks are
 acknowledged to avoid poison-message loops. Queued work is retried by the
 PostgreSQL publisher. Redis visibility timeout is 7200 seconds. A redelivery
 never authorizes replay of a dispatched write.
+
+Beat also queues an ID-only retention task at startup and once per hour.
+The supervised worker expires run payloads and prunes events and firings
+under the existing history fence. Repeated tasks are safe, including while
+execution is paused. Failed publication retries after a bounded delay. If a
+maintenance message is lost, the next hourly pass or Beat restart recovers
+it. The bounded worker probe is available only
+through `orcheo worker --once`; normal workers consume Celery tasks.
+
+The Linux fault and lost-reply drills call `Worker.probe()` with their
+dispatch hooks installed. The candidate-upgrade drill starts the supervised
+Celery worker through `serve_worker` in synthetic mode. Beat caches its
+configured service for the process lifetime, so operators stop and start it
+with the other services during profile updates and restoration.
 
 ## Diagnostic codes
 
@@ -2965,6 +2981,7 @@ that introduces it.
 | `INVALID_CONFIG` | A configuration or profile file can't be read. |
 | `SYSTEMD_REQUIRED` | The services need systemd. |
 | `CGROUP_V2_REQUIRED` | The host needs cgroup v2. |
+| `BROKER_UNAVAILABLE` | The configured Redis broker did not respond to a read-only ping. |
 | `BUBBLEWRAP_REQUIRED` | bubblewrap isn't installed. |
 | `USER_NAMESPACES_UNAVAILABLE` | bubblewrap can't create its namespaces. |
 | `PROXY_NOT_TRUSTED` | The public URL goes through a proxy that isn't trusted. |

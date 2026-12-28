@@ -12,7 +12,7 @@ Use a dedicated broker with persistence, adequate memory and
 eviction pressure with a cache. PostgreSQL listeners need a session
 connection.
 
-Pause execution and stop the old API and worker for each workspace before
+Pause execution and stop the old API, worker and any running Beat for each workspace before
 installing the new build. Confirm the old worker's entire execution group
 has terminated. Install the new systemd units, migrate the workspace with its
 environment loaded, and run `orcheo doctor --json`. Restart the API, start
@@ -22,44 +22,29 @@ runs the scheduler. The old and new schedulers share an advisory lock, but
 the stopped-service cutover also prevents mixed-version execution. Queued
 runs from before the upgrade are backfilled automatically. A broker outage
 leaves queued work in PostgreSQL for publication when the broker returns.
-Each workspace uses its own queue in the configured Redis database. Run Beat
-and the supervised worker with the same workspace and broker settings.
-Beat also performs retention cleanup at startup and hourly, retrying after
-temporary failures. Cleanup continues while execution is paused.
 
 Install and enable [orcheo-beat@.service](orcheo-beat@.service) alongside
 the API and worker. If Beat is stopped, schedules and queued work wait.
 Inspect the worker's run state before resubmitting anything. An interrupted
 write can be `unknown` and requires manual reconciliation.
 
+Beat wakes on committed schedule and queue changes and on due deadlines.
+It rescans within 30 seconds if a notification is missed. Beat queues an
+idempotent retention pass at startup and hourly. Workers process it under
+the same history fence as other maintenance. If Redis is unavailable, restore
+the broker and restart Beat if an immediate retention pass is needed.
+`orcheo doctor --json` checks the broker with a read-only ping without
+printing its credentials. An invalid `ORCHEO_BROKER_URL` fails the broker
+check with `SERVICE_CONFIGURATION_REQUIRED`; correct the URL and rerun the
+doctor. Other host checks still run.
+
 `orcheo worker --once` is a bounded recovery probe used by the execution-slot
 drill. It acquires the same slot and can execute one queued run directly.
 Use the supervised worker and Beat units for routine execution.
 
-For hosted Redis use a dedicated broker instance with private network access,
-authentication and TLS via `rediss://` with a trusted certificate. Supply
-the URL through the service's protected environment and keep it out of logs.
-Configure persistence and backups appropriate to the provider, preferably
-AOF with a reviewed fsync policy. Set `maxmemory-policy noeviction`, monitor
-memory and rejected writes, and reserve capacity for broker queues. Use a
-separate instance for any cache so cache eviction and resource pressure
-cannot affect delivery. Redis database numbers alone do not isolate eviction.
-PostgreSQL listeners need a session connection, including on hosted databases.
-
-During a broker outage, keep PostgreSQL available. Restore Redis connectivity
-and capacity, then allow Beat to retry queued intents. Lost acknowledgments
-and broker restarts can produce duplicate messages. A queued ID is claimed once
-under the workspace fence. Inspect interrupted runs and reconcile unknown writes
-using the [restore checklist](#interrupted-runs-backups-and-restoration).
-Never manually replay an unknown write or delete publication records to
-resolve a backlog.
-
 ## Upgrade to schema 8
 
-A successful `orcheo migrate --json` response reports `data.schemaVersion` as
-`8` for this build.
-
-Stop the API and worker for each workspace before installing this build.
+Stop the API, worker and any running Beat for each workspace before installing this build.
 With that workspace's environment loaded, run `orcheo migrate --json` as
 the service account. Migration 7 backfills invocation paths in run history
 under the workspace history fence. Migration 8 adds publication intents and
@@ -185,7 +170,7 @@ after every upgrade or restore.
 The API listens on the loopback port in `ORCHEO_PORT`, 8745 by default, and
 the CLI and `orcheo mcp` call it there unless `ORCHEO_URL` is set. To rotate a
 provider token later, change it at its credential handle, then pause execution,
-confirm the worker has stopped and restart the API and worker.
+confirm the worker has stopped and restart the API, worker and Beat.
 
 To serve several workspaces from one host, give each a name, such as `acme`,
 for its `orcheo-api@acme`, `orcheo-worker@acme` and `orcheo-beat@acme` units and its
@@ -470,12 +455,13 @@ Manifest descriptions also contribute to the pinned digest. Catalog displays
 may use newer wording while the published manifest keeps its original text;
 existing browser 1.1.0 pins need no refresh for the terminology change.
 
-The API reads the profile file only when it starts. Restart it once the file
+The API and Beat read the profile file only when they start. Restart them once the file
 is filled in, and again after any later change to it, before the commands
 below.
 
 ```sh
 systemctl restart orcheo-api@default
+systemctl restart orcheo-beat@default
 ```
 
 Use `orcheo connections new-id` separately for each new connection. Fill
@@ -900,7 +886,7 @@ checks described in the [proposed adapter contract](../project/email-adapter-con
 are integrated.
 
 Set `ORCHEO_CREDENTIAL_KEY` in the workspace's environment file first, and
-restart the API and worker. It encrypts sign-ins and access tokens, kept
+restart the API, worker and Beat. It encrypts sign-ins and access tokens, kept
 apart from the payload key; back it up with it. The host needs outbound
 HTTPS to each server and its authorization server. Plain HTTP is accepted
 only for servers on the host itself, and only such a server may send its
@@ -1130,8 +1116,8 @@ that limit is reached. If the next occurrence exceeds the limit, the current
 due firing is handled normally and the trigger pauses with `INVALID_SCHEDULE`.
 If the firing queued a run, that run may still execute. The trigger shows it
 as `drainRun`. Pause the trigger again to hold the queued run, or cancel it
-before it starts to clear the drain permission. Edit the schedule with a new
-start before resuming it.
+before it starts to clear the drain permission. Beat can publish the accepted
+run after a restart. Edit the schedule with a new start before resuming it.
 
 Existing cron schedules remain available under **Legacy cron**. Select
 **Convert compatible cron** when editing one to preserve its pending due
@@ -1191,10 +1177,11 @@ Run local `orcheo` commands as in [Installation](#installation).
    orcheo workspace pause --json
    ```
 
-2. **Stop the worker** and confirm with `systemctl status` that its entire
-   cgroup is gone.
+2. **Stop Beat and the worker** and confirm with `systemctl status` that the
+   worker's entire cgroup is gone.
 
    ```sh
+   systemctl stop orcheo-beat@default
    systemctl stop orcheo-worker@default
    systemctl status orcheo-worker@default
    ```
@@ -1202,8 +1189,9 @@ Run local `orcheo` commands as in [Installation](#installation).
 3. **Install the candidate.** For a new Orcheo build, update `/opt/orcheo` and
    run `uv sync --locked --no-dev`. Then update what that leaves as it was:
 
-   - **The systemd units.** Copy [orcheo-api@.service](orcheo-api@.service) and
-     [orcheo-worker@.service](orcheo-worker@.service) over the installed ones,
+   - **The systemd units.** Copy [orcheo-api@.service](orcheo-api@.service),
+     [orcheo-worker@.service](orcheo-worker@.service) and
+     [orcheo-beat@.service](orcheo-beat@.service) over the installed ones,
      keeping any changes of your own, then run `systemctl daemon-reload`. Old
      units keep their old memory and task limits, which can be too low for the
      [browser server](#the-browser-server): the worker runs it, and the API
@@ -1220,8 +1208,8 @@ Run local `orcheo` commands as in [Installation](#installation).
    For a patched server build, install its reviewed artifacts and profile.
 4. **Restart the API** after a new Orcheo build, migrating first, and after
    any change to the profile file, which it reads only when it starts.
-   Execution stays paused. Skip this step only for a server build that leaves
-   the profile file as it was.
+   Execution stays paused. Skip the API restart only for a server build that
+   leaves the profile file as it was.
 
    ```sh
    orcheo migrate --json    # after a new Orcheo build
@@ -1248,11 +1236,13 @@ Run local `orcheo` commands as in [Installation](#installation).
 6. **Check the host** with `orcheo doctor --json`. No check should fail,
    `browser` should pass rather than warn unless you don't use it, and
    `recipes` should list no blocked head that you mean to run.
-7. **Resume and start the worker.**
+7. **Resume and start the worker and Beat.** Beat loads the current profiles
+   at startup and must be started after every update.
 
    ```sh
    orcheo workspace resume --json
    systemctl start orcheo-worker@default
+   systemctl start orcheo-beat@default
    ```
 
 Triggers can stay as they are meanwhile. Their firings and deliveries are
@@ -1280,9 +1270,9 @@ until you upgrade again. Don't restore a database backup just to undo a
 migration; that discards everything written since.
 
 Run payloads are encrypted using `ORCHEO_PAYLOAD_KEY`. Finalized inputs and
-outputs expire after the configured retention period when Beat performs
-cleanup; the worker also cleans up on startup. Run IDs, request hashes and
-safe outcomes remain available. Provider
+outputs expire after the configured retention period when the worker processes
+the hourly maintenance task. Run IDs, request hashes and safe outcomes remain
+available. Provider
 errors, stderr and intermediate tool values are excluded from routine run
 inspection.
 
@@ -1302,10 +1292,11 @@ host snapshots. Keep the payload key's backup apart from both.
    orcheo workspace pause --json
    ```
 
-2. **Stop the worker** and confirm with `systemctl status` that its entire
-   execution group is gone.
+2. **Stop Beat and the worker** and confirm with `systemctl status` that the
+   worker's entire execution group is gone.
 
    ```sh
+   systemctl stop orcheo-beat@default
    systemctl stop orcheo-worker@default
    systemctl status orcheo-worker@default
    ```
@@ -1343,11 +1334,12 @@ host snapshots. Keep the payload key's backup apart from both.
    Inspect the destination of every run whose outcome is `unknown`, which the
    console's Runs page lists under that state, and reconcile possible external
    writes by hand.
-9. **Resume and start the worker.**
+9. **Resume and start the worker and Beat.**
 
    ```sh
    orcheo workspace resume --json
    systemctl start orcheo-worker@default
+   systemctl start orcheo-beat@default
    ```
 
 ### How recovery is verified
@@ -1367,7 +1359,7 @@ left as it is. Fix its ownership, permissions or disk and they work again;
 systemd keeps restarting the worker until then, and there is no loss to
 acknowledge.
 
-The loss acknowledgment needs the worker stopped and other mutating sessions
+The loss acknowledgment needs the worker and Beat stopped and other mutating sessions
 quiesced. It establishes a fresh epoch and marks any queued, running or
 unresolved restored run unknown. Keep the previous request key even after a
 new epoch is available. If its run survived, an identical retry returns the

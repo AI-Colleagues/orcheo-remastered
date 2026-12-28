@@ -902,7 +902,7 @@ def test_triggers_are_managed_over_http(hooks, monkeypatch):
 def test_two_schedulers_start_one_run_per_due_time(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
 
-    from orcheo.triggers import Scheduler
+    from orcheo.triggers import ScheduleOwner
 
     service, published, reviewed = setup(tmp_path)
     service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
@@ -916,7 +916,7 @@ def test_two_schedulers_start_one_run_per_due_time(tmp_path):
 
     # Only one API process holds the scheduler lock; another takes over when
     # its connection ends.
-    first, second = Scheduler(service), Scheduler(service)
+    first, second = ScheduleOwner(service), ScheduleOwner(service)
     try:
         assert first.leader() and not second.leader()
         first.close()
@@ -1326,9 +1326,11 @@ def test_manual_pause_revokes_calendar_drain(tmp_path):
 
 @needs_database
 @pytest.mark.skipif(not os.environ.get("ORCHEO_TEST_REDIS_URL"), reason="requires disposable Redis")
-def test_calendar_limit_firing_executes_through_redis(tmp_path):
-    from orcheo.background import Publications
-    from orcheo.celery_app import BrokerSettings, TASK, create_app, send_run, workspace_queue
+@pytest.mark.parametrize("revoke", [False, True])
+def test_calendar_limit_firing_beat_publishes_only_unrevoked_drain(tmp_path, monkeypatch, revoke):
+    from queue import Empty
+
+    from orcheo.celery_app import BrokerSettings, OrcheoBeat, TASK, create_app, workspace_queue
 
     service, published, reviewed = setup(tmp_path)
     clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
@@ -1340,6 +1342,14 @@ def test_calendar_limit_firing_executes_through_redis(tmp_path):
     })
     clock.moment = at("2026-12-21T09:00:01+00:00")
     [firing] = service.triggers.fire_due()
+    assert firing["outcome"] == "started"
+    assert service.triggers.get(TOKEN, trigger["id"])["drainRun"] == firing["run"]
+    if revoke:
+        paused = service.triggers.update(TOKEN, trigger["id"], {"paused": True})
+        assert paused["pausedReason"] == "PAUSED_BY_CALLER" and "drainRun" not in paused
+    monkeypatch.setenv("ORCHEO_DSN", os.environ["ORCHEO_TEST_DSN"])
+    monkeypatch.setenv("ORCHEO_WORKSPACE", service.workspace)
+    monkeypatch.setenv("ORCHEO_STATE_DIR", str(service.storage.directory))
     worker = Worker(service, synthetic=True)
     with worker.ownership():
         app = create_app(BrokerSettings(os.environ["ORCHEO_TEST_REDIS_URL"]),
@@ -1347,19 +1357,28 @@ def test_calendar_limit_firing_executes_through_redis(tmp_path):
         app.conf.broker_transport_options = {
             **app.conf.broker_transport_options, "global_keyprefix": "test_" + new_id() + ":"
         }
-        publications = Publications(service.storage)
-        assert publications.publish_one(lambda *ids: send_run(app, *ids))
-        with app.connection_for_read() as conn:
-            with conn.SimpleQueue(workspace_queue(service.workspace)) as queue:
-                message = queue.get(block=False)
-                try:
-                    assert message.headers["task"] == TASK
-                    assert message.payload[0] == [service.workspace, firing["run"]]
-                    app.tasks[TASK].run(*message.payload[0])
-                finally:
-                    message.ack()
+        beat = OrcheoBeat(app=app, lazy=True)
+        monkeypatch.setattr(beat.signal, "wait", lambda *_: None)
+        try:
+            assert (beat.publications.next_due() is None) == revoke
+            beat.tick()
+            with app.connection_for_read() as conn:
+                with conn.SimpleQueue(workspace_queue(service.workspace)) as queue:
+                    if revoke:
+                        with pytest.raises(Empty):
+                            queue.get(block=False)
+                    else:
+                        message = queue.get(block=False)
+                        try:
+                            assert message.headers["task"] == TASK
+                            assert message.payload[0] == [service.workspace, firing["run"]]
+                            app.tasks[TASK].run(*message.payload[0])
+                        finally:
+                            message.ack()
+        finally:
+            beat.close()
         assert not worker.run_once(firing["run"])
-    assert service.get_run(TOKEN, firing["run"])["state"] == "succeeded"
+    assert service.get_run(TOKEN, firing["run"])["state"] == ("queued" if revoke else "succeeded")
     assert service.triggers.get(TOKEN, trigger["id"])["state"] == "paused"
 
 

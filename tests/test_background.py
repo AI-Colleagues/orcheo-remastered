@@ -309,6 +309,95 @@ def test_handler_results_and_errors_do_not_reach_celery():
     assert "private" not in str(error.value)
 
 
+def test_maintenance_and_broker_logs_are_safe():
+    import logging
+
+    from orcheo.celery_app import BrokerLogFormatter, MAINTENANCE_TASK
+
+    settings = BrokerSettings("redis://private-user:private-password@localhost:6379/0")
+    seen = []
+    app = create_app(settings, maintenance_handler=lambda workspace: seen.append(workspace))
+    assert app.tasks[MAINTENANCE_TASK].run("workspace") is None
+    assert seen == ["workspace"]
+    with pytest.raises(ValueError):
+        app.tasks[MAINTENANCE_TASK].run("private@example.com")
+    disabled = create_app(settings)
+    with pytest.raises(RuntimeError, match="not enabled"):
+        disabled.tasks[MAINTENANCE_TASK].run("workspace")
+    try:
+        raise ValueError("private-password")
+    except ValueError:
+        import sys
+
+        record = logging.LogRecord(
+            "celery", logging.WARNING, "", 0,
+            "failed redis://private-user:private-password@localhost:6379/0 private-password",
+            (), sys.exc_info(),
+        )
+    output = BrokerLogFormatter(settings).format(record)
+    assert "private-user" not in output and "private-password" not in output
+
+
+@needs_db
+def test_publications_wake_and_wait_for_lease_or_resume(storage):
+    signal = ScheduleSignal(storage)
+    signal.listen()
+    publications = Publications(storage)
+    try:
+        assert publications.next_due() is None
+        run_id = insert_run(storage)
+        notices = list(signal.conn.notifies(timeout=2, stop_after=1))
+        assert len(notices) == 1 and notices[0].payload == ""
+        assert publications.next_due() <= datetime.now(timezone.utc)
+        lease = publications.lease()
+        assert lease[0] == run_id
+        assert publications.next_due() > datetime.now(timezone.utc)
+        publications.complete(lease, sent=True)
+        storage.pause(lambda _: "operator", True)
+        assert publications.next_due() is None
+        storage.pause(lambda _: "operator", False)
+        assert publications.next_due() > datetime.now(timezone.utc)
+    finally:
+        signal.close()
+
+
+@needs_db
+def test_idle_beat_does_not_repeat_backfill_or_maintenance_on_broker_failure(storage, monkeypatch):
+    from orcheo import celery_app
+
+    monkeypatch.setenv("ORCHEO_DSN", os.environ["ORCHEO_TEST_DSN"])
+    monkeypatch.setenv("ORCHEO_WORKSPACE", storage.workspace)
+    monkeypatch.setenv("ORCHEO_STATE_DIR", str(storage.directory))
+    app = create_app(
+        BrokerSettings("redis://127.0.0.1:6379/0"), maintenance_interval=3600
+    )
+    beat = celery_app.OrcheoBeat(app=app, lazy=True)
+    calls = []
+
+    def unavailable(*_):
+        calls.append("maintenance")
+        raise OSError("private broker details")
+
+    monkeypatch.setattr(celery_app, "send_maintenance", unavailable)
+    original = beat.publications.reconcile
+
+    def reconcile():
+        calls.append("reconcile")
+        return original()
+
+    monkeypatch.setattr(beat.publications, "reconcile", reconcile)
+    waits = []
+    monkeypatch.setattr(beat.signal, "wait", lambda when: waits.append(when))
+    try:
+        beat.tick()
+        beat.tick()
+        assert calls == ["reconcile", "maintenance"]
+        assert len(waits) == 2
+        assert 25 < (waits[0] - datetime.now(timezone.utc)).total_seconds() <= 30
+    finally:
+        beat.close()
+
+
 @needs_db
 def test_beat_uses_due_callback_after_restart(storage, monkeypatch):
     from orcheo.celery_app import OrcheoBeat
@@ -334,12 +423,13 @@ def test_beat_uses_due_callback_after_restart(storage, monkeypatch):
     try:
         assert beat.tick() == 0
         assert fired == [storage.workspace]
-        assert waits == [(due[0], {"limit": 2})]
+        assert len(waits) == 1
+        assert timedelta(seconds=25) < waits[0][0] - now <= timedelta(seconds=31)
         # A busy leader or a failed firing can leave a schedule overdue.
         # The next tick waits for a signal or bounded retry instead of spinning.
         due[0] = now - timedelta(seconds=1)
         app.orcheo_schedule_handler = lambda *_: None
         assert beat.tick() == 0
-        assert waits[-1] == (None, {"limit": 2})
+        assert timedelta(seconds=1) < waits[-1][0] - now <= timedelta(seconds=3)
     finally:
         beat.close()

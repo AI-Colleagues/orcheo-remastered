@@ -34,6 +34,48 @@ else:
 
 
 @needs_database
+def test_maintenance_task_expires_once_even_while_paused(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    from orcheo.celery_app import MAINTENANCE_TASK
+    from test_service import work
+
+    service, _, _ = environment(tmp_path)
+    published = publish(service)
+    compatibility(service)
+    run, _, _ = submit(service, published)
+    work(service)
+    service.retention_seconds = 0
+    old = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
+    with service.storage.transaction(write=True) as (conn, _, _):
+        conn.execute("UPDATE events SET created=%s WHERE workspace_id=%s", (old, service.workspace))
+        conn.execute(
+            "INSERT INTO firings(workspace_id,trigger_id,key,record,created) "
+            "VALUES (%s,'test','old','{}',%s)", (service.workspace, old),
+        )
+    service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), True)
+    worker = Worker(service, synthetic=True)
+    with worker.ownership():
+        app = workflow_tasks.worker_app(service, worker)
+        task = app.tasks[MAINTENANCE_TASK]
+        with pytest.raises(RuntimeError, match="Maintenance failed"):
+            task.run("another_workspace")
+        assert "payloadExpired" not in service.get_run(TOKEN, run["id"])
+        task.run(service.workspace)
+        assert service.get_run(TOKEN, run["id"])["payloadExpired"]
+        with service.storage.transaction() as (_, state, _):
+            head = state["committed"]["number"]
+        with service.storage.transaction() as (conn, _, _):
+            for table in ("events", "firings"):
+                assert not conn.execute(
+                    f"SELECT 1 FROM {table} WHERE workspace_id=%s", (service.workspace,)
+                ).fetchone()
+        task.run(service.workspace)
+        with service.storage.transaction() as (_, state, _):
+            assert state["committed"]["number"] == head
+
+
+@needs_database
 @pytest.mark.skipif(
     not os.environ.get("ORCHEO_TEST_REDIS_URL"), reason="requires disposable Redis"
 )
@@ -167,7 +209,7 @@ def test_broker_failure_leaves_intent_and_restart_republishes(tmp_path):
 @needs_database
 def test_scheduler_shares_the_legacy_lock_and_fires_once(tmp_path, monkeypatch):
     from orcheo.compiler import approval
-    from orcheo.triggers import Scheduler
+    from orcheo.triggers import ScheduleOwner
     from test_service import RECIPE
 
     service, _, _ = environment(tmp_path)
@@ -179,7 +221,7 @@ def test_scheduler_shares_the_legacy_lock_and_fires_once(tmp_path, monkeypatch):
     monkeypatch.setattr(workflow_tasks, "configured_service", lambda: service)
     due = next_schedule(service.storage)
     clock.moment = due
-    legacy = Scheduler(service, clock=clock)
+    legacy = ScheduleOwner(service, clock=clock)
     try:
         assert legacy.leader()
         assert workflow_tasks.workflow_schedule_handler(service.storage, due) == []
@@ -216,144 +258,31 @@ def test_interrupted_target_is_unknown_and_redelivery_cannot_claim_it(tmp_path):
 
 
 @needs_database
-def test_beat_cleans_while_paused_and_publishes_after_resume(tmp_path, monkeypatch):
-    from datetime import datetime, timedelta, timezone
-    from types import SimpleNamespace
-
-    from psycopg.types.json import Jsonb
-
+def test_beat_publishes_maintenance_while_paused_and_resumes_dispatch(tmp_path, monkeypatch):
     from orcheo import celery_app
 
     service, _, _ = environment(tmp_path)
     published = publish(service)
     compatibility(service)
-    finished, _, _ = submit(service, published)
-    later, _, _ = submit(service, published)
     queued, _, _ = submit(service, published)
-    worker = Worker(service, synthetic=True)
-    with worker.ownership():
-        assert worker.run_once(finished["id"])
-        assert worker.run_once(later["id"])
-    old = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
-    with service.storage.transaction(write=True) as (conn, _, _):
-        conn.execute(
-            "UPDATE runs SET record=record || %s WHERE workspace_id=%s AND id=%s",
-            (Jsonb({"finished": old}), service.workspace, finished["id"]),
-        )
     admin = lambda conn: service.authorize(conn, TOKEN, "administer")  # noqa: E731
     service.storage.pause(admin, True)
     monkeypatch.setenv("ORCHEO_DSN", os.environ["ORCHEO_TEST_DSN"])
     monkeypatch.setenv("ORCHEO_WORKSPACE", service.workspace)
     monkeypatch.setenv("ORCHEO_STATE_DIR", str(service.storage.directory))
-    monkeypatch.setattr(workflow_tasks, "configured_service", lambda: service)
-    clock = [0]
-    monkeypatch.setattr(celery_app, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     sent = []
-    monkeypatch.setattr(celery_app, "send_run", lambda app, *ids: sent.append(ids))
-    app = celery_app.create_app(cleanup_handler=workflow_tasks.workflow_cleanup_handler)
+    monkeypatch.setattr(celery_app, "send_run", lambda app, *ids: sent.append(("run", *ids)))
+    monkeypatch.setattr(celery_app, "send_maintenance", lambda app, workspace: sent.append(("maintenance", workspace)))
+    app = celery_app.create_app(maintenance_interval=celery_app.MAINTENANCE_SECONDS)
     beat = celery_app.OrcheoBeat(app=app, lazy=True)
     monkeypatch.setattr(beat.signal, "wait", lambda *args, **kwargs: None)
     try:
         beat.tick()
-        with service.storage.transaction() as (conn, _, _):
-            record = service.run_record(conn, finished["id"])
-            assert record["payloadExpired"] and "inputs" not in record
-            intent = conn.execute(
-                "SELECT attempts FROM run_publications WHERE workspace_id=%s AND run_id=%s",
-                (service.workspace, queued["id"]),
-            ).fetchone()
-            assert intent == {"attempts": 0}
-        assert sent == []
+        assert sent == [("maintenance", service.workspace)]
         assert service.get_run(TOKEN, queued["id"])["state"] == "queued"
-        # A second payload becomes eligible after startup, while still paused.
-        with service.storage.transaction(write=True) as (conn, _, _):
-            conn.execute(
-                "UPDATE runs SET record=record || %s WHERE workspace_id=%s AND id=%s",
-                (Jsonb({"finished": old}), service.workspace, later["id"]),
-            )
-        clock[0] = 3599
-        beat.tick()
-        with service.storage.transaction() as (conn, _, _):
-            assert "inputs" in service.run_record(conn, later["id"])
-        clock[0] = 3600
-        beat.tick()
-        with service.storage.transaction() as (conn, _, _):
-            record = service.run_record(conn, later["id"])
-            assert record["payloadExpired"] and "inputs" not in record
-        assert sent == []
         service.storage.pause(admin, False)
         beat.tick()
-        assert sent == [(service.workspace, queued["id"])]
-    finally:
-        beat.close()
-
-
-@needs_database
-def test_beat_expires_history_after_startup_while_worker_is_idle(tmp_path, monkeypatch):
-    from datetime import datetime, timedelta, timezone
-    from types import SimpleNamespace
-
-    from psycopg.types.json import Jsonb
-
-    from orcheo import celery_app
-
-    service, _, _ = environment(tmp_path)
-    published = publish(service)
-    compatibility(service)
-    run, _, _ = submit(service, published)
-    monkeypatch.setenv("ORCHEO_DSN", os.environ["ORCHEO_TEST_DSN"])
-    monkeypatch.setenv("ORCHEO_WORKSPACE", service.workspace)
-    monkeypatch.setenv("ORCHEO_STATE_DIR", str(service.storage.directory))
-    monkeypatch.setattr(workflow_tasks, "configured_service", lambda: service)
-    clock = [0]
-    monkeypatch.setattr(celery_app, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    calls = []
-
-    def cleanup(storage):
-        calls.append(clock[0])
-        if len(calls) == 2:
-            raise OSError("temporary failure")
-        workflow_tasks.workflow_cleanup_handler(storage)
-
-    app = celery_app.create_app(cleanup_handler=cleanup)
-    beat = celery_app.OrcheoBeat(app=app, lazy=True)
-    monkeypatch.setattr(beat.signal, "wait", lambda *args, **kwargs: None)
-    worker = Worker(service, synthetic=True)
-    try:
-        with worker.ownership():
-            assert worker.run_once(run["id"])
-            beat.tick()  # Startup cleanup; the worker then remains idle.
-            old = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
-            with service.storage.transaction(write=True) as (conn, _, _):
-                conn.execute(
-                    "UPDATE runs SET record=record || %s WHERE workspace_id=%s AND id=%s",
-                    (Jsonb({"finished": old}), service.workspace, run["id"]),
-                )
-                conn.execute(
-                    "UPDATE events SET created=%s WHERE workspace_id=%s", (old, service.workspace),
-                )
-                conn.execute(
-                    "INSERT INTO firings(workspace_id,trigger_id,key,record,created) "
-                    "VALUES (%s,'test','old','{}',%s)", (service.workspace, old),
-                )
-            clock[0] = 3599
-            beat.tick()
-            assert calls == [0]
-            clock[0] = 3600
-            beat.tick()  # Failed cleanup remains due for a bounded retry.
-            clock[0] = 3629
-            beat.tick()
-            assert calls == [0, 3600]
-            clock[0] = 3630
-            beat.tick()
-            assert calls == [0, 3600, 3630]
-            with service.storage.transaction() as (conn, _, _):
-                record = service.run_record(conn, run["id"])
-                assert record["payloadExpired"] and "inputs" not in record and "outputs" not in record
-                for table in ("events", "firings"):
-                    assert not conn.execute(
-                        f"SELECT 1 FROM {table} WHERE workspace_id=%s", (service.workspace,),
-                    ).fetchone()
+        assert sent[-1] == ("run", service.workspace, queued["id"])
     finally:
         beat.close()
 

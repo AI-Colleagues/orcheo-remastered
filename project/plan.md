@@ -1096,3 +1096,15 @@ delivery history.
       resource notifications with authorization checks.
 - [x] Verify restart, scheduling, actor isolation and notification behavior on
       disposable PostgreSQL and Redis. See the acceptance report.
+
+## ORCH-130 · Celery background maintenance
+
+2026-12-28. Beat publishes idempotent retention tasks to the workspace worker.
+The worker owns the history fence while pruning expired records. Schedule
+notifications and due deadlines wake Beat, with a bounded rescan for missed
+notifications.
+
+- [x] Move retention to an ID-only worker task and verify paused execution,
+      broker failures, restart and schedule wakeups on disposable services.
+- [x] Add Redis health checks and document broker isolation, recovery and
+      operator procedures. See the acceptance report.

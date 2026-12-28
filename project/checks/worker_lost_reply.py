@@ -23,7 +23,7 @@ def main():
         return original(session, request_id, qualified, contract)
 
     StdioSession.call_result = suppress
-    Worker(local_service()).serve(once=True)
+    Worker(local_service()).probe()
 
 
 if __name__ == "__main__":

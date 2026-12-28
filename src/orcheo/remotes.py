@@ -212,16 +212,7 @@ class Credentials:
         self.lock = threading.Lock()
 
     def header(self):
-        return self.header_with_generation()[0]
-
-    def header_with_generation(self):
-        with self.lock:
-            current = self.remotes.load_credentials(self.id)
-            if self.value is None or self.value["_credentialVersion"] != current["_credentialVersion"]:
-                self.value = current
-            if self.remotes.expiring(self.value) and not self.keep():
-                self.refresh_early()
-            return "Bearer " + self.value["access"], self.value.get("_signInGeneration")
+        return self.header_with_version()[0]
 
     def header_with_version(self):
         """Capture the version used by this request, even if another updates the cache."""
@@ -233,11 +224,11 @@ class Credentials:
                 self.refresh_early()
             return "Bearer " + self.value["access"], self.value["_credentialVersion"]
 
-    def validate_header(self, authorization, generation=...):
-        """Check the prepared header against the current sign-in before sending."""
+    def validate_header(self, authorization, version=...):
+        """Check the exact prepared credential against the current sign-in."""
         current = self.remotes.load_credentials(self.id)
         if (authorization != "Bearer " + current["access"]
-                or (generation is not ... and generation != current.get("_signInGeneration"))):
+                or (version is not ... and version != current["_credentialVersion"])):
             raise Diagnostic("MCP_VERIFICATION_INVALIDATED")
 
     def keep(self):

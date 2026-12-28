@@ -1002,7 +1002,7 @@ class HTTPSession:
         self.checked = {}
         self.call = None
         self.call_header = None
-        self.call_generation = ...
+        self.call_version = ...
         self.lock = threading.Lock()
         try:
             self.negotiate()
@@ -1063,13 +1063,13 @@ class HTTPSession:
         return self.auth.header() if self.auth is not None else None
 
     def send(self, conn, method, message, authorization, path=None, *,
-             prepared_call=False, generation=...):
+             prepared_call=False, version=...):
         """Begin one request, marking a rejected call preflight as unsent."""
         body = canonical(message) if message is not None else None
         if body is not None and len(body) > MAX_BYTES:
             raise Diagnostic("PAYLOAD_LIMIT")
         try:
-            self.validate_header(authorization, generation)
+            self.validate_header(authorization, version)
         except Diagnostic as exc:
             if prepared_call:
                 raise CallNotSent(exc) from None
@@ -1082,10 +1082,10 @@ class HTTPSession:
         except (OSError, http.client.HTTPException):
             raise Diagnostic("MCP_TRANSPORT_LOST") from None
 
-    def validate_header(self, authorization, generation=...):
+    def validate_header(self, authorization, version=...):
         validate = getattr(self.auth, "validate_header", None)
         if validate is not None:
-            validate(authorization, generation)
+            validate(authorization, version)
 
     def open(self, conn):
         """Read the status line and headers of the answer on `conn`."""
@@ -1422,11 +1422,11 @@ class HTTPSession:
             qualified: self.check_input(qualified, args)
             for qualified, args in (arguments or {}).items()
         }
-        prepared_header = getattr(self.auth, "header_with_generation", None)
+        prepared_header = getattr(self.auth, "header_with_version", None)
         if prepared_header is None:
-            self.call_header, self.call_generation = self.header(), ...
+            self.call_header, self.call_version = self.header(), ...
         else:
-            self.call_header, self.call_generation = prepared_header()
+            self.call_header, self.call_version = prepared_header()
         self.call = self.connect()
 
     def prepared_header(self):
@@ -1474,7 +1474,7 @@ class HTTPSession:
             raise Diagnostic("MCP_SESSION_DEADLINE")
         # The worker holds the workspace lock through the send. A disconnect
         # committed since prepare must invalidate even an already prepared header.
-        self.validate_header(self.call_header, self.call_generation)
+        self.validate_header(self.call_header, self.call_version)
 
     def send_call(self, qualified, args):
         """Begin sending on the prepared connection. A rejected header
@@ -1489,7 +1489,7 @@ class HTTPSession:
         conn.deadline = self.until()
         try:
             self.send(conn, "POST", message, self.call_header, prepared_call=True,
-                      generation=self.call_generation)
+                      version=self.call_version)
         except BaseException:
             conn.close()
             raise

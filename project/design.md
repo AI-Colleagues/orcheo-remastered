@@ -2888,7 +2888,10 @@ and token rotation assign a fresh credential ID even when tokens are reused.
 Refresh and sign-in status updates compare the credential version under the
 refresh lock; writes still compare the exact stored ciphertext so a concurrent
 replacement or deletion wins. A background failure can therefore update retry
-timing without preventing an on-demand refresh after a 401. The version stays
+timing without preventing an on-demand refresh after a 401. A prepared call
+captures the same credential version and checks it at validation and immediately
+before sending. Reauthorization invalidates the prepared call even when the
+access token and disconnect generation are unchanged. The version stays
 in memory and is never exposed in records or responses.
 
 OAuth callbacks consume a session-bound state once. The callback rechecks its

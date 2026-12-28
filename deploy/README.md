@@ -1032,7 +1032,8 @@ sign-in status before signing in again.
 A background retry delay does not prevent a refused request from refreshing
 the same sign-in on demand when the provider recovers.
 
-If a refresh replaces the prepared credential before the HTTP request starts,
+If a refresh or reauthorization replaces the prepared credential before the
+HTTP request starts,
 the step fails with `MCP_VERIFICATION_INVALIDATED` and `sent: false`. Submit a
 new run after the sign-in is ready. If a write may have been sent and its
 outcome is `unknown`, check the destination before submitting another run.

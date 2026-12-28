@@ -287,7 +287,7 @@ def test_cached_headers_are_fenced_at_send_after_disconnect(setup, monkeypatch):
     # Avoid network negotiation. Exercise the real final dispatch and send gates.
     monkeypatch.setattr(HTTPSession, "negotiate", lambda self: None)
     session = HTTPSession("https://example.test/mcp", auth)
-    session.call_header, session.call_generation = auth.header_with_generation()
+    session.call_header, session.call_version = auth.header_with_version()
     session.expected = {"tracker.read": "fingerprint"}
     session.tools = {"read": {}}
     session.checked = {"tracker.read": digest({})}
@@ -366,6 +366,65 @@ def test_late_401_preserves_replacement_with_same_access(
     assert remotes.load_credentials("connection")["refresh"] == "replacement-refresh"
 
 
+@pytest.mark.parametrize("replace_at", ["validate", "send"])
+def test_prepared_write_fences_same_access_reauthorization(setup, monkeypatch, replace_at):
+    remotes, store, _, _, value = setup
+    store.generations["connection"] = "unchanged"
+    original = {**value, "_signInGeneration": "unchanged", "_credentialId": "first"}
+    remotes.put("connection", original)
+    auth = Credentials(remotes, "connection")
+    monkeypatch.setattr(HTTPSession, "negotiate", lambda self: None)
+    session = HTTPSession("https://example.test/mcp", auth)
+    session.subscribed = True
+    monkeypatch.setattr(session, "current", lambda: True)
+    monkeypatch.setattr(session, "check_input", lambda *args: digest({}))
+    wire = []
+    conn = SimpleNamespace(request=lambda *args: wire.append(args), close=lambda: None)
+    monkeypatch.setattr(session, "connect", lambda: conn)
+    session.prepare({}, {"tracker.write": {}})
+    session.tools = {"write": {}}
+    session.expected = {"tracker.write": "fingerprint"}
+
+    def replace():
+        # Ordinary reauthorization can reuse the access token without a disconnect.
+        remotes.put("connection", {**original, "_credentialId": "second",
+                                   "refresh": "replacement-refresh"})
+        assert auth.header() == session.call_header
+
+    if replace_at == "validate":
+        replace()
+        with pytest.raises(Diagnostic, match="MCP_VERIFICATION_INVALIDATED"):
+            session.validate_call("tracker.write", {})
+    else:
+        session.validate_call("tracker.write", {})
+        replace()
+        from orcheo.remote import CallNotSent
+
+        with pytest.raises(CallNotSent, match="MCP_VERIFICATION_INVALIDATED"):
+            session.send_call("tracker.write", {})
+    assert wire == []
+
+
+def test_prepared_write_allows_retry_metadata_change(setup, monkeypatch):
+    remotes, _, _, _, value = setup
+    auth = Credentials(remotes, "connection")
+    monkeypatch.setattr(HTTPSession, "negotiate", lambda self: None)
+    session = HTTPSession("https://example.test/mcp", auth)
+    session.subscribed = True
+    monkeypatch.setattr(session, "current", lambda: True)
+    monkeypatch.setattr(session, "check_input", lambda *args: digest({}))
+    wire = []
+    conn = SimpleNamespace(request=lambda *args: wire.append(args), close=lambda: None)
+    monkeypatch.setattr(session, "connect", lambda: conn)
+    session.prepare({}, {"tracker.write": {}})
+    session.tools = {"write": {}}
+    session.expected = {"tracker.write": "fingerprint"}
+    remotes.put("connection", {**value, "_refreshRetry": {"attempt": 1, "after": 1400}})
+    session.validate_call("tracker.write", {})
+    session.send_call("tracker.write", {})
+    assert len(wire) == 1
+
+
 @pytest.mark.parametrize("rotate_before_send", [True, False])
 def test_write_preflight_rotation_and_possible_send_are_distinguished(
     setup, monkeypatch, rotate_before_send
@@ -376,7 +435,7 @@ def test_write_preflight_rotation_and_possible_send_are_distinguished(
     auth = Credentials(remotes, "connection")
     monkeypatch.setattr(HTTPSession, "negotiate", lambda self: None)
     session = HTTPSession("https://example.test/mcp", auth)
-    session.call_header, session.call_generation = auth.header_with_generation()
+    session.call_header, session.call_version = auth.header_with_version()
     session.expected = {"tracker.write": "fingerprint"}
     session.tools = {"write": {}}
     session.checked = {"tracker.write": digest({})}

@@ -265,6 +265,7 @@ AI agents can use the same authoring and operating steps as MCP tools:
     worker.add_argument(
         "--synthetic", action="store_true", help="Controlled test processes only"
     )
+    sub(commands, "beat", "Publish queued runs and fire due schedules")
     build = sub(commands, "build-digest", "Hash reviewed server build artifacts")
     build.add_argument("profile")
     mcp = sub(
@@ -649,9 +650,13 @@ def command(args):
             raise Diagnostic("INVALID_PORT", exit_code=2)
         serve(service, port=port, synthetic=args.synthetic)
     if name == "worker":
-        from .worker import Worker
+        from .workflow_tasks import serve_worker
 
-        Worker(service, synthetic=args.synthetic).serve(once=args.once)
+        serve_worker(service, synthetic=args.synthetic, once=args.once)
+    if name == "beat":
+        from .workflow_tasks import serve_beat
+
+        serve_beat()
     return {}, [], 0
 
 

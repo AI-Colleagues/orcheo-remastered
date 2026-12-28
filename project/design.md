@@ -1448,6 +1448,35 @@ synthetic acceptance scenarios.
 
 ### Remote servers
 
+#### Mailbox binding checks (offline component)
+
+`mailbox_binding.py` provides pure, typed checks for the future mailbox
+integration described in the [proposed adapter contract](email-adapter-contract.md).
+Enrollment compares a server-owned connection with a binding obtained through
+an authenticated adapter control plane. When updating a connection, the caller
+must load its prior record, including disabled records; changing its workspace,
+immutable mailbox or HTTPS origin requires a new connection ID. Dispatch compares
+the revision pin with the current connection and a fresh trusted adapter binding.
+It checks both the Orcheo connection policy version and the separate adapter
+policy version, and rejects missing, disabled, revoked, mismatched and stale
+records. A changed adapter policy or reactivation also requires a changed
+connection policy version. The integration must prevent reuse of historical
+versions. Origin comparison accepts HTTPS origins only, normalizing host case,
+the default port and a trailing slash. Paths, credentials, queries and fragments
+are invalid. Diagnostics contain only a fixed code and reason, never input values.
+The internal `MAILBOX_BINDING_INVALID` code uses the reasons `missing`, `invalid`,
+`revoked`, `mismatch`, `stale` and `retarget`. It is not exposed by an API,
+console or agent tool yet.
+
+These functions do not establish trust in their inputs. Future integration must
+authenticate the adapter binding, verify token uniqueness and endpoint identity,
+persist protected metadata and immutable connection identity, authorize operator
+enrollment, create pins only from trusted records, and recognize and reject
+unbound access through generic remote connections. It must enforce fresh checks
+at dispatch with revocation fencing on both sides. No enrollment, transport,
+credential handling, provider operation or dispatch path currently calls these
+checks. Existing generic remote connections do not grant mailbox authorization.
+
 A remote server skips curation. Its provider runs and changes it, so there
 is no build to pin, sandbox or contract-test. The
 [requirements](requirements.md#scope-decisions) record the decision to
@@ -2567,6 +2596,7 @@ that introduces it.
 | `CONNECTION_REMOVED` | The connection was removed from the workspace, for good. |
 | `INVALID_CONNECTION_CONFIG` | The connections file doesn't have the required shape. |
 | `INVALID_CONNECTION_POLICY` | A connection's policy isn't valid for its package. |
+| `MAILBOX_BINDING_INVALID` | A future mailbox binding failed the offline identity, policy or revocation check; the reason contains no input values. |
 | `INVALID_NEW_CONNECTION_ID` | A new connection's ID doesn't carry the current epoch. |
 | `CONNECTION_PACKAGE_IMMUTABLE` | A connection can't change its package. |
 | `SERVER_BUILD_APPROVAL_REQUIRED` | A connection's server build changes only through approval. |

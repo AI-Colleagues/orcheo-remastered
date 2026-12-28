@@ -1058,3 +1058,13 @@ Implementation remains deferred to separate slices after this design review.
       tests.
 - [ ] Evaluate legacy scheduling and a direct facade separately. Deferred
       2026-12-28 pending the workflow-based integration.
+
+## ORCH-126 · Mailbox binding validation
+
+2026-12-28: Implemented the offline validator for server-owned mailbox
+connections, trusted adapter bindings and revision pins. Synthetic tests cover
+identity, origin, both policy versions, revocation and safe diagnostics.
+The [design](design.md#mailbox-binding-checks-offline-component) describes the
+trust boundary. Adapter authentication, protected storage, operator enrollment,
+generic connection exclusion and dispatch fencing remain deferred to the
+integration slice; no mailbox can be enrolled or called through this component.

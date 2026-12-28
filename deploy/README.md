@@ -829,6 +829,12 @@ in to and changed in the console's Connections page; agents can find and
 use their tools but can't change them. One can also be declared from the
 host, as below, and then signed in to there.
 
+The offline mailbox binding checks are not connected to enrollment or dispatch.
+Adding a generic remote connection does not authorize mailbox access. Do not
+enable a mailbox adapter until its protected enrollment, revocation and dispatch
+checks described in the [proposed adapter contract](../project/email-adapter-contract.md)
+are integrated.
+
 Set `ORCHEO_CREDENTIAL_KEY` in the workspace's environment file first, and
 restart the API and worker. It encrypts sign-ins and access tokens, kept
 apart from the payload key; back it up with it. The host needs outbound

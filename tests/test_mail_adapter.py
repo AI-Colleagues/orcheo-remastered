@@ -208,7 +208,7 @@ def test_waiting_policy_change_closes_admission(mail_grants, mutation, keyed):
         running = pool.submit(grants.call, TOKEN, Blocking(), name, args)
         try:
             assert started.wait(5)
-            # Provider I/O must not hold the SQLite transaction.
+            # Provider I/O must not hold a database transaction.
             with grants.transaction() as db:
                 assert db.execute("SELECT 1").fetchone() == (1,)
             changing = pool.submit(change)

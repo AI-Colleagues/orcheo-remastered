@@ -58,7 +58,7 @@ const MESSAGES = {
   INVALID_REQUEST: ["The server rejected the request as malformed"],
   INVALID_REQUEST_KEY: ["Invalid request key", "Request keys have the form <epoch>:<32 hex characters>."],
   INVALID_RESPONSE: ["Unexpected response", "The server's reply wasn't a valid Orcheo API envelope."],
-  INVALID_SCHEDULE: ["Invalid schedule", "Use a five-field cron expression and an IANA timezone such as Europe/Amsterdam."],
+  INVALID_SCHEDULE: ["Invalid schedule", "Check the calendar rule and timezone. If evaluation reached its limit, edit the schedule with a new start."],
   INVALID_TRIGGER: ["That change doesn't fit this trigger", "Schedules take cron settings and webhooks take webhook settings."],
   INVALID_WEBHOOK: ["Invalid webhook settings", "Check the highlighted setting: header names, JSON pointers and conditions."],
   INVALID_WRITE_APPROVAL: ["Invalid write approval"],

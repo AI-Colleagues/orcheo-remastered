@@ -16,6 +16,15 @@ LEASE_SECONDS = 30
 RUN_ID = re.compile(r"run_[0-9a-f]{32}\Z")
 WORKSPACE_ID = re.compile(r"[A-Za-z0-9_-]+\Z")
 
+# Both publication and claiming use the same eligibility rule. A schedule
+# paused by the evaluation bound may drain its one already accepted firing.
+# An explicit pause revokes that exception.
+TRIGGER_ELIGIBLE = """(r.record->>'trigger' IS NULL OR EXISTS (
+    SELECT 1 FROM triggers t WHERE t.workspace_id=r.workspace_id
+      AND t.id=r.record->>'trigger' AND (t.record->>'state'='active'
+        OR (t.record->>'state'='paused' AND t.record->>'pausedReason'='INVALID_SCHEDULE'
+            AND t.record->>'drainRun'=r.id))))"""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS run_publications (
     workspace_id text NOT NULL, run_id text NOT NULL,
@@ -155,14 +164,12 @@ class Publications:
     def _candidate(self, conn):
         # Paused triggers wait without filling the broker with messages.
         return conn.execute(
-            """SELECT p.run_id FROM run_publications p JOIN runs r
+            f"""SELECT p.run_id FROM run_publications p JOIN runs r
                  ON r.workspace_id=p.workspace_id AND r.id=p.run_id
                WHERE p.workspace_id=%s AND r.record->>'state'='queued'
                  AND p.next_attempt <= clock_timestamp()
                  AND (p.lease_until IS NULL OR p.lease_until <= clock_timestamp())
-                 AND (r.record->>'trigger' IS NULL OR EXISTS (
-                   SELECT 1 FROM triggers t WHERE t.workspace_id=r.workspace_id
-                     AND t.id=r.record->>'trigger' AND t.record->>'state'='active'))
+                 AND {TRIGGER_ELIGIBLE}
                ORDER BY p.next_attempt, p.run_id LIMIT 1""", (self.workspace,),
         ).fetchone()
 

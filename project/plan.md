@@ -1108,3 +1108,11 @@ notifications.
       broker failures, restart and schedule wakeups on disposable services.
 - [x] Add Redis health checks and document broker isolation, recovery and
       operator procedures. See the acceptance report.
+
+
+## ORCH-131 · Fence remote sign-in completion
+
+- [x] Fence OAuth callbacks and token replacement against disconnect and
+      removal. Invalidate older pending attempts and preserve a sign-in
+      started after disconnect. Verify with a synthetic provider and
+      deterministic concurrent PostgreSQL tests.

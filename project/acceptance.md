@@ -302,3 +302,20 @@ Chromium, platform-specific checks and opt-in physical restore drills.
 The LangGraph semantics check passed all 9 tests. Ruff F/E9 and the diff check
 passed. The focused workflow and background suites passed 22 tests.
 CI covers the documented Linux and restore prerequisites.
+
+
+## ORCH-131 · Remote sign-in completion fencing
+
+On 2026-12-28, the locked Python 3.12 suite passed 955 tests, skipped 75 and
+deselected one on disposable PostgreSQL 17.12 and Redis 7 containers bound to
+loopback. The environment example shell test was deselected to avoid reading
+environment files. Skips include Chromium, platform-specific checks and opt-in
+physical restore drills. The LangGraph semantics check passed all 9 tests,
+Ruff F/E9 and the diff check passed, and 11 focused concurrent OAuth and
+refresh tests passed.
+
+The synthetic provider tests pause an issued authorization-code exchange
+while disconnect, removal or a newer sign-in proceeds. They verify canceled
+credentials cannot return, newer grants survive, and re-enabling during cleanup
+cannot use the disconnected generation. Discovery and static-token replacement
+are also tested across disconnect.

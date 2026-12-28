@@ -2820,8 +2820,23 @@ per-workspace, per-connection PostgreSQL session advisory lock with background
 refresh. Provider requests run outside workspace transactions. An encrypted
 compare-and-swap persists the access and rotated refresh tokens together
 without overwriting a replacement or deleted sign-in. Disconnect disables the
-connection first, then waits for the refresh lock and revokes and deletes the
-latest credentials. A late refusal cannot invalidate a newer sign-in.
+connection and invalidates pending sign-ins in the same workspace transaction.
+It then waits for the refresh lock and revokes and deletes the disconnected
+generation's latest credentials. A sign-in started after disconnect can
+complete while cleanup waits and is preserved. A late refusal cannot invalidate
+a newer sign-in.
+
+OAuth callbacks consume a session-bound state once. The callback rechecks its
+pending attempt under the refresh lock and workspace transaction after the
+provider exchange. A newer attempt, disconnect or removal invalidates an
+older callback. Discovery started before disconnect cannot publish a pending
+attempt afterward. Static-token replacement checks the same disconnect
+generation after listing the server. Provider calls remain outside workspace
+transactions. The session lock also serializes token exchanges with revocation.
+A canceled exchange is revoked when no replacement credential or pending
+attempt exists, since revoking one grant can also invalidate its replacement.
+Credential use checks the disconnect generation even if the connection is
+re-enabled before cleanup finishes.
 
 An OAuth `invalid_grant`, `invalid_client` or `unauthorized_client` response
 marks the sign-in required, which administrators see on the connection.

@@ -2095,6 +2095,13 @@ def authorize(url):
     return {key: values[0] for key, values in parse_qs(urlsplit(location).query).items()}
 
 
+def store_test_credentials(remotes, connection_id, value):
+    """Adjust a synthetic credential under the same lock used by refresh."""
+    with remotes.refresh_lock(connection_id):
+        with remotes.db() as conn:
+            remotes.write_credentials(conn, connection_id, remotes.seal(value))
+
+
 def sign_in(service, connection_id, token=TOKEN):
     started = service.remotes.begin_sign_in(token, connection_id)
     answer = authorize(started["authorizationUrl"])
@@ -2388,7 +2395,7 @@ def test_tokens_refresh_before_expiry_and_once_after_a_refusal(tmp_path):
             ).fetchone()
         value = service.remotes.unseal(row["sealed"])
         value["expiresAt"] = time.time() + 5
-        service.remotes.store_credentials(added["id"], value)
+        store_test_credentials(service.remotes, added["id"], value)
         first.value = second.value = None
         with ThreadPoolExecutor(2) as pool:
             headers = list(pool.map(lambda c: c.header(), [first, second]))
@@ -2439,7 +2446,7 @@ def test_an_early_refresh_waits_out_an_outage_while_the_token_works(tmp_path):
         def expire_in(seconds):
             value = service.remotes.load_credentials(added["id"])
             value["expiresAt"] = time.time() + seconds
-            service.remotes.store_credentials(added["id"], value)
+            store_test_credentials(service.remotes, added["id"], value)
 
         def outcome():
             run = submit(service, published)
@@ -2481,7 +2488,7 @@ def test_a_token_with_no_refresh_token_is_used_until_it_runs_out(tmp_path):
             value = service.remotes.load_credentials(added["id"])
             value.pop("refresh", None)
             value["expiresAt"] = time.time() + seconds
-            service.remotes.store_credentials(added["id"], value)
+            store_test_credentials(service.remotes, added["id"], value)
 
         def outcome():
             run = submit(service, published)
@@ -2518,7 +2525,7 @@ def test_a_put_off_refresh_is_forgotten_with_its_token(tmp_path):
             return value
 
         stored = service.remotes.load_credentials(added["id"])
-        service.remotes.store_credentials(added["id"], expiring_soon(stored))
+        store_test_credentials(service.remotes, added["id"], expiring_soon(stored))
         session = Credentials(service.remotes, added["id"])
         server.refresh_outage = 503
         first = session.header()
@@ -3326,15 +3333,36 @@ def test_a_removal_while_the_provider_answers_leaves_no_sign_in(tmp_path, monkey
         started = service.remotes.begin_sign_in(TOKEN, added["id"])
         answer = authorize(started["authorizationUrl"])
         issued = service.remotes.tokens
+        answered = threading.Event()
+        removing = threading.Event()
+        resume = threading.Event()
+        cleanup = service.remotes.forget_sign_in
 
-        def removed_meanwhile(status, body):
+        def delayed_tokens(status, body):
             tokens = issued(status, body)
-            service.remotes.remove(TOKEN, added["id"])
+            answered.set()
+            assert resume.wait(10)
             return tokens
 
-        monkeypatch.setattr(service.remotes, "tokens", removed_meanwhile)
-        with pytest.raises(Diagnostic, match="CONNECTION_REMOVED"):
-            service.remotes.finish_sign_in(TOKEN, answer["state"], answer["code"])
+        def notify_cleanup(*args):
+            removing.set()
+            return cleanup(*args)
+
+        monkeypatch.setattr(service.remotes, "tokens", delayed_tokens)
+        monkeypatch.setattr(service.remotes, "forget_sign_in", notify_cleanup)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            callback = pool.submit(
+                service.remotes.finish_sign_in, TOKEN, answer["state"], answer["code"]
+            )
+            try:
+                assert answered.wait(10)
+                removal = pool.submit(service.remotes.remove, TOKEN, added["id"])
+                assert removing.wait(10)
+            finally:
+                resume.set()
+            with pytest.raises(Diagnostic, match="CONNECTION_REMOVED"):
+                callback.result(timeout=10)
+            removal.result(timeout=10)
         # The tokens the provider had just issued are revoked, not kept.
         assert set(server.access) | set(server.refresh) <= set(server.revoked)
         with service.remotes.db() as conn:
@@ -3342,3 +3370,178 @@ def test_a_removal_while_the_provider_answers_leaves_no_sign_in(tmp_path, monkey
                 "SELECT count(*) AS n FROM remote_credentials WHERE workspace_id=%s",
                 (service.workspace,),
             ).fetchone()["n"] == 0
+
+
+@needs_database
+@pytest.mark.parametrize("change", ["disconnect", "remove", "newer_sign_in"])
+def test_late_oauth_exchange_cannot_restore_or_replace_credentials(tmp_path, monkeypatch, change):
+    """The provider has issued tokens, but the callback has yet to store them."""
+    import orcheo.remotes as remote_module
+
+    service = workspace(tmp_path)
+    with RemoteServer(auth="oauth") as server:
+        connection = service.remotes.add(TOKEN, server.url, "tracker", "tracker")["id"]
+        started = service.remotes.begin_sign_in(TOKEN, connection)
+        answer = authorize(started["authorizationUrl"])
+        issued = threading.Event()
+        resume = threading.Event()
+        original_fetch = remote_module.fetch
+
+        def delayed_exchange(*args, **kwargs):
+            result = original_fetch(*args, **kwargs)
+            form = kwargs.get("form") or {}
+            if form.get("code") == answer["code"]:
+                issued.set()
+                assert resume.wait(10)
+            return result
+
+        monkeypatch.setattr(remote_module, "fetch", delayed_exchange)
+        changed = threading.Event()
+        if change in ("disconnect", "remove"):
+            method = "forget_disconnected_sign_in" if change == "disconnect" else "forget_sign_in"
+            cleanup = getattr(service.remotes, method)
+
+            def notify_cleanup(*args):
+                changed.set()
+                return cleanup(*args)
+
+            monkeypatch.setattr(service.remotes, method, notify_cleanup)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            callback = pool.submit(
+                service.remotes.finish_sign_in, TOKEN, answer["state"], answer["code"]
+            )
+            try:
+                assert issued.wait(10)
+                if change in ("disconnect", "remove"):
+                    operation = getattr(service.remotes, change)
+                    transition = pool.submit(operation, TOKEN, connection)
+                    # The connection transition commits before cleanup waits
+                    # for the provider exchange's session lock.
+                    assert changed.wait(10)
+                else:
+                    newer = service.remotes.begin_sign_in(TOKEN, connection)
+                    newer_answer = authorize(newer["authorizationUrl"])
+                    transition = pool.submit(
+                        service.remotes.finish_sign_in, TOKEN,
+                        newer_answer["state"], newer_answer["code"],
+                    )
+            finally:
+                resume.set()
+            with pytest.raises(Diagnostic, match="CONNECTION_REMOVED|SIGN_IN_EXPIRED"):
+                callback.result(timeout=10)
+            transition.result(timeout=10)
+
+        if change == "newer_sign_in":
+            replacement = service.remotes.load_credentials(connection)
+            assert replacement["access"] in server.access
+            # Revoking the obsolete exchange could revoke the replacement grant.
+            assert server.revoked == []
+        else:
+            with pytest.raises(Diagnostic, match="SIGN_IN_REQUIRED"):
+                service.remotes.load_credentials(connection)
+            # The late provider grant is discarded and revoked when possible.
+            assert len(server.revoked) == 2
+        with service.remotes.db() as conn:
+            assert conn.execute(
+                "SELECT count(*) AS n FROM remote_sign_ins WHERE workspace_id=%s AND connection_id=%s",
+                (service.workspace, connection),
+            ).fetchone()["n"] == 0
+
+
+@needs_database
+def test_discovery_started_before_disconnect_cannot_publish_an_attempt(tmp_path, monkeypatch):
+    service = workspace(tmp_path)
+    with RemoteServer(auth="oauth") as server:
+        connection = service.remotes.add(TOKEN, server.url, "tracker", "tracker")["id"]
+        discovered = threading.Event()
+        resume = threading.Event()
+        original = service.remotes.authorization_server
+
+        def delayed_discovery(*args):
+            result = original(*args)
+            discovered.set()
+            assert resume.wait(10)
+            return result
+
+        monkeypatch.setattr(service.remotes, "authorization_server", delayed_discovery)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            start = pool.submit(service.remotes.begin_sign_in, TOKEN, connection)
+            try:
+                assert discovered.wait(10)
+                service.remotes.disconnect(TOKEN, connection)
+            finally:
+                resume.set()
+            with pytest.raises(Diagnostic, match="SIGN_IN_EXPIRED"):
+                start.result(timeout=10)
+
+        # A fresh sign-in after disconnect is still allowed.
+        sign_in(service, connection)
+        assert service.remotes.load_credentials(connection)["kind"] == "oauth"
+        with service.storage.transaction() as (conn, _, _):
+            assert not service.connection(conn, connection)["enabled"]
+
+
+@needs_database
+def test_disconnect_cleanup_preserves_a_later_sign_in(tmp_path, monkeypatch):
+    service = workspace(tmp_path)
+    with RemoteServer(auth="oauth") as server:
+        connection = service.remotes.add(TOKEN, server.url, "tracker", "tracker")["id"]
+        sign_in(service, connection)
+        disconnected = threading.Event()
+        resume = threading.Event()
+        cleanup = service.remotes.forget_disconnected_sign_in
+
+        def delayed_cleanup(*args):
+            disconnected.set()
+            assert resume.wait(10)
+            return cleanup(*args)
+
+        monkeypatch.setattr(service.remotes, "forget_disconnected_sign_in", delayed_cleanup)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(service.remotes.disconnect, TOKEN, connection)
+            try:
+                assert disconnected.wait(10)
+                # Re-enabling while cleanup waits must not make the old
+                # credential usable again.
+                service.remotes.update(TOKEN, connection, {"enabled": True})
+                with pytest.raises(Diagnostic, match="SIGN_IN_REQUIRED"):
+                    service.remotes.load_credentials(connection)
+                assert service.remotes.renew(connection, None) is None
+                sign_in(service, connection)
+                replacement = service.remotes.load_credentials(connection)
+            finally:
+                resume.set()
+            assert result.result(timeout=10)["revoked"] is False
+        assert service.remotes.load_credentials(connection) == replacement
+        assert server.revoked == []
+
+
+@needs_database
+def test_token_replacement_started_before_disconnect_cannot_restore_credentials(tmp_path, monkeypatch):
+    service = workspace(tmp_path)
+    with RemoteServer(auth="token") as server:
+        connection = service.remotes.add(
+            TOKEN, server.url, "tracker", "tracker", server.static_token
+        )["id"]
+        listed = threading.Event()
+        resume = threading.Event()
+        listing = service.remotes.listing
+
+        def delayed_listing(*args):
+            result = listing(*args)
+            listed.set()
+            assert resume.wait(10)
+            return result
+
+        monkeypatch.setattr(service.remotes, "listing", delayed_listing)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(service.remotes.replace_token, TOKEN, connection, server.static_token)
+            try:
+                assert listed.wait(10)
+                service.remotes.disconnect(TOKEN, connection)
+            finally:
+                resume.set()
+            with pytest.raises(Diagnostic, match="SIGN_IN_EXPIRED"):
+                result.result(timeout=10)
+        with pytest.raises(Diagnostic, match="SIGN_IN_REQUIRED"):
+            service.remotes.load_credentials(connection)

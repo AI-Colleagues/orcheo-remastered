@@ -74,7 +74,7 @@ class MemoryRemotes(Remotes):
                 return Cursor([{**row, "record": {"enabled": self.store.enabled[args[1]]}}] if row else [])
             if q.startswith("SELECT sealed,status"):
                 row = rows.get(args[1])
-                return Cursor([row.copy()] if row else [])
+                return Cursor([{**row, "record": {"enabled": self.store.enabled.get(args[1])}}] if row else [])
             if q.startswith("SELECT sealed FROM"):
                 row = rows.get(args[1])
                 return Cursor([row.copy()] if row else [])
@@ -272,7 +272,7 @@ def test_scheduled_workflow_uses_background_rotated_sign_in(tmp_path):
         pytest.skip("requires disposable PostgreSQL")
     from orcheo.compiler import approval
     from remote_server import RemoteServer
-    from test_remote import INPUTS, RECIPE, TOKEN, publish, sign_in, steps, work, workspace
+    from test_remote import INPUTS, RECIPE, TOKEN, publish, sign_in, steps, store_test_credentials, work, workspace
     from test_triggers import Clock, at
 
     service = workspace(tmp_path)
@@ -288,7 +288,7 @@ def test_scheduled_workflow_uses_background_rotated_sign_in(tmp_path):
         })
         value = service.remotes.load_credentials(connection["id"])
         value["expiresAt"] = time.time() + 100
-        service.remotes.store_credentials(connection["id"], value)
+        store_test_credentials(service.remotes, connection["id"], value)
         service.remotes.refresh_background()
         assert server.refresh_counter == 1
         rotated = service.remotes.load_credentials(connection["id"])

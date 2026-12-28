@@ -1,6 +1,8 @@
 """Published plan diagrams use synthetic plans and a local console server."""
 from console_page import needs_node, run_page
 
+from orcheo.compiler import compile_source
+
 pytestmark = needs_node
 
 PLAN = """
@@ -61,6 +63,28 @@ report({ rejected, source: planDiagrams(attack).source });
     assert all(result["rejected"])
     assert "<script>" not in result["source"]
     assert '\n"] --> injected' not in result["source"]
+
+
+def test_compiler_accepted_long_branch_label_is_bounded(tmp_path):
+    literal = "x" * 200
+    compiled = compile_source(f'''from orcheo import StateGraph, START, END, node, state
+@node
+def first(x: str) -> str:
+    return x
+graph = StateGraph(inputs={{"x": str}})
+graph.add_node("first", first(x=state.x))
+graph.add_edge(START, "first")
+graph.add_conditional_edges("first", state.first == "{literal}", {{True: END, False: END}})
+workflow = graph.compile(name="long-label", output=state.first)
+''')
+    result = run_page(tmp_path, PLAN + '''
+const graph = planDiagrams(compiledPlan);
+report({ source: graph.source });
+''', compiledPlan=compiled.plan)
+    assert 'branch0' in result["source"]
+    assert 'state.first #61;#61;' in result["source"]
+    assert literal not in result["source"]
+    assert '#8230;' in result["source"]
 
 
 def test_selected_revision_and_fallback(tmp_path):

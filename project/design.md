@@ -1024,7 +1024,9 @@ the console assets. Each diagram renders in a sandboxed frame with an opaque
 origin, no network connections and a separate content security policy for
 Mermaid's measurement styles. Only allowlisted SVG elements and attributes
 are copied into the visible diagram. Generated IDs and escaped labels keep
-plan values out of Mermaid syntax. Each view owns and closes its message
+plan values out of Mermaid syntax. Decimal entities in SVG text are decoded
+into text nodes after parsing, including entities split across spans. Long
+labels are abbreviated for display. Each view owns and closes its message
 channels when the tab or revision changes. The main console retains its
 restrictive policy and the frame receives no session credentials.
 

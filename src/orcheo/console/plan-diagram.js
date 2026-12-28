@@ -14,7 +14,9 @@ function object(value) {
 
 // Mermaid's decimal entities keep punctuation and markup out of its grammar.
 function label(value) {
-  return Array.from(String(value).slice(0, 180), (char) =>
+  const chars = Array.from(String(value));
+  const bounded = chars.length > 180 ? [...chars.slice(0, 179), "…"] : chars;
+  return bounded.map((char) =>
     /[a-zA-Z0-9 _.-]/.test(char) ? char : `#${char.codePointAt(0)};`).join("");
 }
 
@@ -27,7 +29,7 @@ function stateLabel(expr) {
 function testLabel(test) {
   requireShape(object(test) && ["eq", "ne"].includes(test.op) && "right" in test);
   const right = JSON.stringify(test.right);
-  requireShape(typeof right === "string" && right.length <= 180);
+  requireShape(typeof right === "string");
   return `${stateLabel(test.left)} ${test.op === "eq" ? "==" : "!="} ${right}`;
 }
 

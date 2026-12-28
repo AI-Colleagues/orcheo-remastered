@@ -9,6 +9,13 @@ from playwright.sync_api import sync_playwright
 from orcheo.api import CONSOLE_POLICY, DIAGRAM_POLICY, create_server
 
 
+def svg_labels(frame):
+    # Mermaid puts wrapped lines in separate tspans without a separating space.
+    return frame.locator("svg text").evaluate_all(
+        'elements => elements.map(el => Array.from(el.children, row => row.textContent).join(" "))'
+    )
+
+
 @pytest.fixture
 def diagram_server():
     server = create_server(SimpleNamespace(workspace="default"), port=0)
@@ -54,7 +61,7 @@ def test_mermaid_renders_in_sandbox_and_replaces_old_revision(diagram_server):
                 steps: { first: leaf, yes: leaf, no: leaf },
                 graph: {
                   edges: [{ from: "__start__", to: "first" }, { from: "yes", to: "__end__" }, { from: "no", to: "__end__" }],
-                  branches: [{ from: "first", test: { op: "eq", left: { $state: ["first", "status"] }, right: '<script>alert(1)</script>' }, true: "yes", false: "no" }],
+                  branches: [{ from: "first", test: { op: "ne", left: { $state: ["first", "status"] }, right: "ok" }, true: "yes", false: "no" }],
                 },
               });
               old.dispose();
@@ -63,12 +70,43 @@ def test_mermaid_renders_in_sandbox_and_replaces_old_revision(diagram_server):
             frame = page.frame_locator("iframe")
             frame.locator("svg").wait_for(timeout=20000)
             assert "first" in frame.locator("svg").text_content()
+            assert "first · demo.read · read" in svg_labels(frame)
+            assert 'state.first.status != "ok"' in svg_labels(frame)
             assert "oldstep" not in frame.locator("svg").text_content()
             assert frame.locator("svg script, svg foreignObject, svg a").count() == 0
             assert page.locator("iframe").get_attribute("sandbox") == "allow-scripts"
             response = page.request.get(f"{diagram_server}/ui/diagram-frame.html")
             assert response.headers["content-security-policy"] == DIAGRAM_POLICY
             assert response.headers["x-frame-options"] == "SAMEORIGIN"
+            page.evaluate("""async () => {
+              const { diagramView } = await import("./diagram-view.js");
+              const leaf = { tool: "demo.read", effect: "read" };
+              const plan = {
+                version: 1, route: ["first", "yes", "no"], steps: { first: leaf, yes: leaf, no: leaf },
+                graph: {
+                  edges: [{ from: "__start__", to: "first" }, { from: "yes", to: "__end__" }, { from: "no", to: "__end__" }],
+                  branches: [{ from: "first", test: { op: "eq", left: { $state: ["first", "status"] }, right: '<script>&#60;</script>' }, true: "yes", false: "no" }],
+                },
+              };
+              document.body.replaceChildren(diagramView(plan).element);
+            }""")
+            frame.locator("svg").wait_for(timeout=20000)
+            assert any('<script>&#60;</script>' in text for text in frame.locator("svg text").all_text_contents())
+            assert frame.locator("svg script, svg foreignObject, svg a").count() == 0
+            page.evaluate("""async () => {
+              const { diagramView } = await import("./diagram-view.js");
+              const leaf = { tool: "demo.read", effect: "read" };
+              const plan = {
+                version: 1, route: ["first", "yes", "no"], steps: { first: leaf, yes: leaf, no: leaf },
+                graph: {
+                  edges: [{ from: "__start__", to: "first" }, { from: "yes", to: "__end__" }, { from: "no", to: "__end__" }],
+                  branches: [{ from: "first", test: { op: "eq", left: { $state: ["first"] }, right: "x".repeat(200) }, true: "yes", false: "no" }],
+                },
+              };
+              document.body.replaceChildren(diagramView(plan).element);
+            }""")
+            frame.locator("svg").wait_for(timeout=20000)
+            assert any("state.first ==" in text and "…" in text for text in frame.locator("svg text").all_text_contents())
             page.evaluate("""async () => {
               const { diagramView } = await import("./diagram-view.js");
               const leaf = { tool: "demo.read", effect: "read" };

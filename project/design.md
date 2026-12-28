@@ -2551,6 +2551,7 @@ that introduces it.
 | `CONNECTION_REMOVED` | The connection was removed from the workspace, for good. |
 | `INVALID_CONNECTION_CONFIG` | The connections file doesn't have the required shape. |
 | `INVALID_CONNECTION_POLICY` | A connection's policy isn't valid for its package. |
+| `MAILBOX_BINDING_INVALID` | A future mailbox binding failed the offline identity, policy or revocation check; the reason contains no input values. |
 | `INVALID_NEW_CONNECTION_ID` | A new connection's ID doesn't carry the current epoch. |
 | `CONNECTION_PACKAGE_IMMUTABLE` | A connection can't change its package. |
 | `SERVER_BUILD_APPROVAL_REQUIRED` | A connection's server build changes only through approval. |

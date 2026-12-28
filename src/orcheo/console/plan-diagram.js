@@ -1,0 +1,135 @@
+// Convert the compiler's plan into Mermaid flowcharts. Only generated IDs and
+// quoted, escaped labels enter Mermaid. Each child has its own diagram.
+const NAME = /^[a-z][a-z0-9_]{0,63}$/;
+const START = "__start__";
+const END = "__end__";
+
+function requireShape(condition) {
+  if (!condition) throw new Error("Unsupported plan");
+}
+
+function object(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// Mermaid's decimal entities keep punctuation and markup out of its grammar.
+function label(value) {
+  return Array.from(String(value).slice(0, 180), (char) =>
+    /[a-zA-Z0-9 _.-]/.test(char) ? char : `#${char.codePointAt(0)};`).join("");
+}
+
+function stateLabel(expr) {
+  requireShape(object(expr) && Array.isArray(expr.$state) && expr.$state.length > 0);
+  requireShape(expr.$state.every((part) => typeof part === "string" || Number.isSafeInteger(part)));
+  return "state." + expr.$state.join(".");
+}
+
+function testLabel(test) {
+  requireShape(object(test) && ["eq", "ne"].includes(test.op) && "right" in test);
+  const right = JSON.stringify(test.right);
+  requireShape(typeof right === "string" && right.length <= 180);
+  return `${stateLabel(test.left)} ${test.op === "eq" ? "==" : "!="} ${right}`;
+}
+
+export function planDiagrams(plan) {
+  let total = 0;
+  function build(current, depth) {
+    requireShape(depth <= 5 && object(current) && current.version === 1);
+    requireShape(object(current.steps) && Array.isArray(current.route));
+    const names = current.route;
+    requireShape(names.length > 0 && names.length <= 100 && names.every((name) => typeof name === "string" && NAME.test(name)));
+    requireShape(new Set(names).size === names.length && Object.keys(current.steps).length === names.length);
+    total += names.length;
+    requireShape(total <= 100);
+    const ids = new Map([[START, "start"], [END, "finish"], ...names.map((name, i) => [name, `n${i}`])]);
+    const lines = ["flowchart TD", '  start(["START"])', '  finish(["END"])'];
+    const children = [];
+    for (const name of names) {
+      const step = current.steps[name];
+      requireShape(object(step));
+      let title = name;
+      if ("each" in step) {
+        const each = step.each;
+        requireShape(object(each) && Number.isInteger(each.concurrency) && each.concurrency >= 1 && each.concurrency <= 100);
+        title += ` · each over ${stateLabel(each.over)} · max 100 items · ${each.concurrency} concurrent`;
+        children.push({ name, diagram: build(each.plan, depth + 1) });
+      } else {
+        requireShape(typeof step.tool === "string" && ["read", "write"].includes(step.effect));
+        title += ` · ${step.tool} · ${step.effect}`;
+      }
+      lines.push(`  ${ids.get(name)}["${label(title)}"]`);
+    }
+    const graph = current.graph;
+    requireShape(graph === undefined || (object(graph) && Array.isArray(graph.edges) && Array.isArray(graph.branches)));
+    const edges = graph ? graph.edges : [START, ...names].map((from, i) => ({ from, to: [...names, END][i] }));
+    const branches = graph?.branches ?? [];
+    requireShape(edges.length <= 300 && branches.length <= 8);
+    const outgoing = new Map();
+    const links = [];
+    const endpoint = (name, source) => {
+      requireShape(typeof name === "string" && ids.has(name) && name !== (source ? END : START));
+      return ids.get(name);
+    };
+    function link(from, to) {
+      endpoint(from, true);
+      endpoint(to, false);
+      links.push([from, to]);
+      outgoing.set(from, (outgoing.get(from) ?? 0) + 1);
+    }
+    for (const edge of edges) {
+      requireShape(object(edge));
+      const sources = Array.isArray(edge.from) ? edge.from : [edge.from];
+      requireShape(sources.length > 0 && new Set(sources).size === sources.length);
+      if (Array.isArray(edge.from)) requireShape(sources.length >= 2 && !sources.includes(START) && edge.to !== END);
+      for (const from of sources) link(from, edge.to);
+    }
+    for (const branch of branches) {
+      requireShape(object(branch) && branch.from !== START && !outgoing.has(branch.from));
+      endpoint(branch.from, true);
+      endpoint(branch.true, false);
+      endpoint(branch.false, false);
+      links.push([branch.from, branch.true], [branch.from, branch.false]);
+      outgoing.set(branch.from, 1);
+    }
+    // Reject cycles and disconnected nodes before presenting a diagram.
+    const visited = new Set();
+    const visiting = new Set();
+    const next = new Map();
+    for (const [from, to] of links) next.set(from, [...(next.get(from) ?? []), to]);
+    function visit(name) {
+      requireShape(!visiting.has(name));
+      if (visited.has(name)) return;
+      visiting.add(name);
+      for (const target of next.get(name) ?? []) visit(target);
+      visiting.delete(name);
+      visited.add(name);
+    }
+    visit(START);
+    requireShape(visited.size === ids.size && visited.has(END));
+    requireShape([START, ...names].every((name) => next.has(name)));
+    let join = 0;
+    for (const edge of edges) {
+      const sources = Array.isArray(edge.from) ? edge.from : [edge.from];
+      const target = endpoint(edge.to, false);
+      if (sources.length > 1) {
+        const id = `join${join++}`;
+        lines.push(`  ${id}{"Wait for all"}`);
+        for (const from of sources) lines.push(`  ${endpoint(from, true)} --> ${id}`);
+        lines.push(`  ${id} --> ${target}`);
+      } else {
+        const from = sources[0];
+        const annotation = outgoing.get(from) > 1 ? '|fork|' : "";
+        lines.push(`  ${endpoint(from, true)} -->${annotation} ${target}`);
+      }
+    }
+    branches.forEach((branch, i) => {
+      const id = `branch${i}`;
+      lines.push(`  ${id}{"${label(testLabel(branch.test))}"}`);
+      lines.push(`  ${endpoint(branch.from, true)} --> ${id}`);
+      lines.push(`  ${id} -->|true| ${endpoint(branch.true, false)}`);
+      lines.push(`  ${id} -->|false| ${endpoint(branch.false, false)}`);
+    });
+    return { source: lines.join("\n"), children };
+  }
+  return build(plan, 0);
+}

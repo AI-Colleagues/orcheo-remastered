@@ -561,7 +561,11 @@ ssh -N -L 8745:127.0.0.1:8745 orcheo-host
 The console addresses the API with relative URLs, but email sign-in, agent
 OAuth and webhook URLs need the API at the root of its origin, so serve it
 there. Its pages are served with a content security policy that allows
-only the console's own scripts and styles and forbids framing.
+only the console's own scripts and styles and forbids framing the console.
+The Plan tab shows the selected revision's Mermaid diagram. Expand a child
+graph or the Mermaid source for details. If rendering fails, the other
+revision tabs remain available. The diagram renderer is served locally in a
+sandboxed frame, so the console needs no external diagram service.
 
 Sign in with a code emailed to the address on your grant, or with a token
 issued through a grant. The console keeps the token in the browser tab's

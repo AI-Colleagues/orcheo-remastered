@@ -986,7 +986,7 @@ loopback port in `ORCHEO_PORT`, 8745 by default, which `orcheo serve` binds.
 | `POST /hooks/{trigger_id}` | Public. Verify a webhook delivery and start at most one run for it, as [schedules and webhooks](#schedules-and-webhooks) describes. |
 
 The API also serves a web console at `/ui/` for operators. It is a set of
-static JavaScript modules with no build step or third-party code, served with
+static JavaScript modules with no build step, served with
 a restrictive content security policy. People sign in with an emailed code,
 or with a grant token where email sign-in is off. It calls the operations above with that token or the session's
 access token, which it keeps in the browser tab's session storage and renews
@@ -1010,6 +1010,23 @@ fixtures and publishes a new workflow or revision. A revision's page downloads
 its source, lock and fixtures. Connections files, package registration, server
 approval, loss acknowledgment and setting an actor's token to a chosen value
 remain CLI operations.
+
+The Plan tab shows a Mermaid flowchart generated from the selected revision's
+compiled plan. Linear plans use the route's edges. Graph plans use the explicit
+edges and Boolean branches, with a wait-for-all node for each list-source join.
+Forks are labeled on outgoing edges. An `each` step shows its collection,
+100-item bound and concurrency, and expands to its own child graph. The source
+is available alongside each diagram. Missing, unsupported or failed diagrams
+show a fallback while the other revision tabs remain available.
+
+The console ships a pinned Mermaid 11.15.0 distribution and its license in
+the console assets. Each diagram renders in a sandboxed frame with an opaque
+origin, no network connections and a separate content security policy for
+Mermaid's measurement styles. Only allowlisted SVG elements and attributes
+are copied into the visible diagram. Generated IDs and escaped labels keep
+plan values out of Mermaid syntax. Each view owns and closes its message
+channels when the tab or revision changes. The main console retains its
+restrictive policy and the frame receives no session credentials.
 
 The publish page keeps an unpublished draft in the tab with the revision it
 builds on, so that a publication made meanwhile is refused as stale instead of

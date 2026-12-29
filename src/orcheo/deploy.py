@@ -20,7 +20,6 @@ import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .core import Diagnostic, envelope
-from .fs_policy import persistent_state_filesystem
 
 
 RELEASES = Path("/opt")
@@ -37,7 +36,7 @@ UV = Path("/opt/orcheo-tools/uv/bin/uv")
 PG_BIN = Path("/usr/lib/postgresql/17/bin")
 SYSTEMCTL = "/usr/bin/systemctl"
 SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
-DEFAULT_STATE = "/mnt/orcheo-state/workspace"
+DEFAULT_STATE = "/var/lib/orcheo-state/workspace"
 UNITS = ("api", "worker", "beat")
 # Reviewed unit policy. Updating a unit requires updating the trusted helper.
 UNIT_HASHES = {
@@ -64,7 +63,7 @@ def add_arguments(commands):
     install.add_argument("--source", help="Git checkout (defaults to the current checkout)")
     install.add_argument(
         "--state-dir", default=DEFAULT_STATE,
-        help=f"Directory on the state volume (default {DEFAULT_STATE})",
+        help=f"State directory (default {DEFAULT_STATE})",
     )
     install.add_argument("--public-url", default="http://localhost:8745")
     upgrade = commands.add_parser("upgrade", help="Deploy the latest main revision")
@@ -111,7 +110,7 @@ def require_root():
     launcher = HELPER / "run" if module == HELPER / "orcheo/deploy.py" else (
         BOOTSTRAP / "deploy/orcheo-deploy.py"
     )
-    files = [module.parent / name for name in ("deploy.py", "core.py", "fs_policy.py", "__init__.py")]
+    files = [module.parent / name for name in ("deploy.py", "core.py", "__init__.py")]
     for path in (*files, launcher, *launcher.parents, *module.parents):
         if path.is_symlink():
             failed("unsafe-deployment-helper")
@@ -521,6 +520,29 @@ def root_controlled_directory(path):
         return False
 
 
+def absolute_state_path(value):
+    """Validate the operator's input before canonicalizing it."""
+    path = Path(value)
+    if not path.is_absolute():
+        failed("state-directory-must-be-absolute")
+    return path.resolve()
+
+
+def ensure_state_parent(path):
+    """Create missing parents only under a root controlled directory."""
+    missing = []
+    current = path
+    while not current.exists() and not current.is_symlink():
+        missing.append(current)
+        current = current.parent
+    if not root_controlled_directory(current):
+        failed("unsafe-state-parent")
+    for directory in reversed(missing):
+        directory.mkdir(mode=0o755)
+        os.chown(directory, 0, 0)
+        os.chmod(directory, 0o755)
+
+
 def install_journal():
     if not INSTALL_JOURNAL.exists() and not INSTALL_JOURNAL.is_symlink():
         return None
@@ -557,11 +579,8 @@ def database_preflight(release, values):
     # Credentials travel through stdin, never command arguments or diagnostics.
     code = """
 import json, sys, psycopg
-from orcheo.doctor import data_directory_device
 v = json.load(sys.stdin)
 with psycopg.connect(v['ORCHEO_DSN'], password=v['PGPASSWORD'], connect_timeout=10) as conn:
-    if data_directory_device(conn) is not None:
-        sys.exit(1)
     if conn.execute("SELECT to_regclass('workspaces')").fetchone()[0] is not None:
         sys.exit(1)
 """
@@ -761,7 +780,7 @@ def record_installation(source, user):
 
 def install_helper():
     """Keep privileged code independent of releases fetched by the build user."""
-    from . import core, fs_policy
+    from . import core
 
     if HELPER.exists() or HELPER.is_symlink():
         if not protected_release(HELPER):
@@ -779,7 +798,6 @@ def install_helper():
         (package / "__init__.py").write_text("")
         shutil.copyfile(Path(__file__), package / "deploy.py")
         shutil.copyfile(Path(core.__file__), package / "core.py")
-        shutil.copyfile(Path(fs_policy.__file__), package / "fs_policy.py")
         launcher = temp / "run"
         launcher.write_text(
             "#!/usr/bin/python3 -I\n"
@@ -829,18 +847,23 @@ def workspace_ready():
 def check_state_filesystem(release):
     # Check with the staged build and service account before changing history.
     code = """
-import os, sys, psycopg
-from psycopg.rows import dict_row
-from orcheo.doctor import Report, check_state_volume, data_directory_device
-with psycopg.connect(os.environ['ORCHEO_DSN'], row_factory=dict_row) as conn:
-    device = data_directory_device(conn)
-    valid = check_state_volume(
-        Report(), os.environ['ORCHEO_STATE_DIR'], device)
-sys.exit(0 if valid else 1)
+import os
+from orcheo.doctor import Report, check_state_volume
+report = Report()
+valid = check_state_volume(report, os.environ['ORCHEO_STATE_DIR'])
+print("ok" if valid else report.checks[-1].get("code", ""))
 """
-    run("independent-state-filesystem-required", service_command(
+    result = run("state-directory-unusable", service_command(
         [release / ".venv/bin/python", "-c", code], release=release,
     ))
+    status = result.decode().strip()
+    if status != "ok":
+        step = {
+            "STATE_VOLUME_PERMISSIONS": "state-directory-permissions",
+            "STATE_VOLUME_NOT_WRITABLE": "state-directory-not-writable",
+            "STATE_VOLUME_UNAVAILABLE": "state-directory-unavailable",
+        }.get(status, "state-directory-unusable")
+        failed(step)
 
 
 def stop_background_services():
@@ -892,13 +915,13 @@ def execute_locked(args):
     user = deployment_user(args, settings)
     values = None
     if installing:
-        state = Path(journal["state"] if journal else args.state_dir).expanduser().resolve()
-        if journal and args.state_dir != DEFAULT_STATE and Path(args.state_dir).expanduser().resolve() != state:
+        requested_state = absolute_state_path(args.state_dir)
+        state = absolute_state_path(journal["state"]) if journal else requested_state
+        if journal and args.state_dir != DEFAULT_STATE and requested_state != state:
             failed("install-state-directory-mismatch")
-        if not state.parent.is_dir() or state == Path("/"):
+        if state == Path("/"):
             failed("invalid-state-directory")
-        if not root_controlled_directory(state.parent):
-            failed("unsafe-state-parent")
+        ensure_state_parent(state.parent)
         if state.exists() and (not state.is_dir() or (
                 (not journal or journal["phase"] == "prepared") and any(state.iterdir()))):
             failed("state-directory-not-empty")
@@ -906,12 +929,6 @@ def execute_locked(args):
             info = state.lstat()
             if info.st_uid != 0 or info.st_mode & 0o022:
                 failed("unsafe-state-directory")
-        volume = state if state.exists() else state.parent
-        if not persistent_state_filesystem(volume):
-            failed("persistent-state-filesystem-required")
-        device = volume.stat().st_dev
-        if device in (Path("/").stat().st_dev, Path("/opt").stat().st_dev):
-            failed("independent-state-volume-required")
     if installing and not (journal and CONFIG.exists()):
         if not sys.stdin.isatty():
             failed("interactive-credentials-required")

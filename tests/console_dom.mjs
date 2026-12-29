@@ -105,8 +105,8 @@ class Element extends Node {
   addEventListener(type, listener) {
     (this.listeners[type] ??= []).push(listener);
   }
-  dispatch(type) {
-    const event = { type, target: this, preventDefault() {}, stopPropagation() {} };
+  dispatch(type, props = {}) {
+    const event = { type, target: this, preventDefault() {}, stopPropagation() {}, ...props };
     for (const listener of this.listeners[type] ?? []) listener(event);
   }
   click() {
@@ -116,7 +116,10 @@ class Element extends Node {
     while (form && form.tagName !== "FORM") form = form.parent;
     form?.dispatch("submit");
   }
-  focus() {}
+  contains(node) {
+    return node === this || Boolean(node?.parent && this.contains(node.parent));
+  }
+  focus() { document.activeElement = this; }
   select() {}
   scrollIntoView() {}
   showModal() {}

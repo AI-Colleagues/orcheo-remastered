@@ -150,7 +150,25 @@ def safe_remote(record):
         result["mailbox"] = record["mailbox"]
     if "directMailbox" in record:
         result["directMailbox"] = record["directMailbox"]
+    if record.get("mailboxPending"):
+        result["mailboxPending"] = True
     return result
+
+
+def stalwart_display(record, workspace):
+    """Project only a confirmed mailbox address, never its subject or credentials."""
+    if "directMailbox" not in record:
+        return None
+    if not record.get("stalwartSubject"):
+        return {"state": "pending"}
+    try:
+        profile = stalwart.checked(record, workspace)
+    except Diagnostic:
+        # A retired or changed profile must not prevent listing other connections.
+        return {"state": "unavailable"}
+    if not profile.get("address"):
+        return {"state": "pending"}
+    return {"state": "confirmed", "address": profile["address"]}
 
 
 def b64(data):
@@ -853,8 +871,14 @@ class Remotes:
             if statuses.get(record["id"]) == "active"
             else "required"
         )
+        # Older direct connections may have a stored grant without a verified
+        # subject. They must sign in again before the grant can be used.
+        if "directMailbox" in record and not record.get("stalwartSubject"):
+            sign_in = "required"
         return {
             **safe_remote(record),
+            **({"stalwartMailbox": stalwart_display(record, self.workspace)}
+               if "directMailbox" in record else {}),
             "alias": self.alias(conn, record["id"]),
             "signIn": sign_in,
             "snapshot": latest

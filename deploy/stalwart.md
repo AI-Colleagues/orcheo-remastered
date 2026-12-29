@@ -36,6 +36,12 @@ connection to the issuer and subject. Signing in again requires the same
 subject and address. If an address has been reassigned, create a new
 connection and review and publish replacement revisions.
 
+The connection card shows the confirmed mailbox. An enrollment awaiting
+confirmation shows **mailbox pending**; **Details** shows its mailbox state
+and IDs. Existing direct connections show the address from their validated
+legacy profile once their subject is confirmed. An unavailable profile is
+reported in Details.
+
 The new connection uses the issuer hostname for IMAP over implicit TLS on
 port 993 and SMTP submission with STARTTLS on port 587. These are endpoint
 defaults. OAuth consent establishes identity and does not verify the mail

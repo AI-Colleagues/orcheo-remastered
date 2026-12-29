@@ -12,6 +12,7 @@ import {
   card,
   chip,
   confirmDialog,
+  copyButton,
   effectBadge,
   emptyState,
   errorCallout,
@@ -36,6 +37,8 @@ export function mount(root, ctx) {
   const admin = ctx.can("administer");
   const body = h("div", null, loading());
   const adder = h("div");
+  const expanded = new Set();
+  const refreshResults = new Map();
   root.append(
     pageHeader({
       title: "Connections",
@@ -67,11 +70,11 @@ export function mount(root, ctx) {
         connections.length
           ? [
               builtin.length ? h("h2", { class: "section-title" }, "Built into Orcheo") : null,
-              builtin.length ? h("div", { class: "connection-grid" }, builtin.map((c) => connectionCard(c, null))) : null,
+              builtin.length ? h("div", { class: "connection-grid" }, builtin.map((c) => localCard(c))) : null,
               remote.length ? h("h2", { class: "section-title" }, "Remote servers") : null,
               remote.length ? h("div", { class: "connection-grid" }, remote.map((c) => remoteCard(c))) : null,
               local.length ? h("h2", { class: "section-title" }, "Local servers") : null,
-              local.length ? h("div", { class: "connection-grid" }, local.map((c) => connectionCard(c, admin ? () => remove(c) : null))) : null,
+              local.length ? h("div", { class: "connection-grid" }, local.map((c) => localCard(c))) : null,
             ]
           : card({ body: emptyState({ icon: "connections", title: "No connections yet", body: admin ? "Add a remote server, or apply reviewed local connections on the host." : "An administrator adds connections." }) }),
       );
@@ -114,29 +117,38 @@ export function mount(root, ctx) {
   }
 
   function remoteCard(connection) {
-    const details = h("div");
-    const host = hostOf(connection.url);
-    const status = [
-      connection.enabled ? badge("enabled", "success") : badge("disabled", "danger"),
-      connection.signIn === "required" ? [" ", badge("sign-in required", "warning")] : null,
-    ];
-    return card({
-      title: h("span", { class: "mono" }, connection.alias),
-      subtitle: h("span", null, "Remote ", h("code", null, connection.package), " · ", host),
-      actions: status,
-      className: connection.enabled ? null : "card-muted",
-      body: [
+    const tools = h("div", { class: "connection-panel" });
+    const feedback = h("div", { class: "connection-panel", "aria-live": "polite" },
+      refreshResults.has(connection.id) ? refreshNotice(refreshResults.get(connection.id)) : null);
+    const more = admin ? [
+      ["Rename", () => rename(connection)],
+      ["Disconnect", () => disconnect(connection), "danger"],
+      ["Remove", () => remove(connection), "danger"],
+    ] : [];
+    return connectionCard(connection, {
+      provider: `Remote · ${hostOf(connection.url)}`,
+      count: connection.snapshot?.tools,
+      expanded,
+      details: [
         kv([
-          ["Connection ID", idValue(connection.id)],
-          ["Server", h("span", { class: "id-value" }, h("code", { title: connection.url }, connection.url))],
+          ["Connection ID", idValue(connection.id, { full: true })],
+          ["Package", h("code", null, connection.package)],
+          ["Server URL", h("span", { class: "connection-value" },
+            h("code", null, connection.url), copyButton(connection.url, "Copy server URL"))],
+          ...(connection.stalwartMailbox ? [
+            ["Stalwart mailbox", connection.stalwartMailbox.state === "confirmed"
+              ? h("span", { class: "connection-value" }, connection.stalwartMailbox.address,
+                  copyButton(connection.stalwartMailbox.address, "Copy mailbox address"))
+              : connection.stalwartMailbox.state === "pending" ? "Pending confirmation" : "Unavailable"],
+          ] : []),
           ...(connection.directMailbox ? [
-            ["Workspace", idValue(connection.directMailbox.workspaceId)],
-            ["Stalwart mailbox", idValue(connection.directMailbox.mailboxId)],
+            ["Workspace", idValue(connection.directMailbox.workspaceId, { full: true })],
+            ["Mailbox ID", idValue(connection.directMailbox.mailboxId, { full: true })],
           ] : []),
           ...(connection.mailbox ? [
-            ["Workspace", idValue(connection.mailbox.workspaceId)],
-            ["Mailbox", idValue(connection.mailbox.mailboxId)],
-            ["Mailbox policy", idValue(connection.mailbox.adapterPolicyVersion)],
+            ["Workspace", idValue(connection.mailbox.workspaceId, { full: true })],
+            ["Mailbox ID", idValue(connection.mailbox.mailboxId, { full: true })],
+            ["Mailbox policy", idValue(connection.mailbox.adapterPolicyVersion, { full: true })],
           ] : []),
           ["Sign-in", signInKind(connection.auth)],
           [
@@ -145,28 +157,40 @@ export function mount(root, ctx) {
               ? h("span", null, `${connection.snapshot.tools} listed `, h("span", { class: "hint", title: formatDateTime(connection.snapshot.listed) }, timeAgo(connection.snapshot.listed)))
               : h("span", { class: "hint" }, "Not listed yet"),
           ],
-          ["Disabled tools", connection.disabledTools.length ? connection.disabledTools.map((tool) => chip(tool)) : h("span", { class: "hint" }, "None")],
+          ["Disabled tools", connection.disabledTools?.length ? connection.disabledTools.map((tool) => chip(tool)) : h("span", { class: "hint" }, "None")],
         ]),
-        h(
-          "div",
-          { class: "row-actions" },
-          button("Tools", { size: "sm", onClick: () => showTools(connection, details) }),
-          admin
-            ? [
-                connection.auth === "oauth" ? button(connection.signIn === "active" ? "Sign in again" : "Sign in", { size: "sm", kind: connection.signIn === "active" ? "default" : "primary", iconName: "key", onClick: () => signIn(connection, details) }) : null,
-                connection.auth === "token" ? button("Replace token", { size: "sm", kind: connection.signIn === "active" ? "default" : "primary", iconName: "key", onClick: () => replaceToken(connection, details) }) : null,
-                button("List again", { size: "sm", iconName: "refresh", onClick: () => relist(connection, details) }),
-                button("Rename", { size: "sm", onClick: () => rename(connection) }),
-                connection.enabled
-                  ? button("Disconnect", { size: "sm", kind: "danger", onClick: () => disconnect(connection) })
-                  : [button("Enable", { size: "sm", onClick: () => update(connection, { enabled: true }, "Connection enabled") }),
-                     button("Disconnect", { size: "sm", kind: "danger", onClick: () => disconnect(connection) })],
-                button("Remove", { size: "sm", kind: "danger", onClick: () => remove(connection) }),
-              ]
-            : null,
-        ),
-        details,
       ],
+      actions: [
+        button("Tools", { size: "sm", onClick: () => showTools(connection, tools) }),
+        admin && connection.auth === "oauth" ? button(connection.signIn === "active" ? "Sign in again" : "Sign in", { size: "sm", kind: connection.signIn === "active" ? "default" : "primary", iconName: "key", onClick: () => signIn(connection, feedback) }) : null,
+        admin && connection.auth === "token" ? button("Replace token", { size: "sm", kind: connection.signIn === "active" ? "default" : "primary", iconName: "key", onClick: () => replaceToken(connection, feedback) }) : null,
+        admin ? button("Refresh tools", { size: "sm", iconName: "refresh", onClick: () => relist(connection, feedback) }) : null,
+        admin && !connection.enabled ? button("Enable", { size: "sm", onClick: () => update(connection, { enabled: true }, "Connection enabled") }) : null,
+      ],
+      more,
+      after: [feedback, tools],
+    });
+  }
+
+  function localCard(connection) {
+    const tools = h("div", { class: "connection-panel" });
+    const allowed = connection.allowedTools ?? [];
+    const links = allowed.map((tool) => h("a", { class: "plain-link", href: href.tool(tool) }, h("code", null, tool)));
+    return connectionCard(connection, {
+      provider: `${connection.kind === "builtin" ? "Built in" : "Local"} · ${connection.package}`,
+      count: allowed.length,
+      expanded,
+      details: kv([
+        ["Connection ID", idValue(connection.id, { full: true })],
+        ["Policy version", idValue(connection.policyVersion, { full: true })],
+        ["Allowed tools", links.length ? links : "None"],
+        ["Restrictions", policySummary(connection.policy)],
+      ]),
+      actions: [button("Tools", { size: "sm", onClick: () => replace(tools,
+        links.length ? h("ul", null, allowed.map((tool) => h("li", null, h("a", { href: href.tool(tool) }, h("code", null, tool)))))
+          : h("p", { class: "hint" }, "No tools listed.")) })],
+      more: admin && connection.kind !== "builtin" ? [["Remove", () => remove(connection), "danger"]] : [],
+      after: tools,
     });
   }
 
@@ -231,7 +255,7 @@ export function mount(root, ctx) {
   }
 
   function toolTable(connection, tools, area) {
-    if (!tools.length) return emptyState({ icon: "catalog", title: "No tools listed", body: connection.signIn === "required" ? "Sign in to list the server's tools." : "List the server again." });
+    if (!tools.length) return emptyState({ icon: "catalog", title: "No tools listed", body: connection.signIn === "required" ? "Sign in to list the server's tools." : "Refresh tools to list the server again." });
     const boxes = new Map();
     const columns = [
       {
@@ -272,24 +296,8 @@ export function mount(root, ctx) {
     try {
       const result = await api.refreshRemote(connection.id, { signal: ctx.signal });
       if (!ctx.alive()) return;
-      const { added, removed, changed } = result.changes;
-      const none = !added.length && !removed.length && !changed.length;
-      replace(
-        area,
-        callout(
-          result.affected.length ? "warning" : none ? "success" : "info",
-          none ? "No tool changed" : "The server's tools changed",
-          none ? null : kv([["Added", list(added)], ["Removed", list(removed)], ["Changed", list(changed)]]),
-          result.affected.length
-            ? h(
-                "div",
-                null,
-                h("p", null, "These published steps now fail before sending, until their workflow is resolved again with refreshed pins and republished:"),
-                h("ul", null, result.affected.map((item) => h("li", null, h("a", { href: href.revision(item.recipe, item.revision) }, h("code", null, `${item.recipe}@${item.revision.slice(0, 8)}`)), " step ", h("code", null, item.step), " ", chip(item.tool)))),
-              )
-            : null,
-        ),
-      );
+      refreshResults.set(connection.id, result);
+      replace(area, refreshNotice(result));
       load();
     } catch (error) {
       if (ctx.alive()) replace(area, errorCallout(error));
@@ -404,6 +412,21 @@ function impactBody(blocked, note) {
 
 function list(items) {
   return items.length ? items.map((item) => chip(item)) : h("span", { class: "hint" }, "None");
+}
+
+function refreshNotice(result) {
+  const { added, removed, changed } = result.changes;
+  const none = !added.length && !removed.length && !changed.length;
+  return callout(
+    result.affected.length ? "warning" : none ? "success" : "info",
+    none ? "No tool changed" : "The server's tools changed",
+    none ? null : kv([["Added", list(added)], ["Removed", list(removed)], ["Changed", list(changed)]]),
+    result.affected.length
+      ? h("div", null,
+          h("p", null, "These published steps now fail before sending, until their workflow is resolved again with refreshed pins and republished:"),
+          h("ul", null, result.affected.map((item) => h("li", null, h("a", { href: href.revision(item.recipe, item.revision) }, h("code", null, `${item.recipe}@${item.revision.slice(0, 8)}`)), " step ", h("code", null, item.step), " ", chip(item.tool)))))
+      : null,
+  );
 }
 
 function hostOf(url) {
@@ -542,7 +565,7 @@ async function callback(root, ctx) {
         result.listing ? "warning" : "success",
         `Signed in to ${connection.alias}`,
         result.listing
-          ? h("p", null, "The sign-in is stored, but listing the server's tools failed with ", h("code", null, result.listing.code), ". List again from Connections.")
+          ? h("p", null, "The sign-in is stored, but listing the server's tools failed with ", h("code", null, result.listing.code), ". Refresh tools from Connections.")
           : h("p", null, `${connection.snapshot?.tools ?? 0} tools listed.`),
         button("Back to connections", { size: "sm", kind: "primary", href: "#/connections" }),
       ),
@@ -552,18 +575,69 @@ async function callback(root, ctx) {
   }
 }
 
-function connectionCard(connection, onRemove) {
-  return card({
-    title: h("span", { class: "mono" }, connection.alias),
-    subtitle: h("span", null, "Package ", h("code", null, connection.package)),
-    actions: connection.enabled ? badge("enabled", "success") : badge("disabled", "danger"),
-    className: connection.enabled ? null : "card-muted",
-    body: kv([
-      ["Connection ID", idValue(connection.id)],
-      ["Policy version", idValue(connection.policyVersion)],
-      ["Allowed tools", connection.allowedTools.map((tool) => h("a", { class: "plain-link", href: href.tool(tool) }, chip(tool)))],
-      ["Restrictions", policySummary(connection.policy)],
-    ]),
-    footer: onRemove ? h("div", { class: "row-actions" }, button("Remove", { size: "sm", kind: "danger", onClick: onRemove })) : null,
+// All connection types share the same summary and disclosure. Actions stay
+// outside the details so a collapsed card remains useful.
+function connectionCard(connection, { provider, count, expanded, details, actions, more, after }) {
+  const detailsId = uid("connection-details");
+  const panel = h("div", { id: detailsId, class: "connection-details", hidden: !expanded.has(connection.id) }, details);
+  const disclosure = h("button", {
+    type: "button", class: "btn btn-sm", "aria-controls": detailsId,
+    "aria-expanded": String(expanded.has(connection.id)), "aria-label": `Details for ${connection.alias}`,
+  }, "Details");
+  disclosure.addEventListener("click", () => {
+    panel.hidden = !panel.hidden;
+    disclosure.setAttribute("aria-expanded", String(!panel.hidden));
+    if (panel.hidden) expanded.delete(connection.id);
+    else expanded.add(connection.id);
   });
+
+  let menu = null;
+  if (more.length) {
+    const menuId = uid("connection-actions");
+    const toggle = h("button", {
+      type: "button", class: "btn btn-sm", "aria-label": `More actions for ${connection.alias}`,
+      "aria-controls": menuId, "aria-expanded": "false",
+    }, "…");
+    const options = h("div", { id: menuId, class: "connection-menu-options", hidden: true, role: "group", "aria-label": `Actions for ${connection.alias}` });
+    const close = () => {
+      options.hidden = true;
+      toggle.setAttribute("aria-expanded", "false");
+    };
+    for (const [label, action, kind] of more) {
+      options.append(button(label, { size: "sm", kind, onClick: () => { close(); toggle.focus(); action(); } }));
+    }
+    toggle.addEventListener("click", () => {
+      if (!options.hidden) close();
+      else {
+        options.hidden = false;
+        toggle.setAttribute("aria-expanded", "true");
+      }
+    });
+    menu = h("div", { class: "connection-menu" }, toggle, options);
+    menu.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !options.hidden) {
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+        toggle.focus();
+      }
+    });
+    menu.addEventListener("focusout", (event) => {
+      if (!menu.contains(event.relatedTarget)) close();
+    });
+  }
+  const mailbox = connection.stalwartMailbox;
+  return h("section", { class: ["card", "connection-card", !connection.enabled && "card-muted"] },
+    h("div", { class: "connection-heading" },
+      h("div", { class: "connection-identity" },
+        h("h3", { class: "card-title mono" }, connection.alias),
+        h("p", { class: "card-subtitle" }, provider)),
+      h("div", { class: "connection-status" },
+        badge(connection.enabled ? "enabled" : "disabled", connection.enabled ? "success" : "danger"),
+        connection.signIn === "required" ? badge("sign-in required", "warning") : null,
+        mailbox?.state === "pending" || connection.mailboxPending ? badge("mailbox pending", "warning") : null)),
+    mailbox?.state === "confirmed" ? h("p", { class: "connection-mailbox" }, "Mailbox: ", mailbox.address) : null,
+    h("p", { class: "connection-count" }, count == null ? "Tools not listed" : `${count} ${count === 1 ? "tool" : "tools"}`),
+    h("div", { class: "connection-actions" }, actions, disclosure, menu),
+    panel, after);
 }

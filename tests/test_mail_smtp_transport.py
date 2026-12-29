@@ -18,8 +18,8 @@ from orcheo.mail_adapter import Grant
 from orcheo.mail_provider import MailProvider
 
 
-@pytest.mark.parametrize("oauth", [False, True])
-def test_smtp_tls_delivers_only_to_approved_envelope(tmp_path, monkeypatch, oauth):
+@pytest.mark.parametrize(("oauth", "trusted"), [(False, True), (True, True), (True, False)])
+def test_smtp_tls_delivers_only_to_approved_envelope(tmp_path, monkeypatch, oauth, trusted):
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
     now = datetime.now(UTC)
@@ -31,7 +31,7 @@ def test_smtp_tls_delivers_only_to_approved_envelope(tmp_path, monkeypatch, oaut
     pem = tmp_path / "smtp.pem"
     pem.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                       serialization.NoEncryption()) + cert.public_bytes(serialization.Encoding.PEM))
-    monkeypatch.setenv("SSL_CERT_FILE", str(pem))
+    monkeypatch.setenv("SSL_CERT_FILE", str(pem if trusted else tmp_path / "unknown-ca.pem"))
     monkeypatch.setenv("TEST_SMTP_USER", "synthetic")
     monkeypatch.setenv("TEST_SMTP_PASSWORD", "synthetic")
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -89,6 +89,12 @@ def test_smtp_tls_delivers_only_to_approved_envelope(tmp_path, monkeypatch, oaut
         message, envelope = provider.compose_fields(config, grant, {
             "to": ["visible@example.invalid"], "bcc": ["blind@example.invalid"],
             "subject": "Synthetic", "bodyText": "Test message"})
+        if not trusted:
+            with pytest.raises(ssl.SSLCertVerificationError):
+                provider.send(config, grant, message, envelope)
+            thread.join(timeout=5)
+            assert not thread.is_alive() and not auth and not messages
+            return
         assert provider.send(config, grant, message, envelope)["status"] == "accepted"
         thread.join(timeout=5)
         assert not thread.is_alive()

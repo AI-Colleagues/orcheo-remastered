@@ -167,7 +167,13 @@ class DirectSession:
         p = self.p
         name = self.record["directMailbox"]["mailboxId"]
         return Grant(self.remotes.workspace, name, p["issuer"], p["policy"],
-                     tuple(p["operations"]), tuple(p["recipients"]))
+                     tuple(p["operations"]), tuple(p["recipients"]),
+                     self.authority_generation())
+
+    def authority_generation(self):
+        # A new enrollment gets a new connection ID, even if a profile is
+        # restored to an earlier value. Neither old IDs nor claims can follow it.
+        return digest([self.record["id"], self.record["directMailbox"]["policy"]])
 
     def call_result(self, handle, qualified, contract=None):
         operation, args = handle
@@ -189,7 +195,11 @@ class DirectSession:
             if key is None:
                 return execute(provider, grant, operation, args)
             scope = (self.remotes.workspace, name, operation, key)
-            fingerprint = hmac.digest(self.remotes.service.lock_key, canonical(args), "sha256").hex()
+            # Keep the existing key namespace: a previous generation's claim
+            # conflicts instead of returning its result or repeating a write.
+            fingerprint = hmac.digest(self.remotes.service.lock_key,
+                                      canonical(["stalwart-claim-v2", self.authority_generation(), args]),
+                                      "sha256").hex()
             with self.remotes.db() as conn:
                 claimed = conn.execute(
                     "INSERT INTO stalwart_claims VALUES (%s,%s,%s,%s,%s,NULL) "

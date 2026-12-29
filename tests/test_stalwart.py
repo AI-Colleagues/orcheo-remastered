@@ -1,6 +1,7 @@
 """Direct Stalwart enrollment, isolation and token handling with synthetic services."""
 import base64
 import hashlib
+import hmac
 import json
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -10,7 +11,9 @@ import pytest
 from cryptography.fernet import Fernet
 
 from orcheo import stalwart
-from orcheo.core import Diagnostic
+from orcheo.core import Diagnostic, canonical
+from orcheo.mail_adapter import Refused
+from orcheo.mail_provider import MailProvider
 from orcheo.remotes import Remotes
 from test_oauth_refresh import MemoryRemotes, MemoryStore
 
@@ -150,6 +153,99 @@ def test_direct_session_checks_recipients_before_provider(profile, monkeypatch):
     args["to"] = ["allowed@example.invalid"]
     assert session.call_result(("send_email", args), "mail.send_email")["status"] == "accepted"
     assert calls == [("ws_one", "ops", "send_email")]
+
+
+def direct_session(profile, connection_id, remotes):
+    record = {"id": connection_id, "url": profile["issuer"],
+              "directMailbox": stalwart.binding("ws_one", "ops")}
+    return stalwart.DirectSession(remotes, record, 60)
+
+
+def test_direct_ids_are_bound_to_enrollment_and_profile(profile, monkeypatch):
+    remotes = SimpleNamespace(workspace="ws_one")
+    provider = MailProvider({}, b"k" * 32)
+    original = direct_session(profile, "conn_one", remotes).grant()
+    identifiers = [
+        ("message", provider.message_id(original, "INBOX", "12", "34")),
+        ("attachment", provider.seal(original, ["attachment", "INBOX", "12", "34", 0])),
+        ("cursor", provider.seal(original, ["cursor", "INBOX", "12", "34"])),
+    ]
+    for kind, identifier in identifiers:
+        assert provider.unseal(original, identifier, kind)
+
+    # Even an identical profile gets a new identity on a new enrollment.
+    reenrolled = direct_session(profile, "conn_two", remotes).grant()
+    changed = {**profile, "address": "other@example.invalid"}
+    monkeypatch.setenv("ORCHEO_STALWART_MAILBOXES", json.dumps({"ws_one": {"ops": changed}}))
+    rebound = direct_session(changed, "conn_one", remotes).grant()
+    for other in (reenrolled, rebound):
+        for kind, identifier in identifiers:
+            with pytest.raises(Refused):
+                provider.unseal(other, identifier, kind)
+
+    # Old signed IDs have no authority generation and must also fail closed.
+    body = json.dumps(["ws_one", "ops", "message", "INBOX", "12", "34"],
+                      separators=(",", ":")).encode()
+    legacy = base64.urlsafe_b64encode(hmac.digest(b"k" * 32, body, "sha256") + body).decode().rstrip("=")
+    with pytest.raises(Refused):
+        provider.unseal(original, legacy, "message")
+
+
+def test_direct_claims_cannot_follow_a_rebind_or_repeat_unknown_write(profile, monkeypatch):
+    rows = {}
+
+    class Claims:
+        def execute(self, query, args):
+            if query.startswith("INSERT"):
+                scope, fingerprint = tuple(args[:4]), args[4]
+                if scope in rows:
+                    return SimpleNamespace(fetchone=lambda: None)
+                rows[scope] = {"fingerprint": fingerprint, "result": None}
+                return SimpleNamespace(fetchone=lambda: {"key": scope[-1]})
+            if query.startswith("SELECT"):
+                return SimpleNamespace(fetchone=lambda: rows.get(tuple(args)))
+            if query.startswith("UPDATE"):
+                rows[tuple(args[1:])]["result"] = args[0]
+                return None
+            pytest.fail("unexpected query")
+
+    service = SimpleNamespace(lock_key=b"k" * 32, encrypt=lambda x: x, decrypt=lambda x: x)
+    remotes = SimpleNamespace(workspace="ws_one", service=service, db=lambda: nullcontext(Claims()))
+    calls = []
+
+    def execute(provider, grant, operation, args):
+        calls.append(operation)
+        if args["idempotencyKey"] == "unknown":
+            raise TimeoutError
+        return {"status": "accepted"}
+
+    monkeypatch.setattr(stalwart, "execute", execute)
+    args = {"to": ["allowed@example.invalid"], "subject": "Test", "bodyText": "Test",
+            "idempotencyKey": "one"}
+    first = direct_session(profile, "conn_one", remotes)
+    assert first.call_result(("send_email", args), "mail.send_email") == {"status": "accepted"}
+    assert first.call_result(("send_email", args), "mail.send_email") == {"status": "accepted"}
+    assert calls == ["send_email"]
+    second = direct_session(profile, "conn_two", remotes)
+    with pytest.raises(Diagnostic, match="MCP_TOOL_ERROR"):
+        second.call_result(("send_email", args), "mail.send_email")
+    changed = {**profile, "address": "other@example.invalid"}
+    monkeypatch.setenv("ORCHEO_STALWART_MAILBOXES", json.dumps({"ws_one": {"ops": changed}}))
+    rebound = direct_session(changed, "conn_one", remotes)
+    with pytest.raises(Diagnostic, match="MCP_TOOL_ERROR"):
+        rebound.call_result(("send_email", args), "mail.send_email")
+    legacy = {**args, "idempotencyKey": "legacy"}
+    rows[("ws_one", "ops", "send_email", "legacy")] = {
+        "fingerprint": hmac.digest(service.lock_key, canonical(legacy), "sha256").hex(),
+        "result": {"status": "accepted"},
+    }
+    with pytest.raises(Diagnostic, match="MCP_TOOL_ERROR"):
+        first.call_result(("send_email", legacy), "mail.send_email")
+    unknown = {**args, "idempotencyKey": "unknown"}
+    for _ in range(2):
+        with pytest.raises(Diagnostic, match="MCP_TOOL_ERROR"):
+            first.call_result(("send_email", unknown), "mail.send_email")
+    assert calls == ["send_email", "send_email"]
 
 
 def test_database_enrollment_and_reviewed_execution(tmp_path, monkeypatch):

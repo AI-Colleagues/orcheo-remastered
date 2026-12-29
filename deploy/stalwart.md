@@ -73,6 +73,12 @@ revocation. When revocation cannot be confirmed, revoke the grant in
 Stalwart's Connected Applications. Revoked or expired grants may require
 signing in again.
 
+Signed message, attachment and cursor IDs belong to one enrollment. Search
+again to obtain new IDs after reenrollment or an upgrade from the earlier ID
+format. A previously used idempotency key cannot be reused under a new
+enrollment. Reconcile any uncertain send against the original mailbox before
+deliberately submitting a new operation with a new key and write approval.
+
 ## Migrate from the adapter
 
 Create a direct connection with a new alias and package. Review and publish

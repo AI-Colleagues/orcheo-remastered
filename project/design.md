@@ -1639,6 +1639,13 @@ opt-in. Existing adapter connections continue to use their original transport
 and credentials. See the [operator guide](../deploy/stalwart.md) for setup and
 migration.
 
+Signed direct message, attachment and cursor IDs bind the profile digest and
+connection ID as well as the mailbox authority. Reenrollment invalidates old
+IDs even if the profile is restored to an earlier value. Keyed claim
+fingerprints bind the same generation. Reusing an old key after reenrollment
+conflicts rather than returning a previous account's result or sending again.
+Legacy IDs without this binding are rejected.
+
 A remote server skips curation. Its provider runs and changes it, so there
 is no build to pin, sandbox or contract-test. The
 [requirements](requirements.md#scope-decisions) record the decision to

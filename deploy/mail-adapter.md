@@ -193,8 +193,9 @@ sent-copy or draft cleanup are reported separately.
 
 The adapter lists only operations granted to the token. Read operations use
 read-only selection and PEEK. Message, cursor and attachment IDs are signed
-and bound to the workspace and mailbox. A changed UIDVALIDITY invalidates old
-IDs. Search pagination can return an empty page with a next cursor when an
+and bound to the workspace, mailbox, origin and policy version. IDs from the
+earlier format or a changed policy must be obtained again. A changed
+UIDVALIDITY invalidates old IDs. Search pagination can return an empty page with a next cursor when an
 attachment filter scans its bounded window.
 
 Direct sends and drafts accept up to ten total recipients, three attachments

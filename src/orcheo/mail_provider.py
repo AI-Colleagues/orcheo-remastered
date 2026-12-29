@@ -365,9 +365,19 @@ class MailProvider:
             raise Refused() from None
 
     def seal(self, grant, values):
-        body = json.dumps([grant.workspace, grant.mailbox, *values], separators=(",", ":")).encode()
+        body = json.dumps([*self.identifier_authority(grant), *values],
+                          separators=(",", ":")).encode()
         mac = hmac.digest(self.key, body, "sha256")
         return base64.urlsafe_b64encode(mac + body).decode().rstrip("=")
+
+    def identifier_authority(self, grant):
+        from .mailbox_binding import _origin
+
+        authority = json.dumps([grant.workspace, grant.mailbox, _origin(grant.origin),
+                                grant.policy, grant.authority_generation],
+                               separators=(",", ":")).encode()
+        tag = hmac.digest(self.key, b"mail-authority-v2\0" + authority, "sha256").hex()
+        return ["mail-id-v2", tag]
 
     def unseal(self, grant, value, kind):
         try:
@@ -376,9 +386,10 @@ class MailProvider:
             if not hmac.compare_digest(mac, hmac.digest(self.key, body, "sha256")):
                 raise Refused()
             fields = json.loads(body)
-            if fields[:3] != [grant.workspace, grant.mailbox, kind]:
+            authority = self.identifier_authority(grant)
+            if fields[:len(authority) + 1] != [*authority, kind]:
                 raise Refused()
-            return fields[3:]
+            return fields[len(authority) + 1:]
         except (ValueError, TypeError, UnicodeError):
             raise Refused() from None
 

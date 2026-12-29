@@ -879,6 +879,19 @@ connections in the console or through Orcheo MCP. Sign in or enter access
 tokens on the console's Connections page. Connections can also be declared
 from the host, as below.
 
+### Supabase persistence
+
+Before enabling persistence, review the [Supabase contract](../project/supabase-persistence-contract.md).
+For inspection, use a project scoped grant and `read_only=true`; verify the
+grant itself is restricted to the intended project. Do not enable
+`execute_sql` as a workflow write. Writes require a separately reviewed typed
+interface and restricted function credential with lifecycle and idempotency
+enforcement. This contract does not install or enroll such an interface.
+If a dispatched write is unknown, reconcile its operation key against the
+authoritative database before considering a new approved attempt.
+
+### Connection setup
+
 Through MCP, use `list_connections` for IDs and `list_connection_tools` for
 the recorded tools of a remote connection. With administer permission, use
 `probe_remote_server` and `add_remote_connection` to add a server.

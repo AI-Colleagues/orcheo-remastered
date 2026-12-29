@@ -1144,3 +1144,11 @@ notifications.
 - [x] Fence cached and prepared credentials after disconnect, and retain
       replaced OAuth grants for deferred revocation. Verify concurrent
       dispatch and both provider revocation modes (2026-12-28).
+
+## ORCH-136 · Supabase persistence contract
+
+- [x] Document the proposed restricted operation, lifecycle, credential and
+      reconciliation requirements in the [contract](supabase-persistence-contract.md).
+- [x] Check duplicate, conflict, scope, lifecycle and lost reply cases with
+      the offline synthetic contract model. Hosted enrollment remains outside
+      this contract and requires independent review (2026-12-29).

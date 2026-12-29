@@ -1522,6 +1522,12 @@ binding and revocation as described below. No direct mailbox facade is provided.
 
 ### Remote servers
 
+The proposed [Supabase persistence contract](supabase-persistence-contract.md)
+requires a separately reviewed typed operation with atomic lifecycle and
+idempotency checks. The generic remote connector does not enforce this
+contract; unrestricted SQL is not a safe write interface. No Supabase write
+integration is enabled by this design.
+
 #### Mailbox adapter and binding checks
 
 The separately hosted [mailbox adapter](email-adapter-contract.md) exposes

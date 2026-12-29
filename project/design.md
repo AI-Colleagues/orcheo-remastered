@@ -3326,3 +3326,15 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | `SERVICE_UNAVAILABLE` | The API didn't answer, or something else answered in its place, such as a proxy's error page. |
 | `INTERRUPTED` | The command was interrupted. |
 | `ABORTED` | The console cancelled its own request. |
+
+## CI acceptance execution
+
+The acceptance workflow runs the core pytest collection on four independent
+GitHub runners. Each runner has its own disposable PostgreSQL 17 and Redis
+services and installs Chromium as before. The pytest collection plugin assigns
+each node ID to one shard using a SHA-256 digest modulo the shard count. The
+assignment is stable even if collection order or other collected IDs change.
+The aggregate `acceptance` check succeeds only when all shards succeed.
+LangGraph and MicroPython checks run on shard zero. The separate physical
+restore drills remain unchanged. Pytest reports the 20 slowest test phases
+per shard to help identify imbalance and guide subsequent tuning.

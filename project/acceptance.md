@@ -508,3 +508,29 @@ Run `uv run --locked pytest -q tests/test_stalwart_enrollment.py
 tests/test_stalwart_starttls.py tests/test_stalwart.py
 tests/test_mail_imap_transport.py tests/test_mail_smtp_transport.py` with
 `ORCHEO_TEST_DSN` pointing to a disposable PostgreSQL 17 database.
+
+## CI sharding and timing (2026-12-29)
+
+ORCH-141 addresses the core acceptance job's critical path. The successful
+[baseline run](https://github.com/AI-Colleagues/orcheo-remastered/actions/runs/52513165218)
+took 742 seconds for acceptance, including 672 seconds for pytest, 27 seconds
+for container initialization, 21 seconds for browser dependencies and 4 seconds
+for browser installation. The restore job took 66 seconds. The
+[second baseline](https://github.com/AI-Colleagues/orcheo-remastered/actions/runs/52506045242)
+took 652 seconds for acceptance, including 586 seconds for pytest, and 54
+seconds for restore. Job durations include setup; queue time is separate and
+depends on runner availability.
+
+Four independent shards preserve the full collection and service prerequisites.
+A local Python 3.12 collection contained 1,370 tests, assigned 334, 343, 349
+and 344 to the respective shards. These counts do not measure execution time.
+The ideal evenly distributed pytest time is 147–168 seconds per shard, before
+setup and scheduling overhead. Actual hosted results must be compared using
+the longest shard and total workflow elapsed time after the PR run completes.
+Restore remains a separate job. Each shard reports its slowest pytest phases.
+
+To reproduce selection locally, use
+`uv run --locked python -m pytest -p project.checks.pytest_shard --ci-shard=0/4 --durations=20`
+and repeat for indices 1 through 3 with the same disposable service
+prerequisites as the full suite. Run `uv run --locked pytest -q` for the
+unsharded suite.

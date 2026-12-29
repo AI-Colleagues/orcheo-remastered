@@ -116,6 +116,10 @@ The state directory may share the system or application filesystem. Local
 PostgreSQL and hosted Supabase are supported. Upgrades retain the configured
 state path, keys and history. The service account needs write and traversal
 access to the state directory; the installer creates it with mode 0700.
+Supply an absolute `--state-dir` path. Doctor and upgrade preflight reject
+group or other write access. Before upgrading, remove that access with
+`chmod go-w /path/to/workspace` and ensure the service account retains write
+and traversal access.
 
 After installation, use these commands from any directory.
 

@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -39,6 +40,34 @@ def test_installed_legacy_helper_can_check_staged_state(tmp_path, host, monkeypa
     assert not check_state_volume(Report(), tmp_path / "missing", device)
     monkeypatch.setattr(doctor.os, "access", lambda *args: False)
     assert not check_state_volume(Report(), tmp_path, device)
+
+
+@pytest.mark.parametrize("value", ["relative/state", "~/state", "."])
+def test_state_path_must_be_absolute_before_resolution(value):
+    with pytest.raises(Diagnostic) as exc:
+        deploy.absolute_state_path(value)
+    assert exc.value.data["step"] == "state-directory-must-be-absolute"
+
+
+@pytest.mark.parametrize("mode, expected", [
+    (0o700, None),
+    (0o770, "state-directory-permissions"),
+    (0o707, "state-directory-permissions"),
+])
+def test_staged_preflight_rejects_unsafe_state_before_upgrade(tmp_path, monkeypatch, mode, expected):
+    state = tmp_path / "state"
+    state.mkdir()
+    state.chmod(mode)
+    monkeypatch.setenv("ORCHEO_STATE_DIR", str(state))
+    monkeypatch.setattr(deploy, "service_command", lambda command, **kwargs: [
+        sys.executable, *command[1:],
+    ])
+    if expected:
+        with pytest.raises(Diagnostic) as exc:
+            deploy.check_state_filesystem(tmp_path)
+        assert exc.value.data["step"] == expected
+    else:
+        deploy.check_state_filesystem(tmp_path)
 
 
 def test_deploy_doctor_returns_failed_checks_without_sensitive_details(monkeypatch):
@@ -531,6 +560,13 @@ def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_pat
     monkeypatch.setattr(Path, "lstat", fake_lstat)
     args = SimpleNamespace(operation="install", source=str(source), deploy_user=None,
                            state_dir=str(state), public_url="http://localhost:8745")
+
+    args.state_dir = "relative/state"
+    with pytest.raises(Diagnostic) as exc:
+        deploy.execute_locked(args)
+    assert exc.value.data["step"] == "state-directory-must-be-absolute"
+    assert not config.exists() and not state.exists() and not journal.exists()
+    args.state_dir = str(state)
 
     def unavailable(*a):
         raise Diagnostic("DEPLOY_FAILED", step="database-preflight")

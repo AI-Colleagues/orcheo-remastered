@@ -440,12 +440,12 @@ def check_state_volume(report, path, data_directory=None, application_directory=
             "its lock files.", path=str(path),
         )
     if directory.stat().st_mode & 0o022:
-        report.add(
-            "state volume", "warn", "STATE_VOLUME_PERMISSIONS",
-            "Only the service account should write to ORCHEO_STATE_DIR: chmod go-w it.",
+        return report.add(
+            "state volume", "fail", "STATE_VOLUME_PERMISSIONS",
+            "Remove group and other write access to ORCHEO_STATE_DIR with chmod go-w "
+            "on the directory. Keep it writable by the service account.",
             path=str(path),
         )
-        return True
     return report.add("state volume", "pass", path=str(path))
 
 

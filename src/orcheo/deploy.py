@@ -520,6 +520,14 @@ def root_controlled_directory(path):
         return False
 
 
+def absolute_state_path(value):
+    """Validate the operator's input before canonicalizing it."""
+    path = Path(value)
+    if not path.is_absolute():
+        failed("state-directory-must-be-absolute")
+    return path.resolve()
+
+
 def ensure_state_parent(path):
     """Create missing parents only under a root controlled directory."""
     missing = []
@@ -839,14 +847,23 @@ def workspace_ready():
 def check_state_filesystem(release):
     # Check with the staged build and service account before changing history.
     code = """
-import os, sys
+import os
 from orcheo.doctor import Report, check_state_volume
-valid = check_state_volume(Report(), os.environ['ORCHEO_STATE_DIR'])
-sys.exit(0 if valid else 1)
+report = Report()
+valid = check_state_volume(report, os.environ['ORCHEO_STATE_DIR'])
+print("ok" if valid else report.checks[-1].get("code", ""))
 """
-    run("state-directory-unusable", service_command(
+    result = run("state-directory-unusable", service_command(
         [release / ".venv/bin/python", "-c", code], release=release,
     ))
+    status = result.decode().strip()
+    if status != "ok":
+        step = {
+            "STATE_VOLUME_PERMISSIONS": "state-directory-permissions",
+            "STATE_VOLUME_NOT_WRITABLE": "state-directory-not-writable",
+            "STATE_VOLUME_UNAVAILABLE": "state-directory-unavailable",
+        }.get(status, "state-directory-unusable")
+        failed(step)
 
 
 def stop_background_services():
@@ -898,8 +915,9 @@ def execute_locked(args):
     user = deployment_user(args, settings)
     values = None
     if installing:
-        state = Path(journal["state"] if journal else args.state_dir).expanduser().resolve()
-        if journal and args.state_dir != DEFAULT_STATE and Path(args.state_dir).expanduser().resolve() != state:
+        requested_state = absolute_state_path(args.state_dir)
+        state = absolute_state_path(journal["state"]) if journal else requested_state
+        if journal and args.state_dir != DEFAULT_STATE and requested_state != state:
             failed("install-state-directory-mismatch")
         if state == Path("/"):
             failed("invalid-state-directory")

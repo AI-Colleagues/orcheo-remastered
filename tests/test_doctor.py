@@ -279,6 +279,22 @@ def test_state_directory_must_exist_be_absolute_and_writable(tmp_path, monkeypat
     ]
 
 
+@pytest.mark.parametrize("mode", [0o770, 0o707, 0o1777])
+def test_state_directory_rejects_other_writers(tmp_path, mode):
+    tmp_path.chmod(mode)
+    try:
+        report = doctor.Report()
+        assert not doctor.check_state_volume(report, tmp_path)
+        check, = report.checks
+        assert check["status"] == "fail"
+        assert check["code"] == "STATE_VOLUME_PERMISSIONS"
+        assert "chmod go-w" in check["hint"]
+        # The installed helper still passes legacy device arguments.
+        assert not doctor.check_state_volume(doctor.Report(), tmp_path, None, None)
+    finally:
+        tmp_path.chmod(0o700)
+
+
 @database
 def test_doctor_reads_a_workspace_without_changing_it(tmp_path, monkeypatch):
     from orcheo.service import runtime_id

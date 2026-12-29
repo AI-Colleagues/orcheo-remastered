@@ -1457,7 +1457,7 @@ fetched release. Updating it requires an administrator to provision a reviewed
 bootstrap. Releases retain the legacy `data_directory_device` and
 `check_state_volume` call signatures for installed snapshots. The former returns
 the legacy no-separation sentinel without inspecting the database host; the
-latter checks directory access and accepts the legacy device arguments. Database
+latter checks directory access and permissions and accepts the legacy device arguments. Database
 and history verification remain separate read-only checks before upgrade. Database backup
 code runs as the service account; the helper installs the Ubuntu Chromium
 packages through apt without executing staged Python as root. The helper uses
@@ -1472,8 +1472,10 @@ the bootstrap script. Upgrades prefer the saved checkout. An explicit
 This directory holds the history head and workspace lock files. The installer
 creates the parent under root controlled directories and gives the service
 account exclusive write access to the state directory. Doctor requires an
-absolute, existing directory writable by the service account and warns about
-other writers. State may share the system or application filesystem; local
+absolute, existing directory writable by the service account and rejects group
+or other write access. The installer rejects relative state paths before
+resolving them, and upgrade preflight rejects unsafe permissions before pausing
+the workspace. State may share the system or application filesystem; local
 PostgreSQL and hosted Supabase are supported. Upgrades preserve the configured
 path, keys and history. Operators must protect state and database backups
 against their shared failure domain and verify history during recovery.

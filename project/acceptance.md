@@ -495,3 +495,16 @@ records the deployment regression checks, suite results and platform limits.
 
 The [bootstrap provisioning guide verification](evidence/orch-139-bootstrap-guide-2026-12-29.md)
 records the documentation checks, deployment unit tests and platform limits.
+
+## ORCH-140 · Stalwart identity enrollment
+
+On 2026-12-29, the focused enrollment, legacy profile, IMAP and SMTP TLS tests
+passed 47 checks using synthetic OAuth and mail services and disposable
+PostgreSQL 17. The checks cover confirmation, workspace and subject binding,
+reassignment, abandoned-grant revocation, policy changes, recipient limits
+and certificate verification. No live mailbox was contacted.
+
+Run `uv run --locked pytest -q tests/test_stalwart_enrollment.py
+tests/test_stalwart_starttls.py tests/test_stalwart.py
+tests/test_mail_imap_transport.py tests/test_mail_smtp_transport.py` with
+`ORCHEO_TEST_DSN` pointing to a disposable PostgreSQL 17 database.

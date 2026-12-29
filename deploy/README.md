@@ -1682,8 +1682,9 @@ The standalone adapter command is no longer distributed.
 
 ## Direct Stalwart mail
 
-See [Direct Stalwart mail](stalwart.md) to register an OAuth client, connect
-a mailbox and migrate an existing adapter connection.
+See [Direct Stalwart mail](stalwart.md) to register the `orcheo` OAuth client,
+enroll by server URL, configure administrator policies and migrate existing
+connections.
 
 Managed mail schedules are private to their creator. Use the signed
 `cancel_scheduled_email` operation to cancel a pending schedule or queued

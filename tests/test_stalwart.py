@@ -69,6 +69,23 @@ def test_subject_binding_requires_verified_stable_identity(profile):
     assert not stalwart.credential_matches(record, {**value, "_stalwartEnrollment": "other"})
 
 
+def test_legacy_mixed_case_domain_sign_in_preserves_policy_digest(profile, monkeypatch):
+    legacy = {**profile, "address": "Owner@Example.INVALID"}
+    monkeypatch.setenv("ORCHEO_STALWART_MAILBOXES",
+                       json.dumps({"ws_one": {"ops": legacy}}))
+    binding = stalwart.binding("ws_one", "ops")
+    record = {"url": legacy["issuer"], "directMailbox": binding}
+    checked = stalwart.checked(record, "ws_one")
+    identity = {"email": "Owner@example.invalid", "sub": "subject-one"}
+    assert stalwart.subject_binding(checked, identity, b"k" * 32) == stalwart.subject_binding(
+        {**checked, "address": identity["email"]}, identity, b"k" * 32)
+    assert checked["address"] == legacy["address"]
+    assert stalwart.checked(record, "ws_one") == legacy
+    assert binding["policy"] == stalwart.digest(legacy)
+    with pytest.raises(Diagnostic, match="SIGN_IN_FAILED"):
+        stalwart.subject_binding(checked, {**identity, "email": "owner@example.invalid"}, b"k" * 32)
+
+
 @pytest.mark.parametrize("changes", [
     {"issuer": "http://mail.example.invalid"},
     {"issuer": "https://user:pass@mail.example.invalid"},
@@ -348,6 +365,30 @@ def test_direct_claims_cannot_follow_a_rebind_or_repeat_unknown_write(profile, m
     assert calls == ["send_email", "send_email"]
 
 
+def legacy_connection(remotes, token, mailbox, package, alias):
+    """Seed a connection in the format created by earlier releases."""
+    from psycopg.types.json import Jsonb
+    from orcheo.core import new_id
+    from orcheo.remotes import DEFAULT_TIMEOUT
+
+    with remotes.storage.transaction(write=True) as (conn, state, _):
+        remotes.service.authorize(conn, token, "administer")
+        remotes.check_names(conn, package, alias)
+        p = stalwart.profile(remotes.workspace, mailbox)
+        record = {"id": "conn_" + state["committed"]["epoch"] + "_" + new_id(),
+                  "kind": "remote", "package": package, "url": p["issuer"],
+                  "auth": "oauth", "enabled": True, "disabledTools": [],
+                  "timeout": DEFAULT_TIMEOUT, "policyVersion": new_id(),
+                  "directMailbox": stalwart.binding(remotes.workspace, mailbox)}
+        conn.execute("INSERT INTO connections VALUES (%s,%s,%s)",
+                     (remotes.workspace, record["id"], Jsonb(record)))
+        conn.execute("INSERT INTO aliases VALUES (%s,%s,%s)", (remotes.workspace, alias, record["id"]))
+    snapshot = remotes.listing(record, alias)
+    with remotes.storage.transaction(write=True) as (conn, _, _):
+        remotes.save_snapshot(conn, snapshot)
+        return remotes.view(conn, record)
+
+
 def test_database_enrollment_and_reviewed_execution(tmp_path, monkeypatch):
     import os
 
@@ -377,8 +418,8 @@ def test_database_enrollment_and_reviewed_execution(tmp_path, monkeypatch):
 
     monkeypatch.setattr("orcheo.remotes.fetch", oauth)
     with pytest.raises(Diagnostic):
-        service.remotes.add_direct(READER, "ops", "mail", "mail")
-    added = service.remotes.add_direct(TOKEN, "ops", "mail", "mail")
+        legacy_connection(service.remotes, READER, "ops", "mail", "mail")
+    added = legacy_connection(service.remotes, TOKEN, "ops", "mail", "mail")
     started = service.remotes.begin_sign_in(TOKEN, added["id"])
     assert "code_challenge" in parse_qs(urlsplit(started["authorizationUrl"]).query)
     with pytest.raises(Diagnostic, match="SIGN_IN_ISSUER_MISMATCH"):
@@ -422,7 +463,7 @@ def test_database_enrollment_and_reviewed_execution(tmp_path, monkeypatch):
         service.remotes.finish_sign_in(TOKEN, state, "code", iss=p["issuer"])
     assert session(added["id"]).grant().authority_generation == original.authority_generation
     assert provider.unseal(original, old_id, "message")
-    replacement = service.remotes.add_direct(TOKEN, "ops", "mail2", "mail2")
+    replacement = legacy_connection(service.remotes, TOKEN, "ops", "mail2", "mail2")
     started = service.remotes.begin_sign_in(TOKEN, replacement["id"])
     state = parse_qs(urlsplit(started["authorizationUrl"]).query)["state"][0]
     service.remotes.finish_sign_in(TOKEN, state, "code", iss=p["issuer"])

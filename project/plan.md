@@ -1212,3 +1212,13 @@ notifications.
       host (2026-12-29). See the
       [latest verification](evidence/orch-139-recovery-2026-12-29.md) for local
       PostgreSQL and Redis results.
+
+## ORCH-140 · Stalwart identity enrollment
+
+- [x] Enroll by issuer with the `orcheo` client and confirm the authenticated
+      UserInfo address and subject. Preserve existing configured connections.
+- [x] Apply workspace policies with read-only and no-recipient defaults, and
+      document endpoint overrides and migration.
+- [x] Verify identity binding, reassignment, revocation, legacy profiles,
+      recipient restrictions and TLS with synthetic services and disposable
+      PostgreSQL 17 (2026-12-29).

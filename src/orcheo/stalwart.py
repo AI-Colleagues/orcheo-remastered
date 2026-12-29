@@ -20,50 +20,88 @@ def denied():
     raise Diagnostic("MAILBOX_BINDING_INVALID", exit_code=3, reason="mismatch")
 
 
+def validated_profile(p):
+    """Validate both legacy profiles and administrator-owned enrollment policies."""
+    try:
+        if set(p) - {"issuer", "address", "policy", "clientId", "clientSecretEnv", "allowPrivate",
+                     "imap", "smtp", "operations", "recipients", "signature", "draftsFolder",
+                     "sentFolder", "archiveFolder", "trashFolder", "junkFolder", "inboxFolder"}:
+            denied()
+        issuer = p["issuer"].rstrip("/")
+        url = check_url(issuer)
+        if url.scheme != "https" or url.path or url.query:
+            denied()
+        address(p["address"])
+        _id(p["policy"])
+        if not isinstance(p["clientId"], str) or not p["clientId"]:
+            denied()
+        if p.get("clientSecretEnv") and not isinstance(p["clientSecretEnv"], str):
+            denied()
+        if type(p.get("allowPrivate", False)) is not bool:
+            denied()
+        for protocol in ("imap", "smtp"):
+            config = p[protocol]
+            if set(config) - {"host", "port", "tls"}:
+                denied()
+            host = config["host"]
+            if not isinstance(host, str) or not host or any(c.isspace() or c in "/@\\" for c in host):
+                denied()
+            if type(config["port"]) is not int or not 1 <= config["port"] <= 65535:
+                denied()
+        # Older IMAP profiles have no mode; implicit TLS remains their default.
+        if p["imap"].get("tls", "ssl") not in ("ssl", "starttls"):
+            denied()
+        if p["smtp"].get("tls") not in ("ssl", "starttls"):
+            denied()
+        if not isinstance(p["operations"], list) or not p["operations"] or not set(p["operations"]) <= set(TOOLS):
+            denied()
+        if not isinstance(p["recipients"], list):
+            denied()
+        for recipient in p["recipients"]:
+            address(recipient)
+        return {**p, "issuer": issuer}
+    except (ValueError, KeyError, TypeError, AttributeError, Refused):
+        denied()
+
+
 def profiles(workspace):
-    """Read operator configuration, validating before using any endpoint."""
+    """Read legacy operator-configured mailbox profiles."""
     try:
         raw = json.loads(os.environ.get("ORCHEO_STALWART_MAILBOXES", "{}"))
-        result = {}
-        for name, p in raw.get(workspace, {}).items():
-            _id(workspace)
-            _id(name)
-            if set(p) - {"issuer", "address", "policy", "clientId", "clientSecretEnv", "allowPrivate",
-                         "imap", "smtp", "operations", "recipients", "signature", "draftsFolder",
-                         "sentFolder", "archiveFolder", "trashFolder", "junkFolder", "inboxFolder"}:
+        _id(workspace)
+        return {_id(name): validated_profile(p) for name, p in raw.get(workspace, {}).items()}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        denied()
+
+
+def enrollment_profile(workspace, issuer):
+    """Resolve administrator policy for a new issuer, independently of user identity."""
+    from .mailbox_binding import _origin
+
+    _id(workspace)
+    issuer = _origin(issuer)
+    try:
+        policies = json.loads(os.environ.get("ORCHEO_STALWART_POLICIES", "{}"))
+        options = policies.get(workspace, {}).get(issuer, {})
+        if not isinstance(options, dict) or set(options) & {"issuer", "address", "clientId"}:
+            denied()
+        host = check_url(issuer).hostname
+        p = {"issuer": issuer, "address": "unconfirmed@example.invalid", "clientId": "orcheo",
+             "policy": "v1",
+             "operations": [name for name, (_, read) in TOOLS.items() if read],
+             "recipients": [], **options}
+        # Preserve the existing default representation (and its policy digest).
+        # Merge only explicitly supplied endpoint fields before validation.
+        for protocol, defaults in (("imap", {"host": host, "port": 993}),
+                                   ("smtp", {"host": host, "port": 587, "tls": "starttls"})):
+            override = options.get(protocol, {})
+            if not isinstance(override, dict):
                 denied()
-            issuer = p["issuer"].rstrip("/")
-            url = check_url(issuer)
-            if url.scheme != "https" or url.path or url.query:
-                denied()
-            address(p["address"])
-            _id(p["policy"])
-            if not isinstance(p["clientId"], str) or not p["clientId"]:
-                denied()
-            if p.get("clientSecretEnv") and not isinstance(p["clientSecretEnv"], str):
-                denied()
-            if type(p.get("allowPrivate", False)) is not bool:
-                denied()
-            for protocol in ("imap", "smtp"):
-                config = p[protocol]
-                if set(config) - ({"host", "port"} if protocol == "imap" else {"host", "port", "tls"}):
-                    denied()
-                host = config["host"]
-                if not isinstance(host, str) or not host or any(c.isspace() or c in "/@\\" for c in host):
-                    denied()
-                if type(config["port"]) is not int or not 1 <= config["port"] <= 65535:
-                    denied()
-            if p["smtp"].get("tls") not in ("ssl", "starttls"):
-                denied()
-            if not isinstance(p["operations"], list) or not p["operations"] or not set(p["operations"]) <= set(TOOLS):
-                denied()
-            if not isinstance(p["recipients"], list):
-                denied()
-            for recipient in p["recipients"]:
-                address(recipient)
-            result[name] = {**p, "issuer": issuer}
-        return result
-    except (ValueError, KeyError, TypeError, AttributeError, Refused):
+            p[protocol] = {**defaults, **override}
+        p = validated_profile(p)
+        del p["address"]
+        return p
+    except (ValueError, KeyError, TypeError, AttributeError):
         denied()
 
 
@@ -84,8 +122,21 @@ def checked(record, workspace):
     b = record.get("directMailbox")
     if not isinstance(b, dict) or set(b) != {"workspaceId", "mailboxId", "policy", "enrollment"}:
         denied()
-    p = profile(workspace, b["mailboxId"])
-    if (b["workspaceId"] != workspace or b["policy"] != digest(p)
+    enrollment = record.get("stalwartEnrollment")
+    if enrollment is None:
+        p = profile(workspace, b["mailboxId"])
+        policy = digest(p)
+    else:
+        if not isinstance(enrollment, dict) or set(enrollment) - {"issuer", "address"}:
+            denied()
+        p = enrollment_profile(workspace, enrollment.get("issuer"))
+        policy = digest(p)
+        if "address" in enrollment:
+            try:
+                p = {**p, "address": address(enrollment["address"])}
+            except Refused:
+                denied()
+    if (b["workspaceId"] != workspace or b["policy"] != policy
             or not isinstance(b["enrollment"], str) or len(b["enrollment"]) != 32
             or any(c not in "0123456789abcdef" for c in b["enrollment"])
             or record["url"] != p["issuer"]):
@@ -95,7 +146,16 @@ def checked(record, workspace):
 
 def subject_binding(profile, identity, key):
     """Verify UserInfo and derive a private, issuer-scoped subject binding."""
-    if not isinstance(identity, dict) or identity.get("email") != profile["address"]:
+    if (not isinstance(identity, dict)
+            or ("email_verified" in identity and identity["email_verified"] is not True)
+            or ("iss" in identity and identity["iss"] != profile["issuer"])):
+        raise Diagnostic("SIGN_IN_FAILED")
+    try:
+        detected = address(identity.get("email"))
+        expected = address(profile["address"]) if profile.get("address") else None
+    except Refused:
+        raise Diagnostic("SIGN_IN_FAILED") from None
+    if expected is not None and detected != expected:
         raise Diagnostic("SIGN_IN_FAILED")
     subject = identity.get("sub")
     if (not isinstance(subject, str) or not 1 <= len(subject) <= 255
@@ -123,6 +183,8 @@ class DirectSession:
         self.remotes = remotes
         self.record = record
         self.p = checked(record, remotes.workspace)
+        if "stalwartEnrollment" in record and not record.get("stalwartSubject"):
+            denied()
         self.deadline = time.monotonic() + lifetime
         self.tools = self.list_tools()
         self.expected = {}

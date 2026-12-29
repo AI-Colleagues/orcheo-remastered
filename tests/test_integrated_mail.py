@@ -189,3 +189,30 @@ def test_changed_reply_recipient_is_rejected_at_dispatch():
     with pytest.raises(Refused):
         execute(provider, grant, "reply_to_email", args)
     assert not smtp.sent
+
+
+def test_scheduled_send_binds_approval_and_never_repeats(direct, monkeypatch):
+    service, state = direct
+    scheduled = []
+    monkeypatch.setattr(mail_tools, "validate_schedule", lambda *args: None)
+
+    def create(*args):
+        scheduled.append(args)
+        return {"id": "schedule_one", "status": "pending"}
+
+    monkeypatch.setattr(mail_tools, "create_schedule", create)
+    token = {"read", "execute"}
+    body = {"connection": "conn", "arguments": {
+        "to": ["allowed@example.invalid"], "subject": "Synthetic", "bodyText": "Example"},
+        "requestKey": "schedule_key_0001", "schedule": {"at": "2030-01-01T10:00:00Z"}}
+    preview = mail_tools.call(service, token, "send_email", {**body, "preview": True})
+    approved = {**body, "approval": preview["approval"]}
+    with pytest.raises(Diagnostic, match="MAIL_APPROVAL_INVALID"):
+        mail_tools.call(service, token, "send_email", {
+            **approved, "schedule": {"at": "2030-01-02T10:00:00Z"}})
+    with pytest.raises(Diagnostic, match="MAIL_APPROVAL_INVALID"):
+        mail_tools.call(service, token, "send_email", {
+            **approved, "arguments": {**body["arguments"], "to": ["other@example.invalid"]}})
+    assert mail_tools.call(service, token, "send_email", approved)["id"] == "schedule_one"
+    assert mail_tools.call(service, token, "send_email", approved)["id"] == "schedule_one"
+    assert len(scheduled) == 1 and not state.calls

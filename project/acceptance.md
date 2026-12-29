@@ -530,7 +530,7 @@ the longest shard and total workflow elapsed time after the PR run completes.
 Restore remains a separate job. Each shard reports its slowest pytest phases.
 
 To reproduce selection locally, use
-`uv run --locked python -m pytest -p project.checks.pytest_shard --ci-shard=0/4 --durations=20`
+`uv run --locked python -I -m pytest -p project.checks.pytest_shard --ci-shard=0/4 --durations=20`
 and repeat for indices 1 through 3 with the same disposable service
 prerequisites as the full suite. Run `uv run --locked pytest -q` for the
 unsharded suite.

@@ -48,7 +48,7 @@ jobs:
       - run: uv run --locked python -I -m playwright install-deps chromium
       - run: uv run --locked orcheo browser install
       - name: Run pytest shard
-        run: uv run --locked python -m pytest -p project.checks.pytest_shard --ci-shard=${{ matrix.shard }}/4 --durations=20
+        run: uv run --locked python -I -m pytest -p project.checks.pytest_shard --ci-shard=${{ matrix.shard }}/4 --durations=20
 
   # Keep the original required check name for branch protection.
   acceptance:

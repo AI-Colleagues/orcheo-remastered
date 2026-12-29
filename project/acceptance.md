@@ -439,6 +439,17 @@ and rejects retargeting on reauthorization. All 9 LangGraph semantics checks,
 Ruff F/E9 and the diff check passed. Physical restore and browser checks remain
 subject to their documented CI prerequisites.
 
+## ORCH-134 · Direct Stalwart OAuth
+
+On 2026-12-29, synthetic TLS IMAP and SMTP tests exercised XOAUTH2 alongside
+the existing password transport. The direct enrollment tests cover PKCE,
+profile isolation, refresh rotation, revoked consent and recipient checks.
+The database-backed test in `tests/test_stalwart.py` exercises enrollment,
+reviewed execution and disconnect with a synthetic OAuth provider.
+
+Run the checks with a disposable PostgreSQL 17 database as described in the
+operator setup above. A real Stalwart mailbox was unavailable for this run.
+
 ## R2 transfer contract investigation
 
 The [R2 contract investigation](r2-transfer-contract.md) records public

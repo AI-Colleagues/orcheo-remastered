@@ -1526,7 +1526,8 @@ remain necessary.
 [ORCH-125](email-adapter-contract.md) defines the separately operated HTTPS
 mailbox adapter and one explicitly enrolled remote connection per workspace
 and mailbox. Agents use reviewed workflows. The adapter and Orcheo enforce
-binding and revocation as described below. No direct mailbox facade is provided.
+binding and revocation as described below. Direct Stalwart connections also
+use the reviewed mail contracts and provider implementation in the worker.
 
 ### Remote servers
 
@@ -1626,8 +1627,50 @@ invalid, revoked, mismatched and stale authority. `mailbox_integration.py`
 obtains the binding from the authenticated control endpoint. The adapter
 operator remains responsible for its build, provider credentials and policy.
 The [operator guide](../deploy/mail-adapter.md) describes deployment,
-limitations and recovery. No direct mailbox facade or legacy scheduled-message
-import is provided. Use a reviewed one-off workflow schedule for deferred sends.
+limitations and recovery. Use a reviewed one-off workflow schedule for deferred sends.
+
+#### Direct Stalwart connections
+
+An administrator selects an operator-configured mailbox profile in Connections.
+Each profile belongs to one workspace and fixes the issuer, account address,
+TLS endpoints, permitted tools and recipients. A digest of the profile is
+pinned with each revision. Changing the profile invalidates the connection
+and requires a new enrollment and reviewed revision.
+
+Orcheo registers as an OAuth client at Stalwart. The existing session-bound,
+single-use sign-in flow uses S256 PKCE, validates the issuer and requests the
+mail and openid scopes. UserInfo confirms the primary address and supplies the
+stable OIDC subject before encrypted tokens are saved. The connection stores a
+private keyed binding of the issuer and subject. Subsequent sign-ins must match
+that binding, including after disconnect. A reassigned address requires a new
+connection and reviewed revision. The existing remote credential store serializes refreshes
+and attempts revocation on disconnect. An unsuccessful revocation is reported
+to the administrator.
+
+The worker uses the same mail contracts, recipient checks, signed message
+identifiers and bounded IMAP implementation as the adapter. IMAP and SMTP
+authenticate using XOAUTH2 over certificate-verified TLS. A shared dispatch
+lock fences active calls against disconnect and removal without holding a
+workspace transaction during network I/O. Keyed sends and drafts commit a
+claim before dispatch and store encrypted results. An interrupted claim is
+never replayed. A failed dispatched write remains unknown under the normal
+worker outcome rules. Private mail addresses require an explicit operator
+opt-in. Existing adapter connections continue to use their original transport
+and credentials. See the [operator guide](../deploy/stalwart.md) for setup and
+migration.
+
+Signed direct message, attachment and cursor IDs bind the profile digest,
+connection ID and persistent random enrollment identity as well as the mailbox
+authority. Token refresh preserves the identity. A new connection invalidates
+old IDs even if the profile is restored to an earlier value. Keyed claim
+fingerprints bind the same generation. Reusing an old key after reenrollment
+conflicts rather than returning a previous account's result or sending again.
+Legacy IDs and connections without an enrollment identity are rejected.
+
+Direct credentials are marked for sign-in only on an explicit authentication
+rejection at the mail handshake. Transport failures and subsequent mail command
+errors do not invalidate credentials. A dispatched write still has an unknown
+outcome if its result cannot be established.
 
 A remote server skips curation. Its provider runs and changes it, so there
 is no build to pin, sandbox or contract-test. The

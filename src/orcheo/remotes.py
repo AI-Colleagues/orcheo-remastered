@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import http.client
+import os
 import re
 import secrets
 import threading
@@ -31,7 +32,7 @@ from psycopg.types.json import Jsonb
 
 from . import bundled
 from . import github_pr
-from . import mailbox_integration
+from . import mailbox_integration, stalwart
 from .compiler import flat_steps
 from .core import Diagnostic, canonical, conflict, digest, new_id, parse_json
 from .remote import (
@@ -46,6 +47,11 @@ from .remote import (
 )
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS stalwart_claims (
+    workspace_id text REFERENCES workspaces, mailbox_id text, operation text, key text,
+    fingerprint text NOT NULL, result text,
+    PRIMARY KEY(workspace_id, mailbox_id, operation, key)
+);
 CREATE TABLE IF NOT EXISTS remote_snapshots (
     workspace_id text REFERENCES workspaces, connection_id text, version text,
     record jsonb NOT NULL, listed timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -142,6 +148,8 @@ def safe_remote(record):
         ).geturl()
     if "mailbox" in record:
         result["mailbox"] = record["mailbox"]
+    if "directMailbox" in record:
+        result["directMailbox"] = record["directMailbox"]
     return result
 
 
@@ -345,6 +353,8 @@ class Remotes:
         value = self.unseal(row["sealed"])
         if value.get("_signInGeneration") != row["record"].get("signInGeneration"):
             raise Diagnostic("SIGN_IN_REQUIRED")
+        if "directMailbox" in row["record"] and not stalwart.credential_matches(row["record"], value):
+            raise Diagnostic("SIGN_IN_REQUIRED")
         return {**value, "_credentialVersion": self.credential_version(value)}
 
     @staticmethod
@@ -446,6 +456,13 @@ class Remotes:
         headers = {}
         form["client_id"] = client["id"]
         secret = client.get("secret")
+        if client.get("kind") == "stalwart":
+            p = stalwart.profile(self.workspace, client["mailbox"])
+            if digest(p) != client["policy"] or p["clientId"] != client["id"]:
+                stalwart.denied()
+            secret = os.environ.get(p.get("clientSecretEnv", "")) if p.get("clientSecretEnv") else None
+            if p.get("clientSecretEnv") and not secret:
+                raise Diagnostic("SERVICE_CONFIGURATION_REQUIRED", exit_code=1, setting="ORCHEO_STALWART_MAILBOXES")
         if client.get("kind") == "configured":
             # Its secret is never stored: read it from the settings.
             secret = next(
@@ -543,6 +560,8 @@ class Remotes:
                 return None
             if value.get("_signInGeneration") != row["record"].get("signInGeneration"):
                 return None
+            if "directMailbox" in row["record"] and not stalwart.credential_matches(row["record"], value):
+                return None
             if background and not self.background_due(value):
                 return value
             version = self.credential_version(value)
@@ -561,6 +580,8 @@ class Remotes:
                 "refresh_token": value["refresh"],
                 "resource": value["resource"],
             }
+            if value.get("client", {}).get("kind") == "stalwart":
+                form.pop("resource", None)
             try:
                 headers = self.client_auth(value["client"], form)
                 status, answer = fetch(
@@ -574,6 +595,10 @@ class Remotes:
                     self.save_refresh(connection_id, row["sealed"], required=True)
                     return None
                 tokens = self.tokens(status, answer)
+                if (tokens is not None and value.get("client", {}).get("kind") == "stalwart"
+                        and tokens.get("scope") and stalwart.SCOPE not in tokens["scope"].split()):
+                    self.save_refresh(connection_id, row["sealed"], required=True)
+                    return None
                 if tokens is None:
                     raise Diagnostic("PROVIDER_UNAVAILABLE")
             except Diagnostic:
@@ -628,6 +653,8 @@ class Remotes:
     # Sessions
 
     def session(self, record, *, lifetime=120):
+        if "directMailbox" in record:
+            return stalwart.DirectSession(self, record, lifetime)
         auth = None if record["auth"] == "none" else Credentials(self, record["id"])
         return HTTPSession(
             record["url"],
@@ -639,6 +666,7 @@ class Remotes:
     def listing(self, record, alias, auth=None):
         """List the server's tools now. Returns a snapshot record."""
         session = (
+            self.session(record) if "directMailbox" in record else
             HTTPSession(record["url"], auth, timeout=record.get("timeout", DEFAULT_TIMEOUT))
             if auth is not None or record["auth"] == "none"
             else self.session(record)
@@ -952,6 +980,40 @@ class Remotes:
             auth=record["auth"],
         )
 
+    def direct_profiles(self, token):
+        with self.storage.transaction() as (conn, _, _):
+            self.service.authorize(conn, token, "administer")
+        return {"mailboxes": sorted(stalwart.profiles(self.workspace))}
+
+    def add_direct(self, token, mailbox, package, alias):
+        self.person(token)
+        p = stalwart.profile(self.workspace, mailbox)
+        self.callback_url()
+        if self.cipher is None:
+            raise Diagnostic("CREDENTIAL_KEY_REQUIRED", exit_code=1)
+        with self.storage.transaction(write=True) as (conn, state, _):
+            actor = self.service.authorize(conn, token, "administer")
+            self.check_names(conn, package, alias)
+            record = {
+                "id": "conn_" + state["committed"]["epoch"] + "_" + new_id(),
+                "kind": "remote", "package": package, "url": p["issuer"],
+                "auth": "oauth", "enabled": True, "disabledTools": [],
+                "timeout": DEFAULT_TIMEOUT, "policyVersion": new_id(),
+                "directMailbox": stalwart.binding(self.workspace, mailbox),
+            }
+            conn.execute("INSERT INTO connections VALUES (%s,%s,%s)",
+                         (self.workspace, record["id"], Jsonb(record)))
+            conn.execute("INSERT INTO aliases VALUES (%s,%s,%s)",
+                         (self.workspace, alias, record["id"]))
+            self.storage.audit(conn, actor, "stalwart-connection-add",
+                               connection=record["id"], alias=alias)
+        # Publish the static reviewed catalog without contacting Stalwart.
+        snapshot = self.listing(record, alias)
+        with self.storage.transaction(write=True) as (conn, _, _):
+            self.service.authorize(conn, token, "administer")
+            self.save_snapshot(conn, snapshot)
+            return self.view(conn, record)
+
     def add(self, token, url, package, alias, static=None):
         if static is not None:
             self.person(token)
@@ -1217,29 +1279,46 @@ class Remotes:
         # explicit disconnect before starting a new authorization.
         previous = self.existing(connection_id)
         redirect = self.callback_url()
-        kind, value = probe(record["url"])
-        challenge = value if kind == "oauth" else {}
-        if kind != "oauth":
-            value.close()
-        resource = self.protected_resource(record["url"], challenge)
-        if resource is None:
-            raise conflict("SIGN_IN_NOT_OFFERED")
-        issuer = resource["authorization_servers"][0]
-        check_provider_url(issuer, record["url"])
-        metadata = self.authorization_server(issuer, record["url"])
-        if "S256" not in (metadata.get("code_challenge_methods_supported") or []):
-            raise Diagnostic("PKCE_UNSUPPORTED")
-        configured = self.configured_client(record["url"], issuer)
-        if configured:
-            client = {
-                "id": configured["id"],
-                "auth": "client_secret_post",
-                "kind": "configured",
+        direct = "directMailbox" in record
+        if direct:
+            p = stalwart.checked(record, self.workspace)
+            issuer = p["issuer"]
+            metadata = {
+                "authorization_endpoint": issuer + "/login",
+                "token_endpoint": issuer + "/auth/token",
+                "revocation_endpoint": issuer + "/auth/revoke",
+                "authorization_response_iss_parameter_supported": True,
             }
+            client = {"kind": "stalwart", "id": p["clientId"],
+                      "mailbox": record["directMailbox"]["mailboxId"],
+                      "policy": record["directMailbox"]["policy"]}
+            challenge = {}
+            resource = {}
+            configured = None
         else:
-            client = self.register(
-                metadata, previous and previous.get("client"), record["url"]
-            )
+            kind, value = probe(record["url"])
+            challenge = value if kind == "oauth" else {}
+            if kind != "oauth":
+                value.close()
+            resource = self.protected_resource(record["url"], challenge)
+            if resource is None:
+                raise conflict("SIGN_IN_NOT_OFFERED")
+            issuer = resource["authorization_servers"][0]
+            check_provider_url(issuer, record["url"])
+            metadata = self.authorization_server(issuer, record["url"])
+            if "S256" not in (metadata.get("code_challenge_methods_supported") or []):
+                raise Diagnostic("PKCE_UNSUPPORTED")
+            configured = self.configured_client(record["url"], issuer)
+            if configured:
+                client = {
+                    "id": configured["id"],
+                    "auth": "client_secret_post",
+                    "kind": "configured",
+                }
+            else:
+                client = self.register(
+                    metadata, previous and previous.get("client"), record["url"]
+                )
         verifier = secrets.token_urlsafe(48)
         state = secrets.token_urlsafe(32)
         scopes = challenge.get("scope") or " ".join(
@@ -1254,6 +1333,10 @@ class Remotes:
             "state": state,
             "resource": record["url"],
         }
+        if direct:
+            params.pop("resource", None)
+            params["prompt"] = "consent"
+            scopes = stalwart.SCOPE + " openid"
         if configured:
             # A GitHub App's permissions are set on the app, not by scopes.
             scopes = ""
@@ -1351,6 +1434,8 @@ class Remotes:
             "code_verifier": pending["verifier"],
             "resource": pending["resource"],
         }
+        if pending["client"].get("kind") == "stalwart":
+            form.pop("resource", None)
         headers = self.client_auth(pending["client"], form)
         # Serialize with refresh and disconnect. The pending row is the
         # single-use fence: disconnect or a newer attempt removes it even
@@ -1391,10 +1476,28 @@ class Remotes:
                 "resource": pending["resource"],
             }
             try:
+                if pending["client"].get("kind") == "stalwart":
+                    p = stalwart.profile(self.workspace, pending["client"]["mailbox"])
+                    if (len(tokens["access"]) > 8192 or any(
+                        ord(c) < 33 or ord(c) > 126 for c in tokens["access"]
+                    )):
+                        raise Diagnostic("SIGN_IN_FAILED")
+                    if tokens.get("scope") and stalwart.SCOPE not in tokens["scope"].split():
+                        raise Diagnostic("SIGN_IN_FAILED")
+                    status, identity = fetch(
+                        "GET", p["issuer"] + "/auth/userinfo", server=p["issuer"],
+                        headers={"Authorization": "Bearer " + tokens["access"]},
+                    )
+                    if status != 200:
+                        raise Diagnostic("SIGN_IN_FAILED")
+                    subject = stalwart.subject_binding(p, identity, self.service.lock_key)
                 # Verify mailbox authority outside the workspace transaction.
                 with self.storage.transaction() as (conn, _, _):
                     enrollment_record = self.remote(conn, connection_id)
-                protected_mail = mailbox_integration.protected(enrollment_record["url"])
+                if "directMailbox" in enrollment_record:
+                    stalwart.checked(enrollment_record, self.workspace)
+                protected_mail = (None if "directMailbox" in enrollment_record else
+                                  mailbox_integration.protected(enrollment_record["url"]))
                 if enrollment_record.get("mailboxPending") and not protected_mail:
                     mailbox_integration.denied()
                 authority = None
@@ -1409,6 +1512,16 @@ class Remotes:
                     record = self.remote(conn, connection_id)
                     if record != enrollment_record:
                         raise conflict("SIGN_IN_STATE_MISMATCH")
+                    if "directMailbox" in record:
+                        if record.get("stalwartSubject") not in (None, subject):
+                            raise Diagnostic("SIGN_IN_FAILED")
+                        record = {**record, "stalwartSubject": subject}
+                        value["_stalwartSubject"] = subject
+                        value["_stalwartEnrollment"] = record["directMailbox"]["enrollment"]
+                        conn.execute(
+                            "UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
+                            (Jsonb(record), self.workspace, connection_id),
+                        )
                     attempt = conn.execute(
                         "DELETE FROM remote_sign_ins WHERE workspace_id=%s AND state_hash=%s "
                         "AND connection_id=%s AND consumed IS NOT NULL RETURNING state_hash",
@@ -1755,9 +1868,15 @@ class Remotes:
                 (self.workspace, connection_id),
             ).fetchone()
             self.storage.audit(conn, actor, "remote-disconnect", connection=connection_id)
-        revoked = bool(self.forget_disconnected_sign_in(
-            connection_id, credential["sealed"] if credential else None
-        ))
+        if "directMailbox" in record:
+            with stalwart.disconnect_fence(self, connection_id):
+                revoked = bool(self.forget_disconnected_sign_in(
+                    connection_id, credential["sealed"] if credential else None
+                ))
+        else:
+            revoked = bool(self.forget_disconnected_sign_in(
+                connection_id, credential["sealed"] if credential else None
+            ))
         with self.storage.transaction() as (conn, _, _):
             return {**result, "revoked": revoked, "connection": self.view(conn, updated)}
 
@@ -1897,4 +2016,9 @@ class Remotes:
                 alias=alias,
                 package=record["package"],
             )
-        return {**result, "removed": True, "revoked": self.forget_sign_in(connection_id)}
+        if "directMailbox" in record:
+            with stalwart.disconnect_fence(self, connection_id):
+                revoked = self.forget_sign_in(connection_id)
+        else:
+            revoked = self.forget_sign_in(connection_id)
+        return {**result, "removed": True, "revoked": revoked}

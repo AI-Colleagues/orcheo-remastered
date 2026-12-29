@@ -64,6 +64,7 @@ class Grant:
     policy: str
     operations: tuple[str, ...]
     recipients: tuple[str, ...]
+    authority_generation: str = ""
 
     def validate(self):
         for value in (self.workspace, self.mailbox, self.policy):
@@ -152,7 +153,12 @@ class Grants:
 
     def issue_key(self, digest, grant, oauth=False):
         grant.validate()
-        record = json.dumps(grant.__dict__, sort_keys=True)
+        if grant.authority_generation:
+            raise Refused()
+        # Direct enrollments carry a generation in memory. Keep the separately
+        # hosted adapter's persisted grant format unchanged.
+        record = json.dumps({k: v for k, v in grant.__dict__.items()
+                             if k != "authority_generation"}, sort_keys=True)
         with self.dispatch_lock(exclusive=True), self.transaction() as db:
             policies = db.execute(
                 "SELECT policy,record FROM mailbox_policies WHERE workspace=%s AND mailbox=%s ORDER BY ordinal",

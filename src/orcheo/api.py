@@ -196,6 +196,17 @@ def _connections(call):
     return call.service.connections(call.token)
 
 
+@API("GET", "/connections/stalwart")
+def _stalwart_profiles(call):
+    return call.service.remotes.direct_profiles(call.token)
+
+
+@API("POST", "/connections/stalwart")
+def _add_stalwart(call):
+    body = only(call.body, {"mailbox", "package", "alias"})
+    return call.service.remotes.add_direct(call.token, body["mailbox"], body["package"], body["alias"])
+
+
 @API("POST", "/connections/remote/probe")
 def _probe_remote(call):
     body = only(call.body, {"url"})

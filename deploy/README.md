@@ -1447,3 +1447,8 @@ inspection. An unknown write is never automatically replayed.
 
 See the [mailbox adapter operator guide](mail-adapter.md) for separate hosting,
 mailbox grants, enrollment, rotation and scheduled sends.
+
+## Direct Stalwart mail
+
+See [Direct Stalwart mail](stalwart.md) to register an OAuth client, connect
+a mailbox and migrate an existing adapter connection.

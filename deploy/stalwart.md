@@ -33,11 +33,16 @@ connection to the issuer and subject. Signing in again requires the same
 subject and address. If an address has been reassigned, create a new
 connection and review and publish replacement revisions.
 
-The new connection uses the issuer hostname for IMAP over implicit TLS on
-port 993 and SMTP submission with STARTTLS on port 587. These are endpoint
-defaults. OAuth consent establishes identity and does not verify the mail
-listeners. Verify the server's actual mail endpoints and certificates before
-use. All 17 mailbox operations are enabled for new connections. Workspace read
+After confirmation, Orcheo discovers IMAP and SMTP settings from the verified
+mailbox domain using Stalwart's [Mozilla autoconfig](https://stalw.art/docs/server/autoconfig/).
+The domain needs working HTTPS and a trusted certificate for
+`autoconfig.<domain>` or the domain's well-known path. The advertised hosts
+may differ from the OAuth issuer and from each other. Orcheo prefers implicit
+TLS when available; STARTTLS is required to succeed before authentication.
+Discovery receives the email address, never the OAuth token. If settings are
+missing, ambiguous or unsafe, check the DNS, HTTPS certificate and advertised
+services, or configure explicit endpoints below and create a new connection.
+All 17 mailbox operations are enabled for new connections. Workspace read
 permission permits reads. Writes additionally require execute permission and
 an exact-argument approval. Review the intended recipients before approving
 a send. The two scheduling tools follow the same permission rules.
@@ -45,7 +50,7 @@ a send. The two scheduling tools follow the same permission rules.
 ## Configure nonstandard endpoints
 
 Set `ORCHEO_STALWART_ENDPOINTS` to the same JSON on the API and worker hosts
-when mail listeners differ from the defaults. Keys are workspace ID and
+to override discovery or configure listeners manually. Keys are workspace ID and
 canonical HTTPS issuer origin. For example
 
 ```json
@@ -60,13 +65,18 @@ canonical HTTPS issuer origin. For example
 ```
 
 IMAP and SMTP support `starttls` and `ssl` with certificate verification.
-Endpoint fields retain their individual defaults. STARTTLS must succeed
-before authentication. For trusted private mail endpoints set `allowPrivate`
-to true and restrict network egress to those endpoints. Optional folder
+An explicit host uses IMAP 993/ssl or SMTP 587/starttls for omitted fields.
+Without a host, port and TLS fields override discovered settings. For trusted
+private mail endpoints set `allowPrivate` to true and specify the host for
+each private protocol. Restrict network egress to those endpoints.
+STARTTLS must succeed before authentication. Optional folder
 settings include `draftsFolder`, `sentFolder`, `archiveFolder`, `trashFolder`,
 `junkFolder` and `inboxFolder`.
 
-Existing connections retain their pinned restrictions, including configured
+Endpoints are pinned when the mailbox is confirmed. Existing connections
+retain their original endpoints, including issuer based defaults in earlier
+enrollments. To use discovery or changed endpoints, create a new connection
+and confirm the mailbox again. Existing connections retain their pinned restrictions, including configured
 operations and recipients. The old `ORCHEO_STALWART_POLICIES` setting remains
 in effect for those enrollments. Disconnect affected connections before
 changing their configuration so revocation can use the old settings. To move

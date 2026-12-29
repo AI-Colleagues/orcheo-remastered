@@ -12,6 +12,7 @@ from .mail_contracts import Grant, MutationUncertain, Refused, TOOLS, address, c
 from .mail_provider import AuthenticationRejected, MailProvider
 from .mailbox_binding import _id
 from .remote import check_url, fingerprint
+from . import stalwart_autoconfig
 
 SCOPE = "urn:ietf:params:oauth:scope:mail"
 
@@ -134,6 +135,25 @@ def default_profile(workspace, issuer):
         denied()
 
 
+def endpoint_options(workspace, issuer):
+    """Read explicit operator overrides after validating the profile."""
+    default_profile(workspace, issuer)
+    return json.loads(os.environ.get("ORCHEO_STALWART_ENDPOINTS", "{}")).get(
+        workspace, {}).get(issuer, {})
+
+
+def discover_endpoints(workspace, issuer, mailbox):
+    options = endpoint_options(workspace, issuer)
+    return stalwart_autoconfig.discover(
+        mailbox, {p: options.get(p, {}) for p in ("imap", "smtp")},
+        allow_private=options.get("allowPrivate", False))
+
+
+def discovery_policy(workspace, issuer, endpoints=None):
+    """Pin explicit overrides as well as their effective values for v3."""
+    return digest([default_profile(workspace, issuer), endpoint_options(workspace, issuer), endpoints])
+
+
 def profile(workspace, name):
     p = profiles(workspace).get(name)
     if p is None:
@@ -156,13 +176,33 @@ def checked(record, workspace):
         p = profile(workspace, b["mailboxId"])
         policy = digest(p)
     else:
-        if not isinstance(enrollment, dict) or set(enrollment) - {"issuer", "address", "defaults"}:
+        if not isinstance(enrollment, dict) or set(enrollment) - {"issuer", "address", "defaults", "endpoints"}:
             denied()
-        if "defaults" in enrollment and enrollment["defaults"] != 2:
+        if "defaults" in enrollment and enrollment["defaults"] not in (2, 3):
             denied()
-        resolver = default_profile if enrollment.get("defaults") == 2 else enrollment_profile
+        resolver = default_profile if enrollment.get("defaults") in (2, 3) else enrollment_profile
         p = resolver(workspace, enrollment.get("issuer"))
         policy = digest(p)
+        if enrollment.get("defaults") == 3:
+            policy = discovery_policy(workspace, enrollment.get("issuer"))
+            if ("address" in enrollment) != ("endpoints" in enrollment):
+                denied()
+            if "endpoints" in enrollment:
+                try:
+                    endpoints = enrollment["endpoints"]
+                    if not isinstance(endpoints, dict) or set(endpoints) != {"imap", "smtp"}:
+                        denied()
+                    endpoints = {k: stalwart_autoconfig.endpoint(v) for k, v in endpoints.items()}
+                except (ValueError, TypeError):
+                    denied()
+                policy = discovery_policy(workspace, enrollment.get("issuer"), endpoints)
+                options = endpoint_options(workspace, enrollment.get("issuer"))
+                p = {**p, **endpoints, "_privateProtocols": [
+                    k for k in ("imap", "smtp")
+                    if p.get("allowPrivate") is True and "host" in options.get(k, {})
+                ]}
+        elif "endpoints" in enrollment:
+            denied()
         if "address" in enrollment:
             try:
                 p = {**p, "address": address(enrollment["address"])}
@@ -339,7 +379,7 @@ class DirectSession:
         return Grant(self.remotes.workspace, name, p["issuer"], p["policy"],
                      tuple(p["operations"]), tuple(p["recipients"]),
                      self.authority_generation(),
-                     self.record.get("stalwartEnrollment", {}).get("defaults") == 2)
+                     self.record.get("stalwartEnrollment", {}).get("defaults") in (2, 3))
 
     def authority_generation(self):
         # A new enrollment gets a new connection ID, even if a profile is
@@ -352,8 +392,10 @@ class DirectSession:
         p = self.p
         config = {"address": p["address"], "signature": p.get("signature", "")}
         for protocol in ("imap", "smtp"):
+            private = (protocol in p["_privateProtocols"] if "_privateProtocols" in p
+                       else p.get("allowPrivate", False))
             config[protocol] = {**p[protocol], "username": p["address"],
-                                "accessToken": self.token, "allowPrivate": p.get("allowPrivate", False)}
+                                "accessToken": self.token, "allowPrivate": private}
         for key in ("draftsFolder", "sentFolder", "archiveFolder", "trashFolder", "junkFolder", "inboxFolder"):
             if key in p:
                 config[key] = p[key]

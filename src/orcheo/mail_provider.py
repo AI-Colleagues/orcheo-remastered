@@ -115,16 +115,20 @@ def resolve_addresses(host, port, deadline):
     return value
 
 
+def permitted_mail_ip(value, *, allow_private=False):
+    ip = ipaddress.ip_address(value)
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return (not ip.is_multicast and not ip.is_unspecified
+            and (allow_private or (ip.is_global and not ip.is_reserved)))
+
+
 def public_socket(host, port, timeout=TIMEOUT, *, allow_private=False):
     """Connect only to a checked public address, without resolving it again."""
     try:
         deadline = time.monotonic() + (TIMEOUT if timeout is None else timeout)
         addresses = resolve_addresses(host, port, deadline)
-        def public(endpoint):
-            ip = ipaddress.ip_address(endpoint)
-            ip = getattr(ip, "ipv4_mapped", None) or ip
-            return ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_unspecified)
-        if not addresses or (not allow_private and any(not public(a[4][0]) for a in addresses)):
+        if not addresses or any(not permitted_mail_ip(a[4][0], allow_private=allow_private)
+                                for a in addresses):
             raise Refused()
         failure = OSError()
         for index, (family, kind, proto, _, endpoint) in enumerate(addresses):

@@ -84,17 +84,38 @@ def test_issuer_scopes_subject_and_legacy_address_must_match():
 
 def test_issuer_only_enrollment_with_confirmation(tmp_path, monkeypatch):
     import os
+    import socket
+    from contextlib import contextmanager
+    from email.message import EmailMessage
+    from orcheo import stalwart_autoconfig
+    from orcheo.mail_provider import MailProvider
 
     if not os.environ.get("ORCHEO_TEST_DSN"):
         pytest.skip("requires disposable PostgreSQL")
     from test_remote import TOKEN, READER, OTHER, workspace
 
     monkeypatch.delenv("ORCHEO_STALWART_POLICIES", raising=False)
+    monkeypatch.delenv("ORCHEO_STALWART_ENDPOINTS", raising=False)
     service = workspace(tmp_path)
     remotes = service.remotes
     issuer = "https://mail.example.invalid"
     identity = {"email": "owner@example.invalid", "sub": "stable-subject"}
     exchanges = []
+    discovery_calls = []
+    xml = b"""<clientConfig><emailProvider>
+      <incomingServer type="imap"><hostname>imap.example.invalid</hostname><port>143</port>
+        <socketType>STARTTLS</socketType><username>%EMAILADDRESS%</username></incomingServer>
+      <outgoingServer type="smtp"><hostname>smtp.example.invalid</hostname><port>465</port>
+        <socketType>SSL</socketType><username>%EMAILADDRESS%</username></outgoingServer>
+    </emailProvider></clientConfig>"""
+
+    def discover(host, path, mailbox):
+        discovery_calls.append((host, path, mailbox))
+        return xml
+
+    monkeypatch.setattr(stalwart_autoconfig, "fetch_xml", discover)
+    monkeypatch.setattr(stalwart_autoconfig, "resolve_addresses", lambda host, port, deadline: [
+        (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", port))])
 
     def provider(method, url, **kwargs):
         exchanges.append((method, url))
@@ -140,6 +161,7 @@ def test_issuer_only_enrollment_with_confirmation(tmp_path, monkeypatch):
         remotes.confirm_stalwart(OTHER, confirmation, True)
     with pytest.raises(Diagnostic):
         remotes.load_credentials(added["id"])
+    assert not discovery_calls
     with pytest.raises(Diagnostic):
         remotes.finish_sign_in(TOKEN, confirmation, "code", iss=issuer)
     # A confirmation token cannot be consumed through the OAuth callback.
@@ -151,6 +173,38 @@ def test_issuer_only_enrollment_with_confirmation(tmp_path, monkeypatch):
     with service.storage.transaction() as (conn, _, _):
         record = remotes.remote(conn, added["id"])
     assert stalwart.checked(record, service.workspace)["address"] == identity["email"]
+    assert discovery_calls == [("autoconfig.example.invalid", "/mail/config-v1.1.xml", identity["email"])]
+    profile = stalwart.checked(record, service.workspace)
+    assert profile["imap"] == {"host": "imap.example.invalid", "port": 143, "tls": "starttls"}
+    assert profile["smtp"] == {"host": "smtp.example.invalid", "port": 465, "tls": "ssl"}
+    # Exercise the direct mailbox read with the discovered settings and a
+    # synthetic IMAP client. No real mail server or credentials are used.
+    session = remotes.session(record)
+    session.token = "synthetic-access-secret"
+    provider = session.provider()
+    message_id = provider.message_id(session.grant(), "INBOX", "1", "2")
+    class Client:
+        def select(self, *args, **kwargs):
+            return "OK", []
+
+        def response(self, name):
+            return name, [b"1"]
+
+    @contextmanager
+    def imap(self, config, **kwargs):
+        assert config["host"] == "imap.example.invalid"
+        assert config["port"] == 143 and config["tls"] == "starttls"
+        assert config["accessToken"] == "synthetic-access-secret"
+        yield Client()
+
+    message = EmailMessage()
+    message["Subject"] = "Synthetic"
+    message.set_content("Synthetic body")
+    with monkeypatch.context() as patch:
+        patch.setattr(MailProvider, "imap", imap)
+        patch.setattr(MailProvider, "fetch", lambda *args: message)
+        result = session.call_result(("get_email", {"messageId": message_id}), "mail.get_email")
+        assert result["bodyText"].strip() == "Synthetic body"
     with pytest.raises(Diagnostic):
         stalwart.checked(record, "ws_other")
     assert remotes.load_credentials(added["id"])["access"] == "synthetic-access-secret"

@@ -13,7 +13,7 @@ from orcheo.core import Diagnostic
 
 def test_deploy_defaults_and_removed_override():
     args = cli.parser().parse_args(["deploy", "install"])
-    assert args.state_dir == "/mnt/orcheo-state/workspace"
+    assert args.state_dir == "/var/lib/orcheo-state/workspace"
     assert args.source is None
     with pytest.raises(Diagnostic, match="INVALID_COMMAND"):
         cli.parser().parse_args(["deploy", "install", "--allow-shared-volume"])
@@ -21,41 +21,10 @@ def test_deploy_defaults_and_removed_override():
         assert cli.parser().parse_args(["deploy", action]).operation == action
 
 
-def test_state_on_system_disk_or_database_fails_closed(tmp_path, monkeypatch):
-    monkeypatch.setattr(doctor, "persistent_state_filesystem", lambda _: True)
-    device = tmp_path.stat().st_dev
-    root_stat = Path("/").stat()
-    original = Path.stat
-    root_device = device
-
-    def stat(path, *args, **kwargs):
-        if path == Path("/"):
-            fields = list(root_stat)
-            fields[2] = root_device
-            return os.stat_result(fields)
-        return original(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "stat", stat)
+def test_state_on_system_disk_is_accepted(tmp_path):
     report = doctor.Report()
-    assert not doctor.check_state_volume(report, tmp_path)
-    assert report.checks[0]["code"] == "STATE_VOLUME_NOT_INDEPENDENT"
-    assert report.checks[0]["status"] == "fail"
-    # Simulate a state filesystem distinct from root, then the database.
-    root_device = device + 1
-    assert not doctor.check_state_volume(doctor.Report(), tmp_path, device)
-    assert doctor.check_state_volume(
-        doctor.Report(), tmp_path, device + 2, application_directory=Path("/")
-    )
-
-
-def test_remote_database_paths_are_never_read_locally():
-    conn = SimpleNamespace(info=SimpleNamespace(host="region.pooler.supabase.com"))
-    monkeypatch = pytest.MonkeyPatch()
-    try:
-        monkeypatch.setattr(doctor, "local_database_host", lambda _: False)
-        assert doctor.data_directory_device(conn) is None
-    finally:
-        monkeypatch.undo()
+    assert doctor.check_state_volume(report, tmp_path)
+    assert report.checks[0]["status"] == "pass"
 
 
 def test_deploy_doctor_returns_failed_checks_without_sensitive_details(monkeypatch):
@@ -63,12 +32,12 @@ def test_deploy_doctor_returns_failed_checks_without_sensitive_details(monkeypat
     monkeypatch.setattr(deploy, "service_json", lambda *a, **k: {
         "ok": False,
         "data": {"checks": [{"check": "state volume", "status": "fail", "detail": "secret"}]},
-        "diagnostics": [{"code": "STATE_VOLUME_NOT_INDEPENDENT", "hint": "secret"}],
+        "diagnostics": [{"code": "STATE_VOLUME_UNAVAILABLE", "hint": "secret"}],
     })
     data, diagnostics, code = deploy.execute(SimpleNamespace(operation="doctor"))
     assert code == 1
     assert data == {"checks": [{"check": "state volume", "status": "fail"}]}
-    assert diagnostics == [{"code": "STATE_VOLUME_NOT_INDEPENDENT"}]
+    assert diagnostics == [{"code": "STATE_VOLUME_UNAVAILABLE"}]
 
 
 def test_database_url_supports_supabase_session_and_rejects_secrets():
@@ -145,7 +114,7 @@ def test_upgrade_rejects_bad_state_before_pausing_or_changing_config(tmp_path, m
     monkeypatch.setattr(deploy, "check_units", lambda *a: None)
 
     def reject(_):
-        raise Diagnostic("DEPLOY_FAILED", step="independent-state-filesystem-required")
+        raise Diagnostic("DEPLOY_FAILED", step="state-directory-unusable")
 
     monkeypatch.setattr(deploy, "check_state_filesystem", reject)
     monkeypatch.setattr(deploy, "workspace_ready", lambda: pytest.fail("must not pause"))
@@ -166,148 +135,22 @@ def test_settings_contain_no_credentials(tmp_path, monkeypatch):
     }
 
 
-def test_state_sharing_application_device_is_rejected(tmp_path, monkeypatch):
-    monkeypatch.setattr(doctor, "persistent_state_filesystem", lambda _: True)
-    state = tmp_path / "state"
-    app = tmp_path / "application"
-    state.mkdir()
-    app.mkdir()
-    device = state.stat().st_dev
-    root_stat = Path("/").stat()
-    original = Path.stat
-
-    def stat(path, *args, **kwargs):
-        if path == Path("/"):
-            fields = list(root_stat)
-            fields[2] = device + 1
-            return os.stat_result(fields)
-        return original(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "stat", stat)
-    report = doctor.Report()
-    assert not doctor.check_state_volume(report, state, device + 2, app)
-    assert report.checks[0]["code"] == "STATE_VOLUME_NOT_INDEPENDENT"
-    assert "application filesystem" in report.checks[0]["hint"]
-
-
-def test_local_database_addresses_and_unverified_paths(tmp_path, monkeypatch):
-    import errno
-    import socket
-
-    assert doctor.local_database_host("127.0.1.1") is True
-    assert doctor.local_database_host("::1") is True
-    assert doctor.local_database_host("/var/run/postgresql") is True
-
-    def addresses(host, *args, **kwargs):
-        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.10", 0))]
-
-    class Probe:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            pass
-
-        def bind(self, address):
-            if not local[0]:
-                raise OSError(errno.EADDRNOTAVAIL, "not local")
-
-    local = [True]
-    monkeypatch.setattr(socket, "getaddrinfo", addresses)
-    monkeypatch.setattr(socket, "socket", lambda *args: Probe())
-    assert doctor.local_database_host("server.example") is True
-    local[0] = False
-    assert doctor.local_database_host("server.example") is False
-    local[0] = True
-    conn = SimpleNamespace(
-        info=SimpleNamespace(host="server.example", hostaddr="192.0.2.10"),
-        execute=lambda _: SimpleNamespace(fetchone=lambda: {"data_directory": str(tmp_path)}),
-    )
-    # Even a readable host path says nothing about a local server's namespace.
-    assert doctor.data_directory_device(conn) is False
-    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: (_ for _ in ()).throw(OSError()))
-    assert doctor.data_directory_device(conn) is False
-
-
-@pytest.mark.parametrize("host,hostaddr", [
-    ("localhost", "127.0.0.1"),
-    ("alias.example", "127.0.1.1"),
-    ("ipv6.example", "::1"),
-    ("mapped.example", "::ffff:127.0.0.1"),
-    ("server.example", "192.0.2.10"),
-    ("/var/run/postgresql", ""),
-    ("", ""),
+@pytest.mark.parametrize("url", [
+    "postgresql://orcheo@localhost:5432/orcheo",
+    "postgresql://orcheo@127.0.0.1:5432/orcheo",
+    "postgresql://postgres.project@region.pooler.supabase.com:5432/postgres",
 ])
-def test_local_proxy_cannot_claim_host_data_directory(host, hostaddr, tmp_path, monkeypatch):
-    import socket
-
-    class LocalProbe:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            pass
-
-        def bind(self, address):
-            pass
-
-    def addresses(name, *args, **kwargs):
-        try:
-            import ipaddress
-            ip = ipaddress.ip_address(name)
-        except ValueError:
-            ip = ipaddress.ip_address("192.0.2.10")
-        family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
-        return [(family, socket.SOCK_STREAM, 0, "", (str(ip), 0))]
-
-    monkeypatch.setattr(socket, "getaddrinfo", addresses)
-    monkeypatch.setattr(socket, "socket", lambda *args: LocalProbe())
-    # A container can report this existing host path while using a different
-    # device in its own namespace. A host stat cannot establish identity.
-    conn = SimpleNamespace(
-        info=SimpleNamespace(host=host, hostaddr=hostaddr),
-        execute=lambda _: pytest.fail(f"must not trust server path {tmp_path}"),
-    )
-    device = doctor.data_directory_device(conn)
-    assert device is False
-    report = doctor.Report()
-    assert not doctor.check_state_volume(report, tmp_path, device)
-    assert report.checks[0]["code"] == "STATE_VOLUME_NOT_INDEPENDENT"
+def test_database_url_accepts_local_and_hosted_servers(url):
+    assert deploy.database_url(url).startswith(url)
 
 
-def test_remote_connected_address_does_not_read_server_path(monkeypatch):
-    import errno
-    import socket
-
-    class RemoteProbe:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            pass
-
-        def bind(self, address):
-            raise OSError(errno.EADDRNOTAVAIL, "not local")
-
-    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [
-        (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.20", 0)),
-    ])
-    monkeypatch.setattr(socket, "socket", lambda *args: RemoteProbe())
-    conn = SimpleNamespace(
-        info=SimpleNamespace(host="region.pooler.supabase.com", hostaddr="192.0.2.20"),
-        execute=lambda _: pytest.fail("must not inspect remote paths"),
-    )
-    assert doctor.data_directory_device(conn) is None
-
-
-def test_mapped_loopback_is_local_without_a_successful_bind(monkeypatch):
-    import socket
-
-    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [
-        (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::ffff:127.0.0.1", 0, 0, 0)),
-    ])
-    monkeypatch.setattr(socket, "socket", lambda *a: pytest.fail("must recognize loopback"))
-    assert doctor.local_database_host("mapped.example") is True
+def test_state_parent_created_under_trusted_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(deploy, "root_controlled_directory", lambda p: p == tmp_path)
+    monkeypatch.setattr(deploy.os, "chown", lambda *args: None)
+    parent = tmp_path / "orcheo-state" / "nested"
+    deploy.ensure_state_parent(parent)
+    assert parent.is_dir()
+    assert parent.stat().st_mode & 0o777 == 0o755
 
 
 def trusted_test_parents(monkeypatch, parent):
@@ -577,7 +420,7 @@ def test_helper_snapshot_is_independent_and_never_replaced_by_upgrade(tmp_path, 
     deploy.install_helper()
     assert entry.resolve() == helper / "run"
     assert (helper / "orcheo/deploy.py").is_file()
-    assert (helper / "orcheo/fs_policy.py").is_file()
+    assert not (helper / "orcheo/fs_policy.py").exists()
     assert (helper / "run").read_text().startswith("#!/usr/bin/python3 -I")
     snapshot = helper / "orcheo/deploy.py"
     snapshot.write_text("existing trusted snapshot")
@@ -613,21 +456,6 @@ def test_privileged_helper_requires_trusted_isolated_code_and_cleans_environment
     assert deploy.os.environ["SUDO_USER"] == "builder"
 
 
-@pytest.mark.parametrize("filesystem,expected", [
-    ("tmpfs", False), ("ramfs", False), ("overlay", False), ("ext4", True), ("xfs", True),
-])
-def test_state_filesystem_uses_deepest_mount(tmp_path, filesystem, expected):
-    from orcheo.fs_policy import persistent_state_filesystem
-
-    escaped = str(tmp_path).replace("\\", r"\134").replace(" ", r"\040")
-    mounts = (
-        "1 0 8:1 / / rw - ext4 /dev/root rw\n"
-        f"2 1 8:2 / {escaped} rw - {filesystem} /dev/state rw\n"
-    )
-    assert persistent_state_filesystem(tmp_path, mounts) is expected
-    assert not persistent_state_filesystem(tmp_path, "invalid mount info")
-
-
 def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_path, monkeypatch):
     import pwd
 
@@ -649,7 +477,6 @@ def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_pat
     monkeypatch.setattr(deploy, "require_ubuntu", lambda: None)
     monkeypatch.setattr(deploy, "read_settings", lambda: {})
     monkeypatch.setattr(deploy, "deployment_user", lambda *a: SimpleNamespace(pw_name="builder"))
-    monkeypatch.setattr(deploy, "persistent_state_filesystem", lambda _: True)
     monkeypatch.setattr(deploy, "root_controlled_directory", lambda _: True)
     monkeypatch.setattr(deploy, "uv_binary", lambda: "/uv")
     monkeypatch.setattr(deploy, "prerequisites", lambda *a: None)

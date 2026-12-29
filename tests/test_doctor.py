@@ -266,23 +266,17 @@ def test_port_check_recognizes_orcheo_without_sending_a_token(body, status, code
     assert report.checks[0]["detail"] == {"port": free, "listening": False}
 
 
-def test_state_volume_must_be_mounted_writable_and_independent(tmp_path):
+def test_state_directory_must_exist_be_absolute_and_writable(tmp_path, monkeypatch):
     report = doctor.Report()
-    doctor.check_state_volume(report, tmp_path / "missing")
-    doctor.check_state_volume(report, "relative/state")
-    doctor.check_state_volume(report, tmp_path, tmp_path.stat().st_dev)
-    assert [item["code"] for item in report.checks] == [
-        "STATE_VOLUME_UNAVAILABLE",
-        "STATE_VOLUME_UNAVAILABLE",
-        "STATE_VOLUME_NOT_INDEPENDENT",
+    assert not doctor.check_state_volume(report, tmp_path / "missing")
+    assert not doctor.check_state_volume(report, "relative/state")
+    assert doctor.check_state_volume(report, tmp_path)
+    monkeypatch.setattr(doctor.os, "access", lambda *args: False)
+    assert not doctor.check_state_volume(report, tmp_path)
+    assert [item.get("code") for item in report.checks] == [
+        "STATE_VOLUME_UNAVAILABLE", "STATE_VOLUME_UNAVAILABLE", None,
+        "STATE_VOLUME_NOT_WRITABLE",
     ]
-    assert [item["status"] for item in report.checks] == ["fail"] * 3
-    if os.geteuid() != 0:
-        locked = tmp_path / "locked"
-        locked.mkdir(mode=0o500)
-        report = doctor.Report()
-        doctor.check_state_volume(report, locked)
-        assert report.checks[0]["code"] == "STATE_VOLUME_NOT_WRITABLE"
 
 
 @database

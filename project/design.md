@@ -1397,8 +1397,7 @@ one is named or a local connection is enabled, the configuration,
 that the credential key decrypts every stored sign-in, the production
 server's settings, PostgreSQL 17 or later with UTF8 encoding,
 fsync and full page writes, the schema version, the workspace and its
-history against the state volume, that volume's independence and
-permissions, that the payload key matches the newest published lock and run
+history against the state directory and its permissions, that the payload key matches the newest published lock and run
 inputs, each server profile's command, artifacts, mounts and export
 directories, each enabled connection's approved build and credential, the
 API port and which workflow heads can run now. It reads only: it takes no
@@ -1428,7 +1427,7 @@ connections use TLS verification. The installer generates the payload key,
 credential key and operator token in the protected workspace configuration.
 It initializes the workspace and installs the systemd units.
 Before creating configuration or state it checks database connectivity,
-endpoint independence and the absence of an existing workspace schema. It
+the absence of an existing workspace schema. It
 records a protected journal before publishing the configuration atomically.
 An interrupted install resumes with the same keys. After an uncertain init
 reply, it compares the database head, state head and operator grant without
@@ -1465,22 +1464,15 @@ Ubuntu 24.04. Upgrades preserve the existing environment file and keys.
 The helper discovers the Orcheo Git checkout from the current directory or
 the bootstrap script. Upgrades prefer the saved checkout. An explicit
 `--source` overrides either choice. The installer defaults to
-`/mnt/orcheo-state/workspace`, which can be changed with `--state-dir`.
+`/var/lib/orcheo-state/workspace`, which can be changed with `--state-dir`.
 This directory holds the history head and workspace lock files. The installer
-and doctor require a state device separate from the root and application
-filesystems. The doctor checks the running Python environment's filesystem;
-the installer also checks the release filesystem before changing the workspace.
-The state mount must use a supported persistent filesystem (ext2, ext3, ext4,
-XFS, Btrfs, ZFS or F2FS). Mount type alone cannot establish a separate failure
-domain.
-For a local or unresolved PostgreSQL endpoint they fail the independence check.
-The connected address is checked for loopback and local interfaces, including
-aliases. Unix sockets are local. A proxy or container can expose a PostgreSQL
-path from a different filesystem namespace, so a host stat of `data_directory`
-cannot establish the server's device. Remote database paths are never inspected
-on the host.
-The operator remains responsible for ensuring the volume is
-independent of the database and covered by the recovery plan.
+creates the parent under root controlled directories and gives the service
+account exclusive write access to the state directory. Doctor requires an
+absolute, existing directory writable by the service account and warns about
+other writers. State may share the system or application filesystem; local
+PostgreSQL and hosted Supabase are supported. Upgrades preserve the configured
+path, keys and history. Operators must protect state and database backups
+against their shared failure domain and verify history during recovery.
 `orcheo-deploy status` reports the release and service states.
 `orcheo-deploy doctor` runs the host checks with the protected workspace
 environment. `orcheo workspace status` reports the authenticated workspace's
@@ -3296,7 +3288,6 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | `CREDENTIAL_KEY_REUSED` | The credential key is the same as the payload key. |
 | `STATE_VOLUME_UNAVAILABLE` | The external state directory is missing. |
 | `STATE_VOLUME_NOT_WRITABLE` | The service account can't write the state directory. |
-| `STATE_VOLUME_NOT_INDEPENDENT` | The state directory can be restored together with the database. |
 | `STATE_VOLUME_PERMISSIONS` | Other accounts can write the state directory. |
 | `DATABASE_UNAVAILABLE` | The database can't be reached or queried. |
 | `POSTGRESQL_VERSION_UNSUPPORTED` | PostgreSQL is older than 17. |

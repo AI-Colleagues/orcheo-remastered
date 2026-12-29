@@ -21,14 +21,14 @@ NOT_CODES = {
     # Command-line placeholders
     "CRON", "INPUT_JSON_FILE", "JSON_FILE", "JSON_FILE_OR_DIR", "VARIABLE",
     # Header, SQL, protocol and recipe words
-    "DENY", "DESC", "PUBLIC", "S256", "SAMEORIGIN", "START", "UTF8",
+    "DENY", "DESC", "PUBLIC", "S256", "SAMEORIGIN", "START", "UTF8", "XOAUTH2",
     # RFC 5545 recurrence fields and frequencies
     "BYDAY", "BYMONTH", "BYMONTHDAY", "BYSETPOS", "COUNT", "DAILY",
     "FREQ", "INTERVAL", "MONTHLY", "RRULE", "UNTIL", "WEEKLY", "WKST", "YEARLY",
     # GitHub pull request review states
     "APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING",
     # IMAP commands, flags and iCalendar participation values
-    "ACCEPTED", "ANSWERED", "BEFORE", "COPY", "DECLINED", "EXPUNGE", "FETCH",
+    "ACCEPTED", "ANSWERED", "AUTH", "AUTHENTICATE", "BEFORE", "COPY", "DECLINED", "EXPUNGE", "FETCH",
     "FLAGGED", "FROM", "HEADER", "INBOX", "MOVE", "REPLY", "SEARCH", "SEEN", "SINCE",
     "STORE", "SUBJECT", "TENTATIVE", "TEXT", "UIDNEXT", "UIDVALIDITY", "UNANSWERED",
     "UNFLAGGED", "UNSEEN", "UIDPLUS", "DTEND", "DTSTART", "LOCATION", "METHOD",

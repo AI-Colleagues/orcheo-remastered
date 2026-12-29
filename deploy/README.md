@@ -882,13 +882,11 @@ from the host, as below.
 ### Supabase persistence
 
 Before enabling persistence, review the [Supabase contract](../project/supabase-persistence-contract.md).
-Keep Supabase inspection disabled. The connector currently rejects query
-strings on probe, add and declarations, so the provider's scoped URL with
-`project_ref`, `read_only=true` and `features` cannot be enrolled. Existing
-connections may retain queries but are not a supported way to create a scoped
-connection. Do not drop the options or use an unscoped URL. Wait for the
-separately reviewed support in ORCH-137, then verify the project scoped grant
-and required read tools before enabling inspection. Do not enable
+ORCH-137 supports the scoped URL options `project_ref`, `read_only=true` and
+`features=database`. Use the approved project reference and verify the
+project scoped grant and required read tools before enabling inspection.
+Keep inspection disabled until verification is complete. Do not drop the
+options or use an unscoped URL. Do not enable
 `execute_sql` as a workflow write. Writes require a separately reviewed typed
 interface and restricted function credential with lifecycle and idempotency
 enforcement. This contract does not install or enroll such an interface.
@@ -903,10 +901,22 @@ the recorded tools of a remote connection. With administer permission, use
 The add tool detects the sign-in method by default. Supply `auth` as
 `oauth` or `token` to declare a connection without contacting it, then
 complete sign-in in the console. Never pass credentials through MCP.
-New connection URLs cannot contain a query, fragment or user information.
-This also applies to the console and `connections apply`. Existing connection
-views omit URL queries. If an earlier URL contained a credential, rotate it and
-replace the connection with a query-free URL.
+New connection URLs cannot contain fragments or user information. Query options
+are accepted only for these hosted endpoints:
+
+- `https://mcp.cloudflare.com/mcp?codemode=false` disables Code Mode.
+- `https://mcp.supabase.com/mcp?features=database&project_ref=abcdefghijklmnopqrst&read_only=true`
+  selects the database feature and read only mode. Replace the example project
+  reference with your 20 character lowercase letter or digit project reference.
+  Each of these three options is optional and may appear once.
+
+Use the same URLs in the console, MCP or `connections apply`. Other options,
+including tokens and `skip_elicitations`, are refused. Reviewed options are
+shown in connection views and sorted for identity. Changing options requires
+a new connection and revision; sign in separately and review its tool policy.
+OAuth requests use the full scoped URL. Scoped connections refuse redirects
+that change the path or query. Views omit unreviewed legacy queries. Rotate
+any credentials previously included in a URL and replace that connection.
 Use `update_remote_connection`, `refresh_remote_connection`,
 `disconnect_remote_connection` and `remove_remote_connection` to manage it.
 For changes that block revisions, review a `dry_run` and pass its
@@ -1453,3 +1463,8 @@ inspection. An unknown write is never automatically replayed.
 
 See the [mailbox adapter operator guide](mail-adapter.md) for separate hosting,
 mailbox grants, enrollment, rotation and scheduled sends.
+
+## Direct Stalwart mail
+
+See [Direct Stalwart mail](stalwart.md) to register an OAuth client, connect
+a mailbox and migrate an existing adapter connection.

@@ -51,6 +51,10 @@ RESPONSE_OVERHEAD = 16_384
 _RESOLVER_SLOTS = threading.BoundedSemaphore(8)
 
 
+class AuthenticationRejected(Exception):
+    """The mail server explicitly rejected authentication."""
+
+
 def parse_search_sections(raw_messages, full, deadline):
     """Decode untrusted mail outside the dispatch fence's process, with a deadline."""
     if not raw_messages:
@@ -111,7 +115,7 @@ def resolve_addresses(host, port, deadline):
     return value
 
 
-def public_socket(host, port, timeout=TIMEOUT):
+def public_socket(host, port, timeout=TIMEOUT, *, allow_private=False):
     """Connect only to a checked public address, without resolving it again."""
     try:
         deadline = time.monotonic() + (TIMEOUT if timeout is None else timeout)
@@ -120,7 +124,7 @@ def public_socket(host, port, timeout=TIMEOUT):
             ip = ipaddress.ip_address(endpoint)
             ip = getattr(ip, "ipv4_mapped", None) or ip
             return ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_unspecified)
-        if not addresses or any(not public(a[4][0]) for a in addresses):
+        if not addresses or (not allow_private and any(not public(a[4][0]) for a in addresses)):
             raise Refused()
         failure = OSError()
         for index, (family, kind, proto, _, endpoint) in enumerate(addresses):
@@ -182,6 +186,17 @@ class PinnedIMAP(imaplib.IMAP4_SSL):
         self.inbound_responses = SEARCH_RESPONSES
         super().__init__(*args, **kwargs)
 
+    def authenticate_xoauth2(self, payload):
+        # imaplib.authenticate raises the same error for a tagged NO and a
+        # protocol error. Inspect the tagged result before it is discarded.
+        self.literal = imaplib._Authenticator(lambda challenge: payload if not challenge else b"").process
+        typ, data = self._simple_command("AUTHENTICATE", "XOAUTH2")
+        if typ == "NO" and data and data[-1] and data[-1].upper().startswith(b"[AUTHENTICATIONFAILED]"):
+            raise AuthenticationRejected()
+        if typ != "OK":
+            raise Refused()
+        self.state = "AUTH"
+
     def open(self, host="", port=imaplib.IMAP4_SSL_PORT, timeout=None):
         super().open(host, port, timeout)
         self.file.close()
@@ -238,7 +253,9 @@ class PinnedIMAP(imaplib.IMAP4_SSL):
 
     def _create_socket(self, timeout):
         deadline = self.search_deadline
-        sock = public_socket(self.host, self.port, time_left(deadline))
+        sock = (public_socket(self.host, self.port, time_left(deadline), allow_private=True)
+                if getattr(self, "allow_private", False)
+                else public_socket(self.host, self.port, time_left(deadline)))
         try:
             sock.settimeout(time_left(deadline))
             wrapped = self.ssl_context.wrap_socket(sock, server_hostname=self.host)
@@ -260,12 +277,35 @@ class PinnedSMTP(smtplib.SMTP):
 
 class PinnedSMTPSSL(smtplib.SMTP_SSL):
     def _get_socket(self, host, port, timeout):
-        sock = public_socket(host, port, timeout)
+        sock = (public_socket(host, port, timeout, allow_private=True)
+                if getattr(self, "allow_private", False) else public_socket(host, port, timeout))
         try:
             return self.context.wrap_socket(sock, server_hostname=host)
         except BaseException:
             sock.close()
             raise
+
+
+class PrivateIMAP(PinnedIMAP):
+    allow_private = True
+
+
+class PrivateSMTP(PinnedSMTP):
+    def _get_socket(self, host, port, timeout):
+        return public_socket(host, port, timeout, allow_private=True)
+
+
+class PrivateSMTPSSL(PinnedSMTPSSL):
+    allow_private = True
+
+
+def xoauth2(username, token):
+    # Reject control characters before constructing the SASL message.
+    if not isinstance(username, str) or not isinstance(token, str) or not token:
+        raise Refused()
+    if any(ord(c) < 33 or ord(c) > 126 for c in username + token):
+        raise Refused()
+    return f"user={username}\x01auth=Bearer {token}\x01\x01".encode("ascii")
 
 
 class TextHTML(HTMLParser):
@@ -340,9 +380,19 @@ class MailProvider:
             raise Refused() from None
 
     def seal(self, grant, values):
-        body = json.dumps([grant.workspace, grant.mailbox, *values], separators=(",", ":")).encode()
+        body = json.dumps([*self.identifier_authority(grant), *values],
+                          separators=(",", ":")).encode()
         mac = hmac.digest(self.key, body, "sha256")
         return base64.urlsafe_b64encode(mac + body).decode().rstrip("=")
+
+    def identifier_authority(self, grant):
+        from .mailbox_binding import _origin
+
+        authority = json.dumps([grant.workspace, grant.mailbox, _origin(grant.origin),
+                                grant.policy, grant.authority_generation],
+                               separators=(",", ":")).encode()
+        tag = hmac.digest(self.key, b"mail-authority-v2\0" + authority, "sha256").hex()
+        return ["mail-id-v2", tag]
 
     def unseal(self, grant, value, kind):
         try:
@@ -351,9 +401,10 @@ class MailProvider:
             if not hmac.compare_digest(mac, hmac.digest(self.key, body, "sha256")):
                 raise Refused()
             fields = json.loads(body)
-            if fields[:3] != [grant.workspace, grant.mailbox, kind]:
+            authority = self.identifier_authority(grant)
+            if fields[:len(authority) + 1] != [*authority, kind]:
                 raise Refused()
-            return fields[3:]
+            return fields[len(authority) + 1:]
         except (ValueError, TypeError, UnicodeError):
             raise Refused() from None
 
@@ -389,12 +440,17 @@ class MailProvider:
         # operations retain their separate connection timeout.
         deadline = time.monotonic() + SEARCH_SECONDS if search else None
         options = {"deadline": deadline} if search else {}
-        client = PinnedIMAP(config["host"], config.get("port", 993), ssl_context=self.tls,
+        imap_class = PrivateIMAP if config.get("allowPrivate") is True else PinnedIMAP
+        client = imap_class(config["host"], config.get("port", 993), ssl_context=self.tls,
                             timeout=TIMEOUT, **options)
         if search:
             client.search_connection = True
         try:
-            ok(client.login(os.environ[config["usernameEnv"]], os.environ[config["passwordEnv"]]))
+            if "accessToken" in config:
+                payload = xoauth2(config["username"], config["accessToken"])
+                client.authenticate_xoauth2(payload)
+            else:
+                ok(client.login(os.environ[config["usernameEnv"]], os.environ[config["passwordEnv"]]))
             if search:
                 time_left(deadline)
             else:
@@ -859,11 +915,23 @@ class MailProvider:
             raise Refused()
         cls = PinnedSMTPSSL if smtp.get("tls", "ssl") == "ssl" else PinnedSMTP
         kwargs = {"context": self.tls} if cls is PinnedSMTPSSL else {}
+        if smtp.get("allowPrivate") is True:
+            cls = PrivateSMTPSSL if cls is PinnedSMTPSSL else PrivateSMTP
         client = cls(smtp["host"], smtp.get("port", 465), timeout=TIMEOUT, **kwargs)
         try:
-            if cls is PinnedSMTP:
+            if cls in (PinnedSMTP, PrivateSMTP):
                 client.starttls(context=self.tls)
-            client.login(os.environ[smtp["usernameEnv"]], os.environ[smtp["passwordEnv"]])
+            if "accessToken" in smtp:
+                payload = xoauth2(smtp["username"], smtp["accessToken"]).decode("ascii")
+                client.ehlo_or_helo_if_needed()
+                try:
+                    client.auth("XOAUTH2", lambda challenge=None: payload if challenge is None else "")
+                except smtplib.SMTPAuthenticationError as exc:
+                    if exc.smtp_code == 535:
+                        raise AuthenticationRejected() from None
+                    raise
+            else:
+                client.login(os.environ[smtp["usernameEnv"]], os.environ[smtp["passwordEnv"]])
             yield client
         finally:
             try:

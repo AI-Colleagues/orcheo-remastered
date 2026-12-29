@@ -447,7 +447,24 @@ concurrent duplicates, conflicts, scope isolation, lifecycle closure and
 readback after a lost reply. Run
 `uv run --locked pytest -q tests/test_supabase_persistence_contract.py`.
 This model does not verify Supabase permissions or an installed function;
-no hosted connection or migration was used. The current connector rejects
-query strings on new connections, including the scoped inspection URL.
-Inspection remains disabled pending separately reviewed ORCH-137 support
-(2026-12-29).
+no hosted connection or migration was used. ORCH-137 supports the scoped
+inspection URL. Verify the project grant and required read tools before
+enabling inspection.
+
+## ORCH-134 · Direct Stalwart OAuth
+
+On 2026-12-29, synthetic TLS IMAP and SMTP tests exercised XOAUTH2 alongside
+the existing password transport. The direct enrollment tests cover PKCE,
+profile isolation, refresh rotation, revoked consent and recipient checks.
+The database-backed test in `tests/test_stalwart.py` exercises enrollment,
+reviewed execution and disconnect with a synthetic OAuth provider.
+
+Run the checks with a disposable PostgreSQL 17 database as described in the
+operator setup above. A real Stalwart mailbox was unavailable for this run.
+
+## R2 transfer contract investigation
+
+The [R2 contract investigation](r2-transfer-contract.md) records public
+documentation reviewed on 2026-12-29 and the limits of the evidence. Run
+`uv run --locked pytest -q tests/test_r2_contract.py` for synthetic boundary
+checks. These checks do not contact Cloudflare or validate a deployed adapter.

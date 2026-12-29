@@ -9,7 +9,7 @@ import sqlite3
 import pytest
 
 from orcheo.core import Diagnostic
-from orcheo.remote import check_connection_url
+from orcheo.remote import canonical_connection_url
 
 
 class Rejected(Exception):
@@ -152,9 +152,12 @@ def test_missing_resource_and_invalid_input_do_not_write(database):
         assert db.execute("SELECT count(*) FROM receipts").fetchone() == (0,)
 
 
-def test_scoped_inspection_url_cannot_be_enrolled():
-    url = ("https://mcp.supabase.com/mcp?project_ref=YOUR_PROJECT_REF"
+def test_scoped_inspection_url_preserves_required_options():
+    url = ("https://mcp.supabase.com/mcp?project_ref=abcdefghijklmnopqrst"
            "&read_only=true&features=database")
-    # URL validation is local; dropping the query would lose scope.
+    assert canonical_connection_url(url) == (
+        "https://mcp.supabase.com/mcp?features=database"
+        "&project_ref=abcdefghijklmnopqrst&read_only=true"
+    )
     with pytest.raises(Diagnostic, match="INVALID_REMOTE_URL"):
-        check_connection_url(url)
+        canonical_connection_url(url + "&access_token=SYNTHETIC_SECRET")

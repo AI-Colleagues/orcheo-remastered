@@ -1152,7 +1152,20 @@ notifications.
 - [x] Check duplicate, conflict, scope, lifecycle and lost reply cases with
       the offline synthetic contract model. Hosted enrollment remains outside
       this contract and requires independent review (2026-12-29).
-- [ ] Enable inspection only after separately reviewed ORCH-137 support safely
-      validates the required URL options and scoped grant. New connections
-      currently reject queries; retained queries do not provide a supported
-      enrollment path (deferred 2026-12-29).
+- [ ] Verify the scoped project grant and required read tools before enabling
+      inspection. ORCH-137 supports the reviewed URL options. Hosted permission
+      verification remains deferred (2026-12-29).
+
+## ORCH-134 · Direct Stalwart OAuth
+
+- [x] Add workspace-scoped Stalwart enrollment, encrypted OAuth credentials and direct TLS mail transport.
+- [x] Reuse reviewed mail contracts, recipient policy, write approval and uncertain outcomes.
+- [x] Document operator configuration and adapter migration.
+- [ ] Verify against a disposable Stalwart mailbox. Deferred 2026-12-29 because no disposable Stalwart instance is available in this environment.
+
+## ORCH-137 · Review MCP connection query options
+
+- [x] Allow the reviewed Cloudflare and Supabase options on their hosted
+      endpoints, canonicalize connection identity, and hide unreviewed queries.
+      Verify scoped requests, OAuth resources, redirects and policy changes
+      with synthetic servers and storage (2026-12-29).

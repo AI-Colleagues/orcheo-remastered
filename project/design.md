@@ -1210,12 +1210,20 @@ without a credential, as [administration](#administration) describes.
   sign-in to list. Otherwise the form asks for a static token, such as a
   personal access token, or connects without one when the server lists tools
   without sign-in.
-  New connection URLs must have no query, fragment or user information.
-  This applies to probing, adding and declaring connections. Queries can carry
-  credentials and cannot be safely distinguished from ordinary parameters.
-  Existing connections retain their URLs for use, but their queries are omitted
-  from connection views. Replace such connections with query-free URLs and
-  rotate any credentials previously included in them.
+  New connection URLs cannot contain fragments or user information. Queries
+  are accepted only on `https://mcp.cloudflare.com/mcp` with `codemode=false`,
+  or `https://mcp.supabase.com/mcp` with `project_ref` (20 lowercase letters
+  or digits), `features=database` and/or `read_only=true`. Each key may occur
+  once; encoded names or values and all other options are refused. Probing,
+  adding and declaring use the same policy. Reviewed options are sorted and
+  the host normalized for connection identity. A different option set needs
+  a new connection and revision; its policy and credentials are independent.
+  The provider references describe [Cloudflare Code Mode](https://github.com/cloudflare/mcp#disable-code-mode)
+  and [Supabase configuration](https://supabase.com/docs/guides/ai-tools/mcp#configuration-options).
+  Views show reviewed options and omit unreviewed legacy queries. Rotate any
+  credentials previously included in a URL and replace that connection.
+  OAuth uses the full connection URL as the resource, including its options.
+  Redirects cannot change the path or query of a scoped connection.
 - **OAuth.** Discover the authorization server's metadata and register in
   the way it supports: with a client ID metadata document served at
   `ORCHEO_PUBLIC_URL/oauth/client-metadata.json`, or by dynamic
@@ -1518,7 +1526,8 @@ remain necessary.
 [ORCH-125](email-adapter-contract.md) defines the separately operated HTTPS
 mailbox adapter and one explicitly enrolled remote connection per workspace
 and mailbox. Agents use reviewed workflows. The adapter and Orcheo enforce
-binding and revocation as described below. No direct mailbox facade is provided.
+binding and revocation as described below. Direct Stalwart connections also
+use the reviewed mail contracts and provider implementation in the worker.
 
 ### Remote servers
 
@@ -1526,11 +1535,19 @@ The proposed [Supabase persistence contract](supabase-persistence-contract.md)
 requires a separately reviewed typed operation with atomic lifecycle and
 idempotency checks. The generic remote connector does not enforce this
 contract; unrestricted SQL is not a safe write interface. No Supabase write
-integration is enabled by this design. New connections reject URL queries in
-probe, add and declarations, so the scoped Supabase inspection URL cannot be
-enrolled. Keep inspection disabled until ORCH-137 provides separately reviewed
-support for those options. Retained queries on older connections are not a
-supported creation path.
+integration is enabled by this design. ORCH-137 supports the reviewed
+Supabase URL options on new connections. Verify the scoped project grant and
+required read tools before enabling inspection. The URL options alone do not
+establish database permissions.
+
+#### R2 transfer contract investigation
+
+The [R2 transfer investigation](r2-transfer-contract.md) records the public
+API evidence, transport limits and proposed bounded destination and integrity
+checks. Its synthetic reference model is not a registered tool. A live
+integration requires separate verification of binary handling, permissions,
+metadata and the source of bytes. Existing remote write approval and unknown
+outcome rules continue to apply.
 
 #### Mailbox adapter and binding checks
 
@@ -1619,8 +1636,50 @@ invalid, revoked, mismatched and stale authority. `mailbox_integration.py`
 obtains the binding from the authenticated control endpoint. The adapter
 operator remains responsible for its build, provider credentials and policy.
 The [operator guide](../deploy/mail-adapter.md) describes deployment,
-limitations and recovery. No direct mailbox facade or legacy scheduled-message
-import is provided. Use a reviewed one-off workflow schedule for deferred sends.
+limitations and recovery. Use a reviewed one-off workflow schedule for deferred sends.
+
+#### Direct Stalwart connections
+
+An administrator selects an operator-configured mailbox profile in Connections.
+Each profile belongs to one workspace and fixes the issuer, account address,
+TLS endpoints, permitted tools and recipients. A digest of the profile is
+pinned with each revision. Changing the profile invalidates the connection
+and requires a new enrollment and reviewed revision.
+
+Orcheo registers as an OAuth client at Stalwart. The existing session-bound,
+single-use sign-in flow uses S256 PKCE, validates the issuer and requests the
+mail and openid scopes. UserInfo confirms the primary address and supplies the
+stable OIDC subject before encrypted tokens are saved. The connection stores a
+private keyed binding of the issuer and subject. Subsequent sign-ins must match
+that binding, including after disconnect. A reassigned address requires a new
+connection and reviewed revision. The existing remote credential store serializes refreshes
+and attempts revocation on disconnect. An unsuccessful revocation is reported
+to the administrator.
+
+The worker uses the same mail contracts, recipient checks, signed message
+identifiers and bounded IMAP implementation as the adapter. IMAP and SMTP
+authenticate using XOAUTH2 over certificate-verified TLS. A shared dispatch
+lock fences active calls against disconnect and removal without holding a
+workspace transaction during network I/O. Keyed sends and drafts commit a
+claim before dispatch and store encrypted results. An interrupted claim is
+never replayed. A failed dispatched write remains unknown under the normal
+worker outcome rules. Private mail addresses require an explicit operator
+opt-in. Existing adapter connections continue to use their original transport
+and credentials. See the [operator guide](../deploy/stalwart.md) for setup and
+migration.
+
+Signed direct message, attachment and cursor IDs bind the profile digest,
+connection ID and persistent random enrollment identity as well as the mailbox
+authority. Token refresh preserves the identity. A new connection invalidates
+old IDs even if the profile is restored to an earlier value. Keyed claim
+fingerprints bind the same generation. Reusing an old key after reenrollment
+conflicts rather than returning a previous account's result or sending again.
+Legacy IDs and connections without an enrollment identity are rejected.
+
+Direct credentials are marked for sign-in only on an explicit authentication
+rejection at the mail handshake. Transport failures and subsequent mail command
+errors do not invalidate credentials. A dispatched write still has an unknown
+outcome if its result cannot be established.
 
 A remote server skips curation. Its provider runs and changes it, so there
 is no build to pin, sandbox or contract-test. The

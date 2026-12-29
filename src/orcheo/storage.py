@@ -169,7 +169,7 @@ TABLES = (
     "package_contracts", "packages", "auth_challenges", "auth_sessions",
     "auth_used_refresh_tokens", "oauth_clients", "oauth_requests", "events",
     "triggers", "firings", "remote_snapshots", "remote_credentials",
-    "remote_sign_ins", "reminders", "reminder_deliveries", "run_publications",
+    "remote_sign_ins", "stalwart_claims", "reminders", "reminder_deliveries", "run_publications",
 )
 # Roles used by hosted PostgreSQL web APIs such as Supabase.
 WEB_API_ROLES = ("anon", "authenticated", "service_role")

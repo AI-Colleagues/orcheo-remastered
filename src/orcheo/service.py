@@ -18,7 +18,7 @@ from cryptography.fernet import Fernet
 import psycopg
 from psycopg.types.json import Jsonb
 
-from . import bundled, github_pr, mailbox_integration
+from . import bundled, github_pr, mailbox_integration, stalwart
 from .background import enqueue, retire
 from .catalog import Catalog
 from .compiler import (
@@ -593,6 +593,8 @@ class Service:
         if not binding["enabled"]:
             raise conflict("CONNECTION_UNAVAILABLE", connection=alias)
         mailbox_integration.check_record(binding, self.workspace)
+        if "directMailbox" in binding:
+            stalwart.checked(binding, self.workspace)
         # The connection's own listing, which the catalog needn't recommend.
         latest = self.remotes.latest(conn, binding["id"])
         if not latest:
@@ -606,6 +608,7 @@ class Service:
             "policyVersion": binding["policyVersion"],
             "contractFingerprint": contract["upstreamFingerprint"],
             **({"mailbox": binding["mailbox"]} if "mailbox" in binding else {}),
+            **({"directMailbox": binding["directMailbox"]} if "directMailbox" in binding else {}),
         }
 
     def check_pin(self, conn, step, *, allow_disabled=False):
@@ -621,9 +624,12 @@ class Service:
             raise conflict("CONNECTION_REMOVED", connectionId=binding["id"])
         if is_remote(binding):
             mailbox_integration.check_record(binding, self.workspace)
+            if "directMailbox" in binding:
+                stalwart.checked(binding, self.workspace)
             if (
                 binding["policyVersion"] != pin["policyVersion"]
                 or binding.get("mailbox") != pin.get("mailbox")
+                or binding.get("directMailbox") != pin.get("directMailbox")
                 or binding["package"] != step["tool"].partition(".")[0]
                 or github_pr.oauth_disabled(binding, step["tool"])
                 or (not allow_disabled and not binding["enabled"])

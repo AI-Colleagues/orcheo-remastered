@@ -425,6 +425,103 @@ def test_effective_unit_overrides_are_rejected(tmp_path, monkeypatch, override):
     assert exc.value.data["step"] == "custom-systemd-unit"
 
 
+@pytest.mark.parametrize("directory", ["service.d", "orcheo-api@default.service.d"])
+def test_fresh_unit_preflight_reports_dropin(tmp_path, monkeypatch, directory):
+    monkeypatch.setattr(deploy, "UNIT_DIR", tmp_path / "units")
+    monkeypatch.setattr(deploy, "CONFIG", tmp_path / "config.json")
+    monkeypatch.setattr(deploy, "system_unit_paths", lambda: [tmp_path / "system"])
+    monkeypatch.setattr(deploy, "effective_unit", lambda _: {
+        "LoadState": "not-found", "FragmentPath": "", "DropInPaths": "",
+        "NeedDaemonReload": "no",
+    })
+    deploy.check_units()
+    dropin = tmp_path / "system" / directory / "override.conf"
+    dropin.parent.mkdir(parents=True)
+    dropin.touch()
+    with pytest.raises(Diagnostic) as exc:
+        deploy.check_units()
+    assert exc.value.data["unit"] == "api"
+    assert exc.value.data["paths"] == [str(dropin)]
+    assert "hardening" in exc.value.data["guidance"]
+
+
+def test_progress_does_not_write_to_json_stdout(capsys):
+    output = deploy.run("synthetic", [sys.executable, "-c", "print('result')"],
+                        message="Installing synthetic dependency")
+    captured = capsys.readouterr()
+    assert output == b"result\n"
+    assert captured.out == ""
+    assert captured.err == "Installing synthetic dependency\n"
+
+
+def test_package_steps_report_only_fixed_progress(tmp_path, monkeypatch, capsys):
+    original_run = deploy.run
+    original_exists = Path.exists
+    calls = []
+
+    def exists(path):
+        if str(path).startswith(("/usr/lib/postgresql/", "/usr/share/postgresql-common/",
+                                "/etc/apt/sources.list.d/pgdg")):
+            return False
+        return original_exists(path)
+
+    def synthetic_run(step, args, **kwargs):
+        calls.append((step, kwargs.get("message")))
+        # Exercise the real progress path without running package commands.
+        return original_run(step, [sys.executable, "-c", "print('private-output')",
+                                   "private-argument"], message=kwargs.get("message"))
+
+    monkeypatch.setattr(Path, "exists", exists)
+    monkeypatch.setattr(deploy, "UV", tmp_path / "uv/bin/uv")
+    monkeypatch.setattr(deploy, "uv_binary", lambda: None)
+    monkeypatch.setattr(deploy, "run", synthetic_run)
+    monkeypatch.setattr(deploy, "systemctl", lambda *args: None)
+    def execute(args):
+        deploy.prerequisites(installing=True)
+        return {"changed": True}, [], 0
+
+    monkeypatch.setattr(deploy, "execute", execute)
+    monkeypatch.setattr(sys, "argv", ["orcheo-deploy", "install"])
+    assert deploy.standalone_main() == 0
+    captured = capsys.readouterr()
+    assert [step for step, _ in calls] == [
+        "apt update", "install prerequisites", "install PostgreSQL package tools",
+        "configure PostgreSQL packages", "update PostgreSQL packages",
+        "install PostgreSQL client", "create uv environment", "install uv",
+    ]
+    assert all(message for _, message in calls)
+    assert json.loads(captured.out) == {
+        "ok": True, "version": 1, "data": {"changed": True}, "diagnostics": [],
+    }
+    assert all(message in captured.err for _, message in calls)
+    assert "private-argument" not in captured.err
+    assert "private-output" not in captured.err
+
+
+def test_long_package_step_emits_heartbeat_without_command_details(monkeypatch, capsys):
+    class SlowProcess:
+        returncode = 0
+        attempts = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def communicate(self, **kwargs):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise deploy.subprocess.TimeoutExpired("private-command", 30)
+            return b"private-output", None
+
+    monkeypatch.setattr(deploy.subprocess, "Popen", lambda *a, **k: SlowProcess())
+    assert deploy.run("synthetic", ["private-command"], message="Updating packages") == b"private-output"
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "Updating packages\nUpdating packages (still running)\n"
+
+
 def test_fetched_unit_cannot_authorize_root_directives(tmp_path, monkeypatch):
     (tmp_path / "deploy").mkdir()
     for unit in deploy.UNITS:
@@ -509,7 +606,7 @@ def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_pat
     revision = "a" * 40
     (release / ".orcheo-deploy-revision").write_text(revision)
     state = tmp_path / "state"
-    config = tmp_path / "etc/default.env"
+    config = tmp_path / "etc/config.json"
     journal = tmp_path / "etc/install-in-progress.json"
     root = tmp_path / "current"
     (tmp_path / "pg_dump").touch()
@@ -567,6 +664,19 @@ def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_pat
     assert exc.value.data["step"] == "state-directory-must-be-absolute"
     assert not config.exists() and not state.exists() and not journal.exists()
     args.state_dir = str(state)
+
+    def conflicting(_):
+        raise Diagnostic("DEPLOY_FAILED", step="custom-systemd-unit", unit="api",
+                         paths=["/run/systemd/system/service.d/override.conf"])
+
+    monkeypatch.setattr(deploy, "check_units", conflicting)
+    monkeypatch.setattr(deploy, "stage", lambda *a: pytest.fail("staged before preflight"))
+    with pytest.raises(Diagnostic) as exc:
+        deploy.execute_locked(args)
+    assert exc.value.data["paths"] == ["/run/systemd/system/service.d/override.conf"]
+    assert not config.exists() and not state.exists() and not journal.exists()
+    monkeypatch.setattr(deploy, "check_units", lambda _: None)
+    monkeypatch.setattr(deploy, "stage", lambda *a: release)
 
     def unavailable(*a):
         raise Diagnostic("DEPLOY_FAILED", step="database-preflight")

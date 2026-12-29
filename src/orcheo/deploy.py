@@ -78,12 +78,26 @@ def failed(step, **details):
     raise Diagnostic("DEPLOY_FAILED", exit_code=1, step=step, **details)
 
 
-def run(step, args, *, input=None, stdin=None, stdout=subprocess.PIPE):
+def run(step, args, *, input=None, stdin=None, stdout=subprocess.PIPE, message=None):
     try:
-        result = subprocess.run(
-            [str(arg) for arg in args], input=input, stdin=stdin, stdout=stdout,
-            stderr=subprocess.DEVNULL, check=False,
-        )
+        if message:
+            progress(message)
+            with subprocess.Popen(
+                [str(arg) for arg in args], stdin=subprocess.PIPE if input is not None else stdin,
+                stdout=stdout, stderr=subprocess.DEVNULL,
+            ) as process:
+                while True:
+                    try:
+                        output, _ = process.communicate(input=input, timeout=30)
+                        break
+                    except subprocess.TimeoutExpired:
+                        input = None
+                        progress(message + " (still running)")
+                if process.returncode:
+                    failed(step)
+                return output
+        result = subprocess.run([str(arg) for arg in args], input=input, stdin=stdin,
+                               stdout=stdout, stderr=subprocess.DEVNULL, check=False)
     except OSError:
         failed(step)
     if result.returncode:
@@ -200,17 +214,20 @@ def status():
 def prerequisites(installing):
     progress("Installing Ubuntu prerequisites")
     env = ["env", "DEBIAN_FRONTEND=noninteractive"]
-    run("apt update", [*env, "apt-get", "update"])
+    run("apt update", [*env, "apt-get", "update"], message="Updating Ubuntu package lists")
     packages = ["git", "ca-certificates", "curl", "python3.12", "python3.12-venv",
                 "bubblewrap", "libatomic1", "postgresql-common"]
     if installing:
         packages.append("redis-server")
-    run("install prerequisites", [*env, "apt-get", "install", "-y", *packages])
+    run("install prerequisites", [*env, "apt-get", "install", "-y", *packages],
+        message="Installing Ubuntu packages")
     postgres_client(17)
     if not uv_binary():
         UV.parent.parent.parent.mkdir(parents=True, exist_ok=True)
-        run("create uv environment", ["/usr/bin/python3.12", "-m", "venv", UV.parents[1]])
-        run("install uv", [UV.parents[1] / "bin/python", "-m", "pip", "install", "uv"])
+        run("create uv environment", ["/usr/bin/python3.12", "-m", "venv", UV.parents[1]],
+            message="Creating the uv environment")
+        run("install uv", [UV.parents[1] / "bin/python", "-m", "pip", "install", "uv"],
+            message="Installing uv")
     if installing:
         systemctl("enable", "--now", "redis-server")
 
@@ -224,15 +241,17 @@ def postgres_client(major):
     if not script.exists():
         run("install PostgreSQL package tools", [
             *env, "apt-get", "install", "-y", "postgresql-common",
-        ])
+        ], message="Installing PostgreSQL package tools")
     if not Path("/etc/apt/sources.list.d/pgdg.sources").exists() and not Path(
         "/etc/apt/sources.list.d/pgdg.list"
     ).exists():
-        run("configure PostgreSQL packages", [script], input=b"\n")
-    run("update PostgreSQL packages", [*env, "apt-get", "update"])
+        run("configure PostgreSQL packages", [script], input=b"\n",
+            message="Configuring PostgreSQL packages")
+    run("update PostgreSQL packages", [*env, "apt-get", "update"],
+        message="Updating PostgreSQL package lists")
     run("install PostgreSQL client", [
         *env, "apt-get", "install", "-y", f"postgresql-client-{major}",
-    ])
+    ], message="Installing the PostgreSQL client")
     return directory
 
 
@@ -427,7 +446,7 @@ def stage(source, user, revision):
         run("install Python dependencies", as_user(
             user.pw_name, uv_binary(), "sync", "--project", release, "--locked", "--no-dev",
             "--python", "/usr/bin/python3.12", "--link-mode", "copy",
-        ))
+        ), message="Installing locked Python dependencies")
         browser_path = b"0"
         if CONFIG.exists():
             browser_path = run("read browser location", service_command(
@@ -437,15 +456,16 @@ def stage(source, user, revision):
             )).strip()
         browser = [release / ".venv/bin/orcheo", "browser", "install", "--json"]
         if browser_path == b"0":
-            run("install Chromium", as_user(user.pw_name, "env", "PLAYWRIGHT_BROWSERS_PATH=0", *browser))
+            run("install Chromium", as_user(user.pw_name, "env", "PLAYWRIGHT_BROWSERS_PATH=0", *browser),
+                message="Downloading Chromium")
         else:
-            run("install Chromium", service_command(browser, release=release))
+            run("install Chromium", service_command(browser, release=release), message="Downloading Chromium")
         seal_release(release, user.pw_uid)
         verify_units(source, user, revision, release)
         run("install Chromium system libraries", [
             "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y",
             *CHROMIUM_PACKAGES,
-        ])
+        ], message="Installing Chromium system libraries")
         marker = release / marker_name
         fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
         with os.fdopen(fd, "w") as file:
@@ -633,21 +653,56 @@ def effective_unit(unit):
     return values
 
 
-def check_units(release):
+def system_unit_paths():
+    # The manager's search path includes generator and vendor directories.
+    # An absent unit may not report global drop-ins until its template exists.
+    output = run("read-systemd-unit-paths", [
+        SYSTEMCTL, "show", "--property=UnitPath", "--value", "--no-pager",
+    ]).decode().split()
+    if not output or any(not path.startswith("/") for path in output):
+        failed("read-systemd-unit-paths")
+    return [Path(path) for path in output]
+
+
+def missing_unit_dropins(unit, paths):
+    names = ("service.d", "orcheo-.service.d", f"orcheo-{unit}@.service.d",
+             f"orcheo-{unit}@default.service.d")
+    return sorted({str(path) for base in paths for name in names
+                   for path in (base / name).glob("*.conf")})
+
+
+def custom_unit(unit, paths):
+    failed("custom-systemd-unit", unit=unit, paths=paths,
+           guidance="Inspect the effective unit and drop-ins; remove or adjust unapproved "
+                    "overrides only after reviewing their hardening settings, then daemon-reload.")
+
+
+def check_units(release=None):
+    paths = None
     for unit in UNITS:
-        source = release / f"deploy/orcheo-{unit}@.service"
-        target = UNIT_DIR / source.name
-        if hashlib.sha256(source.read_bytes()).hexdigest() != UNIT_HASHES[unit]:
-            failed("unapproved-systemd-unit", unit=unit)
+        name = f"orcheo-{unit}@.service"
+        target = UNIT_DIR / name
+        if release is not None:
+            source = release / "deploy" / name
+            if hashlib.sha256(source.read_bytes()).hexdigest() != UNIT_HASHES[unit]:
+                failed("unapproved-systemd-unit", unit=unit)
         if target.is_symlink():
-            failed("custom-systemd-unit", unit=unit)
+            custom_unit(unit, [str(target)])
         if target.exists():
             info = target.lstat()
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
                     or info.st_mode & 0o022
                     or hashlib.sha256(target.read_bytes()).hexdigest() != UNIT_HASHES[unit]):
-                failed("custom-systemd-unit", unit=unit)
+                custom_unit(unit, [str(target)])
         effective = effective_unit(unit)
+        if effective["DropInPaths"]:
+            custom_unit(unit, effective["DropInPaths"].split())
+        if not target.exists():
+            if paths is None:
+                paths = system_unit_paths()
+            dropins = missing_unit_dropins(unit, paths)
+            if dropins:
+                custom_unit(unit, dropins)
         if (effective["DropInPaths"] or effective["NeedDaemonReload"] != "no"
                 or (target.exists() and (
                     effective["LoadState"] != "loaded"
@@ -656,7 +711,7 @@ def check_units(release):
                 or (not target.exists() and (
                     effective["LoadState"] != "not-found" or effective["FragmentPath"]
                 ))):
-            failed("custom-systemd-unit", unit=unit)
+            custom_unit(unit, [effective["FragmentPath"] or str(target)])
     if any(path.name != "default.env" for path in CONFIG.parent.glob("*.env")):
         failed("multiple-workspaces-require-manual-upgrade")
 
@@ -929,6 +984,9 @@ def execute_locked(args):
             info = state.lstat()
             if info.st_uid != 0 or info.st_mode & 0o022:
                 failed("unsafe-state-directory")
+    # Read the live manager's effective configuration before package installation
+    # or release staging. Repeat against the staged units before switching.
+    check_units(None)
     if installing and not (journal and CONFIG.exists()):
         if not sys.stdin.isatty():
             failed("interactive-credentials-required")
@@ -1044,7 +1102,12 @@ def execute_locked(args):
         INSTALL_JOURNAL.unlink()
         sync_directory(INSTALL_JOURNAL.parent)
     return {"release": revision, "changed": True, **(
-        {"backup": backup_path} if not installing else {}
+        {"backup": backup_path} if not installing else {"nextSteps": [
+            "For local access: ssh -L 8745:127.0.0.1:8745 USER@HOST, then open http://localhost:8745/ui/",
+            "For public access: open the configured HTTPS public URL followed by /ui/.",
+            "Retrieve ORCHEO_TOKEN from the protected configuration using your privileged "
+            "secret management process; enter it in the console sign-in form.",
+        ]}
     )}
 
 

@@ -1236,6 +1236,7 @@ notifications.
 ### Browser setup bounds (ORCH-150, 2026-12-29)
 
 - [x] Bound dependency installation attempts and preserve required checks.
-- [x] Exercise retries and failure synthetically and document retry steps.
+- [x] Exercise failure handling synthetically and document retry steps.
+- [x] Supervise descendants and check package locks before retrying.
 - [ ] Record hosted setup timing and required check results on the PR run.
       Deferred until hosted CI completes (2026-12-29).

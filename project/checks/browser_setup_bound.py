@@ -1,55 +1,66 @@
-"""Exercise the CI retry wrapper without installing packages or using sudo."""
-
+"""Synthetic checks for the Linux CI dependency supervisor. No package installs."""
+import os
 from pathlib import Path
+import runpy
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "project/checks/install_browser_deps.sh"
+SUPERVISOR = ROOT / "project/checks/browser_deps_supervisor.py"
+MODULE = runpy.run_path(str(SUPERVISOR))
 
 
 class BrowserSetupBound(unittest.TestCase):
-    def run_stub(self, first, second):
+    def test_categories_do_not_expose_output(self):
+        script = "import sys; print('Failed to fetch secret-token'); sys.exit(1)"
+        if sys.platform != "linux":
+            import io
+            categories = set()
+            MODULE["drain"](io.BufferedReader(io.BytesIO(b"Failed to fetch secret-token")), categories)
+            self.assertEqual(categories, {"repository or network"})
+            return
+        status, categories, clean = MODULE["attempt"]([sys.executable, "-c", script], timeout=3)
+        self.assertEqual((status, categories, clean), (1, {"repository or network"}, True))
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux child subreaper")
+    def test_term_ignoring_detached_descendant_is_killed(self):
+        # The launcher exits on TERM. Its detached child ignores TERM.
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory)
-            sudo = path / "sudo"
-            sudo.write_text(
-                '#!/bin/sh\n'
-                'printf "%s\\n" "$*" >> "$STUB_LOG"\n'
-                'if [ "$(wc -l < "$STUB_LOG")" -eq 1 ]; then exit "$FIRST"; fi\n'
-                'exit "$SECOND"\n'
-            )
-            sudo.chmod(0o755)
-            sleep = path / "sleep"
-            sleep.write_text("#!/bin/sh\nexit 0\n")
-            sleep.chmod(0o755)
-            log = path / "calls"
-            env = dict(PATH=f"{path}:/usr/bin:/bin", STUB_LOG=str(log),
-                       FIRST=str(first), SECOND=str(second))
-            result = subprocess.run(["/bin/bash", str(SCRIPT)], cwd=path, env=env,
-                                    capture_output=True, text=True, timeout=10)
-            return result, log.read_text().splitlines()
+            pidfile = str(Path(directory) / "pid")
+            child = ("import os,signal,time; os.setsid(); "
+                     "signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+                     f"open({pidfile!r},'w').write(str(os.getpid())); time.sleep(60)")
+            launcher = ("import subprocess,sys,time; "
+                        f"subprocess.Popen([sys.executable,'-c',{child!r}]); time.sleep(60)")
+            MODULE["enable_subreaper"]()
+            status, categories, clean = MODULE["attempt"](
+                [sys.executable, "-c", launcher], timeout=0.8, grace=0.5)
+            self.assertEqual(status, 124)
+            self.assertIn("timeout", categories)
+            self.assertTrue(clean)
+            pid = int(Path(pidfile).read_text())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
 
-    def test_retries_timeout_then_succeeds(self):
-        result, calls = self.run_stub(124, 0)
-        self.assertEqual(result.returncode, 0)
-        self.assertIn("timed out", result.stdout)
-        self.assertEqual(len(calls), 2)
-        for call in calls:
-            self.assertIn("timeout --signal=TERM --kill-after=15s 240s", call)
-            self.assertIn("-I -m playwright install-deps chromium", call)
-
-    def test_failure_is_not_skipped(self):
-        result, calls = self.run_stub(1, 124)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(len(calls), 2)
-        self.assertIn("failed after two attempts", result.stdout)
-
-    def test_success_does_not_retry(self):
-        result, calls = self.run_stub(0, 1)
-        self.assertEqual(result.returncode, 0)
-        self.assertEqual(len(calls), 1)
+    @unittest.skipUnless(sys.platform == "linux", "POSIX advisory locks")
+    def test_held_lock_prevents_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "lock")
+            Path(path).touch()
+            holder = subprocess.Popen([sys.executable, "-c",
+                "import fcntl,sys,time; f=open(sys.argv[1],'r+'); "
+                "fcntl.lockf(f,fcntl.LOCK_EX); print('ready',flush=True); time.sleep(60)", path],
+                stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual(holder.stdout.readline().strip(), "ready")
+                self.assertFalse(MODULE["wait_for_locks"]([path], timeout=0.1))
+            finally:
+                holder.kill()
+                holder.wait()
+                holder.stdout.close()
+            self.assertTrue(MODULE["wait_for_locks"]([path], timeout=0.1))
 
     def test_workflow_keeps_required_checks(self):
         workflow = (ROOT / ".github/workflows/acceptance.yml").read_text()
@@ -63,4 +74,6 @@ class BrowserSetupBound(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if sys.platform == "linux":
+        MODULE["enable_subreaper"]()
     unittest.main()

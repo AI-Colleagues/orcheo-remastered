@@ -568,11 +568,14 @@ runner setup stalls; a targeted retry of #35 succeeded. They do not establish
 a code failure or a guaranteed package installation time.
 
 Each shard now permits two attempts of 240 seconds, with a five second delay
-and a 15 second forced termination grace period. The step has a ten minute
+and bounded TERM and KILL cleanup periods of 15 seconds each. The supervisor
+waits for descendants and checks apt and dpkg locks before retrying. It reports
+safe failure categories without printing installer output. The step has a ten minute
 outer timeout. A failed setup fails its shard and the required aggregate check;
 Chromium installation and tests still run only after successful setup.
 Run `uv run --locked python -I project/checks/browser_setup_bound.py` for the
-synthetic check. It stubs sudo and sleep and does not install packages.
+synthetic check. Linux checks include a detached TERM-ignoring child and a
+held advisory lock. No check invokes sudo or installs packages.
 
 To retry a failed setup, inspect the failed shard's step and its timeout or
 exit status, then use **Re-run failed jobs** in the GitHub Actions run (or

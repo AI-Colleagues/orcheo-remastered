@@ -32,7 +32,7 @@ NOT_CODES = {
     "FLAGGED", "FROM", "HEADER", "INBOX", "MOVE", "REPLY", "SEARCH", "SEEN", "SINCE",
     "STORE", "SUBJECT", "TENTATIVE", "TEXT", "UIDNEXT", "UIDVALIDITY", "UNANSWERED",
     "UNFLAGGED", "UNSEEN", "UIDPLUS", "DTEND", "DTSTART", "LOCATION", "METHOD",
-    "ORGANIZER", "STATUS", "SUMMARY",
+    "ORGANIZER", "STARTTLS", "STATUS", "SUMMARY",
     # What the console shows for a reply without a code
     "UNKNOWN",
 }

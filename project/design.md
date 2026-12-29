@@ -1531,6 +1531,15 @@ use the reviewed mail contracts and provider implementation in the worker.
 
 ### Remote servers
 
+The proposed [Supabase persistence contract](supabase-persistence-contract.md)
+requires a separately reviewed typed operation with atomic lifecycle and
+idempotency checks. The generic remote connector does not enforce this
+contract; unrestricted SQL is not a safe write interface. No Supabase write
+integration is enabled by this design. ORCH-137 supports the reviewed
+Supabase URL options on new connections. Verify the scoped project grant and
+required read tools before enabling inspection. The URL options alone do not
+establish database permissions.
+
 #### R2 transfer contract investigation
 
 The [R2 transfer investigation](r2-transfer-contract.md) records the public

@@ -439,6 +439,18 @@ and rejects retargeting on reauthorization. All 9 LangGraph semantics checks,
 Ruff F/E9 and the diff check passed. Physical restore and browser checks remain
 subject to their documented CI prerequisites.
 
+## ORCH-136 · Supabase persistence contract
+
+The [contract](supabase-persistence-contract.md) specifies a restricted typed
+operation and scoped credentials. The offline SQLite reference model checks
+concurrent duplicates, conflicts, scope isolation, lifecycle closure and
+readback after a lost reply. Run
+`uv run --locked pytest -q tests/test_supabase_persistence_contract.py`.
+This model does not verify Supabase permissions or an installed function;
+no hosted connection or migration was used. ORCH-137 supports the scoped
+inspection URL. Verify the project grant and required read tools before
+enabling inspection.
+
 ## ORCH-134 · Direct Stalwart OAuth
 
 On 2026-12-29, synthetic TLS IMAP and SMTP tests exercised XOAUTH2 alongside

@@ -1145,6 +1145,17 @@ notifications.
       replaced OAuth grants for deferred revocation. Verify concurrent
       dispatch and both provider revocation modes (2026-12-28).
 
+## ORCH-136 · Supabase persistence contract
+
+- [x] Document the proposed restricted operation, lifecycle, credential and
+      reconciliation requirements in the [contract](supabase-persistence-contract.md).
+- [x] Check duplicate, conflict, scope, lifecycle and lost reply cases with
+      the offline synthetic contract model. Hosted enrollment remains outside
+      this contract and requires independent review (2026-12-29).
+- [ ] Verify the scoped project grant and required read tools before enabling
+      inspection. ORCH-137 supports the reviewed URL options. Hosted permission
+      verification remains deferred (2026-12-29).
+
 ## ORCH-134 · Direct Stalwart OAuth
 
 - [x] Add workspace-scoped Stalwart enrollment, encrypted OAuth credentials and direct TLS mail transport.

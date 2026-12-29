@@ -143,7 +143,8 @@ def call(service, token, operation, body):
                     raise conflict("MAIL_WRITE_UNKNOWN")
                 return service.decrypt(old["result"])
             validate_schedule(service, token, record, args, body["schedule"])
-        with service.storage.transaction(write=True) as (conn, _, _):
+        session.admit_write()
+        with service.storage.transaction(write=True, execution=True) as (conn, _, _):
             permissions(service, conn, token, True)
             current = connection(service, conn, record["id"], operation)
             if (current.get("directMailbox") != record["directMailbox"]

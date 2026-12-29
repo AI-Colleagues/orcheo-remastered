@@ -475,3 +475,8 @@ The [verification record](evidence/orch-138-2026-12-29.md) covers direct
 discovery, authorization, exact approval, recipient changes, durable claims,
 scheduled sends and revocation. Tests use synthetic mail and OAuth providers
 with a disposable PostgreSQL 17 instance. No live mailbox was contacted.
+
+### ORCH-138 review follow-up
+
+The [review verification record](evidence/orch-138-review-2026-12-29.md)
+covers two-actor access, signed cancellation and the workspace pause fence.

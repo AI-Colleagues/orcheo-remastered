@@ -1463,3 +1463,10 @@ The standalone adapter command is no longer distributed.
 
 See [Direct Stalwart mail](stalwart.md) to register an OAuth client, connect
 a mailbox and migrate an existing adapter connection.
+
+Managed mail schedules are private to their creator. Use the signed
+`cancel_scheduled_email` operation to cancel a pending schedule or queued
+send. Generic run cancellation cannot cancel managed sends. A workspace pause
+waits for admitted direct mailbox writes to settle. See the
+[direct mail guide](stalwart.md#schedule-a-send) for cancellation and
+reconciliation.

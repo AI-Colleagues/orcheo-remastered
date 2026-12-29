@@ -1548,7 +1548,17 @@ revision. The normal trigger scheduler queues the run. Only the creating actor
 can list or cancel these schedules. Cancellation under the workspace lock stops
 a pending schedule or cancels a queued run. A running or completed run is
 reported as dispatched or unknown and cannot be recalled. Generic trigger edits
-and deletion are denied for these managed schedules.
+and deletion are denied for these managed schedules. Generic trigger reads,
+firing history, run inspection, recipe summaries and events apply the same
+creator scope. Generic run cancellation rejects managed sends even for the
+creator. Use the signed schedule cancellation operation to cancel them.
+
+Direct mailbox writes acquire a shared workspace execution fence before the
+final execution check. The fence spans provider dispatch outside the history
+transaction. Pause and resume take the exclusive side before changing workspace
+state, so a pause waits for admitted mailbox writes to settle and prevents new
+ones until execution resumes. The same fence applies to direct writes in
+reviewed workflows. Mailbox reads and previews remain available while paused.
 
 The reviewed workflow path and previously enrolled external adapter connections
 remain supported. External adapters must continue enforcing their own binding

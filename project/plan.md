@@ -1181,3 +1181,12 @@ notifications.
       with a disposable PostgreSQL 17 instance.
 - [ ] Verify against a disposable Stalwart instance. Deferred 2026-12-29
       because no disposable Stalwart instance was available.
+
+### ORCH-138 review follow-up
+
+- [x] Enforce creator scope on generic trigger, run, recipe and event views,
+      and require signed cancellation for managed sends. Verify with two actors
+      against disposable PostgreSQL (2026-12-29).
+- [x] Fence direct mailbox writes against workspace pause for both MCP calls
+      and workflow dispatch. Verify paused admission and concurrent pause
+      with synthetic providers and disposable PostgreSQL (2026-12-29).

@@ -22,6 +22,7 @@ from psycopg.types.json import Jsonb
 from .calendar import CalendarError, CalendarLimitError, CalendarSchedule
 from .compiler import approval as approval_for
 from .compiler import flat_steps, validate_inputs, write_set
+from .mail_scope import visible as mail_visible
 from .core import (
     Diagnostic,
     PermissionDenied,
@@ -623,21 +624,22 @@ class Triggers:
 
     def list(self, token):
         with self.storage.transaction(snapshot=True) as (conn, _, verified):
-            self.readable(conn, token, verified)
+            grant = self.readable(conn, token, verified)
             rows = conn.execute(
                 "SELECT record FROM triggers WHERE workspace_id=%s ORDER BY created, id",
                 (self.workspace,),
             ).fetchall()
-            result = {"triggers": [view(row["record"]) for row in rows]}
+            result = {"triggers": [view(row["record"]) for row in rows
+                                   if mail_visible(row["record"], grant["actor"])]}
             if not verified:
                 result["recoveryStatus"] = "unverified_snapshot"
             return result
 
     def get(self, token, trigger_id):
         with self.storage.transaction(snapshot=True) as (conn, _, verified):
-            self.readable(conn, token, verified)
+            grant = self.readable(conn, token, verified)
             trigger = load(conn, self.workspace, trigger_id)
-            if trigger is None:
+            if trigger is None or not mail_visible(trigger, grant["actor"]):
                 raise conflict("TRIGGER_NOT_FOUND")
             return view(trigger)
 
@@ -738,6 +740,12 @@ class Triggers:
         # they are matched against, change: pausing one must not wait for that.
         rematches = bool({"inputs", "revision"} & body.keys())
         current = self.unlocked(trigger_id) if rematches else None
+        if current is not None and "mailConnection" in current:
+            with self.storage.transaction() as (conn, _, _):
+                actor = self.service.authorize(conn, token, "execute")
+            if not mail_visible(current, actor):
+                raise conflict("TRIGGER_NOT_FOUND")
+            raise conflict("ACCESS_DENIED")
         if current is not None and current["kind"] == "schedule":
             self.service.check_ahead(
                 current["recipe"],
@@ -748,7 +756,7 @@ class Triggers:
         with self.storage.transaction(write=True) as (conn, _, _):
             actor = self.service.authorize(conn, token, "execute")
             trigger = load(conn, self.workspace, trigger_id, lock=True)
-            if trigger is None:
+            if trigger is None or not mail_visible(trigger, actor):
                 raise conflict("TRIGGER_NOT_FOUND")
             if "mailConnection" in trigger:
                 raise conflict("ACCESS_DENIED")
@@ -831,7 +839,7 @@ class Triggers:
         with self.storage.transaction(write=True) as (conn, _, _):
             actor = self.service.authorize(conn, token, "execute")
             existing = load(conn, self.workspace, trigger_id)
-            if existing is None:
+            if existing is None or not mail_visible(existing, actor):
                 raise conflict("TRIGGER_NOT_FOUND")
             if "mailConnection" in existing:
                 raise conflict("ACCESS_DENIED")
@@ -865,7 +873,7 @@ class Triggers:
         with self.storage.transaction(write=True) as (conn, _, _):
             actor = self.service.authorize(conn, token, "execute")
             trigger = load(conn, self.workspace, trigger_id, lock=True)
-            if trigger is None:
+            if trigger is None or not mail_visible(trigger, actor):
                 raise conflict("TRIGGER_NOT_FOUND")
             if trigger["kind"] != "webhook":
                 raise Diagnostic("INVALID_TRIGGER")
@@ -882,9 +890,9 @@ class Triggers:
         if not isinstance(body, dict) or "delivery" not in body:
             raise Diagnostic("INVALID_REQUEST")
         with self.storage.transaction(snapshot=True) as (conn, _, verified):
-            self.readable(conn, token, verified)
+            grant = self.readable(conn, token, verified)
             trigger = load(conn, self.workspace, trigger_id)
-            if trigger is None:
+            if trigger is None or not mail_visible(trigger, grant["actor"]):
                 raise conflict("TRIGGER_NOT_FOUND")
             if trigger["kind"] != "webhook":
                 raise Diagnostic("INVALID_TRIGGER")
@@ -926,8 +934,9 @@ class Triggers:
         if type(limit) is not int or not 1 <= limit <= 200:
             raise Diagnostic("INVALID_REQUEST")
         with self.storage.transaction(snapshot=True) as (conn, _, verified):
-            self.readable(conn, token, verified)
-            if load(conn, self.workspace, trigger_id) is None:
+            grant = self.readable(conn, token, verified)
+            trigger = load(conn, self.workspace, trigger_id)
+            if trigger is None or not mail_visible(trigger, grant["actor"]):
                 raise conflict("TRIGGER_NOT_FOUND")
             conditions = ["workspace_id=%s", "trigger_id=%s"]
             params = [self.workspace, trigger_id]

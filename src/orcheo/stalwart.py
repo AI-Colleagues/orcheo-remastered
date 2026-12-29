@@ -129,6 +129,7 @@ class DirectSession:
         self.args = {}
         self.token = None
         self.fence = None
+        self.execution_fence = None
 
     def list_tools(self):
         return {t["name"]: t for t in catalog() if t["name"] in self.p["operations"]}
@@ -173,6 +174,26 @@ class DirectSession:
             raise
         self.expected = dict(expected)
         self.args = {q: digest(a) for q, a in (arguments or {}).items()}
+
+    def admit_write(self):
+        # Acquire before the final history check. Pause acquires the exclusive
+        # side before changing the workspace state.
+        if self.execution_fence is not None:
+            return
+        fence = self.remotes.storage.execution_fence()
+        fence.__enter__()
+        self.execution_fence = fence
+        try:
+            with self.remotes.storage.transaction(execution=True):
+                pass
+        except BaseException:
+            self.release_execution()
+            raise
+
+    def release_execution(self):
+        if self.execution_fence is not None:
+            self.execution_fence.__exit__(None, None, None)
+            self.execution_fence = None
 
     def lock_key(self):
         return f"orcheo-stalwart-dispatch:{self.remotes.workspace}:{self.record['id']}"
@@ -264,6 +285,7 @@ class DirectSession:
             self.release()
 
     def release(self):
+        self.release_execution()
         if self.fence is not None:
             self.fence.close()
             self.fence = None

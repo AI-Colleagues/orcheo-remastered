@@ -53,6 +53,10 @@ def direct(monkeypatch):
         return record
 
     class Session:
+        def admit_write(self):
+            # The PostgreSQL integration test exercises the real pause fence.
+            pass
+
         def provider(self):
             return SimpleNamespace(approval_recipients=lambda *args: list(state.recipients))
 

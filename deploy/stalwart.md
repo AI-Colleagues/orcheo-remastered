@@ -126,4 +126,10 @@ list_scheduled_emails shows schedules created by the current actor.
 Preview cancel_scheduled_email with the ID, then supply the returned approval.
 A pending schedule or queued run can be cancelled. A running or completed
 send is reported as dispatched_or_unknown. Check delivery records before
-considering another send. Cancellation cannot recall mail.
+considering another send. Cancellation cannot recall mail. Generic run
+cancellation cannot cancel managed sends. Use the signed schedule cancellation
+operation as the creating actor.
+
+A workspace pause waits for admitted direct mailbox writes to settle. New
+direct writes, including workflow writes, return WORKSPACE_PAUSED until
+execution resumes. Reads and previews remain available.

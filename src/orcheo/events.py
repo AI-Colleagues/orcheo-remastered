@@ -24,6 +24,7 @@ from contextlib import contextmanager
 import psycopg
 from psycopg.types.json import Jsonb
 
+from .mail_scope import visible_reference
 from .core import Diagnostic, conflict
 
 CHANNEL = "orcheo_events"
@@ -130,7 +131,7 @@ def check_query(after, recipe, limit, wait):
         raise Diagnostic("INVALID_REQUEST")
 
 
-def read_events(conn, workspace, epoch, after, recipe, limit):
+def read_events(conn, workspace, epoch, after, recipe, limit, *, actor):
     """One page of events after a cursor in the current epoch, oldest first.
     Without a cursor, the most recent page."""
     if after is None:
@@ -148,8 +149,9 @@ def read_events(conn, workspace, epoch, after, recipe, limit):
             # caller rereads the current epoch from its start.
             raise conflict("EVENT_CURSOR_STALE", cursor=cursor_text(epoch, 0))
         start = int(sequence)
-    conditions = ["workspace_id=%s", "epoch=%s", "sequence > %s"]
-    params = [workspace, epoch, start or 0]
+    conditions = ["workspace_id=%s", "epoch=%s", "sequence > %s",
+                  visible_reference("events.workspace_id", "events.record->>'trigger'")]
+    params = [workspace, epoch, start or 0, actor]
     if recipe is not None:
         conditions.append("recipe=%s")
         params.append(recipe)

@@ -425,6 +425,35 @@ def test_effective_unit_overrides_are_rejected(tmp_path, monkeypatch, override):
     assert exc.value.data["step"] == "custom-systemd-unit"
 
 
+@pytest.mark.parametrize("directory", ["service.d", "orcheo-api@default.service.d"])
+def test_fresh_unit_preflight_reports_dropin(tmp_path, monkeypatch, directory):
+    monkeypatch.setattr(deploy, "UNIT_DIR", tmp_path / "units")
+    monkeypatch.setattr(deploy, "CONFIG", tmp_path / "config.json")
+    monkeypatch.setattr(deploy, "system_unit_paths", lambda: [tmp_path / "system"])
+    monkeypatch.setattr(deploy, "effective_unit", lambda _: {
+        "LoadState": "not-found", "FragmentPath": "", "DropInPaths": "",
+        "NeedDaemonReload": "no",
+    })
+    deploy.check_units()
+    dropin = tmp_path / "system" / directory / "override.conf"
+    dropin.parent.mkdir(parents=True)
+    dropin.touch()
+    with pytest.raises(Diagnostic) as exc:
+        deploy.check_units()
+    assert exc.value.data["unit"] == "api"
+    assert exc.value.data["paths"] == [str(dropin)]
+    assert "hardening" in exc.value.data["guidance"]
+
+
+def test_progress_does_not_write_to_json_stdout(capsys):
+    output = deploy.run("synthetic", [sys.executable, "-c", "print('result')"],
+                        message="Installing synthetic dependency")
+    captured = capsys.readouterr()
+    assert output == b"result\n"
+    assert captured.out == ""
+    assert captured.err == "Installing synthetic dependency\n"
+
+
 def test_fetched_unit_cannot_authorize_root_directives(tmp_path, monkeypatch):
     (tmp_path / "deploy").mkdir()
     for unit in deploy.UNITS:
@@ -509,7 +538,7 @@ def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_pat
     revision = "a" * 40
     (release / ".orcheo-deploy-revision").write_text(revision)
     state = tmp_path / "state"
-    config = tmp_path / "etc/default.env"
+    config = tmp_path / "etc/config.json"
     journal = tmp_path / "etc/install-in-progress.json"
     root = tmp_path / "current"
     (tmp_path / "pg_dump").touch()
@@ -567,6 +596,19 @@ def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_pat
     assert exc.value.data["step"] == "state-directory-must-be-absolute"
     assert not config.exists() and not state.exists() and not journal.exists()
     args.state_dir = str(state)
+
+    def conflicting(_):
+        raise Diagnostic("DEPLOY_FAILED", step="custom-systemd-unit", unit="api",
+                         paths=["/run/systemd/system/service.d/override.conf"])
+
+    monkeypatch.setattr(deploy, "check_units", conflicting)
+    monkeypatch.setattr(deploy, "stage", lambda *a: pytest.fail("staged before preflight"))
+    with pytest.raises(Diagnostic) as exc:
+        deploy.execute_locked(args)
+    assert exc.value.data["paths"] == ["/run/systemd/system/service.d/override.conf"]
+    assert not config.exists() and not state.exists() and not journal.exists()
+    monkeypatch.setattr(deploy, "check_units", lambda _: None)
+    monkeypatch.setattr(deploy, "stage", lambda *a: release)
 
     def unavailable(*a):
         raise Diagnostic("DEPLOY_FAILED", step="database-preflight")

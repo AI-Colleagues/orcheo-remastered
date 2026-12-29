@@ -1452,6 +1452,13 @@ The copy defers links until the directory walk finishes and rejects conflicts
 when the build changes during the walk. Status uses the system systemctl with
 a restricted environment even before the privileged helper checks run.
 The helper rejects effective instance overrides, drop-ins and pending reloads.
+It checks the systemd manager and the unit search paths before installing
+packages or staging a release, including global drop-ins for absent templates.
+The diagnostic identifies the unit and conflicting paths without reading their
+contents. The helper repeats verification against the staged units before
+switching. Long operations report fixed progress messages on stderr; stdout
+contains the final JSON envelope. A successful install returns console access
+and secure token retrieval instructions without returning credentials.
 The helper snapshot uses isolated system Python and is never updated from a
 fetched release. Updating it requires an administrator to provision a reviewed
 bootstrap. Releases retain the legacy `data_directory_device` and

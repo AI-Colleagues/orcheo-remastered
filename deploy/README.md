@@ -11,6 +11,18 @@ sections cover custom units and multiple workspaces.
 The installer creates the state directory on the system disk by default.
 Provision the trusted bootstrap before installing or adopting an installation.
 
+Before starting, confirm:
+
+- An administrator has independently reviewed and verified the full bootstrap
+  commit SHA and root ownership, as described below.
+- Root can read the pinned bootstrap repository; the deployment user can read
+  a separate checkout and its reviewed `origin/main` release.
+- A PostgreSQL session URL and password are available, or a Supabase project
+  has been prepared with the [required permissions](#hosted-databases).
+- You can reach the host over SSH for first login, or have a TLS proxy and
+  matching public URL ready. Arrange privileged access to the generated operator
+  token through your approved secret management process.
+
 ### Provision the trusted bootstrap
 
 An administrator must independently review the official
@@ -112,6 +124,19 @@ helper generates the operator token and encryption keys in
 email sign-in or the reverse proxy using the sections below when needed.
 The helper does not configure a public proxy.
 
+After installation, open the console through a tunnel:
+
+```sh
+ssh -L 8745:127.0.0.1:8745 USER@HOST
+```
+
+Open `http://localhost:8745/ui/`, or open `https://YOUR-PUBLIC-HOST/ui/` if
+you configured the public URL and proxy. Retrieve only `ORCHEO_TOKEN` from
+the protected configuration through your privileged secret management process
+and enter it in the console sign-in form. Keep tokens out of shell commands,
+logs and shared terminals. Verify with `sudo orcheo-deploy status` and
+`sudo orcheo-deploy doctor`.
+
 The state directory may share the system or application filesystem. Local
 PostgreSQL and hosted Supabase are supported. Upgrades retain the configured
 state path, keys and history. The service account needs write and traversal
@@ -142,6 +167,16 @@ It runs database backup code as the service account and installs
 Chromium system packages with apt. The Git user must have access to the
 repository. If SSH authentication relies on an agent,
 preserve only `SSH_AUTH_SOCK` through sudo if your sudo policy permits it.
+
+The helper checks effective systemd units before installing packages or
+staging a release. A conflicting drop-in blocks installation and reports its
+path. Inspect `systemctl show orcheo-api@default -p FragmentPath -p DropInPaths -p NeedDaemonReload`
+(substitute the reported unit). Review the override with the host administrator:
+global or unit overrides can weaken the supplied sandbox and resource limits.
+Only after reviewing dependencies, remove or adjust the unapproved override,
+run `sudo systemctl daemon-reload`, and retry. Do not disable the helper's
+hardening checks. Package, dependency and Chromium progress appears on stderr;
+the final JSON result remains on stdout.
 
 To adopt an existing installation, provision the trusted bootstrap and clone
 the deployment checkout as above, then run:

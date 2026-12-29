@@ -382,9 +382,9 @@ class RemoteServer:
                 path = urlsplit(self.path).path
                 if path.startswith("/as/"):
                     return self.oauth(path, body)
-                if path != "/mcp":
+                if path not in ("/mcp", "/mcp-moved"):
                     return self.reply(404, {"error": "not_found"})
-                if outer.redirect and "?" not in self.path:
+                if outer.redirect and self.path == "/mcp":
                     return self.reply(307, headers=[("Location", outer.redirect)])
                 handshake = outer.open_discovery and (entry["body"] or {}).get("method") in (
                     "server/discover",

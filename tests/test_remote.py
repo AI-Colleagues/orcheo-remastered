@@ -1451,10 +1451,10 @@ def test_tokens_go_only_to_the_servers_origin_and_redirects_are_refused():
 
     with RemoteServer(auth="token") as server, RemoteServer() as other:
         # A same-origin redirect is followed; another origin's never is.
-        server.redirect = "/mcp?moved=1"
+        server.redirect = "/mcp-moved"
         session = HTTPSession(server.url, StaticAuth(server.static_token))
         session.close()
-        assert any(r["path"] == "/mcp?moved=1" for r in server.mcp_requests())
+        assert any(r["path"] == "/mcp-moved" for r in server.mcp_requests())
         server.redirect = other.url + "?moved=1"
         with pytest.raises(Diagnostic, match="MCP_REDIRECT_REFUSED"):
             HTTPSession(server.url, StaticAuth(server.static_token))
@@ -1468,7 +1468,7 @@ def test_a_call_goes_where_a_temporary_redirect_had_the_listing_answered(mode):
     """A call can't follow a redirect, so it must not need one."""
     args = {"team": "ENG", "title": "Fix it"}
     with RemoteServer(mode=mode) as server:
-        server.redirect = "/mcp?moved=1"
+        server.redirect = "/mcp-moved"
         server.elicit = True
         session = HTTPSession(server.url)
         try:
@@ -1485,13 +1485,13 @@ def test_a_call_goes_where_a_temporary_redirect_had_the_listing_answered(mode):
         finally:
             session.close()
         assert server.calls == [{"name": "create_issue", "arguments": args}]
-        assert [r["path"] for r in server.mcp_requests("tools/call")] == ["/mcp?moved=1"]
+        assert [r["path"] for r in server.mcp_requests("tools/call")] == ["/mcp-moved"]
         refusals = [
             r["path"]
             for r in server.mcp_requests()
             if (r.get("body") or {}).get("id") == "elicit-1"
         ]
-        assert refusals == ["/mcp?moved=1"]
+        assert refusals == ["/mcp-moved"]
 
 
 def test_a_redirect_in_answer_to_a_call_is_not_followed():
@@ -1500,7 +1500,7 @@ def test_a_redirect_in_answer_to_a_call_is_not_followed():
         try:
             tools = session.list_tools()
             session.prepare({"tracker.get_issue": fingerprint(tools["get_issue"])})
-            server.redirect = "/mcp?moved=1"
+            server.redirect = "/mcp-moved"
             handle = session.send_call("tracker.get_issue", {"key": "A"})
             with pytest.raises(Diagnostic, match="MCP_REDIRECT_REFUSED"):
                 session.call_result(handle, "tracker.get_issue")

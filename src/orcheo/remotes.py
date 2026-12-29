@@ -39,7 +39,7 @@ from .remote import (
     DEFAULT_TIMEOUT,
     PACKAGE,
     HTTPSession,
-    check_connection_url,
+    canonical_connection_url,
     check_provider_url,
     fetch,
     manifest,
@@ -137,12 +137,15 @@ def safe_remote(record):
             "disabledTools",
         )
     }
-    # Older connections may have been created with a query. Never expose it
-    # to readers, even while the existing connection remains usable.
+    # Show only options that pass the current provider policy. Older URLs may
+    # contain credentials; keep those queries out of every view.
     parts = urlsplit(result["url"])
-    result["url"] = parts._replace(
-        netloc=parts.netloc.rsplit("@", 1)[-1], query="", fragment=""
-    ).geturl()
+    try:
+        result["url"] = canonical_connection_url(result["url"])
+    except Diagnostic:
+        result["url"] = parts._replace(
+            netloc=parts.netloc.rsplit("@", 1)[-1], query="", fragment=""
+        ).geturl()
     if "mailbox" in record:
         result["mailbox"] = record["mailbox"]
     if "directMailbox" in record:
@@ -875,7 +878,7 @@ class Remotes:
         with self.storage.transaction() as (conn, _, _):
             self.service.authorize(conn, token, "administer")
             taken = self.taken_packages(conn)
-        check_connection_url(url)
+        url = canonical_connection_url(url)
         if mailbox_integration.protected(url):
             offered = self.protected_resource(url, {}) is not None
             return {"url": url, "signIn": "oauth" if offered else "token",
@@ -940,14 +943,14 @@ class Remotes:
             )
         ):
             raise Diagnostic("INVALID_CONNECTION_CONFIG")
-        check_connection_url(item["url"])
+        url = canonical_connection_url(item["url"])
         if mailbox_integration.protected(item["url"]):
             mailbox_integration.denied()
         record = {
             "id": item["id"],
             "kind": "remote",
             "package": item["package"],
-            "url": item["url"],
+            "url": url,
             "auth": item["auth"],
             "enabled": item["enabled"],
             "disabledTools": sorted(set(disabled)),
@@ -1014,7 +1017,7 @@ class Remotes:
     def add(self, token, url, package, alias, static=None):
         if static is not None:
             self.person(token)
-        check_connection_url(url)
+        url = canonical_connection_url(url)
         if static is not None:
             self.check_token(static)
         with self.storage.transaction() as (conn, _, _):

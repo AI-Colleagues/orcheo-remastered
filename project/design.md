@@ -1602,20 +1602,37 @@ selected workflow outputs.
 
 #### Direct Stalwart connections
 
-An administrator selects an operator-configured mailbox profile in Connections.
-Each profile belongs to one workspace and fixes the issuer, account address,
-TLS endpoints, permitted tools and recipients. A digest of the profile is
-pinned with each revision. Changing the profile invalidates the connection
-and requires a new enrollment and reviewed revision.
+An administrator enters a Stalwart HTTPS issuer in Connections. New
+enrollments use the registered client ID `orcheo`. The session-bound,
+single-use sign-in flow uses S256 PKCE, checks the response issuer and requests
+the mail and openid scopes. Authenticated UserInfo supplies the primary email
+and stable subject. Orcheo holds the exchanged grant encrypted and unusable
+until the same administrator confirms the detected address. The connection
+then stores the address and a private keyed binding of the issuer and subject.
+Subsequent sign-ins must match both, including after disconnect. A reassigned
+address requires a new connection and reviewed revision.
 
-Orcheo registers as an OAuth client at Stalwart. The existing session-bound,
-single-use sign-in flow uses S256 PKCE, validates the issuer and requests the
-mail and openid scopes. UserInfo confirms the primary address and supplies the
-stable OIDC subject before encrypted tokens are saved. The connection stores a
-private keyed binding of the issuer and subject. Subsequent sign-ins must match
-that binding, including after disconnect. A reassigned address requires a new
-connection and reviewed revision. The existing remote credential store serializes refreshes
-and attempts revocation on disconnect. An unsuccessful revocation is reported
+New enrollment policies are resolved by workspace and issuer from
+`ORCHEO_STALWART_POLICIES`. The default endpoints use the issuer hostname
+with certificate-verified IMAP TLS on 993 and SMTP STARTTLS on 587. Endpoint
+configuration is independent of OAuth identity. Administrators may override
+hosts, ports and TLS modes (`ssl` or `starttls`), permitted operations and
+recipients. Endpoint fields merge individually with defaults; TLS mode changes
+do not change ports. STARTTLS is required before authentication when selected.
+Defaults
+permit read operations only and no recipients. The policy digest is pinned
+with each revision and changes invalidate the connection. Workspace grants
+control access. Existing `ORCHEO_STALWART_MAILBOXES` profiles retain their
+configured client IDs and continue to work. Migration creates a new connection
+and reviewed revisions.
+
+Address comparisons preserve the local part and normalize domain case for both
+the detected address and the configured address. Legacy profile values remain
+unchanged when computing their policy digest.
+
+The remote credential store serializes refreshes and attempts revocation on
+disconnect. Unconfirmed grants remain unusable and are retained encrypted for
+revocation if enrollment is abandoned. An unsuccessful revocation is reported
 to the administrator.
 
 The worker uses the same mail contracts, recipient checks, signed message

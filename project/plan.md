@@ -1190,3 +1190,13 @@ notifications.
 - [x] Fence direct mailbox writes against workspace pause for both MCP calls
       and workflow dispatch. Verify paused admission and concurrent pause
       with synthetic providers and disposable PostgreSQL (2026-12-29).
+
+## ORCH-140 · Stalwart identity enrollment
+
+- [x] Enroll by issuer with the `orcheo` client and confirm the authenticated
+      UserInfo address and subject. Preserve existing configured connections.
+- [x] Apply workspace policies with read-only and no-recipient defaults, and
+      document endpoint overrides and migration.
+- [x] Verify identity binding, reassignment, revocation, legacy profiles,
+      recipient restrictions and TLS with synthetic services and disposable
+      PostgreSQL 17 (2026-12-29).

@@ -480,3 +480,16 @@ with a disposable PostgreSQL 17 instance. No live mailbox was contacted.
 
 The [review verification record](evidence/orch-138-review-2026-12-29.md)
 covers two-actor access, signed cancellation and the workspace pause fence.
+
+## ORCH-140 · Stalwart identity enrollment
+
+On 2026-12-29, the focused enrollment, legacy profile, IMAP and SMTP TLS tests
+passed 47 checks using synthetic OAuth and mail services and disposable
+PostgreSQL 17. The checks cover confirmation, workspace and subject binding,
+reassignment, abandoned-grant revocation, policy changes, recipient limits
+and certificate verification. No live mailbox was contacted.
+
+Run `uv run --locked pytest -q tests/test_stalwart_enrollment.py
+tests/test_stalwart_starttls.py tests/test_stalwart.py
+tests/test_mail_imap_transport.py tests/test_mail_smtp_transport.py` with
+`ORCHEO_TEST_DSN` pointing to a disposable PostgreSQL 17 database.

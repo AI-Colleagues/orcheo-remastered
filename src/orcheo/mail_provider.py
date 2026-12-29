@@ -199,9 +199,29 @@ class PinnedIMAP(imaplib.IMAP4_SSL):
 
     def open(self, host="", port=imaplib.IMAP4_SSL_PORT, timeout=None):
         super().open(host, port, timeout)
+        self.deadline_reader()
+
+    def deadline_reader(self):
         self.file.close()
         raw = self.sock.makefile("rb", buffering=0)
         self.file = io.BufferedReader(DeadlineReader(self, raw))
+
+    def starttls(self, ssl_context=None):
+        # Install the bounded reader before fetching capabilities over TLS.
+        if self._tls_established or "STARTTLS" not in self.capabilities:
+            raise self.abort("TLS unavailable")
+        if ssl_context is None or not ssl_context.check_hostname or ssl_context.verify_mode != ssl.CERT_REQUIRED:
+            raise Refused()
+        typ, data = self._simple_command("STARTTLS")
+        if typ != "OK":
+            raise self.error("Couldn't establish TLS session")
+        self.file.close()
+        self.sock = ssl_context.wrap_socket(self.sock, server_hostname=self.host)
+        self.file = self.sock.makefile("rb")
+        self.deadline_reader()
+        self._tls_established = True
+        self._get_capabilities()
+        return self._untagged_response(typ, data, "STARTTLS")
 
     def prepare_deadline(self):
         if self.search_deadline is not None:
@@ -258,6 +278,8 @@ class PinnedIMAP(imaplib.IMAP4_SSL):
                 else public_socket(self.host, self.port, time_left(deadline)))
         try:
             sock.settimeout(time_left(deadline))
+            if getattr(self, "starttls_required", False):
+                return sock
             wrapped = self.ssl_context.wrap_socket(sock, server_hostname=self.host)
             try:
                 time_left(deadline)
@@ -287,6 +309,14 @@ class PinnedSMTPSSL(smtplib.SMTP_SSL):
 
 
 class PrivateIMAP(PinnedIMAP):
+    allow_private = True
+
+
+class StartTLSIMAP(PinnedIMAP):
+    starttls_required = True
+
+
+class PrivateStartTLSIMAP(StartTLSIMAP):
     allow_private = True
 
 
@@ -440,12 +470,22 @@ class MailProvider:
         # operations retain their separate connection timeout.
         deadline = time.monotonic() + SEARCH_SECONDS if search else None
         options = {"deadline": deadline} if search else {}
-        imap_class = PrivateIMAP if config.get("allowPrivate") is True else PinnedIMAP
+        mode = config.get("tls", "ssl")
+        if mode not in ("ssl", "starttls"):
+            raise Refused()
+        if mode == "starttls":
+            imap_class = PrivateStartTLSIMAP if config.get("allowPrivate") is True else StartTLSIMAP
+        else:
+            imap_class = PrivateIMAP if config.get("allowPrivate") is True else PinnedIMAP
         client = imap_class(config["host"], config.get("port", 993), ssl_context=self.tls,
                             timeout=TIMEOUT, **options)
+        secured = mode == "ssl"
         if search:
             client.search_connection = True
         try:
+            if mode == "starttls":
+                client.starttls(ssl_context=self.tls)
+                secured = True
             if "accessToken" in config:
                 payload = xoauth2(config["username"], config["accessToken"])
                 client.authenticate_xoauth2(payload)
@@ -460,7 +500,7 @@ class MailProvider:
             yield client
         finally:
             try:
-                if getattr(client, "search_connection", False):
+                if not secured or getattr(client, "search_connection", False):
                     # A timed-out buffered socket cannot be reused. Avoid an
                     # unbounded LOGOUT while the authorization fence is held.
                     if not getattr(client, "search_disconnected", False):

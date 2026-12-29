@@ -32,7 +32,8 @@ def permissions(service, conn, token, write=False):
 
 def connection(service, conn, id, operation):
     record = service.remotes.remote(conn, id)
-    if not record.get("enabled") or "directMailbox" not in record:
+    if (not record.get("enabled") or "directMailbox" not in record
+            or not record.get("stalwartSubject")):
         raise conflict("MAILBOX_BINDING_INVALID", reason="mismatch")
     p = stalwart.checked(record, service.workspace)
     if operation not in p["operations"] or github_pr.oauth_disabled(record, record["package"] + "." + operation):

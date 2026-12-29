@@ -45,7 +45,11 @@ jobs:
         run: uv run --locked python project/checks/langgraph_semantics.py
       - if: matrix.shard == 0
         run: uv run --script project/checks/micropython_nodes.py
-      - run: uv run --locked python -I -m playwright install-deps chromium
+      - if: matrix.shard == 0
+        run: uv run --locked python -I project/checks/browser_setup_bound.py
+      - name: Install Chromium system dependencies
+        timeout-minutes: 10
+        run: exec bash project/checks/install_browser_deps.sh
       - run: uv run --locked orcheo browser install
       - name: Run pytest shard
         run: uv run --locked python -I -m pytest -p project.checks.pytest_shard --ci-shard=${{ matrix.shard }}/4 --durations=20

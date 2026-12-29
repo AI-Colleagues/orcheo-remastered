@@ -558,3 +558,45 @@ To reproduce selection locally, use
 and repeat for indices 1 through 3 with the same disposable service
 prerequisites as the full suite. Run `uv run --locked pytest -q` for the
 unsharded suite.
+
+## Browser dependency setup bounds (ORCH-150, 2026-12-29)
+
+The duplicate push runs for [#35](https://github.com/AI-Colleagues/orcheo-remastered/actions/runs/52548878601)
+and [#37](https://github.com/AI-Colleagues/orcheo-remastered/actions/runs/52562643776)
+showed prolonged `install-deps` setup while their PR runs passed. These were
+runner setup stalls; a targeted retry of #35 succeeded. They do not establish
+a code failure or a guaranteed package installation time.
+
+Each shard now permits two attempts of 240 seconds, with a five second delay
+and bounded TERM and KILL cleanup periods of 15 seconds each. The supervisor
+waits for descendants and checks apt and dpkg locks before retrying. It reports
+safe failure categories without printing installer output. SIGINT and SIGTERM
+trigger a separate cleanup budget of 1.5 seconds for TERM and 3 seconds total,
+and prevent retries. The workflow replaces its entry shell with the wrapper
+so runner signals reach it. The wrapper reports a fixed diagnostic if the
+supervisor fails to start or exits unsuccessfully, preserving its exit status.
+The step has a ten minute
+outer timeout. A failed setup fails its shard and the required aggregate check;
+Chromium installation and tests still run only after successful setup.
+Run `uv run --locked python -I project/checks/browser_setup_bound.py` for the
+synthetic check. Linux checks include a detached TERM-ignoring child and a
+held advisory lock, including cancellation by both signals. A fake sudo
+exercises wrapper startup failure and cancellation forwarding. The Linux check
+also signals the workflow's outer shell and verifies that a detached child
+ignoring TERM is stopped within the runner's cancellation window, including
+when cancellation arrives during timeout cleanup. No check invokes real sudo
+or installs packages.
+
+[Run 52565964413](https://github.com/AI-Colleagues/orcheo-remastered/actions/runs/52565964413)
+completed successfully: all four shards, the aggregate acceptance check and
+restore drills passed. Dependency and Chromium installation succeeded on all
+shards. The available job summaries do not include step durations; timing of
+the new cancellation changes remains to be verified in the next hosted run.
+
+To retry a failed setup, inspect the failed shard's step and its timeout or
+exit status, then use **Re-run failed jobs** in the GitHub Actions run (or
+`gh run rerun RUN_ID --failed`). Check that all four shards, the aggregate
+acceptance check and restore drills pass on the new attempt. Persistent
+failures need runner or package repository investigation. Hosted timing for
+the new limit must be measured on the resulting PR run; network and apt mirror
+availability remain external dependencies.

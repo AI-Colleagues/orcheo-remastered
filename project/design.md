@@ -3387,3 +3387,21 @@ The aggregate `acceptance` check succeeds only when all shards succeed.
 LangGraph and MicroPython checks run on shard zero. The separate physical
 restore drills remain unchanged. Pytest reports the 20 slowest test phases
 per shard to help identify imbalance and guide subsequent tuning.
+Chromium system dependencies are installed on each shard with a 240 second
+limit per attempt and one retry. A root-owned Linux supervisor adopts orphaned descendants, sends TERM then KILL
+on expiry, and waits for the entire child tree to exit. Before retrying it
+checks the apt and dpkg advisory locks, failing if they remain held. Installer
+output is classified into safe failure categories without printing raw output.
+SIGINT and SIGTERM request cleanup before the supervisor exits with the signal
+status. Cancellation limits TERM to 1.5 seconds and total cleanup to 3 seconds
+from the first signal, including when a timeout cleanup is already in progress.
+This leaves time for the wrapper to exit within the GitHub Actions cancellation
+window. Cancellation also stops waits and prevents retries. The workflow uses
+`exec bash` so the runner signals the shell wrapper directly; the wrapper
+forwards cancellation through sudo and waits for cleanup.
+It preserves the supervisor's exit status and prints a fixed
+diagnostic on failure, including when Python or subreaper initialization fails.
+The step also has a ten minute outer limit. Failure stops
+the shard, and therefore the aggregate check. The locked Playwright installation
+still selects the Chromium build. A synthetic check exercises the retry wrapper
+without installing packages on shard zero.

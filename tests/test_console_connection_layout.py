@@ -65,7 +65,12 @@ def test_cards_fit_narrow_and_wide_viewports():
                     assert page.locator(".connection-menu-options:visible").evaluate("""el => {
                       const menu = el.getBoundingClientRect();
                       const card = el.closest(".connection-card").getBoundingClientRect();
-                      return menu.left >= card.left && menu.right <= card.right;
+                      const next = el.closest(".connection-card").nextElementSibling.getBoundingClientRect();
+                      const contained = menu.left >= card.left && menu.right <= card.right
+                        && menu.top >= card.top && menu.bottom <= card.bottom;
+                      const noOverlap = menu.right <= next.left || menu.left >= next.right
+                        || menu.bottom <= next.top || menu.top >= next.bottom;
+                      return contained && noOverlap;
                     }""")
                     page.keyboard.press("Tab")
                     assert page.evaluate("document.activeElement.textContent") == "Rename"

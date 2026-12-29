@@ -1210,12 +1210,20 @@ without a credential, as [administration](#administration) describes.
   sign-in to list. Otherwise the form asks for a static token, such as a
   personal access token, or connects without one when the server lists tools
   without sign-in.
-  New connection URLs must have no query, fragment or user information.
-  This applies to probing, adding and declaring connections. Queries can carry
-  credentials and cannot be safely distinguished from ordinary parameters.
-  Existing connections retain their URLs for use, but their queries are omitted
-  from connection views. Replace such connections with query-free URLs and
-  rotate any credentials previously included in them.
+  New connection URLs cannot contain fragments or user information. Queries
+  are accepted only on `https://mcp.cloudflare.com/mcp` with `codemode=false`,
+  or `https://mcp.supabase.com/mcp` with `project_ref` (20 lowercase letters
+  or digits), `features=database` and/or `read_only=true`. Each key may occur
+  once; encoded names or values and all other options are refused. Probing,
+  adding and declaring use the same policy. Reviewed options are sorted and
+  the host normalized for connection identity. A different option set needs
+  a new connection and revision; its policy and credentials are independent.
+  The provider references describe [Cloudflare Code Mode](https://github.com/cloudflare/mcp#disable-code-mode)
+  and [Supabase configuration](https://supabase.com/docs/guides/ai-tools/mcp#configuration-options).
+  Views show reviewed options and omit unreviewed legacy queries. Rotate any
+  credentials previously included in a URL and replace that connection.
+  OAuth uses the full connection URL as the resource, including its options.
+  Redirects cannot change the path or query of a scoped connection.
 - **OAuth.** Discover the authorization server's metadata and register in
   the way it supports: with a client ID metadata document served at
   `ORCHEO_PUBLIC_URL/oauth/client-metadata.json`, or by dynamic

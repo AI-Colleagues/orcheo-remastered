@@ -1144,3 +1144,10 @@ notifications.
 - [x] Fence cached and prepared credentials after disconnect, and retain
       replaced OAuth grants for deferred revocation. Verify concurrent
       dispatch and both provider revocation modes (2026-12-28).
+
+## ORCH-137 · Review MCP connection query options
+
+- [x] Allow the reviewed Cloudflare and Supabase options on their hosted
+      endpoints, canonicalize connection identity, and hide unreviewed queries.
+      Verify scoped requests, OAuth resources, redirects and policy changes
+      with synthetic servers and storage (2026-12-29).

@@ -173,7 +173,7 @@ def test_issuer_only_enrollment_with_confirmation(tmp_path, monkeypatch):
     with service.storage.transaction() as (conn, _, _):
         record = remotes.remote(conn, added["id"])
     assert stalwart.checked(record, service.workspace)["address"] == identity["email"]
-    assert discovery_calls == [("autoconfig.example.invalid", "/mail/config-v1.1.xml", identity["email"])]
+    assert discovery_calls == [("mail.example.invalid", "/mail/config-v1.1.xml", identity["email"])]
     profile = stalwart.checked(record, service.workspace)
     assert profile["imap"] == {"host": "imap.example.invalid", "port": 143, "tls": "starttls"}
     assert profile["smtp"] == {"host": "smtp.example.invalid", "port": 465, "tls": "ssl"}

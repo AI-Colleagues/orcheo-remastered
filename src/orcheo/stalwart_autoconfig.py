@@ -9,7 +9,7 @@ import ssl
 import threading
 import time
 import xml.etree.ElementTree as ET
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from .core import Diagnostic
 from .mail_contracts import Refused, address
@@ -84,9 +84,10 @@ class DiscoveryHTTPS(http.client.HTTPSConnection):
             raise
 
 
-def fetch_xml(host, path, mailbox):
+def fetch_xml(authority, path, mailbox):
+    origin = urlsplit(_origin("https://" + authority))
     context = ssl.create_default_context()
-    conn = DiscoveryHTTPS(host, 443, timeout=TIMEOUT, context=context)
+    conn = DiscoveryHTTPS(origin.hostname, origin.port or 443, timeout=TIMEOUT, context=context)
     expired = threading.Event()
     conn._expired = expired
 
@@ -145,23 +146,26 @@ def parse_xml(body, mailbox, protocol, override):
                                       "tls": mode.lower()})
             except (ValueError, Diagnostic):
                 raise ValueError() from None
-            candidate.update(override)
-            candidate = endpoint(candidate)
             candidates.add((candidate["host"], candidate["port"], candidate["tls"]))
         if not candidates:
             raise ValueError()
-        # Stalwart can advertise both implicit TLS and STARTTLS. Prefer implicit
-        # TLS, but reject multiple distinct candidates for the selected mode.
-        preferred = {c for c in candidates if c[2] == "ssl"} or candidates
-        if len(preferred) != 1:
+        # Prefer submission with mandatory STARTTLS when both modes are offered.
+        # IMAP keeps its implicit TLS preference. Reject ambiguous settings.
+        mode = override.get("tls", "starttls" if protocol == "smtp" else "ssl")
+        preferred = {c for c in candidates if c[2] == mode} or candidates
+        # Select the advertised mode before applying overrides, so a TLS-only
+        # override selects the matching listener instead of conflating ports.
+        effective = {tuple(endpoint({"host": h, "port": p, "tls": t, **override}).values())
+                     for h, p, t in preferred}
+        if len(effective) != 1:
             raise ValueError()
-        host, port, tls = preferred.pop()
+        host, port, tls = effective.pop()
         return {"host": host, "port": port, "tls": tls}
     except (ValueError, UnicodeError, ET.ParseError, Refused, Diagnostic):
         raise ValueError() from None
 
 
-def discover(mailbox, overrides, *, allow_private=False):
+def discover(mailbox, overrides, *, issuer, allow_private=False):
     """Resolve endpoints only after the administrator confirms the mailbox.
 
     An explicit host uses the documented protocol defaults for omitted fields.
@@ -170,8 +174,7 @@ def discover(mailbox, overrides, *, allow_private=False):
     """
     try:
         mailbox = address(mailbox)
-        domain = mailbox.rsplit("@", 1)[1]
-        domain = host_name(domain)
+        issuer = _origin(issuer)
         configs = {}
         for protocol in DEFAULTS:
             opt = overrides.get(protocol, {})
@@ -180,15 +183,10 @@ def discover(mailbox, overrides, *, allow_private=False):
             if "host" in opt:
                 configs[protocol] = endpoint({**DEFAULTS[protocol], **opt})
         if len(configs) != 2:
-            body = None
-            for host, path in (("autoconfig." + domain, "/mail/config-v1.1.xml"),
-                               (domain, "/.well-known/autoconfig/mail/config-v1.1.xml")):
-                try:
-                    body = fetch_xml(host, path, mailbox)
-                except (OSError, ValueError, Refused, http.client.HTTPException):
-                    body = None
-                if body is not None:
-                    break
+            try:
+                body = fetch_xml(urlsplit(issuer).netloc, "/mail/config-v1.1.xml", mailbox)
+            except (OSError, ValueError, Refused, http.client.HTTPException):
+                body = None
             if body is None:
                 raise ValueError()
             for protocol in DEFAULTS:

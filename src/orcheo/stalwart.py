@@ -146,7 +146,7 @@ def discover_endpoints(workspace, issuer, mailbox):
     options = endpoint_options(workspace, issuer)
     return stalwart_autoconfig.discover(
         mailbox, {p: options.get(p, {}) for p in ("imap", "smtp")},
-        allow_private=options.get("allowPrivate", False))
+        issuer=issuer, allow_private=options.get("allowPrivate", False))
 
 
 def discovery_policy(workspace, issuer, endpoints=None):

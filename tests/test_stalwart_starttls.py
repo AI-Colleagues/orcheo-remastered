@@ -1,4 +1,4 @@
-"""Exercise the default SMTP STARTTLS transport against a loopback test server."""
+"""Exercise both SMTP TLS modes against a loopback test server."""
 import ipaddress
 import socket
 import socketserver
@@ -16,7 +16,8 @@ from orcheo.mail_provider import MailProvider
 
 
 @pytest.mark.parametrize("trusted", [True, False])
-def test_smtp_starttls_before_oauth(tmp_path, monkeypatch, trusted):
+@pytest.mark.parametrize("mode", ["starttls", "ssl"])
+def test_smtp_tls_before_oauth(tmp_path, monkeypatch, trusted, mode):
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
     now = datetime.now(UTC)
@@ -37,6 +38,12 @@ def test_smtp_starttls_before_oauth(tmp_path, monkeypatch, trusted):
         def handle(self):
             sock = self.request
             secure = False
+            if mode == "ssl":
+                try:
+                    sock = tls.wrap_socket(sock, server_side=True)
+                except ssl.SSLError:
+                    return
+                secure = True
 
             def line():
                 data = bytearray()
@@ -74,7 +81,7 @@ def test_smtp_starttls_before_oauth(tmp_path, monkeypatch, trusted):
         monkeypatch.setattr("orcheo.mail_provider.public_socket",
                             lambda host, port, timeout: socket.create_connection(server.server_address, timeout))
         provider = MailProvider({}, b"k" * 32)
-        config = {"smtp": {"host": "127.0.0.1", "port": server.server_address[1], "tls": "starttls",
+        config = {"smtp": {"host": "127.0.0.1", "port": server.server_address[1], "tls": mode,
                            "username": "owner@example.invalid", "accessToken": "synthetic-token"}}
         if trusted:
             with provider.smtp(config):
@@ -85,6 +92,6 @@ def test_smtp_starttls_before_oauth(tmp_path, monkeypatch, trusted):
                     pass
         thread.join(timeout=5)
         assert not thread.is_alive()
-        assert (b"STARTTLS", False) in commands
+        assert ((b"STARTTLS", False) in commands) is (mode == "starttls")
         assert ((b"AUTH", True) in commands) is trusted
         assert (b"AUTH", False) not in commands

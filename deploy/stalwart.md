@@ -39,15 +39,18 @@ and IDs. Existing direct connections show the address from their validated
 legacy profile once their subject is confirmed. An unavailable profile is
 reported in Details.
 
-After confirmation, Orcheo discovers IMAP and SMTP settings from the verified
-mailbox domain using Stalwart's [Mozilla autoconfig](https://stalw.art/docs/server/autoconfig/).
-The domain needs working HTTPS and a trusted certificate for
-`autoconfig.<domain>` or the domain's well-known path. The advertised hosts
-may differ from the OAuth issuer and from each other. Orcheo prefers implicit
-TLS when available; STARTTLS is required to succeed before authentication.
+After confirmation, Orcheo discovers IMAP and SMTP settings from the configured
+issuer's `/mail/config-v1.1.xml` using Stalwart's
+[Mozilla autoconfig](https://stalw.art/docs/server/autoconfig/). The issuer needs
+working HTTPS and a trusted certificate. Mailbox domains do not need discovery
+records. The advertised hosts may differ from the OAuth issuer and from each
+other. Orcheo prefers STARTTLS for SMTP and implicit TLS for IMAP when both
+modes are advertised. STARTTLS must succeed before authentication.
 Discovery receives the email address, never the OAuth token. If settings are
-missing, ambiguous or unsafe, check the DNS, HTTPS certificate and advertised
+missing, ambiguous or unsafe, check the issuer's HTTPS certificate and advertised
 services, or configure explicit endpoints below and create a new connection.
+When only SMTP 465 is advertised, Orcheo uses it. Set an explicit SMTP host,
+port and TLS mode to use 587 instead.
 All 17 mailbox operations are enabled for new connections. Workspace read
 permission permits reads. Writes additionally require execute permission and
 an exact-argument approval. Review the intended recipients before approving

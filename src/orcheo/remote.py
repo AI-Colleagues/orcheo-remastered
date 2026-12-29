@@ -1141,18 +1141,25 @@ class HTTPSession:
         location = response.getheader("Location") or ""
         if response.status not in (307, 308) or not location:
             raise Diagnostic("MCP_REDIRECT_REFUSED", status=response.status)
-        absolute = urlsplit(location)
-        if absolute.scheme or absolute.netloc:
-            if origin(location) != self.origin:
-                raise Diagnostic("MCP_REDIRECT_REFUSED", status=response.status)
-            path = target(absolute)
-        else:
-            path = location if location.startswith("/") else None
+        try:
+            absolute = urlsplit(location)
+            if ("#" in location or absolute.username is not None
+                    or absolute.password is not None):
+                raise ValueError()
+            if absolute.scheme or absolute.netloc:
+                if origin(location) != self.origin:
+                    raise ValueError()
+                path = target(absolute)
+            else:
+                path = location if location.startswith("/") else None
+        except ValueError:
+            raise Diagnostic("MCP_REDIRECT_REFUSED", status=response.status) from None
         if not path:
             raise Diagnostic("MCP_REDIRECT_REFUSED", status=response.status)
         # A query may select a project or restrict tools. Never follow a
         # redirect that can discard or replace those restrictions.
-        if self.parts.query and path != target(self.parts):
+        if (self.parts.query and path != target(self.parts)
+                or not self.parts.query and "?" in location):
             raise Diagnostic("MCP_REDIRECT_REFUSED", status=response.status)
         return path
 

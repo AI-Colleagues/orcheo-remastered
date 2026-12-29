@@ -126,6 +126,28 @@ def test_scoped_redirect_cannot_drop_or_change_restrictions():
             session.redirect(exchange(location))
 
 
+@pytest.mark.parametrize("location", [
+    "/mcp?read_only=false&access_token=SYNTHETIC",
+    SUPABASE + "?read_only=false&access_token=SYNTHETIC",
+    "/mcp?", SUPABASE + "#fragment", "https://user@mcp.supabase.com/mcp",
+])
+def test_query_free_redirect_cannot_introduce_options(location):
+    session = HTTPSession.__new__(HTTPSession)
+    session.parts = urlsplit(SUPABASE)
+    session.origin = remote.origin(SUPABASE)
+    response = SimpleNamespace(status=307, getheader=lambda name: location)
+    with pytest.raises(Diagnostic, match="MCP_REDIRECT_REFUSED"):
+        session.redirect(SimpleNamespace(response=response))
+
+
+def test_query_free_redirect_may_change_path_without_options():
+    session = HTTPSession.__new__(HTTPSession)
+    session.parts = urlsplit(SUPABASE)
+    session.origin = remote.origin(SUPABASE)
+    response = SimpleNamespace(status=308, getheader=lambda name: "/other")
+    assert session.redirect(SimpleNamespace(response=response)) == "/other"
+
+
 def test_scoped_query_is_sent_on_handshake_listing_and_calls(monkeypatch):
     # Route only the reviewed provider endpoint to a disposable local server.
     with RemoteServer() as server:

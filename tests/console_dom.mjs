@@ -151,6 +151,17 @@ globalThis.sessionStorage = {
 // harness ends the process itself once the scenario is done.
 export const settle = (milliseconds = 20) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
+// Wait for an observable UI change, with a bound so failures terminate.
+export async function waitFor(match, what, timeout = 5000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const result = match();
+    if (result) return result;
+    await settle(10);
+  }
+  throw new Error(`Timed out waiting for ${what}`);
+}
+
 export function all(match, root = body) {
   const found = [];
   const visit = (node) => {

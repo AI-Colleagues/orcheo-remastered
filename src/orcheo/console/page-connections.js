@@ -131,7 +131,7 @@ export function mount(root, ctx) {
           ["Server", h("span", { class: "id-value" }, h("code", { title: connection.url }, connection.url))],
           ...(connection.directMailbox ? [
             ["Workspace", idValue(connection.directMailbox.workspaceId)],
-            ["Stalwart mailbox", idValue(connection.directMailbox.mailboxId)],
+            ["Stalwart mailbox", connection.stalwartMailbox?.email || (connection.stalwartMailbox?.pending ? "Pending confirmation" : "Address unavailable")],
           ] : []),
           ...(connection.mailbox ? [
             ["Workspace", idValue(connection.mailbox.workspaceId)],

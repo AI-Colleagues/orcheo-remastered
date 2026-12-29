@@ -896,7 +896,7 @@ class MailProvider:
         result = []
         for value in values:
             value = address(value)
-            if value not in allowed:
+            if not grant.open_recipients and value not in allowed:
                 raise Refused()
             if value not in result:
                 result.append(value)

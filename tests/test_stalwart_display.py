@@ -25,13 +25,13 @@ def test_new_enrollment_exposes_only_confirmed_address(monkeypatch):
                           "policy": digest(policy), "enrollment": "a" * 32},
         "stalwartEnrollment": {"issuer": record["url"]},
     })
-    assert stalwart_display(record, "ws_one") == {"state": "pending"}
+    assert stalwart_display(record, "ws_one") == {"email": None, "pending": True}
     record.update(stalwartSubject="private-subject", stalwartEnrollment={
         "issuer": record["url"], "address": "owner@example.invalid"})
-    assert stalwart_display(record, "ws_one") == {"state": "confirmed", "address": "owner@example.invalid"}
+    assert stalwart_display(record, "ws_one") == {"email": "owner@example.invalid", "pending": False}
     assert "private-subject" not in json.dumps(safe_remote(record))
     assert "stalwartEnrollment" not in safe_remote(record)
-    assert stalwart_display(record, "ws_other") == {"state": "unavailable"}
+    assert stalwart_display(record, "ws_other") == {"email": None, "pending": False}
 
 
 def test_legacy_profile_requires_confirmed_subject_and_valid_policy(monkeypatch):
@@ -44,11 +44,11 @@ def test_legacy_profile_requires_confirmed_subject_and_valid_policy(monkeypatch)
     }
     monkeypatch.setenv("ORCHEO_STALWART_MAILBOXES", json.dumps({"ws_one": {"ops": profile}}))
     record = {**base_record(), "directMailbox": stalwart.binding("ws_one", "ops")}
-    assert stalwart_display(record, "ws_one") == {"state": "pending"}
+    assert stalwart_display(record, "ws_one") == {"email": None, "pending": True}
     record["stalwartSubject"] = "private-subject"
-    assert stalwart_display(record, "ws_one") == {"state": "confirmed", "address": profile["address"]}
+    assert stalwart_display(record, "ws_one") == {"email": profile["address"], "pending": False}
     monkeypatch.setenv("ORCHEO_STALWART_MAILBOXES", "{}")
-    assert stalwart_display(record, "ws_one") == {"state": "unavailable"}
+    assert stalwart_display(record, "ws_one") == {"email": None, "pending": False}
 
 
 def test_pending_adapter_state_does_not_expose_private_fields():
@@ -64,4 +64,4 @@ def test_unconfirmed_legacy_grant_is_not_shown_as_active():
     remotes = SimpleNamespace(workspace="ws_one", latest=lambda *_: None, alias=lambda *_: "stalwart")
     view = Remotes.view(remotes, None, record, statuses={"conn_one": "active"})
     assert view["signIn"] == "required"
-    assert view["stalwartMailbox"] == {"state": "pending"}
+    assert view["stalwartMailbox"] == {"email": None, "pending": True}

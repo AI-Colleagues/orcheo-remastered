@@ -189,3 +189,51 @@ def test_changed_reply_recipient_is_rejected_at_dispatch():
     with pytest.raises(Refused):
         execute(provider, grant, "reply_to_email", args)
     assert not smtp.sent
+
+
+@pytest.mark.parametrize("operation", ["reply_to_email", "send_email_draft", "respond_to_email_invitation"])
+def test_workflow_withholds_mailbox_derived_recipients(operation):
+    from orcheo.stalwart import DirectSession
+
+    with pytest.raises(Diagnostic, match="DISPATCH_WITHHELD"):
+        DirectSession.workflow_recipients({"tool": "mail." + operation, "args": {}}, {})
+
+
+@pytest.mark.parametrize("operation", ["send_email", "save_email_draft", "forward_email"])
+def test_workflow_binds_reviewed_literal_recipients(operation):
+    from orcheo.stalwart import DirectSession
+
+    args = {"to": ["one@example.invalid"], "cc": ["two@example.invalid"]}
+    definition = {"tool": "mail." + operation, "args": args}
+    assert DirectSession.workflow_recipients(definition, args) == ["one@example.invalid", "two@example.invalid"]
+    with pytest.raises(Diagnostic, match="DISPATCH_WITHHELD"):
+        DirectSession.workflow_recipients(definition, {**args, "to": ["changed@example.invalid"]})
+    with pytest.raises(Diagnostic, match="DISPATCH_WITHHELD"):
+        DirectSession.workflow_recipients({**definition, "args": {"to": [{"$state": "recipient"}]}}, args)
+
+
+def test_scheduled_send_binds_approval_and_never_repeats(direct, monkeypatch):
+    service, state = direct
+    scheduled = []
+    monkeypatch.setattr(mail_tools, "validate_schedule", lambda *args: None)
+
+    def create(*args):
+        scheduled.append(args)
+        return {"id": "schedule_one", "status": "pending"}
+
+    monkeypatch.setattr(mail_tools, "create_schedule", create)
+    token = {"read", "execute"}
+    body = {"connection": "conn", "arguments": {
+        "to": ["allowed@example.invalid"], "subject": "Synthetic", "bodyText": "Example"},
+        "requestKey": "schedule_key_0001", "schedule": {"at": "2030-01-01T10:00:00Z"}}
+    preview = mail_tools.call(service, token, "send_email", {**body, "preview": True})
+    approved = {**body, "approval": preview["approval"]}
+    with pytest.raises(Diagnostic, match="MAIL_APPROVAL_INVALID"):
+        mail_tools.call(service, token, "send_email", {
+            **approved, "schedule": {"at": "2030-01-02T10:00:00Z"}})
+    with pytest.raises(Diagnostic, match="MAIL_APPROVAL_INVALID"):
+        mail_tools.call(service, token, "send_email", {
+            **approved, "arguments": {**body["arguments"], "to": ["other@example.invalid"]}})
+    assert mail_tools.call(service, token, "send_email", approved)["id"] == "schedule_one"
+    assert mail_tools.call(service, token, "send_email", approved)["id"] == "schedule_one"
+    assert len(scheduled) == 1 and not state.calls

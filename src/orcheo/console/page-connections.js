@@ -136,10 +136,10 @@ export function mount(root, ctx) {
           ["Server URL", h("span", { class: "connection-value" },
             h("code", null, connection.url), copyButton(connection.url, "Copy server URL"))],
           ...(connection.stalwartMailbox ? [
-            ["Stalwart mailbox", connection.stalwartMailbox.state === "confirmed"
-              ? h("span", { class: "connection-value" }, connection.stalwartMailbox.address,
-                  copyButton(connection.stalwartMailbox.address, "Copy mailbox address"))
-              : connection.stalwartMailbox.state === "pending" ? "Pending confirmation" : "Unavailable"],
+            ["Stalwart mailbox", connection.stalwartMailbox.email
+              ? h("span", { class: "connection-value" }, connection.stalwartMailbox.email,
+                  copyButton(connection.stalwartMailbox.email, "Copy mailbox address"))
+              : connection.stalwartMailbox.pending ? "Pending confirmation" : "Address unavailable"],
           ] : []),
           ...(connection.directMailbox ? [
             ["Workspace", idValue(connection.directMailbox.workspaceId, { full: true })],
@@ -635,8 +635,8 @@ function connectionCard(connection, { provider, count, expanded, details, action
       h("div", { class: "connection-status" },
         badge(connection.enabled ? "enabled" : "disabled", connection.enabled ? "success" : "danger"),
         connection.signIn === "required" ? badge("sign-in required", "warning") : null,
-        mailbox?.state === "pending" || connection.mailboxPending ? badge("mailbox pending", "warning") : null)),
-    mailbox?.state === "confirmed" ? h("p", { class: "connection-mailbox" }, "Mailbox: ", mailbox.address) : null,
+        mailbox?.pending || connection.mailboxPending ? badge("mailbox pending", "warning") : null)),
+    mailbox?.email ? h("p", { class: "connection-mailbox" }, "Mailbox: ", mailbox.email) : null,
     h("p", { class: "connection-count" }, count == null ? "Tools not listed" : `${count} ${count === 1 ? "tool" : "tools"}`),
     h("div", { class: "connection-actions" }, actions, disclosure, menu),
     panel, after);

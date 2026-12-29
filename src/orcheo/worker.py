@@ -10,7 +10,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import bundled, github_pr, mailbox_integration
+from . import bundled, github_pr, mailbox_integration, stalwart
 from .background import TRIGGER_ELIGIBLE
 from .compiler import flat_steps, graph_path, invocation_key, invocation_path, write_limits
 from .core import Diagnostic, conflict
@@ -295,6 +295,8 @@ class LiveExecutor(Executor):
         answered = False
         try:
             session = self.prepare(definition, args)
+            if isinstance(session, stalwart.DirectSession):
+                recipients = session.workflow_recipients(definition, args)
             if definition["effect"] == "write" and hasattr(session, "admit_write"):
                 session.admit_write()
             with storage.lock():
@@ -344,6 +346,9 @@ class LiveExecutor(Executor):
                 result = session.call_result(
                     request_id, definition["tool"], contract, args=args, next_page=next_page
                 )
+            elif isinstance(session, stalwart.DirectSession):
+                result = session.call_result(request_id, definition["tool"], contract,
+                                             approved_recipients=recipients)
             else:
                 result = session.call_result(request_id, definition["tool"], contract)
             if getattr(session, "remote", False):

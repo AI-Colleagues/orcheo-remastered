@@ -10,10 +10,7 @@ In Stalwart, register a client with ID `orcheo` for new enrollments. Enable the
 authorization code and refresh token grants, S256 PKCE, and the
 `urn:ietf:params:oauth:scope:mail` and `openid` scopes. Register the exact
 callback URI formed from the Orcheo public URL and
-`/connections/oauth/callback`. A public client is the default. For a confidential
-client, configure `clientSecretEnv` in the administrator policy below and
-provide the named environment variable on the API and worker hosts. Keep
-secrets out of the policy JSON.
+`/connections/oauth/callback`. A public client is the default. New enrollments use a public client.
 
 See the Stalwart guides for [client registration](https://stalw.art/docs/auth/oauth/register-client/),
 [authorization](https://stalw.art/docs/auth/oauth/authorization/) and
@@ -46,48 +43,46 @@ The new connection uses the issuer hostname for IMAP over implicit TLS on
 port 993 and SMTP submission with STARTTLS on port 587. These are endpoint
 defaults. OAuth consent establishes identity and does not verify the mail
 listeners. Verify the server's actual mail endpoints and certificates before
-use. By default only read operations are enabled and no send recipients are
-allowed.
+use. All 17 mailbox operations are enabled for new connections. Workspace read
+permission permits reads. Writes additionally require execute permission and
+an exact-argument approval. Review the intended recipients before approving
+a send. The two scheduling tools follow the same permission rules.
 
-## Set administrator policies
+## Configure nonstandard endpoints
 
-To override endpoints or enable operations, set
-`ORCHEO_STALWART_POLICIES` to the same JSON on the API and worker hosts.
-The keys are the Orcheo workspace ID and canonical HTTPS issuer origin.
-The example uses synthetic addresses. Omitted settings retain the defaults.
+Set `ORCHEO_STALWART_ENDPOINTS` to the same JSON on the API and worker hosts
+when mail listeners differ from the defaults. Keys are workspace ID and
+canonical HTTPS issuer origin. For example
 
 ```json
 {
   "ws_demo": {
     "https://mail.example.invalid": {
-      "policy": "v1",
       "imap": {"host": "imap.example.invalid", "port": 143, "tls": "starttls"},
-      "smtp": {"host": "smtp.example.invalid", "port": 465, "tls": "ssl"},
-      "operations": ["search_emails", "get_email", "send_email"],
-      "recipients": ["reports@example.invalid"]
+      "smtp": {"host": "smtp.example.invalid", "port": 465, "tls": "ssl"}
     }
   }
 }
 ```
 
-IMAP and SMTP support `starttls` and `ssl`, with certificate verification
-required. IMAP defaults to `ssl` (implicit TLS). Endpoint fields retain their
-defaults individually; changing the TLS mode does not change the port. STARTTLS
-must succeed before authentication. Plaintext is rejected. For
-trusted private mail endpoints set `allowPrivate` to true and restrict network
-egress to those endpoints. Optional folder settings include `draftsFolder`,
-`sentFolder`, `archiveFolder`, `trashFolder`, `junkFolder` and `inboxFolder`.
-Only administrators can enroll connections. Workspace grants govern access,
-and the policy controls permitted operations and recipients. Sending requires
-write approval and an allowed recipient. Empty recipients allow no sends.
+IMAP and SMTP support `starttls` and `ssl` with certificate verification.
+Endpoint fields retain their individual defaults. STARTTLS must succeed
+before authentication. For trusted private mail endpoints set `allowPrivate`
+to true and restrict network egress to those endpoints. Optional folder
+settings include `draftsFolder`, `sentFolder`, `archiveFolder`, `trashFolder`,
+`junkFolder` and `inboxFolder`.
 
-Changing a policy invalidates its pinned connections. Disconnect affected
-connections before changing the policy so Orcheo can attempt revocation using
-the old configuration. Enroll new connections and review and publish affected
-revisions after the change. If revocation
-cannot be confirmed, revoke the grant in Stalwart's Connected Applications.
-Unconfirmed grants remain encrypted and unusable until confirmation. Disconnect
-or remove an abandoned connection to attempt revocation.
+Existing connections retain their pinned restrictions, including configured
+operations and recipients. The old `ORCHEO_STALWART_POLICIES` setting remains
+in effect for those enrollments. Disconnect affected connections before
+changing their configuration so revocation can use the old settings. To move
+to the new defaults, enroll a new connection, confirm its address, review and
+publish replacement revisions, and repoint triggers with their write approvals.
+Verify reads and an explicitly approved send to a test recipient before
+retiring the old connection. Confirm revocation. If revocation cannot be
+confirmed, revoke the grant in Stalwart's Connected Applications.
+Unconfirmed grants remain encrypted and unusable until confirmation.
+Disconnect or remove an abandoned connection to attempt revocation.
 
 Transient mail connection failures and command errors do not require a new
 sign-in. If a dispatched write has an unknown outcome, reconcile it before
@@ -112,8 +107,7 @@ UserInfo. The local part must match exactly. Keep the configured profile
 unchanged to preserve its policy digest.
 
 To migrate a legacy direct connection, register `orcheo` as described above.
-Configure any required endpoint and permission overrides for the workspace
-and issuer. Enroll a new connection using the server URL and confirm the
+Configure any required endpoint overrides for the workspace and issuer. Enroll a new connection using the server URL and confirm the
 address. Review and publish replacement revisions, then repoint triggers with
 their write approvals. Verify reads and any explicitly approved send to a
 permitted test recipient. Disconnect the old connection after reviewing its
@@ -146,6 +140,11 @@ the returned approval. Reply, draft-send and invitation recipients are resolved
 from the mailbox and checked again at dispatch. A changed recipient requires
 a new preview. Repeating an identical approved request returns its recorded
 result. An unknown result requires mailbox or delivery-log reconciliation.
+
+Workflow sends, drafts and forwards must specify literal recipients in the
+reviewed revision. Reply, draft-send and invitation response recipients come
+from mailbox content, so workflow dispatch withholds those operations. Use
+the direct tool preview to review and approve their resolved recipients.
 
 ## Schedule a send
 

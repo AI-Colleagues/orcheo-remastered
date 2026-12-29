@@ -105,9 +105,9 @@ def test_refresh_keeps_changes_and_affected_steps_after_reload(tmp_path):
 def test_stalwart_confirmed_and_pending_mailboxes_are_distinct(tmp_path):
     result = run_page(tmp_path, SETUP + """
       api.connections = async () => [
-        { ...remote, stalwartMailbox: { state: "confirmed", address: "owner@example.invalid" },
+        { ...remote, stalwartMailbox: { email: "owner@example.invalid", pending: false },
           directMailbox: { workspaceId: "ws_one", mailboxId: "mbx_one" } },
-        { ...remote, id: "conn_pending", alias: "pending", stalwartMailbox: { state: "pending" },
+        { ...remote, id: "conn_pending", alias: "pending", stalwartMailbox: { email: null, pending: true },
           directMailbox: { workspaceId: "ws_one", mailboxId: "mbx_pending" } },
       ];
       dom.mount(page);

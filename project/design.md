@@ -1413,8 +1413,7 @@ one is named or a local connection is enabled, the configuration,
 that the credential key decrypts every stored sign-in, the production
 server's settings, PostgreSQL 17 or later with UTF8 encoding,
 fsync and full page writes, the schema version, the workspace and its
-history against the state volume, that volume's independence and
-permissions, that the payload key matches the newest published lock and run
+history against the state directory and its permissions, that the payload key matches the newest published lock and run
 inputs, each server profile's command, artifacts, mounts and export
 directories, each enabled connection's approved build and credential, the
 API port and which workflow heads can run now. It reads only: it takes no
@@ -1444,7 +1443,7 @@ connections use TLS verification. The installer generates the payload key,
 credential key and operator token in the protected workspace configuration.
 It initializes the workspace and installs the systemd units.
 Before creating configuration or state it checks database connectivity,
-endpoint independence and the absence of an existing workspace schema. It
+the absence of an existing workspace schema. It
 records a protected journal before publishing the configuration atomically.
 An interrupted install resumes with the same keys. After an uncertain init
 reply, it compares the database head, state head and operator grant without
@@ -1471,7 +1470,11 @@ a restricted environment even before the privileged helper checks run.
 The helper rejects effective instance overrides, drop-ins and pending reloads.
 The helper snapshot uses isolated system Python and is never updated from a
 fetched release. Updating it requires an administrator to provision a reviewed
-bootstrap. Database backup
+bootstrap. Releases retain the legacy `data_directory_device` and
+`check_state_volume` call signatures for installed snapshots. The former returns
+the legacy no-separation sentinel without inspecting the database host; the
+latter checks directory access and permissions and accepts the legacy device arguments. Database
+and history verification remain separate read-only checks before upgrade. Database backup
 code runs as the service account; the helper installs the Ubuntu Chromium
 packages through apt without executing staged Python as root. The helper uses
 the shared uv installation under /opt rather than a root user's PATH.
@@ -1481,22 +1484,17 @@ Ubuntu 24.04. Upgrades preserve the existing environment file and keys.
 The helper discovers the Orcheo Git checkout from the current directory or
 the bootstrap script. Upgrades prefer the saved checkout. An explicit
 `--source` overrides either choice. The installer defaults to
-`/mnt/orcheo-state/workspace`, which can be changed with `--state-dir`.
+`/var/lib/orcheo-state/workspace`, which can be changed with `--state-dir`.
 This directory holds the history head and workspace lock files. The installer
-and doctor require a state device separate from the root and application
-filesystems. The doctor checks the running Python environment's filesystem;
-the installer also checks the release filesystem before changing the workspace.
-The state mount must use a supported persistent filesystem (ext2, ext3, ext4,
-XFS, Btrfs, ZFS or F2FS). Mount type alone cannot establish a separate failure
-domain.
-For a local or unresolved PostgreSQL endpoint they fail the independence check.
-The connected address is checked for loopback and local interfaces, including
-aliases. Unix sockets are local. A proxy or container can expose a PostgreSQL
-path from a different filesystem namespace, so a host stat of `data_directory`
-cannot establish the server's device. Remote database paths are never inspected
-on the host.
-The operator remains responsible for ensuring the volume is
-independent of the database and covered by the recovery plan.
+creates the parent under root controlled directories and gives the service
+account exclusive write access to the state directory. Doctor requires an
+absolute, existing directory writable by the service account and rejects group
+or other write access. The installer rejects relative state paths before
+resolving them, and upgrade preflight rejects unsafe permissions before pausing
+the workspace. State may share the system or application filesystem; local
+PostgreSQL and hosted Supabase are supported. Upgrades preserve the configured
+path, keys and history. Operators must protect state and database backups
+against their shared failure domain and verify history during recovery.
 `orcheo-deploy status` reports the release and service states.
 `orcheo-deploy doctor` runs the host checks with the protected workspace
 environment. `orcheo workspace status` reports the authenticated workspace's
@@ -1633,7 +1631,12 @@ The server signs the actor, workspace, connection enrollment, operation,
 complete arguments, request key, schedule and resolved recipients. The client
 reviews the arguments and recipients with the user and supplies the returned
 approval unchanged. The provider checks the recipients again at dispatch,
-including recipients derived from replies, drafts and invitations. The shared
+including recipients derived from replies, drafts and invitations. The
+workflow worker binds literal To, Cc and Bcc addresses from the reviewed plan
+to each dispatch and rejects dynamic recipient expressions. Reply, draft-send
+and invitation response operations derive addresses from mailbox content and
+are withheld in workflows; use the direct tool preview to approve those
+recipients. The shared
 connection fence protects dispatch against disconnect. Claims commit before
 provider I/O and store encrypted results. Interrupted claims remain unknown and
 are never sent again automatically. A repeated key with different arguments
@@ -1710,19 +1713,20 @@ then stores the address and a private keyed binding of the issuer and subject.
 Subsequent sign-ins must match both, including after disconnect. A reassigned
 address requires a new connection and reviewed revision.
 
-New enrollment policies are resolved by workspace and issuer from
-`ORCHEO_STALWART_POLICIES`. The default endpoints use the issuer hostname
-with certificate-verified IMAP TLS on 993 and SMTP STARTTLS on 587. Endpoint
-configuration is independent of OAuth identity. Administrators may override
-hosts, ports and TLS modes (`ssl` or `starttls`), permitted operations and
-recipients. Endpoint fields merge individually with defaults; TLS mode changes
-do not change ports. STARTTLS is required before authentication when selected.
-Defaults
-permit read operations only and no recipients. The policy digest is pinned
-with each revision and changes invalidate the connection. Workspace grants
-control access. Existing `ORCHEO_STALWART_MAILBOXES` profiles retain their
-configured client IDs and continue to work. Migration creates a new connection
-and reviewed revisions.
+New enrollments enable all 17 mailbox operations. Read access is required
+for reads and execute access additionally for writes. Direct write previews
+bind exact arguments and recipients to the approval; scheduling follows the
+same permissions. Generic remote MCP discovery continues to use upstream
+catalogs and connection restrictions.
+
+The default endpoints use the issuer hostname with certificate-verified IMAP
+TLS on 993 and SMTP STARTTLS on 587. `ORCHEO_STALWART_ENDPOINTS` supplies
+optional workspace and issuer specific endpoint overrides. Fields merge
+individually with defaults. The profile digest is pinned to the connection.
+Existing issuer enrollments retain their `ORCHEO_STALWART_POLICIES` restrictions
+and digest, and legacy mailbox profiles retain their configured client IDs,
+addresses and permissions. Migration creates a new connection and reviewed
+revisions. Connection cards show the confirmed address or a pending state.
 
 Address comparisons preserve the local part and normalize domain case for both
 the detected address and the configured address. Legacy profile values remain
@@ -3312,7 +3316,6 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | `CREDENTIAL_KEY_REUSED` | The credential key is the same as the payload key. |
 | `STATE_VOLUME_UNAVAILABLE` | The external state directory is missing. |
 | `STATE_VOLUME_NOT_WRITABLE` | The service account can't write the state directory. |
-| `STATE_VOLUME_NOT_INDEPENDENT` | The state directory can be restored together with the database. |
 | `STATE_VOLUME_PERMISSIONS` | Other accounts can write the state directory. |
 | `DATABASE_UNAVAILABLE` | The database can't be reached or queried. |
 | `POSTGRESQL_VERSION_UNSUPPORTED` | PostgreSQL is older than 17. |
@@ -3342,3 +3345,17 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | `SERVICE_UNAVAILABLE` | The API didn't answer, or something else answered in its place, such as a proxy's error page. |
 | `INTERRUPTED` | The command was interrupted. |
 | `ABORTED` | The console cancelled its own request. |
+
+## CI acceptance execution
+
+The acceptance workflow runs the core pytest collection on four independent
+GitHub runners. Each runner has its own disposable PostgreSQL 17 and Redis
+services and installs Chromium as before. The pytest collection plugin assigns
+each node ID to one shard using a SHA-256 digest modulo the shard count. The
+assignment is stable even if collection order or other collected IDs change.
+CI starts pytest in isolated Python mode. Pytest's configured repository
+path makes the collection plugin available after interpreter startup.
+The aggregate `acceptance` check succeeds only when all shards succeed.
+LangGraph and MicroPython checks run on shard zero. The separate physical
+restore drills remain unchanged. Pytest reports the 20 slowest test phases
+per shard to help identify imbalance and guide subsequent tuning.

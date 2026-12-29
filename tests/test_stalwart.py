@@ -183,10 +183,10 @@ def test_direct_session_checks_recipients_before_provider(profile, monkeypatch):
     monkeypatch.setattr(stalwart, "MailProvider", Provider)
     args = {"to": ["forbidden@example.invalid"], "subject": "Test", "bodyText": "Test"}
     with pytest.raises(Diagnostic, match="MCP_TOOL_ERROR"):
-        session.call_result(("send_email", args), "mail.send_email")
+        session.call_result(("send_email", args), "mail.send_email", approved_recipients=["allowed@example.invalid"])
     assert not calls
     args["to"] = ["allowed@example.invalid"]
-    assert session.call_result(("send_email", args), "mail.send_email")["status"] == "accepted"
+    assert session.call_result(("send_email", args), "mail.send_email", approved_recipients=["allowed@example.invalid"])["status"] == "accepted"
     assert calls == [("ws_one", "ops", "send_email")]
 
 
@@ -272,7 +272,7 @@ def test_direct_smtp_rejection_is_limited_to_auth_handshake(
     session.token, session.version_used = "synthetic-token", "version-one"
     args = {"to": ["allowed@example.invalid"], "subject": "Test", "bodyText": "Test"}
     with pytest.raises(Diagnostic, match="MCP_TOOL_ERROR") as error:
-        session.call_result(("send_email", args), "mail.send_email")
+        session.call_result(("send_email", args), "mail.send_email", approved_recipients=["allowed@example.invalid"])
     assert "private reply" not in str(error.value)
     assert marked == ([("conn_one", "version-one")] if requires_sign_in else [])
     assert sent == ([] if auth_code else [True])
@@ -340,28 +340,28 @@ def test_direct_claims_cannot_follow_a_rebind_or_repeat_unknown_write(profile, m
     args = {"to": ["allowed@example.invalid"], "subject": "Test", "bodyText": "Test",
             "idempotencyKey": "one"}
     first = direct_session(profile, "conn_one", remotes)
-    assert first.call_result(("send_email", args), "mail.send_email") == {"status": "accepted"}
-    assert first.call_result(("send_email", args), "mail.send_email") == {"status": "accepted"}
+    assert first.call_result(("send_email", args), "mail.send_email", approved_recipients=["allowed@example.invalid"]) == {"status": "accepted"}
+    assert first.call_result(("send_email", args), "mail.send_email", approved_recipients=["allowed@example.invalid"]) == {"status": "accepted"}
     assert calls == ["send_email"]
     second = direct_session(profile, "conn_two", remotes)
     with pytest.raises(Diagnostic, match="MCP_TOOL_ERROR"):
-        second.call_result(("send_email", args), "mail.send_email")
+        second.call_result(("send_email", args), "mail.send_email", approved_recipients=["allowed@example.invalid"])
     changed = {**profile, "address": "other@example.invalid"}
     monkeypatch.setenv("ORCHEO_STALWART_MAILBOXES", json.dumps({"ws_one": {"ops": changed}}))
     rebound = direct_session(changed, "conn_one", remotes)
     with pytest.raises(Diagnostic, match="MCP_TOOL_ERROR"):
-        rebound.call_result(("send_email", args), "mail.send_email")
+        rebound.call_result(("send_email", args), "mail.send_email", approved_recipients=["allowed@example.invalid"])
     legacy = {**args, "idempotencyKey": "legacy"}
     rows[("ws_one", "ops", "send_email", "legacy")] = {
         "fingerprint": hmac.digest(service.lock_key, canonical(legacy), "sha256").hex(),
         "result": {"status": "accepted"},
     }
     with pytest.raises(Diagnostic, match="MCP_TOOL_ERROR"):
-        first.call_result(("send_email", legacy), "mail.send_email")
+        first.call_result(("send_email", legacy), "mail.send_email", approved_recipients=["allowed@example.invalid"])
     unknown = {**args, "idempotencyKey": "unknown"}
     for _ in range(2):
         with pytest.raises(Diagnostic, match="MCP_TOOL_ERROR"):
-            first.call_result(("send_email", unknown), "mail.send_email")
+            first.call_result(("send_email", unknown), "mail.send_email", approved_recipients=["allowed@example.invalid"])
     assert calls == ["send_email", "send_email"]
 
 
@@ -453,7 +453,7 @@ def test_database_enrollment_and_reviewed_execution(tmp_path, monkeypatch):
              "idempotencyKey": "enrollment-test"}
     with monkeypatch.context() as patch:
         patch.setattr(stalwart, "execute", lambda *a: {"status": "accepted"})
-        assert session(added["id"]).call_result(("send_email", keyed), "mail.send_email")
+        assert session(added["id"]).call_result(("send_email", keyed), "mail.send_email", approved_recipients=["allowed@example.invalid"])
     # A successful provider exchange for a reassigned address must not replace
     # the existing connection's authority or make its old IDs usable elsewhere.
     subject[0] = "subject-two"
@@ -472,7 +472,7 @@ def test_database_enrollment_and_reviewed_execution(tmp_path, monkeypatch):
     with pytest.raises(Refused):
         provider.unseal(new_grant, old_id, "message")
     with pytest.raises(Diagnostic, match="MCP_TOOL_ERROR"):
-        session(replacement["id"]).call_result(("send_email", keyed), "mail.send_email")
+        session(replacement["id"]).call_result(("send_email", keyed), "mail.send_email", approved_recipients=["allowed@example.invalid"])
     subject[0] = "subject-one"
 
     source = '''from orcheo import END, START, StateGraph, tool

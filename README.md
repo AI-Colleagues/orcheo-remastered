@@ -53,13 +53,13 @@ offline as above. It has no commands to publish, run or manage triggers.
 
 For a single workspace on Ubuntu 24.04, the
 [quick deployment commands](deploy/README.md#quick-deployment) install and
-upgrade Orcheo with a Supabase connection. Mount a separate persistent state
-filesystem first; the installer defaults to `/mnt/orcheo-state/workspace`.
+upgrade Orcheo with local PostgreSQL or Supabase. The installer defaults to
+`/var/lib/orcheo-state/workspace` on the system disk.
 Provision the trusted bootstrap at `/opt/orcheo-bootstrap` as described in
 the operator guide, then run its installer with a separate deployment checkout.
 After installation, use `sudo orcheo-deploy status`, `doctor` or `upgrade`.
-Existing hosts should follow the [state migration guide](deploy/README.md#migrate-an-existing-state-directory)
-before upgrading if state is on the system disk.
+Existing hosts retain their configured state directory and keys. Protect state
+and database backups against a shared disk or host failure.
 
 See the [operator guide](deploy/README.md) for installing the API and worker
 on Linux, curating MCP server artifacts and connections, publishing a workflow,
@@ -194,7 +194,7 @@ field names. A Python source file can have any filename.
 
 ## Acceptance checks
 
-**The M6 release gate was accepted on 2026-12-26.** The [acceptance report](project/acceptance.md) records the historical waiver and verification limits. Current deployments require an independent state filesystem. See the [delivery plan](project/plan.md) for follow-up work.
+**The M6 release gate was accepted on 2026-12-26.** The [acceptance report](project/acceptance.md) records the historical waiver and verification limits. Deployments may use the system disk for state. See the [delivery plan](project/plan.md) for follow-up work.
 
 ```sh
 uv run --locked python project/checks/langgraph_semantics.py

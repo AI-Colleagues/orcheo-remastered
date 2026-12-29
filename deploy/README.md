@@ -3,14 +3,13 @@
 ## Quick deployment
 
 The deployment helper manages one default workspace on Ubuntu 24.04 with
-systemd. It installs a PostgreSQL client matching the server and supports a hosted Supabase
+systemd. It installs a PostgreSQL client matching the server and supports local PostgreSQL or a hosted Supabase
 database. It installs a local Redis broker for a new workspace. The
 [manual installation](#installation) and [runtime updates](#runtime-and-server-updates)
 sections cover custom units and multiple workspaces.
 
-On a fresh host, mount the persistent state volume at `/mnt/orcheo-state`
-first. The installer creates its `workspace` directory. Provision the trusted
-bootstrap before installing or adopting an installation.
+The installer creates the state directory on the system disk by default.
+Provision the trusted bootstrap before installing or adopting an installation.
 
 ### Provision the trusted bootstrap
 
@@ -94,9 +93,9 @@ GitHub access requires an SSH agent, see the agent guidance below.
 Use `--source /path/to/checkout` to select another deployment checkout and
 `--state-dir /path/to/workspace` to choose
 another state directory. The state directory stores Orcheo's history head
-and lock files. Keep it on a persistent volume independent of the database
-so a database restore cannot also roll back the history head. The parent
-directory must be owned by root and unwritable by other users.
+and lock files. Keep it on persistent storage. The parent directory must be
+owned by root and unwritable by other users. Protect state and database backups
+against shared disk or host failure and verify consistency during restoration.
 
 The installer asks for a PostgreSQL session URL and password. For Supabase,
 use the direct or session pooler URL on port 5432, for example
@@ -113,16 +112,14 @@ helper generates the operator token and encryption keys in
 email sign-in or the reverse proxy using the sections below when needed.
 The helper does not configure a public proxy.
 
-The state filesystem must be independent of the system disk, application
-filesystem and database. Mount it persistently before installation and exclude
-it from database backups and host snapshots. The installer and doctor reject
-state on the system or application filesystem and require ext2, ext3, ext4,
-XFS, Btrfs, ZFS or F2FS. They reject memory and overlay filesystems and local and unresolved
-database endpoints, including Unix sockets, loopback addresses and host names
-resolving to a local interface. A local proxy or container can expose a path
-from another filesystem namespace. Connect directly to a separate database
-host, such as the Supabase endpoint. A separate device alone does not establish
-a separate failure domain.
+The state directory may share the system or application filesystem. Local
+PostgreSQL and hosted Supabase are supported. Upgrades retain the configured
+state path, keys and history. The service account needs write and traversal
+access to the state directory; the installer creates it with mode 0700.
+Supply an absolute `--state-dir` path. Doctor and upgrade preflight reject
+group or other write access. Before upgrading, remove that access with
+`chmod go-w /path/to/workspace` and ensure the service account retains write
+and traversal access.
 
 After installation, use these commands from any directory.
 
@@ -167,6 +164,9 @@ have an administrator review and provision a new trusted bootstrap. With no
 deployment running, preserve the old helper directory, move it aside, then run
 the new bootstrap's upgrade command above. It installs the new snapshot after
 the upgrade succeeds. Keep the old snapshot until the new helper works.
+Existing helper snapshots can upgrade to releases that accept their legacy state
+checks. State may share a disk with the application or local PostgreSQL; the
+helper still checks service access and workspace history before pausing.
 If an upgrade fails after pausing, inspect `status` and `doctor`, then follow
 [Runtime and server updates](#runtime-and-server-updates) to recover. Check
 the workspace state before resuming. Do not restore a database backup merely
@@ -176,7 +176,7 @@ directories after confirming no service uses them.
 
 ### Resume a failed installation
 
-The installer checks database connectivity, endpoint independence and the
+The installer checks database connectivity and the
 absence of an existing Orcheo schema before writing the configuration or
 creating the state directory. Correct a failed preflight and repeat the
 install command. Once preparation starts, a root owned journal at
@@ -193,29 +193,15 @@ backup before taking corrective action. Do not delete the journal or initialize
 the workspace again to bypass the check. If systemd reports a pending reload,
 inspect the installed units and drop-ins before reloading and retrying.
 
-### Migrate an existing state directory
+### Move an existing state directory
 
-If the current state is on the system disk, migrate it before using the helper.
-Provision and persistently mount a filesystem independent of the system disk
-and database at `/mnt/orcheo-state`. Verify its failure domain and recovery
-policy with the storage operator. Keep it out of database backups and host
-snapshots. Do not initialize a new workspace or generate replacement keys.
-
-1. Pause the workspace with the installed CLI and stop Beat, the worker and
-   the API. Confirm all processes and other writers are stopped. Keep the
-   database and original state intact.
-2. Copy the complete state directory to the empty destination, preserving
-   ownership, permissions and files, for example with `rsync -a --numeric-ids`.
-   Keep the original directory for recovery. Verify the copy and ensure only
-   the service account can write to the destination.
-3. Edit `ORCHEO_STATE_DIR` in `/etc/orcheo/default.env` securely to point to
-   `/mnt/orcheo-state/workspace`. Keep the database URL, token and keys unchanged.
-   Run the installed host checks and confirm history is verified against the
-   database. If verification fails, keep execution paused and follow the
-   [restore checklist](#restore-checklist).
-4. Start the API, verify the workspace is still paused and its history is
-   verified, then resume execution and start the worker and Beat. Once all
-   services are healthy, run the helper's upgrade as described above.
+No move is needed to upgrade. If you choose to move state, pause execution
+and stop Beat, the worker and API. Copy the complete directory to an empty
+destination preserving ownership, permissions and files. Retain the original
+for recovery. Securely update ORCHEO_STATE_DIR in the protected configuration
+without changing the database URL, token or keys. Verify history against the
+database before starting the API and resuming execution. If verification fails,
+keep execution paused and follow the [restore checklist](#restore-checklist).
 
 For installations predating Beat or using custom units, follow the
 [runtime update procedure](#runtime-and-server-updates) and the cutover steps
@@ -310,12 +296,10 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
    PostgreSQL must have durable commits enabled, with `fsync` and
    `full_page_writes` on. For a database you don't run on this host, read
    [Hosted databases](#hosted-databases) before going on.
-4. **Mount the state volume.** Mount the external execution state volume
-   independently of the database and the system disk, preserve it across
-   restarts and exclude it from database backups and host snapshots. Give the
-   service account exclusive write access to it, including its stable lock
-   files. A lost volume requires the audited
-   [restore checklist](#restore-checklist).
+4. **Create the state directory.** Use a persistent absolute directory,
+   such as `/var/lib/orcheo-state/workspace`, with exclusive service account
+   write access. Protect its history and lock files across restarts. Follow
+   the audited [restore checklist](#restore-checklist) if state is lost.
 5. **Create the export directories.** Create separate writable directories
    for production exports and disposable contract-test exports.
 6. **Write the environment file.** Copy
@@ -381,8 +365,8 @@ sudo -u orcheo sh -c 'set -a; . /etc/orcheo/default.env; set +a; exec /opt/orche
 sandbox as the service account when a local server profile is configured or
 the browser is installed, whether the browser starts in that sandbox, the
 configuration, PostgreSQL's version, encoding and durability settings, the
-schema and workspace, history against the state volume and that volume's
-independence, whether the payload key matches stored data, the server profiles
+schema and workspace, history against the state directory and its
+permissions, whether the payload key matches stored data, the server profiles
 and connections, the API port and which workflow heads can run. It changes
 nothing, so it is safe beside running services. A failed check names its
 diagnostic code with a hint, and any failure exits with code `1`. Run it again
@@ -1593,9 +1577,10 @@ inspection.
 
 Use PostgreSQL base backups and continuous WAL archiving, with a retention
 period that allows replay to the independent history head. Test the restore
-procedure on an isolated copy of the database. Keep the external execution
-state volume on a separate failure domain and out of database backups and
-host snapshots. Keep the payload key's backup apart from both.
+procedure on an isolated copy of the database. Protect state and database backups against disk or host loss. A shared disk
+puts both in the same failure domain. Keep a recoverable state head and
+verify it against the restored database before resuming. Keep the payload
+key backup secure and separate.
 
 ### Restore checklist
 

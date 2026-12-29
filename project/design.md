@@ -1522,6 +1522,15 @@ binding and revocation as described below. No direct mailbox facade is provided.
 
 ### Remote servers
 
+#### R2 transfer contract investigation
+
+The [R2 transfer investigation](r2-transfer-contract.md) records the public
+API evidence, transport limits and proposed bounded destination and integrity
+checks. Its synthetic reference model is not a registered tool. A live
+integration requires separate verification of binary handling, permissions,
+metadata and the source of bytes. Existing remote write approval and unknown
+outcome rules continue to apply.
+
 #### Mailbox adapter and binding checks
 
 The separately hosted [mailbox adapter](email-adapter-contract.md) exposes

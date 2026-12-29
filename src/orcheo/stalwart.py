@@ -7,7 +7,7 @@ import os
 import time
 from contextlib import contextmanager
 
-from .core import Diagnostic, canonical, digest
+from .core import Diagnostic, canonical, digest, new_id
 from .mail_adapter import Grant, Refused, TOOLS, address, catalog, execute, validate_call
 from .mail_provider import AuthenticationRejected, MailProvider
 from .mailbox_binding import _id
@@ -76,18 +76,40 @@ def profile(workspace, name):
 
 def binding(workspace, name):
     p = profile(workspace, name)
-    return {"workspaceId": workspace, "mailboxId": name, "policy": digest(p)}
+    return {"workspaceId": workspace, "mailboxId": name, "policy": digest(p),
+            "enrollment": new_id()}
 
 
 def checked(record, workspace):
     b = record.get("directMailbox")
-    if not isinstance(b, dict) or set(b) != {"workspaceId", "mailboxId", "policy"}:
+    if not isinstance(b, dict) or set(b) != {"workspaceId", "mailboxId", "policy", "enrollment"}:
         denied()
-    expected = binding(workspace, b["mailboxId"])
     p = profile(workspace, b["mailboxId"])
-    if b != expected or record["url"] != p["issuer"]:
+    if (b["workspaceId"] != workspace or b["policy"] != digest(p)
+            or not isinstance(b["enrollment"], str) or len(b["enrollment"]) != 32
+            or any(c not in "0123456789abcdef" for c in b["enrollment"])
+            or record["url"] != p["issuer"]):
         denied()
     return p
+
+
+def subject_binding(profile, identity, key):
+    """Verify UserInfo and derive a private, issuer-scoped subject binding."""
+    if not isinstance(identity, dict) or identity.get("email") != profile["address"]:
+        raise Diagnostic("SIGN_IN_FAILED")
+    subject = identity.get("sub")
+    if (not isinstance(subject, str) or not 1 <= len(subject) <= 255
+            or any(not 33 <= ord(c) <= 126 for c in subject)):
+        raise Diagnostic("SIGN_IN_FAILED")
+    return hmac.digest(key, canonical(["stalwart-subject-v1", profile["issuer"], subject]),
+                       "sha256").hex()
+
+
+def credential_matches(record, value):
+    """A rotated token retains the enrollment and verified subject."""
+    return (bool(record.get("stalwartSubject"))
+            and value.get("_stalwartSubject") == record["stalwartSubject"]
+            and value.get("_stalwartEnrollment") == record["directMailbox"].get("enrollment"))
 
 
 class DirectSession:
@@ -173,7 +195,8 @@ class DirectSession:
     def authority_generation(self):
         # A new enrollment gets a new connection ID, even if a profile is
         # restored to an earlier value. Neither old IDs nor claims can follow it.
-        return digest([self.record["id"], self.record["directMailbox"]["policy"]])
+        return digest([self.record["id"], self.record["directMailbox"]["policy"],
+                       self.record["directMailbox"]["enrollment"]])
 
     def call_result(self, handle, qualified, contract=None):
         operation, args = handle

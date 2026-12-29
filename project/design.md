@@ -1622,8 +1622,11 @@ and requires a new enrollment and reviewed revision.
 
 Orcheo registers as an OAuth client at Stalwart. The existing session-bound,
 single-use sign-in flow uses S256 PKCE, validates the issuer and requests the
-mail and openid scopes. UserInfo confirms the primary address before encrypted
-tokens are saved. The existing remote credential store serializes refreshes
+mail and openid scopes. UserInfo confirms the primary address and supplies the
+stable OIDC subject before encrypted tokens are saved. The connection stores a
+private keyed binding of the issuer and subject. Subsequent sign-ins must match
+that binding, including after disconnect. A reassigned address requires a new
+connection and reviewed revision. The existing remote credential store serializes refreshes
 and attempts revocation on disconnect. An unsuccessful revocation is reported
 to the administrator.
 
@@ -1639,12 +1642,13 @@ opt-in. Existing adapter connections continue to use their original transport
 and credentials. See the [operator guide](../deploy/stalwart.md) for setup and
 migration.
 
-Signed direct message, attachment and cursor IDs bind the profile digest and
-connection ID as well as the mailbox authority. Reenrollment invalidates old
-IDs even if the profile is restored to an earlier value. Keyed claim
+Signed direct message, attachment and cursor IDs bind the profile digest,
+connection ID and persistent random enrollment identity as well as the mailbox
+authority. Token refresh preserves the identity. A new connection invalidates
+old IDs even if the profile is restored to an earlier value. Keyed claim
 fingerprints bind the same generation. Reusing an old key after reenrollment
 conflicts rather than returning a previous account's result or sending again.
-Legacy IDs without this binding are rejected.
+Legacy IDs and connections without an enrollment identity are rejected.
 
 Direct credentials are marked for sign-in only on an explicit authentication
 rejection at the mail handshake. Transport failures and subsequent mail command

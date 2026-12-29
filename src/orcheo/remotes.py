@@ -350,6 +350,8 @@ class Remotes:
         value = self.unseal(row["sealed"])
         if value.get("_signInGeneration") != row["record"].get("signInGeneration"):
             raise Diagnostic("SIGN_IN_REQUIRED")
+        if "directMailbox" in row["record"] and not stalwart.credential_matches(row["record"], value):
+            raise Diagnostic("SIGN_IN_REQUIRED")
         return {**value, "_credentialVersion": self.credential_version(value)}
 
     @staticmethod
@@ -453,7 +455,7 @@ class Remotes:
         secret = client.get("secret")
         if client.get("kind") == "stalwart":
             p = stalwart.profile(self.workspace, client["mailbox"])
-            if stalwart.binding(self.workspace, client["mailbox"])["policy"] != client["policy"] or p["clientId"] != client["id"]:
+            if digest(p) != client["policy"] or p["clientId"] != client["id"]:
                 stalwart.denied()
             secret = os.environ.get(p.get("clientSecretEnv", "")) if p.get("clientSecretEnv") else None
             if p.get("clientSecretEnv") and not secret:
@@ -554,6 +556,8 @@ class Remotes:
             if value is None:
                 return None
             if value.get("_signInGeneration") != row["record"].get("signInGeneration"):
+                return None
+            if "directMailbox" in row["record"] and not stalwart.credential_matches(row["record"], value):
                 return None
             if background and not self.background_due(value):
                 return value
@@ -1481,9 +1485,9 @@ class Remotes:
                         "GET", p["issuer"] + "/auth/userinfo", server=p["issuer"],
                         headers={"Authorization": "Bearer " + tokens["access"]},
                     )
-                    if (status != 200 or not isinstance(identity, dict)
-                            or identity.get("email") != p["address"]):
+                    if status != 200:
                         raise Diagnostic("SIGN_IN_FAILED")
+                    subject = stalwart.subject_binding(p, identity, self.service.lock_key)
                 # Verify mailbox authority outside the workspace transaction.
                 with self.storage.transaction() as (conn, _, _):
                     enrollment_record = self.remote(conn, connection_id)
@@ -1505,6 +1509,16 @@ class Remotes:
                     record = self.remote(conn, connection_id)
                     if record != enrollment_record:
                         raise conflict("SIGN_IN_STATE_MISMATCH")
+                    if "directMailbox" in record:
+                        if record.get("stalwartSubject") not in (None, subject):
+                            raise Diagnostic("SIGN_IN_FAILED")
+                        record = {**record, "stalwartSubject": subject}
+                        value["_stalwartSubject"] = subject
+                        value["_stalwartEnrollment"] = record["directMailbox"]["enrollment"]
+                        conn.execute(
+                            "UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
+                            (Jsonb(record), self.workspace, connection_id),
+                        )
                     attempt = conn.execute(
                         "DELETE FROM remote_sign_ins WHERE workspace_id=%s AND state_hash=%s "
                         "AND connection_id=%s AND consumed IS NOT NULL RETURNING state_hash",

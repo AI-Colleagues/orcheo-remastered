@@ -61,8 +61,11 @@ enabled. HTTPS endpoints are explicitly configured by the operator.
 
 In Connections, select **Connect Stalwart**, choose the mailbox and enter
 a package and alias. Sign in as the configured primary email address and
-approve consent. Orcheo checks the address through UserInfo before storing
-tokens. Review and publish a workflow using the connection's tools. Sending
+approve consent. Orcheo checks the address and stable OIDC subject through
+UserInfo before storing tokens. Signing in again requires the same subject,
+even after disconnect. If an address has been reassigned, create a new
+connection and review and publish replacement revisions. Review and publish a
+workflow using the connection's tools. Sending
 requires the normal write approval and the recipient must be allowed by the
 profile. Empty recipients allow no sends.
 
@@ -77,9 +80,11 @@ Transient mail connection failures and command errors do not require a new
 sign-in. If a dispatched write has an unknown outcome, reconcile it before
 submitting another write.
 
-Signed message, attachment and cursor IDs belong to one enrollment. Search
-again to obtain new IDs after reenrollment or an upgrade from the earlier ID
-format. A previously used idempotency key cannot be reused under a new
+Signed message, attachment and cursor IDs belong to one enrollment. Refreshing
+tokens preserves that enrollment. Search again to obtain new IDs after creating
+a new connection. Connections created before enrollment identities were added
+must be replaced with a new connection and reviewed revisions. A previously used
+idempotency key cannot be reused under a new
 enrollment. Reconcile any uncertain send against the original mailbox before
 deliberately submitting a new operation with a new key and write approval.
 

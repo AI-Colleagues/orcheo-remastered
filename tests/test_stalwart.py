@@ -53,6 +53,22 @@ def test_binding_is_workspace_and_policy_specific(profile, monkeypatch):
         stalwart.checked(record, "ws_one")
 
 
+def test_subject_binding_requires_verified_stable_identity(profile):
+    identity = {"email": profile["address"], "sub": "subject-one"}
+    key = b"k" * 32
+    subject = stalwart.subject_binding(profile, identity, key)
+    assert subject == stalwart.subject_binding(profile, identity, key)
+    assert subject != stalwart.subject_binding(profile, {**identity, "sub": "subject-two"}, key)
+    for sub in (None, "", "bad\nsubject", "x" * 256):
+        with pytest.raises(Diagnostic, match="SIGN_IN_FAILED"):
+            stalwart.subject_binding(profile, {**identity, "sub": sub}, key)
+    record = {"directMailbox": stalwart.binding("ws_one", "ops"), "stalwartSubject": subject}
+    value = {"_stalwartSubject": subject, "_stalwartEnrollment": record["directMailbox"]["enrollment"]}
+    assert stalwart.credential_matches(record, value)
+    assert not stalwart.credential_matches(record, {**value, "_stalwartSubject": "other"})
+    assert not stalwart.credential_matches(record, {**value, "_stalwartEnrollment": "other"})
+
+
 @pytest.mark.parametrize("changes", [
     {"issuer": "http://mail.example.invalid"},
     {"issuer": "https://user:pass@mail.example.invalid"},
@@ -345,6 +361,7 @@ def test_database_enrollment_and_reviewed_execution(tmp_path, monkeypatch):
     monkeypatch.setenv("ORCHEO_STALWART_MAILBOXES", json.dumps({service.workspace: {"ops": p}}))
     monkeypatch.setenv("TEST_STALWART_CLIENT_SECRET", "synthetic-client-secret")
     calls = []
+    subject = ["subject-one"]
 
     def oauth(method, url, **kwargs):
         calls.append((method, url))
@@ -353,7 +370,7 @@ def test_database_enrollment_and_reviewed_execution(tmp_path, monkeypatch):
             return 200, {"access_token": "synthetic-access-secret", "refresh_token": "synthetic-refresh-secret",
                          "expires_in": 600, "scope": stalwart.SCOPE + " openid"}
         if url.endswith("/auth/userinfo"):
-            return 200, {"email": p["address"]}
+            return 200, {"email": p["address"], "sub": subject[0]}
         if url.endswith("/auth/revoke"):
             return 200, None
         pytest.fail("unexpected endpoint")
@@ -379,6 +396,43 @@ def test_database_enrollment_and_reviewed_execution(tmp_path, monkeypatch):
         sealed = conn.execute("SELECT sealed FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
                               (service.workspace, added["id"])).fetchone()["sealed"]
     assert "synthetic-access-secret" not in sealed and "synthetic-refresh-secret" not in sealed
+
+    def session(connection_id):
+        with service.storage.transaction() as (conn, _, _):
+            record = service.remotes.remote(conn, connection_id)
+        return service.remotes.session(record)
+
+    provider = MailProvider({}, service.lock_key)
+    original = session(added["id"]).grant()
+    old_id = provider.message_id(original, "INBOX", "12", "34")
+    credentials = service.remotes.load_credentials(added["id"])
+    service.remotes.renew(added["id"], credentials["_credentialVersion"])
+    assert session(added["id"]).grant().authority_generation == original.authority_generation
+    keyed = {"to": ["allowed@example.invalid"], "subject": "Test", "bodyText": "Synthetic",
+             "idempotencyKey": "enrollment-test"}
+    with monkeypatch.context() as patch:
+        patch.setattr(stalwart, "execute", lambda *a: {"status": "accepted"})
+        assert session(added["id"]).call_result(("send_email", keyed), "mail.send_email")
+    # A successful provider exchange for a reassigned address must not replace
+    # the existing connection's authority or make its old IDs usable elsewhere.
+    subject[0] = "subject-two"
+    started = service.remotes.begin_sign_in(TOKEN, added["id"])
+    state = parse_qs(urlsplit(started["authorizationUrl"]).query)["state"][0]
+    with pytest.raises(Diagnostic, match="SIGN_IN_FAILED"):
+        service.remotes.finish_sign_in(TOKEN, state, "code", iss=p["issuer"])
+    assert session(added["id"]).grant().authority_generation == original.authority_generation
+    assert provider.unseal(original, old_id, "message")
+    replacement = service.remotes.add_direct(TOKEN, "ops", "mail2", "mail2")
+    started = service.remotes.begin_sign_in(TOKEN, replacement["id"])
+    state = parse_qs(urlsplit(started["authorizationUrl"]).query)["state"][0]
+    service.remotes.finish_sign_in(TOKEN, state, "code", iss=p["issuer"])
+    new_grant = session(replacement["id"]).grant()
+    assert new_grant.authority_generation != original.authority_generation
+    with pytest.raises(Refused):
+        provider.unseal(new_grant, old_id, "message")
+    with pytest.raises(Diagnostic, match="MCP_TOOL_ERROR"):
+        session(replacement["id"]).call_result(("send_email", keyed), "mail.send_email")
+    subject[0] = "subject-one"
 
     source = '''from orcheo import END, START, StateGraph, tool
 search = tool("mail.search_emails")

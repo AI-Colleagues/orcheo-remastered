@@ -1232,3 +1232,10 @@ notifications.
 - [x] Compare hosted PR run duration and shard balance with baseline.
       The successful 2026-12-29 run and timing limitations are recorded in
       [the acceptance report](acceptance.md#ci-sharding-and-timing-2026-12-29).
+
+### Browser setup bounds (ORCH-150, 2026-12-29)
+
+- [x] Bound dependency installation attempts and preserve required checks.
+- [x] Exercise retries and failure synthetically and document retry steps.
+- [ ] Record hosted setup timing and required check results on the PR run.
+      Deferred until hosted CI completes (2026-12-29).

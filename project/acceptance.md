@@ -558,3 +558,26 @@ To reproduce selection locally, use
 and repeat for indices 1 through 3 with the same disposable service
 prerequisites as the full suite. Run `uv run --locked pytest -q` for the
 unsharded suite.
+
+## Browser dependency setup bounds (ORCH-150, 2026-12-29)
+
+The duplicate push runs for [#35](https://github.com/AI-Colleagues/orcheo-remastered/actions/runs/52548878601)
+and [#37](https://github.com/AI-Colleagues/orcheo-remastered/actions/runs/52562643776)
+showed prolonged `install-deps` setup while their PR runs passed. These were
+runner setup stalls; a targeted retry of #35 succeeded. They do not establish
+a code failure or a guaranteed package installation time.
+
+Each shard now permits two attempts of 240 seconds, with a five second delay
+and a 15 second forced termination grace period. The step has a ten minute
+outer timeout. A failed setup fails its shard and the required aggregate check;
+Chromium installation and tests still run only after successful setup.
+Run `uv run --locked python -I project/checks/browser_setup_bound.py` for the
+synthetic check. It stubs sudo and sleep and does not install packages.
+
+To retry a failed setup, inspect the failed shard's step and its timeout or
+exit status, then use **Re-run failed jobs** in the GitHub Actions run (or
+`gh run rerun RUN_ID --failed`). Check that all four shards, the aggregate
+acceptance check and restore drills pass on the new attempt. Persistent
+failures need runner or package repository investigation. Hosted timing for
+the new limit must be measured on the resulting PR run; network and apt mirror
+availability remain external dependencies.

@@ -21,13 +21,19 @@ PATTERNS = {
                               b"connection timed out", b"certificate verification failed"),
 }
 shutdown_signal = None
+shutdown_at = None
+# GitHub Actions allows 7.5s after SIGINT, then 2.5s after SIGTERM.
+# Leave time for sudo and the shell wrapper to exit before the runner kills them.
+CANCEL_TERM_SECONDS = 1.5
+CANCEL_TOTAL_SECONDS = 3.0
 
 
 def request_shutdown(signum, _frame):
     # Do not raise inside Popen or cleanup. The main loop owns the child tree.
-    global shutdown_signal
+    global shutdown_signal, shutdown_at
     if shutdown_signal is None:
         shutdown_signal = signum
+        shutdown_at = time.monotonic()
 
 
 def install_signal_handlers():
@@ -88,11 +94,21 @@ def stop_tree(proc, grace):
 
     for sig in (signal.SIGTERM, signal.SIGKILL):
         deadline = time.monotonic() + grace
-        while time.monotonic() < deadline:
+        while True:
+            # Cancellation can also arrive during ordinary timeout cleanup.
+            # Bound both phases from the first signal, even in that case.
+            if shutdown_at is not None:
+                budget = CANCEL_TERM_SECONDS if sig == signal.SIGTERM else CANCEL_TOTAL_SECONDS
+                deadline = min(deadline, shutdown_at + budget)
             if reap(proc):
                 return True
+            # Always send each signal at least once, even if the deadline
+            # passed while the process was starting or the supervisor stalled.
             signal_tree(sig)
-            time.sleep(0.05)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
     return reap(proc)
 
 
@@ -121,6 +137,9 @@ def attempt(command, timeout=240, grace=15):
             status = 124
         clean = stop_tree(proc, grace)
         finished = True
+        if shutdown_signal is not None:
+            categories.add("cancelled")
+            status = 128 + shutdown_signal
         if clean:
             reader.join(timeout=1)
         return status, categories, clean

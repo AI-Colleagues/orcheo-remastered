@@ -15,6 +15,128 @@ MODULE = runpy.run_path(str(SUPERVISOR))
 
 
 class BrowserSetupBound(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "Linux child subreaper")
+    def test_runner_entry_cancellation_stops_detached_descendants(self):
+        # Run the workflow command through the same kind of outer shell as
+        # Actions. Fake sudo forwards TERM to the real supervisor.
+        workflow = (ROOT / ".github/workflows/acceptance.yml").read_text()
+        command = "exec bash project/checks/install_browser_deps.sh"
+        self.assertIn(f"run: {command}\n", workflow)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=sig), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                sudo = root / "sudo"
+                sudo.write_text("#!/bin/sh\n"
+                                "if [ \"$2\" = true ]; then exit 0; fi\n"
+                                "if [ \"$2\" = kill ]; then shift 2; kill \"$@\"; exit $?; fi\n"
+                                "\"$FAKE_PYTHON\" -I -c \"$FAKE_HARNESS\" &\n"
+                                "child=$!\n"
+                                "trap 'kill -TERM \"$child\" 2>/dev/null || :; "
+                                "wait \"$child\"; exit $?' TERM\n"
+                                "wait \"$child\"\n")
+                sudo.chmod(0o755)
+                pidfile = root / "child"
+                launcher_file = root / "launcher"
+                supervisor_file = root / "supervisor"
+                child = ("import os,signal,time; os.setsid(); "
+                         "signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+                         f"open({str(pidfile)!r},'w').write(str(os.getpid())); time.sleep(60)")
+                launcher = ("import os,subprocess,sys,time; "
+                            f"open({str(launcher_file)!r},'w').write(str(os.getpid())); "
+                            f"subprocess.Popen([sys.executable,'-c',{child!r}]); time.sleep(60)")
+                harness = ("import os,runpy,sys; from pathlib import Path; "
+                           "m=runpy.run_path(os.environ['FAKE_SUPERVISOR']); "
+                           "m['install_signal_handlers'](); m['enable_subreaper'](); "
+                           "Path(os.environ['FAKE_SUPERVISOR_PID']).write_text(str(os.getpid())); "
+                           "status,_,clean=m['attempt']([sys.executable,'-c',"
+                           "os.environ['FAKE_LAUNCHER']]); sys.exit(status if clean else 1)")
+                runner = subprocess.Popen(
+                    ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", command],
+                    cwd=ROOT, env={**os.environ, "PATH": directory + os.pathsep + os.defpath,
+                                   "FAKE_PYTHON": sys.executable, "FAKE_HARNESS": harness,
+                                   "FAKE_SUPERVISOR": str(SUPERVISOR),
+                                   "FAKE_SUPERVISOR_PID": str(supervisor_file),
+                                   "FAKE_LAUNCHER": launcher},
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                stopped = False
+                try:
+                    deadline = time.monotonic() + 5
+                    while (not pidfile.exists() or not pidfile.read_text()) and runner.poll() is None:
+                        if time.monotonic() >= deadline:
+                            self.fail("synthetic runner did not start")
+                        time.sleep(0.02)
+                    self.assertTrue(pidfile.exists())
+                    pid = int(pidfile.read_text())
+                    started = time.monotonic()
+                    runner.send_signal(sig)
+                    out, err = runner.communicate(timeout=7)
+                    self.assertLess(time.monotonic() - started, 7)
+                    self.assertEqual(runner.returncode, 128 + sig, (out, err))
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+                    stopped = True
+                finally:
+                    if runner.poll() is None:
+                        runner.terminate()
+                        try:
+                            runner.communicate(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            runner.kill()
+                            runner.communicate()
+                    if not stopped:
+                        for path in (supervisor_file, launcher_file, pidfile):
+                            if path.exists() and path.read_text():
+                                try:
+                                    os.kill(int(path.read_text()), signal.SIGKILL)
+                                except ProcessLookupError:
+                                    pass
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux child subreaper")
+    def test_cancellation_shortens_timeout_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pidfile, termfile = root / "child", root / "term"
+            child = ("import os,signal,time; "
+                     f"signal.signal(signal.SIGTERM,lambda *_: open({str(termfile)!r},'w').close()); "
+                     f"open({str(pidfile)!r},'w').write(str(os.getpid())); time.sleep(60)")
+            harness = ("import runpy,sys; m=runpy.run_path(sys.argv[1]); "
+                       "m['install_signal_handlers'](); m['enable_subreaper'](); "
+                       "status,_,clean=m['attempt']([sys.executable,'-c',sys.argv[2]],"
+                       "timeout=1,grace=15); sys.exit(status if clean else 1)")
+            supervisor = subprocess.Popen(
+                [sys.executable, "-I", "-c", harness, str(SUPERVISOR), child],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            stopped = False
+            try:
+                deadline = time.monotonic() + 5
+                while not termfile.exists() and supervisor.poll() is None:
+                    if time.monotonic() >= deadline:
+                        self.fail("synthetic timeout cleanup did not start")
+                    time.sleep(0.02)
+                self.assertTrue(termfile.exists())
+                pid = int(pidfile.read_text())
+                started = time.monotonic()
+                supervisor.send_signal(signal.SIGTERM)
+                out, err = supervisor.communicate(timeout=7)
+                self.assertLess(time.monotonic() - started, 7)
+                self.assertEqual(supervisor.returncode, 143, (out, err))
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+                stopped = True
+            finally:
+                if supervisor.poll() is None:
+                    supervisor.terminate()
+                    try:
+                        supervisor.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        supervisor.kill()
+                        supervisor.communicate()
+                if not stopped and pidfile.exists() and pidfile.read_text():
+                    try:
+                        os.kill(int(pidfile.read_text()), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
     def test_wrapper_forwards_cancellation_and_waits(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -174,7 +296,7 @@ class BrowserSetupBound(unittest.TestCase):
     def test_workflow_keeps_required_checks(self):
         workflow = (ROOT / ".github/workflows/acceptance.yml").read_text()
         for required in ("shard: [0, 1, 2, 3]", "timeout-minutes: 10",
-                         "bash project/checks/install_browser_deps.sh",
+                         "exec bash project/checks/install_browser_deps.sh",
                          "uv run --locked orcheo browser install", "--ci-shard=",
                          "needs: acceptance-shards", 'test "$SHARD_RESULT" = success',
                          "restore-drills:", "pytest tests/test_physical_restore.py"):

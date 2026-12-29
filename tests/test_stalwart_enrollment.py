@@ -47,6 +47,19 @@ def test_invalid_policy_is_rejected(monkeypatch, override):
         stalwart.enrollment_profile("ws_one", issuer)
 
 
+def test_partial_endpoint_overrides_retain_defaults(monkeypatch):
+    issuer = "https://mail.example.invalid"
+    policy = {"imap": {"port": 143, "tls": "starttls"},
+              "smtp": {"host": "smtp.example.invalid"}}
+    monkeypatch.setenv("ORCHEO_STALWART_POLICIES", json.dumps({"ws_one": {issuer: policy}}))
+    p = stalwart.enrollment_profile("ws_one", issuer)
+    assert p["imap"] == {"host": "mail.example.invalid", "port": 143, "tls": "starttls"}
+    assert p["smtp"] == {"host": "smtp.example.invalid", "port": 587, "tls": "starttls"}
+    monkeypatch.setenv("ORCHEO_STALWART_POLICIES", json.dumps({"ws_one": {issuer: {"imap": None}}}))
+    with pytest.raises(Diagnostic):
+        stalwart.enrollment_profile("ws_one", issuer)
+
+
 @pytest.mark.parametrize("identity", [
     {}, {"email": "invalid", "sub": "one"}, {"email": "x@example.invalid", "sub": ""},
     {"email": "x@example.invalid", "sub": "one", "email_verified": False},

@@ -1616,7 +1616,10 @@ New enrollment policies are resolved by workspace and issuer from
 `ORCHEO_STALWART_POLICIES`. The default endpoints use the issuer hostname
 with certificate-verified IMAP TLS on 993 and SMTP STARTTLS on 587. Endpoint
 configuration is independent of OAuth identity. Administrators may override
-hosts, ports and SMTP TLS mode, permitted operations and recipients. Defaults
+hosts, ports and TLS modes (`ssl` or `starttls`), permitted operations and
+recipients. Endpoint fields merge individually with defaults; TLS mode changes
+do not change ports. STARTTLS is required before authentication when selected.
+Defaults
 permit read operations only and no recipients. The policy digest is pinned
 with each revision and changes invalidate the connection. Workspace grants
 control access. Existing `ORCHEO_STALWART_MAILBOXES` profiles retain their

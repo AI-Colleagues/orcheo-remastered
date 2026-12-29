@@ -41,13 +41,16 @@ def validated_profile(p):
             denied()
         for protocol in ("imap", "smtp"):
             config = p[protocol]
-            if set(config) - ({"host", "port"} if protocol == "imap" else {"host", "port", "tls"}):
+            if set(config) - {"host", "port", "tls"}:
                 denied()
             host = config["host"]
             if not isinstance(host, str) or not host or any(c.isspace() or c in "/@\\" for c in host):
                 denied()
             if type(config["port"]) is not int or not 1 <= config["port"] <= 65535:
                 denied()
+        # Older IMAP profiles have no mode; implicit TLS remains their default.
+        if p["imap"].get("tls", "ssl") not in ("ssl", "starttls"):
+            denied()
         if p["smtp"].get("tls") not in ("ssl", "starttls"):
             denied()
         if not isinstance(p["operations"], list) or not p["operations"] or not set(p["operations"]) <= set(TOOLS):
@@ -84,10 +87,17 @@ def enrollment_profile(workspace, issuer):
             denied()
         host = check_url(issuer).hostname
         p = {"issuer": issuer, "address": "unconfirmed@example.invalid", "clientId": "orcheo",
-             "policy": "v1", "imap": {"host": host, "port": 993},
-             "smtp": {"host": host, "port": 587, "tls": "starttls"},
+             "policy": "v1",
              "operations": [name for name, (_, read) in TOOLS.items() if read],
              "recipients": [], **options}
+        # Preserve the existing default representation (and its policy digest).
+        # Merge only explicitly supplied endpoint fields before validation.
+        for protocol, defaults in (("imap", {"host": host, "port": 993}),
+                                   ("smtp", {"host": host, "port": 587, "tls": "starttls"})):
+            override = options.get(protocol, {})
+            if not isinstance(override, dict):
+                denied()
+            p[protocol] = {**defaults, **override}
         p = validated_profile(p)
         del p["address"]
         return p

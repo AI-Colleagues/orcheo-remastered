@@ -55,7 +55,7 @@ The example uses synthetic addresses. Omitted settings retain the defaults.
   "ws_demo": {
     "https://mail.example.invalid": {
       "policy": "v1",
-      "imap": {"host": "imap.example.invalid", "port": 993},
+      "imap": {"host": "imap.example.invalid", "port": 143, "tls": "starttls"},
       "smtp": {"host": "smtp.example.invalid", "port": 465, "tls": "ssl"},
       "operations": ["search_emails", "get_email", "send_email"],
       "recipients": ["reports@example.invalid"]
@@ -64,8 +64,10 @@ The example uses synthetic addresses. Omitted settings retain the defaults.
 }
 ```
 
-IMAP uses certificate-verified implicit TLS. SMTP supports `starttls` and
-`ssl`, with certificate verification required. Plaintext is rejected. For
+IMAP and SMTP support `starttls` and `ssl`, with certificate verification
+required. IMAP defaults to `ssl` (implicit TLS). Endpoint fields retain their
+defaults individually; changing the TLS mode does not change the port. STARTTLS
+must succeed before authentication. Plaintext is rejected. For
 trusted private mail endpoints set `allowPrivate` to true and restrict network
 egress to those endpoints. Optional folder settings include `draftsFolder`,
 `sentFolder`, `archiveFolder`, `trashFolder`, `junkFolder` and `inboxFolder`.

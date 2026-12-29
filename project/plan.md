@@ -1152,3 +1152,7 @@ notifications.
 - [x] Check duplicate, conflict, scope, lifecycle and lost reply cases with
       the offline synthetic contract model. Hosted enrollment remains outside
       this contract and requires independent review (2026-12-29).
+- [ ] Enable inspection only after separately reviewed ORCH-137 support safely
+      validates the required URL options and scoped grant. New connections
+      currently reject queries; retained queries do not provide a supported
+      enrollment path (deferred 2026-12-29).

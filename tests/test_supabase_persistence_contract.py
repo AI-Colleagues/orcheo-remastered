@@ -8,6 +8,9 @@ import sqlite3
 
 import pytest
 
+from orcheo.core import Diagnostic
+from orcheo.remote import check_connection_url
+
 
 class Rejected(Exception):
     """A bounded contract result without request data."""
@@ -147,3 +150,11 @@ def test_missing_resource_and_invalid_input_do_not_write(database):
             put(database, "scope_a", "r1", generation, op, value)
     with sqlite3.connect(database) as db:
         assert db.execute("SELECT count(*) FROM receipts").fetchone() == (0,)
+
+
+def test_scoped_inspection_url_cannot_be_enrolled():
+    url = ("https://mcp.supabase.com/mcp?project_ref=YOUR_PROJECT_REF"
+           "&read_only=true&features=database")
+    # URL validation is local; dropping the query would lose scope.
+    with pytest.raises(Diagnostic, match="INVALID_REMOTE_URL"):
+        check_connection_url(url)

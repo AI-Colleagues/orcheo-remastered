@@ -882,8 +882,13 @@ from the host, as below.
 ### Supabase persistence
 
 Before enabling persistence, review the [Supabase contract](../project/supabase-persistence-contract.md).
-For inspection, use a project scoped grant and `read_only=true`; verify the
-grant itself is restricted to the intended project. Do not enable
+Keep Supabase inspection disabled. The connector currently rejects query
+strings on probe, add and declarations, so the provider's scoped URL with
+`project_ref`, `read_only=true` and `features` cannot be enrolled. Existing
+connections may retain queries but are not a supported way to create a scoped
+connection. Do not drop the options or use an unscoped URL. Wait for the
+separately reviewed support in ORCH-137, then verify the project scoped grant
+and required read tools before enabling inspection. Do not enable
 `execute_sql` as a workflow write. Writes require a separately reviewed typed
 interface and restricted function credential with lifecycle and idempotency
 enforcement. This contract does not install or enroll such an interface.

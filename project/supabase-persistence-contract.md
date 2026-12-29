@@ -85,9 +85,15 @@ invent a new key to bypass a conflict. Retain the original run evidence.
 
 ## Credential and connection review
 
-For inspection using Supabase MCP, use the approved project reference and
-`read_only=true`, with only required feature groups, for example
+For a future inspection integration, Supabase MCP requires the approved project
+reference and `read_only=true`, with only required feature groups, for example
 `https://mcp.supabase.com/mcp?project_ref=YOUR_PROJECT_REF&read_only=true&features=database`.
+The current connector rejects query strings on new connections via
+`check_connection_url` for probe, add and declarations. This example cannot be
+enrolled through Orcheo today. Existing connections may retain queries, but
+they are not a supported creation path for a scoped connection. Keep inspection
+disabled until a separately reviewed mechanism safely supports and validates
+these options (ORCH-137). Never remove the options to make enrollment work.
 Use a scoped OAuth grant limited to the specific project with `database:read`
 and no `database:write`; add other scopes only when required. Supabase states
 that `project_ref` limits the session, while the grant limits token authority.
@@ -97,9 +103,6 @@ causes database SQL to run as a read-only Postgres user. Neither URL options
 nor tool hints replace database grants or establish table-level isolation.
 Limit the connection's enabled tools to reviewed reads; the SQL option does
 not make other administrative tools safe.
-This is the provider's URL format. Verify that the Orcheo connector can
-preserve and validate the options before enrollment; never drop them to make
-a connection work. If it cannot, keep this connection disabled.
 The proposed write adapter needs its own narrowly scoped credential with only
 the reviewed function permission; do not reuse the inspection token. If that
 credential and enforcement cannot be provisioned and verified, keep writes

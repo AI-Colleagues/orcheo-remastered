@@ -1526,7 +1526,11 @@ The proposed [Supabase persistence contract](supabase-persistence-contract.md)
 requires a separately reviewed typed operation with atomic lifecycle and
 idempotency checks. The generic remote connector does not enforce this
 contract; unrestricted SQL is not a safe write interface. No Supabase write
-integration is enabled by this design.
+integration is enabled by this design. New connections reject URL queries in
+probe, add and declarations, so the scoped Supabase inspection URL cannot be
+enrolled. Keep inspection disabled until ORCH-137 provides separately reviewed
+support for those options. Retained queries on older connections are not a
+supported creation path.
 
 #### Mailbox adapter and binding checks
 

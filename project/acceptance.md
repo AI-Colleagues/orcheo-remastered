@@ -447,4 +447,7 @@ concurrent duplicates, conflicts, scope isolation, lifecycle closure and
 readback after a lost reply. Run
 `uv run --locked pytest -q tests/test_supabase_persistence_contract.py`.
 This model does not verify Supabase permissions or an installed function;
-no hosted connection or migration was used (2026-12-29).
+no hosted connection or migration was used. The current connector rejects
+query strings on new connections, including the scoped inspection URL.
+Inspection remains disabled pending separately reviewed ORCH-137 support
+(2026-12-29).

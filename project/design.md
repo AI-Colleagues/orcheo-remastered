@@ -1416,7 +1416,10 @@ the remaining checks still run without exposing the URL or credentials.
 The deployment helper prepares a single default workspace on Ubuntu 24.04.
 The standalone `deploy/orcheo-deploy.py` exposes the commands before
 Orcheo is installed. Privileged operations require a root controlled bootstrap
-at `/opt/orcheo-bootstrap` or the installed helper snapshot. The application
+at `/opt/orcheo-bootstrap` or the installed helper snapshot. The operator
+guide describes provisioning the bootstrap from an independently reviewed,
+pinned official commit using root-owned read-only Git access, separately
+from the deployment user's checkout. The application
 environment cannot run privileged deployment commands. The helper installs
 the PostgreSQL client, Redis, system
 dependencies and a locked Python environment. The operator supplies a

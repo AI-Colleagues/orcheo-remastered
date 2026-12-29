@@ -9,21 +9,87 @@ database. It installs a local Redis broker for a new workspace. The
 sections cover custom units and multiple workspaces.
 
 On a fresh host, mount the persistent state volume at `/mnt/orcheo-state`
-first. The installer creates its `workspace` directory. Provision
-`/opt/orcheo-bootstrap` from an independently verified, reviewed release
-artifact. Keep the bootstrap and all its parent directories owned by root and
-unwritable by other users. It must contain `deploy/orcheo-deploy.py` and
-`src/orcheo/`. Do not run a user writable checkout as root. Clone the
-repository separately as the user who will have GitHub access for upgrades.
+first. The installer creates its `workspace` directory. Provision the trusted
+bootstrap before installing or adopting an installation.
 
-```sh
-sudo apt update
-sudo apt install -y git python3
-git clone git@github.com:AI-Colleagues/orcheo-remastered.git ~/orcheo-src
-cd ~/orcheo-src
+### Provision the trusted bootstrap
+
+An administrator must independently review the official
+`AI-Colleagues/orcheo-remastered` repository and approve a full 40-character
+commit SHA containing the deployment helper. Obtain that SHA through your
+trusted review or release process and compare it with the commit shown in
+the official repository. Do not copy a SHA from an unverified message.
+The bootstrap runs with root privileges, so review its imports and all
+changes in the pinned commit before approval.
+
+Install Git and system Python from Ubuntu's package repositories. For a
+private repository, provision a dedicated **read-only** GitHub deploy key for
+this repository to root through your secure administrative process. Store
+the private key at `/root/.ssh/orcheo-bootstrap-readonly` with mode 0600,
+and the root-owned `/root/.ssh` directory with mode 0700. Install the
+independently verified GitHub SSH host key in root's
+`/root/.ssh/known_hosts` with mode 0600. Verify the host key fingerprint
+against [GitHub's published fingerprints](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints) through a trusted channel. Do not
+copy a deployment user's SSH agent or private key into root's account.
+For a public repository, use the HTTPS URL instead and omit the SSH key and
+`GIT_SSH_COMMAND` setting below.
+
+Run the following in a root Bash shell started with `sudo -i`. The commands
+assume a fresh host with no existing `/opt/orcheo-bootstrap`. Stop and
+inspect an existing directory before replacing it. The root-owned
+`/opt` and its ancestors must be unwritable by other users.
+
+```bash
+apt update
+apt install -y git python3 openssh-client
+umask 022
+stat -c '%U %a %n' / /opt
+test -z "$(find / /opt -maxdepth 0 \( ! -user root -o -perm /022 -o -type l \) -print)" || exit 1
+test ! -e /opt/orcheo-bootstrap && test ! -L /opt/orcheo-bootstrap || exit 1
+read -r -p 'Approved full commit SHA: ' BOOTSTRAP_SHA
+[[ "$BOOTSTRAP_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+bootstrap_git() {
+  env -i HOME=/root PATH=/usr/bin:/bin \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_SSH_COMMAND='ssh -i /root/.ssh/orcheo-bootstrap-readonly -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes' \
+    git -c core.hooksPath=/dev/null "$@"
+}
+bootstrap_git clone --no-checkout git@github.com:AI-Colleagues/orcheo-remastered.git /opt/orcheo-bootstrap || exit 1
+actual=$(bootstrap_git -C /opt/orcheo-bootstrap rev-parse --verify "${BOOTSTRAP_SHA}^{commit}") || exit 1
+test "$actual" = "$BOOTSTRAP_SHA" || exit 1
+bootstrap_git -C /opt/orcheo-bootstrap checkout --detach "$BOOTSTRAP_SHA" || exit 1
+test "$(bootstrap_git -C /opt/orcheo-bootstrap rev-parse HEAD)" = "$BOOTSTRAP_SHA" || exit 1
+test -z "$(find /opt/orcheo-bootstrap \( ! -user root -o -perm /022 \) -print)" || exit 1
+```
+
+The ownership checks must succeed. Verify the displayed ownership and
+permissions of `/` and `/opt` are root-owned and lack group or other write
+permission before proceeding. The bootstrap includes
+`deploy/orcheo-deploy.py` and `src/orcheo/`. Keep the checkout root-owned
+and unwritable by other users. For public HTTPS, change the clone URL to
+`https://github.com/AI-Colleagues/orcheo-remastered.git` and remove the
+`GIT_SSH_COMMAND` assignment from `bootstrap_git`.
+
+Exit the root shell. As the unprivileged deployment user, clone a separate
+checkout with that user's GitHub access. The helper fetches
+`origin/main` as this user during installation and upgrades, so ensure
+`main` contains the reviewed deployment release. Check its current SHA
+against the approved release before running the installer. The bootstrap
+SHA controls the privileged helper, while the fetched main revision controls
+the application release. The helper fetches again during installation. Keep
+the approved main revision stable during this operation.
+
+```bash
+git clone git@github.com:AI-Colleagues/orcheo-remastered.git ~/orcheo-src || exit 1
+read -r -p 'Approved main release SHA: ' RELEASE_SHA
+test "$(git -C ~/orcheo-src rev-parse origin/main)" = "$RELEASE_SHA" || exit 1
 sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py \
   install --source "$HOME/orcheo-src" --deploy-user "$(id -un)"
 ```
+
+Never invoke a deployment script from the user-writable checkout as root.
+Use the isolated system Python command above. If the deployment user's
+GitHub access requires an SSH agent, see the agent guidance below.
 
 Use `--source /path/to/checkout` to select another deployment checkout and
 `--state-dir /path/to/workspace` to choose

@@ -492,3 +492,6 @@ The subsequent namespace review and its verification limits are recorded in
 
 The [2026-12-29 verification record](evidence/orch-139-review-2026-12-29.md)
 records the deployment regression checks, suite results and platform limits.
+
+The [bootstrap provisioning guide verification](evidence/orch-139-bootstrap-guide-2026-12-29.md)
+records the documentation checks, deployment unit tests and platform limits.

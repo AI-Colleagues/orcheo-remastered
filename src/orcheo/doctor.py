@@ -10,16 +10,20 @@ raise later, often far from its cause, with a hint for the fix.
 
 from __future__ import annotations
 
+import errno
 import hmac
+import ipaddress
 import os
 import socket
 import subprocess
+import sys
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, build_opener
 
 from . import __version__, bundled
 from .core import Diagnostic, parse_json
+from .fs_policy import persistent_state_filesystem
 
 BWRAP = "/usr/bin/bwrap"
 # Kernel settings that decide whether an unprivileged user may create the
@@ -410,10 +414,8 @@ def check_payload_key(report, env):
     return True
 
 
-def check_state_volume(report, path, data_directory=None):
-    """Report the volume's fitness and return whether the services can use it
-    at all. A volume that isn't independent still works, so history can still
-    be checked on it."""
+def check_state_volume(report, path, data_directory=None, application_directory=None):
+    """Require state separate from the system, application and database."""
     directory = Path(path)
     if not directory.is_absolute() or not directory.is_dir():
         return report.add(
@@ -433,9 +435,23 @@ def check_state_volume(report, path, data_directory=None):
             "its lock files.",
             path=str(path),
         )
+    if not persistent_state_filesystem(directory):
+        return report.add(
+            "state volume", "fail", "STATE_VOLUME_NOT_INDEPENDENT",
+            "Mount state on a supported persistent filesystem (ext4, XFS, Btrfs, "
+            "ZFS or F2FS). Memory and overlay filesystems cannot hold history.",
+            path=str(path),
+        )
+    if data_directory is False:
+        return report.add(
+            "state volume", "fail", "STATE_VOLUME_NOT_INDEPENDENT",
+            "Can't verify the database filesystem through a local or "
+            "unresolved endpoint. Use a separate database host and "
+            "connect to it directly, without a local proxy.",
+        )
     device = directory.stat().st_dev
     if data_directory is not None and device == data_directory:
-        report.add(
+        return report.add(
             "state volume",
             "fail",
             "STATE_VOLUME_NOT_INDEPENDENT",
@@ -443,18 +459,34 @@ def check_state_volume(report, path, data_directory=None):
             "loss can take both. Mount the state volume independently.",
             path=str(path),
         )
-        return True
     if device == Path("/").stat().st_dev:
-        report.add(
+        return report.add(
             "state volume",
-            "warn",
+            "fail",
             "STATE_VOLUME_NOT_INDEPENDENT",
             "ORCHEO_STATE_DIR is on the system disk. Mount the state volume "
             "independently of the system disk and the database, and leave it out "
             "of database backups and host snapshots.",
             path=str(path),
         )
-        return True
+    # The application may live on a separate mount from / (for example /opt).
+    # Check the actual environment containing the running application.
+    application = Path(application_directory or sys.prefix)
+    try:
+        application_device = application.stat().st_dev
+    except OSError:
+        return report.add(
+            "state volume", "fail", "STATE_VOLUME_NOT_INDEPENDENT",
+            "Can't verify the application filesystem. Restore the application "
+            "directory before checking state independence.",
+        )
+    if device == application_device:
+        return report.add(
+            "state volume", "fail", "STATE_VOLUME_NOT_INDEPENDENT",
+            "ORCHEO_STATE_DIR shares the application filesystem. Mount state "
+            "independently of the application and database.",
+            path=str(path),
+        )
     if directory.stat().st_mode & 0o022:
         report.add(
             "state volume",
@@ -621,17 +653,50 @@ def check_database(report, env, storage):
         return None
 
 
-def data_directory_device(conn):
-    """The device of the database's data directory, when it is on this host
-    and the login may read its location."""
-    import psycopg
+def local_database_host(host):
+    """Recognize local addresses, including names and nonstandard loopbacks.
 
+    Return None if locality cannot be established. Binding an ephemeral socket
+    checks the host's interfaces without contacting the database.
+    """
+    if not host or host.startswith("/"):
+        return True
     try:
-        path = conn.execute("SHOW data_directory").fetchone()["data_directory"]
-        return Path(path).stat().st_dev
-    except (psycopg.Error, OSError):
-        conn.rollback()
+        addresses = socket.getaddrinfo(host, 0, type=socket.SOCK_STREAM)
+    except OSError:
         return None
+    if not addresses:
+        return None
+    for family, kind, proto, _, address in addresses:
+        try:
+            ip = ipaddress.ip_address(address[0].split("%", 1)[0])
+            mapped = getattr(ip, "ipv4_mapped", None)
+            if ip.is_loopback or (mapped is not None and mapped.is_loopback):
+                return True
+            with socket.socket(family, kind, proto) as probe:
+                probe.bind(address)
+            return True
+        except OSError as exc:
+            if exc.errno != errno.EADDRNOTAVAIL:
+                return None
+        except ValueError:
+            return None
+    return False
+
+
+def data_directory_device(conn):
+    """Return None for a remote endpoint, False when the device is unverified.
+
+    A local endpoint may be a container port forward or a proxy. PostgreSQL's
+    data_directory is in the server's filesystem namespace, so statting that
+    path on this host cannot establish the server's device.
+    """
+    # libpq supplies the address actually connected to, including for aliases.
+    host = getattr(conn.info, "hostaddr", None) or conn.info.host
+    local = local_database_host(host)
+    if local is False:
+        return None
+    return False
 
 
 def check_history(report, storage, head):
@@ -1179,13 +1244,16 @@ def diagnose(env=None, *, root=Path("/")):
         opened = check_database(report, env, storage)
         conn = opened[0] if opened else None
         try:
+            database_device = data_directory_device(conn) if conn else None
             volume_ok = check_state_volume(
                 report,
                 env["ORCHEO_STATE_DIR"],
-                data_directory_device(conn) if conn else None,
+                database_device,
             )
             if conn is not None:
-                if volume_ok:
+                # History inspection is read only and remains useful when the
+                # filesystem is present but fails the independence check.
+                if volume_ok or Path(env["ORCHEO_STATE_DIR"]).is_dir():
                     verified = check_history(report, storage, opened[1])
                 else:
                     verified = report.skip("history", "state volume unusable") and False

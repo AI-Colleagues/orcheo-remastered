@@ -1,0 +1,1046 @@
+"""Install and upgrade a single Ubuntu Orcheo workspace using systemd."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import getpass
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import stat
+import tempfile
+import sys
+import time
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from .core import Diagnostic, envelope
+from .fs_policy import persistent_state_filesystem
+
+
+RELEASES = Path("/opt")
+ROOT = Path("/opt/orcheo")
+CONFIG = Path("/etc/orcheo/default.env")
+SETTINGS = Path("/etc/orcheo/deploy.json")
+ENTRY = Path("/usr/local/bin/orcheo-deploy")
+HELPER = Path("/usr/local/lib/orcheo-deploy")
+BOOTSTRAP = Path("/opt/orcheo-bootstrap")
+UNIT_DIR = Path("/etc/systemd/system")
+INSTALL_JOURNAL = Path("/etc/orcheo/install-in-progress.json")
+BACKUPS = Path("/var/backups/orcheo")
+UV = Path("/opt/orcheo-tools/uv/bin/uv")
+PG_BIN = Path("/usr/lib/postgresql/17/bin")
+SYSTEMCTL = "/usr/bin/systemctl"
+SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+DEFAULT_STATE = "/mnt/orcheo-state/workspace"
+UNITS = ("api", "worker", "beat")
+# Reviewed unit policy. Updating a unit requires updating the trusted helper.
+UNIT_HASHES = {
+    "api": "c1c960f0374990ca72318f175229e09aa3de7e8f16485d1f5326c7635cbdedf2",
+    "worker": "68c606f399d62a836bc12eb24b45bbdc293d71f79e5a85a249ecf3418b5d567d",
+    "beat": "3f9f7d8b82de11b76f5ac122cddda3f99c9191aced9475b8661a0d179b3cc117",
+}
+# Ubuntu 24.04 Chromium and tools packages from Playwright 1.66.1.
+# Install these with apt; never run code from a staged release as root.
+CHROMIUM_PACKAGES = (
+    "xvfb", "fonts-noto-color-emoji", "fonts-unifont", "libfontconfig1",
+    "libfreetype6", "xfonts-cyrillic", "xfonts-scalable", "fonts-liberation",
+    "fonts-ipafont-gothic", "fonts-wqy-zenhei", "fonts-tlwg-loma-otf",
+    "fonts-freefont-ttf", "libasound2t64", "libatk-bridge2.0-0t64",
+    "libatk1.0-0t64", "libatspi2.0-0t64", "libcairo2", "libcups2t64",
+    "libdbus-1-3", "libdrm2", "libgbm1", "libglib2.0-0t64", "libnspr4",
+    "libnss3", "libpango-1.0-0", "libx11-6", "libxcb1", "libxcomposite1",
+    "libxdamage1", "libxext6", "libxfixes3", "libxkbcommon0", "libxrandr2",
+)
+
+
+def add_arguments(commands):
+    install = commands.add_parser("install", help="Install a new Ubuntu workspace")
+    install.add_argument("--source", help="Git checkout (defaults to the current checkout)")
+    install.add_argument(
+        "--state-dir", default=DEFAULT_STATE,
+        help=f"Directory on the state volume (default {DEFAULT_STATE})",
+    )
+    install.add_argument("--public-url", default="http://localhost:8745")
+    upgrade = commands.add_parser("upgrade", help="Deploy the latest main revision")
+    upgrade.add_argument("--source", help="Git checkout, needed when adopting an installation")
+    for parser in (install, upgrade):
+        parser.add_argument("--deploy-user", help="Unprivileged user with Git access")
+    commands.add_parser("status", help="Show the installed release and service states")
+    commands.add_parser("doctor", help="Run the host checks with the workspace configuration")
+
+
+def failed(step, **details):
+    raise Diagnostic("DEPLOY_FAILED", exit_code=1, step=step, **details)
+
+
+def run(step, args, *, input=None, stdin=None, stdout=subprocess.PIPE):
+    try:
+        result = subprocess.run(
+            [str(arg) for arg in args], input=input, stdin=stdin, stdout=stdout,
+            stderr=subprocess.DEVNULL, check=False,
+        )
+    except OSError:
+        failed(step)
+    if result.returncode:
+        failed(step)
+    return result.stdout
+
+
+def progress(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def as_user(user, *args):
+    return ["runuser", "-u", user, "--", *args]
+
+
+def require_root():
+    if sys.platform != "linux" or os.geteuid() != 0:
+        failed("run-with-sudo-on-ubuntu")
+    module = Path(__file__).resolve()
+    if module not in (HELPER / "orcheo/deploy.py", BOOTSTRAP / "src/orcheo/deploy.py"):
+        failed("trusted-deployment-helper-required")
+    if not sys.flags.isolated:
+        failed("isolated-system-python-required")
+    launcher = HELPER / "run" if module == HELPER / "orcheo/deploy.py" else (
+        BOOTSTRAP / "deploy/orcheo-deploy.py"
+    )
+    files = [module.parent / name for name in ("deploy.py", "core.py", "fs_policy.py", "__init__.py")]
+    for path in (*files, launcher, *launcher.parents, *module.parents):
+        if path.is_symlink():
+            failed("unsafe-deployment-helper")
+        info = path.stat()
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            failed("unsafe-deployment-helper")
+    # Root commands must not resolve executables or systemd settings from a
+    # deployment user's environment. Preserve the SSH agent for Git as that user.
+    retained = {key: os.environ[key] for key in ("SUDO_USER", "SSH_AUTH_SOCK") if key in os.environ}
+    os.environ.clear()
+    os.environ.update({
+        "PATH": SYSTEM_PATH, "HOME": "/root", "LANG": "C.UTF-8", **retained,
+    })
+
+
+def require_ubuntu():
+    import platform
+
+    try:
+        release = platform.freedesktop_os_release()
+    except OSError:
+        failed("ubuntu-24.04-required")
+    if release.get("ID") != "ubuntu" or release.get("VERSION_ID") != "24.04":
+        failed("ubuntu-24.04-required")
+
+
+def read_settings():
+    if not SETTINGS.exists():
+        return {}
+    try:
+        return json.loads(SETTINGS.read_text())
+    except (OSError, ValueError):
+        failed("read-deployment-settings")
+
+
+def service_command(command, *, root=False, release=ROOT):
+    args = [
+        "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+        "-p", "EnvironmentFile=" + str(CONFIG),
+        "-p", "WorkingDirectory=" + str(release),
+    ]
+    if not root:
+        args += ["-p", "User=orcheo"]
+    return [*args, *command]
+
+
+def service_json(*command, release=ROOT, allow_failed=False):
+    step = " ".join(command[:2])
+    try:
+        result = subprocess.run(
+            [str(arg) for arg in service_command(
+                [release / ".venv/bin/orcheo", *command, "--json"], release=release,
+            )],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+        )
+        response = json.loads(result.stdout)
+    except (OSError, TypeError, ValueError):
+        failed(step)
+    if not allow_failed and (result.returncode or not response.get("ok")):
+        failed(step, codes=[d.get("code") for d in response.get("diagnostics", [])])
+    return response
+
+
+def systemctl(action, *units):
+    return run("systemctl " + action, [SYSTEMCTL, action, *units])
+
+
+def status():
+    services = {}
+    for unit in UNITS:
+        try:
+            result = subprocess.run(
+                [SYSTEMCTL, "--no-pager", "is-active", f"orcheo-{unit}@default"],
+                env={"PATH": SYSTEM_PATH, "LANG": "C.UTF-8"},
+                capture_output=True, text=True, check=False,
+            ) if sys.platform == "linux" else None
+        except OSError:
+            result = None
+        services[unit] = result.stdout.strip() if result else "unavailable"
+    return {
+        "release": str(ROOT.resolve()) if ROOT.exists() else None,
+        "services": services,
+        "configured": CONFIG.exists(),
+    }
+
+
+def prerequisites(installing):
+    progress("Installing Ubuntu prerequisites")
+    env = ["env", "DEBIAN_FRONTEND=noninteractive"]
+    run("apt update", [*env, "apt-get", "update"])
+    packages = ["git", "ca-certificates", "curl", "python3.12", "python3.12-venv",
+                "bubblewrap", "libatomic1", "postgresql-common"]
+    if installing:
+        packages.append("redis-server")
+    run("install prerequisites", [*env, "apt-get", "install", "-y", *packages])
+    postgres_client(17)
+    if not uv_binary():
+        UV.parent.parent.parent.mkdir(parents=True, exist_ok=True)
+        run("create uv environment", ["/usr/bin/python3.12", "-m", "venv", UV.parents[1]])
+        run("install uv", [UV.parents[1] / "bin/python", "-m", "pip", "install", "uv"])
+    if installing:
+        systemctl("enable", "--now", "redis-server")
+
+
+def postgres_client(major):
+    directory = Path("/usr/lib/postgresql") / str(major) / "bin"
+    if (directory / "pg_dump").exists():
+        return directory
+    env = ["env", "DEBIAN_FRONTEND=noninteractive"]
+    script = Path("/usr/share/postgresql-common/pgdg/apt.postgresql.org.sh")
+    if not script.exists():
+        run("install PostgreSQL package tools", [
+            *env, "apt-get", "install", "-y", "postgresql-common",
+        ])
+    if not Path("/etc/apt/sources.list.d/pgdg.sources").exists() and not Path(
+        "/etc/apt/sources.list.d/pgdg.list"
+    ).exists():
+        run("configure PostgreSQL packages", [script], input=b"\n")
+    run("update PostgreSQL packages", [*env, "apt-get", "update"])
+    run("install PostgreSQL client", [
+        *env, "apt-get", "install", "-y", f"postgresql-client-{major}",
+    ])
+    return directory
+
+
+def uv_binary():
+    # A root user's PATH may select an executable under /root, which the
+    # deployment user cannot traverse. Use the shared installation only.
+    return UV if UV.is_file() and os.access(UV, os.X_OK) else None
+
+
+def deployment_user(args, settings):
+    import pwd
+
+    name = args.deploy_user or settings.get("deployUser") or os.environ.get("SUDO_USER")
+    try:
+        user = pwd.getpwnam(name or "")
+    except KeyError:
+        failed("select-deploy-user")
+    if user.pw_uid == 0:
+        failed("select-deploy-user")
+    return user
+
+
+def discover_source():
+    here = Path.cwd()
+    candidates = [here, *here.parents, Path(__file__).resolve().parents[2]]
+    for candidate in candidates:
+        if ((candidate / ".git").exists()
+                and (candidate / "deploy/orcheo-deploy.py").is_file()
+                and (candidate / "src/orcheo/deploy.py").is_file()):
+            return candidate
+    failed("source-required")
+
+
+def source_revision(source, user):
+    if not (source / ".git").exists():
+        failed("locate-git-checkout")
+    git = as_user(user.pw_name, "git", "--no-replace-objects", "-C", source)
+    run("fetch main", [*git, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main"])
+    revision = run("resolve main", [*git, "rev-parse", "--verify", "origin/main^{commit}"])
+    revision = revision.decode().strip()
+    if len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
+        failed("resolve main")
+    run("main-must-include-deployment-cli", [
+        *git, "cat-file", "-e", revision + ":deploy/orcheo-deploy.py",
+    ])
+    return revision
+
+
+def protected_release(release, owner=0):
+    """Check every entry and its ancestors without following directory links."""
+    try:
+        if (release.is_symlink() or not release.is_dir()
+                or release.parent.resolve(strict=True) != release.parent):
+            return False
+        for parent in (release.parent, *release.parent.parents):
+            info = parent.stat()
+            if info.st_uid != owner or info.st_mode & 0o022:
+                return False
+        base = release.resolve(strict=True)
+
+        def onerror(exc):
+            raise exc
+
+        for directory, dirs, files in os.walk(release, followlinks=False, onerror=onerror):
+            for entry in [Path(directory), *(Path(directory) / n for n in dirs + files)]:
+                info = entry.lstat()
+                if info.st_uid != owner:
+                    return False
+                if stat.S_ISLNK(info.st_mode):
+                    target = entry.resolve(strict=True)
+                    if target != base and base not in target.parents:
+                        if target != Path("/usr/bin/python3.12"):
+                            return False
+                        for path in (target, *target.parents):
+                            st = path.stat()
+                            if st.st_uid != owner or st.st_mode & 0o022:
+                                return False
+                elif (not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))
+                      or info.st_mode & 0o022
+                      or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1)):
+                    return False
+        return True
+    except (OSError, RuntimeError):
+        return False
+
+
+def seal_release(release, uid):
+    """Copy the build to new root-owned inodes before making it reusable.
+
+    Chown alone cannot revoke writable descriptors held by the build user.
+    Open source entries relative to directory descriptors without following
+    links; never copy special files or hard links.
+    """
+    holding = Path(tempfile.mkdtemp(prefix=".orcheo-build-", dir=release.parent))
+    build = holding / "tree"
+    release.rename(build)
+    release.mkdir(mode=0o755)
+    release.chmod(0o755)
+
+    def onerror(exc):
+        raise exc
+
+    # Do not create any destination links while the source can still change.
+    # A source link can become a directory between fwalk's yields; creating
+    # the link early would let a later root write traverse it outside release.
+    links = []
+    copied_dirs = {Path(".")}
+    for directory, dirs, files, fd in os.fwalk(build, follow_symlinks=False, onerror=onerror):
+        relative = Path(directory).relative_to(build)
+        if relative not in copied_dirs:
+            failed("unsafe-release-build")
+        dest = release / relative
+        if os.fstat(fd).st_uid != uid:
+            failed("unsafe-release-build")
+        for name in dirs + files:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if info.st_uid != uid:
+                failed("unsafe-release-build")
+            target = dest / name
+            if stat.S_ISLNK(info.st_mode):
+                links.append((target, os.readlink(name, dir_fd=fd)))
+            elif stat.S_ISDIR(info.st_mode):
+                target.mkdir(mode=0o755)
+                target.chmod(0o755)
+                copied_dirs.add(relative / name)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                source_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                with os.fdopen(source_fd, "rb") as source:
+                    current = os.fstat(source.fileno())
+                    if (not stat.S_ISREG(current.st_mode) or current.st_uid != uid
+                            or current.st_nlink != 1):
+                        failed("unsafe-release-build")
+                    with target.open("xb") as out:
+                        shutil.copyfileobj(source, out)
+                    target.chmod(0o644 | (current.st_mode & 0o111))
+            else:
+                failed("unsafe-release-build")
+    # Every parent above was created as a directory by this process. Reject
+    # names that became directories during the walk before creating links.
+    if any(target.exists() or target.is_symlink() for target, _ in links):
+        failed("unsafe-release-build")
+    for target, value in links:
+        target.symlink_to(value)
+    if not protected_release(release):
+        failed("release-protection-required")
+    shutil.rmtree(holding)
+
+
+def verify_units(source, user, revision, release):
+    # The fetched commit is not a trusted policy for root systemd directives.
+    for unit in UNITS:
+        name = f"deploy/orcheo-{unit}@.service"
+        expected = run("read release unit", as_user(
+            user.pw_name, "git", "--no-replace-objects", "-C", source,
+            "show", revision + ":" + name,
+        ))
+        contents = (release / name).read_bytes()
+        if contents != expected:
+            failed("release-unit-mismatch", unit=unit)
+        if hashlib.sha256(contents).hexdigest() != UNIT_HASHES[unit]:
+            failed("unapproved-systemd-unit", unit=unit)
+
+
+def stage(source, user, revision):
+    release = RELEASES / ("orcheo-release-" + revision[:7])
+    marker_name = ".orcheo-deploy-revision"
+    # Never trust a marker until the whole tree and its parent are protected.
+    candidates = [release, *release.parent.glob(release.name + "-*")]
+    for candidate in candidates:
+        if protected_release(candidate):
+            marker = candidate / marker_name
+            if not marker.is_symlink() and marker.is_file() and marker.read_text().strip() == revision:
+                verify_units(source, user, revision, candidate)
+                return candidate
+    if release.exists() or release.is_symlink():
+        # Leave an incomplete or untrusted build untouched.
+        release = release.with_name(release.name + "-" + secrets.token_hex(8))
+    progress("Preparing release " + revision[:7])
+    release.mkdir(mode=0o755)
+    release.chmod(0o755)
+    os.chown(release, user.pw_uid, user.pw_gid)
+    git = as_user(user.pw_name, "git", "--no-replace-objects", "-C", source, "archive", revision)
+    try:
+        archive = subprocess.Popen(git, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            run("extract release", as_user(user.pw_name, "tar", "-x", "-C", release),
+                stdin=archive.stdout)
+        finally:
+            archive.stdout.close()
+        if archive.wait():
+            failed("archive release")
+        run("install Python dependencies", as_user(
+            user.pw_name, uv_binary(), "sync", "--project", release, "--locked", "--no-dev",
+            "--python", "/usr/bin/python3.12", "--link-mode", "copy",
+        ))
+        browser_path = b"0"
+        if CONFIG.exists():
+            browser_path = run("read browser location", service_command(
+                ["/usr/bin/python3", "-I", "-c",
+                 "import os; print(os.environ.get('PLAYWRIGHT_BROWSERS_PATH') or '0')"],
+                root=True, release=release,
+            )).strip()
+        browser = [release / ".venv/bin/orcheo", "browser", "install", "--json"]
+        if browser_path == b"0":
+            run("install Chromium", as_user(user.pw_name, "env", "PLAYWRIGHT_BROWSERS_PATH=0", *browser))
+        else:
+            run("install Chromium", service_command(browser, release=release))
+        seal_release(release, user.pw_uid)
+        verify_units(source, user, revision, release)
+        run("install Chromium system libraries", [
+            "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y",
+            *CHROMIUM_PACKAGES,
+        ])
+        marker = release / marker_name
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "w") as file:
+            file.write(revision + "\n")
+    except Diagnostic as exc:
+        exc.data["release"] = str(release)
+        raise
+    except OSError:
+        failed("stage-release", release=str(release))
+    return release
+
+
+def database_url(value):
+    try:
+        parts = urlsplit(value)
+        query = dict(parse_qsl(parts.query, keep_blank_values=True))
+        if (parts.scheme not in ("postgres", "postgresql") or not parts.hostname
+                or not parts.username or parts.password or parts.fragment
+                or any(k.lower() in ("password", "passfile", "sslpassword") for k in query)
+                or (parts.hostname.endswith(".supabase.com") and parts.port == 6543)):
+            failed("invalid-database-url")
+        if parts.hostname not in ("localhost", "127.0.0.1", "::1"):
+            query["sslmode"] = "verify-full"
+            query.setdefault("sslrootcert", "/etc/ssl/certs/ca-certificates.crt")
+        return urlunsplit(parts._replace(query=urlencode(query)))
+    except ValueError:
+        failed("invalid-database-url")
+
+
+def env_value(value):
+    if any(c in value for c in ("\n", "\r", "\0")):
+        failed("invalid-configuration-value")
+    return '"' + "".join("\\" + c if c in '\\\"$`' else c for c in value) + '"'
+
+
+def write_config(values, group):
+    CONFIG.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+    os.chown(CONFIG.parent, 0, group)
+    os.chmod(CONFIG.parent, 0o750)
+    contents = "".join(key + "=" + env_value(value) + "\n" for key, value in values.items())
+    fd, name = tempfile.mkstemp(dir=CONFIG.parent)
+    try:
+        with os.fdopen(fd, "w") as file:
+            os.fchown(file.fileno(), 0, group)
+            os.fchmod(file.fileno(), 0o640)
+            file.write(contents)
+            file.flush()
+            os.fsync(file.fileno())
+        os.link(name, CONFIG)  # Publish a complete file without replacing an existing one.
+        sync_directory(CONFIG.parent)
+    finally:
+        os.unlink(name)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def root_controlled_directory(path):
+    try:
+        for directory in (path, *path.parents):
+            info = directory.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
+                    or info.st_mode & 0o022):
+                return False
+        return True
+    except OSError:
+        return False
+
+
+def install_journal():
+    if not INSTALL_JOURNAL.exists() and not INSTALL_JOURNAL.is_symlink():
+        return None
+    info = INSTALL_JOURNAL.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+        failed("unsafe-install-journal")
+    try:
+        value = json.loads(INSTALL_JOURNAL.read_text())
+        if value["phase"] not in ("prepared", "initializing", "initialized"):
+            failed("unsafe-install-journal")
+        for key in ("state", "source", "release", "revision", "deployUser"):
+            if not isinstance(value[key], str) or not value[key]:
+                failed("unsafe-install-journal")
+        return value
+    except (ValueError, KeyError, TypeError):
+        failed("unsafe-install-journal")
+
+
+def save_install_journal(value):
+    INSTALL_JOURNAL.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=INSTALL_JOURNAL.parent)
+    try:
+        with os.fdopen(fd, "w") as file:
+            json.dump(value, file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(name, INSTALL_JOURNAL)
+        sync_directory(INSTALL_JOURNAL.parent)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def database_preflight(release, values):
+    # Credentials travel through stdin, never command arguments or diagnostics.
+    code = """
+import json, sys, psycopg
+from orcheo.doctor import data_directory_device
+v = json.load(sys.stdin)
+with psycopg.connect(v['ORCHEO_DSN'], password=v['PGPASSWORD'], connect_timeout=10) as conn:
+    if data_directory_device(conn) is not None:
+        sys.exit(1)
+    if conn.execute("SELECT to_regclass('workspaces')").fetchone()[0] is not None:
+        sys.exit(1)
+"""
+    run("database-preflight", as_user(
+        "orcheo", release / ".venv/bin/python", "-I", "-c", code,
+    ), input=json.dumps(values).encode())
+
+
+def initialization_state(release):
+    # Inspect without repairing, pausing or writing either history store.
+    code = """
+import json, os
+from orcheo.cli import local_service
+from orcheo.service import token_hash
+s = local_service().storage
+with s.connect() as conn:
+    table = conn.execute("SELECT to_regclass('workspaces') AS name").fetchone()['name']
+    row = conn.execute('SELECT head FROM workspaces WHERE workspace_id=%s',
+                       (s.workspace,)).fetchone() if table else None
+    grant = conn.execute('SELECT token_hash FROM grants WHERE workspace_id=%s AND actor=%s',
+                         (s.workspace, 'operator')).fetchone() if row else None
+if not s.state_path.exists() and not row:
+    print('empty')
+else:
+    state = s.state() if s.state_path.exists() else {}
+    ready = (row and grant and grant['token_hash'] == token_hash(os.environ['ORCHEO_TOKEN'])
+             and state.get('pending') is None and state.get('committed') == row['head'])
+    print('ready' if ready else 'unknown')
+"""
+    result = run("inspect-initialization", service_command(
+        [release / ".venv/bin/python", "-I", "-c", code], release=release,
+    )).decode().strip()
+    if result not in ("empty", "ready", "unknown"):
+        failed("inspect-initialization")
+    return result
+
+
+def effective_unit(unit):
+    try:
+        result = subprocess.run([
+            SYSTEMCTL, "show", f"orcheo-{unit}@default.service", "--no-pager", "--all",
+            "--property=LoadState,FragmentPath,DropInPaths,NeedDaemonReload",
+        ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False)
+    except OSError:
+        failed("read-systemd-unit", unit=unit)
+    values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if (set(values) != {"LoadState", "FragmentPath", "DropInPaths", "NeedDaemonReload"}
+            or (result.returncode and values["LoadState"] != "not-found")):
+        failed("read-systemd-unit", unit=unit)
+    return values
+
+
+def check_units(release):
+    for unit in UNITS:
+        source = release / f"deploy/orcheo-{unit}@.service"
+        target = UNIT_DIR / source.name
+        if hashlib.sha256(source.read_bytes()).hexdigest() != UNIT_HASHES[unit]:
+            failed("unapproved-systemd-unit", unit=unit)
+        if target.is_symlink():
+            failed("custom-systemd-unit", unit=unit)
+        if target.exists():
+            info = target.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                    or info.st_mode & 0o022
+                    or hashlib.sha256(target.read_bytes()).hexdigest() != UNIT_HASHES[unit]):
+                failed("custom-systemd-unit", unit=unit)
+        effective = effective_unit(unit)
+        if (effective["DropInPaths"] or effective["NeedDaemonReload"] != "no"
+                or (target.exists() and (
+                    effective["LoadState"] != "loaded"
+                    or effective["FragmentPath"] != str(target)
+                ))
+                or (not target.exists() and (
+                    effective["LoadState"] != "not-found" or effective["FragmentPath"]
+                ))):
+            failed("custom-systemd-unit", unit=unit)
+    if any(path.name != "default.env" for path in CONFIG.parent.glob("*.env")):
+        failed("multiple-workspaces-require-manual-upgrade")
+
+
+def switch_release(release):
+    check_units(release)
+    for unit in UNITS:
+        source = release / f"deploy/orcheo-{unit}@.service"
+        run("install systemd units", ["install", "-m", "0644", source, "/etc/systemd/system/"])
+    systemctl("daemon-reload")
+    check_units(release)
+    link = ROOT.parent / ".orcheo-next"
+    if link.exists() or link.is_symlink():
+        failed("release-link-already-exists")
+    link.symlink_to(release)
+    # A manually installed release may be a directory. Preserve it for recovery.
+    previous = None
+    if ROOT.is_dir() and not ROOT.is_symlink():
+        previous = ROOT.parent / ("orcheo-before-" + str(time.time_ns()))
+        ROOT.rename(previous)
+    try:
+        os.replace(link, ROOT)
+    except OSError:
+        if previous is not None:
+            previous.rename(ROOT)
+        link.unlink(missing_ok=True)
+        raise
+
+
+# Runs with the workspace environment supplied by systemd. Connection details
+# stay in the child environment and never appear in command arguments.
+BACKUP_CODE = """
+import os, subprocess, sys
+from psycopg import pq
+from psycopg.conninfo import conninfo_to_dict
+params = conninfo_to_dict(os.environ["ORCHEO_DSN"])
+names = {o.keyword.decode(): o.envvar.decode()
+         for o in pq.Conninfo.get_defaults() if o.envvar}
+if any(k not in names for k in params):
+    sys.exit(1)
+env = dict(os.environ)
+env.update({names[k]: v for k, v in params.items()})
+subprocess.run([sys.argv[1] + "/pg_dump", "-Fc"], env=env,
+               stdout=sys.stdout.buffer, stderr=subprocess.DEVNULL, check=True)
+"""
+
+
+def backup(release):
+    progress("Backing up PostgreSQL")
+    version = run("read PostgreSQL version", service_command(
+        [release / ".venv/bin/python", "-c",
+         "import os,psycopg; "
+         "c=psycopg.connect(os.environ['ORCHEO_DSN']); "
+         "print(c.info.server_version // 10000); c.close()"],
+        release=release,
+    ))
+    try:
+        major = int(version.strip())
+    except ValueError:
+        failed("read PostgreSQL version")
+    if not 17 <= major <= 99:
+        failed("unsupported-PostgreSQL-version")
+    bin_dir = postgres_client(major)
+    BACKUPS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = BACKUPS.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+        failed("backup-directory-permissions")
+    path = BACKUPS / ("pre-deploy-" + str(time.time_ns()) + ".dump")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            run("database backup", service_command(
+                [release / ".venv/bin/python", "-c", BACKUP_CODE, bin_dir],
+                release=release,
+            ), stdout=out)
+        with path.open("rb") as dump:
+            run("verify database backup", as_user("orcheo", bin_dir / "pg_restore", "-l"),
+                stdin=dump, stdout=subprocess.DEVNULL)
+    except (Diagnostic, OSError):
+        path.unlink(missing_ok=True)
+        raise
+    return str(path)
+
+
+def execute(args):
+    if args.operation == "status":
+        return status(), [], 0
+    require_root()
+    if args.operation == "doctor":
+        response = service_json("doctor", allow_failed=True)
+        data = response["data"]
+        checks = [{"check": c["check"], "status": c["status"]} for c in data["checks"]]
+        diagnostics = [
+            {k: d[k] for k in ("code", "severity", "check") if k in d}
+            for d in response["diagnostics"]
+        ]
+        return {"checks": checks}, diagnostics, 0 if response["ok"] else 1
+    with deployment_lock():
+        return execute_locked(args), [], 0
+
+
+@contextlib.contextmanager
+def deployment_lock():
+    import fcntl
+
+    fd = os.open("/run/lock/orcheo-deploy.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            failed("deployment-already-running")
+        yield
+    finally:
+        os.close(fd)
+
+
+def record_installation(source, user):
+    install_helper()
+    SETTINGS.write_text(json.dumps({"source": str(source), "deployUser": user.pw_name}) + "\n")
+
+
+def install_helper():
+    """Keep privileged code independent of releases fetched by the build user."""
+    from . import core, fs_policy
+
+    if HELPER.exists() or HELPER.is_symlink():
+        if not protected_release(HELPER):
+            failed("unsafe-deployment-helper")
+    else:
+        # The parent must be controlled by root before creating the snapshot.
+        for parent in (HELPER.parent, *HELPER.parent.parents):
+            info = parent.stat()
+            if parent.resolve() != parent or info.st_uid != 0 or info.st_mode & 0o022:
+                failed("unsafe-deployment-helper")
+        temp = Path(tempfile.mkdtemp(prefix=".orcheo-helper-", dir=HELPER.parent))
+        package = temp / "orcheo"
+        package.mkdir()
+        package.chmod(0o755)
+        (package / "__init__.py").write_text("")
+        shutil.copyfile(Path(__file__), package / "deploy.py")
+        shutil.copyfile(Path(core.__file__), package / "core.py")
+        shutil.copyfile(Path(fs_policy.__file__), package / "fs_policy.py")
+        launcher = temp / "run"
+        launcher.write_text(
+            "#!/usr/bin/python3 -I\n"
+            "import sys\nfrom pathlib import Path\n"
+            "sys.dont_write_bytecode = True\n"
+            "sys.path.insert(0, str(Path(__file__).resolve().parent))\n"
+            "from orcheo.deploy import standalone_main\n"
+            "raise SystemExit(standalone_main())\n"
+        )
+        launcher.chmod(0o755)
+        for module in package.iterdir():
+            module.chmod(0o644)
+        temp.chmod(0o755)
+        if not protected_release(temp):
+            failed("unsafe-deployment-helper")
+        temp.rename(HELPER)
+    if ENTRY.exists() or ENTRY.is_symlink():
+        if ENTRY.is_symlink() and ENTRY.resolve() == HELPER / "run":
+            return
+        if not ENTRY.is_symlink() or os.readlink(ENTRY) != str(ROOT / "deploy/orcheo-deploy.py"):
+            failed("custom-deployment-entry")
+    link = ENTRY.with_name("." + ENTRY.name + "-" + secrets.token_hex(8))
+    link.symlink_to(HELPER / "run")
+    os.replace(link, ENTRY)
+
+
+def workspace_ready():
+    # This also works with an installation that predates the status command.
+    code = (
+        'import json; from orcheo.cli import api; '
+        's = api("GET", "/workspace"); '
+        'print(json.dumps({k: s.get(k) for k in ("paused", "verified")}))'
+    )
+    output = run("read workspace state", service_command(
+        [ROOT / ".venv/bin/python", "-c", code],
+    ))
+    try:
+        state = json.loads(output)
+    except ValueError:
+        failed("read workspace state")
+    if state.get("paused") is not False or state.get("verified") is not True:
+        failed("workspace-recovery-required")
+    for unit in UNITS:
+        systemctl("is-active", f"orcheo-{unit}@default")
+
+
+def check_state_filesystem(release):
+    # Check with the staged build and service account before changing history.
+    code = """
+import os, sys, psycopg
+from psycopg.rows import dict_row
+from orcheo.doctor import Report, check_state_volume, data_directory_device
+with psycopg.connect(os.environ['ORCHEO_DSN'], row_factory=dict_row) as conn:
+    device = data_directory_device(conn)
+    valid = check_state_volume(
+        Report(), os.environ['ORCHEO_STATE_DIR'], device)
+sys.exit(0 if valid else 1)
+"""
+    run("independent-state-filesystem-required", service_command(
+        [release / ".venv/bin/python", "-c", code], release=release,
+    ))
+
+
+def stop_background_services():
+    group = run("read worker cgroup", [
+        SYSTEMCTL, "show", "-p", "ControlGroup", "--value", "orcheo-worker@default",
+    ]).decode().strip()
+    if not group.startswith("/") or ".." in Path(group).parts:
+        failed("read worker cgroup")
+    systemctl("stop", "orcheo-beat@default", "orcheo-worker@default")
+    events = Path("/sys/fs/cgroup") / group.lstrip("/") / "cgroup.events"
+    if events.exists() and "populated 0" not in events.read_text().splitlines():
+        failed("worker-cgroup-still-active")
+
+
+def wait_for_api():
+    for _ in range(30):
+        try:
+            service_json("workspace", "status")
+            return
+        except Diagnostic:
+            time.sleep(1)
+    failed("api-readiness")
+
+
+def execute_locked(args):
+    import pwd
+
+    require_ubuntu()
+    settings = read_settings()
+    installing = args.operation == "install"
+    journal = install_journal()
+    if journal and not installing:
+        failed("installation-in-progress-run-install")
+    if installing and not journal and (ROOT.exists() or ROOT.is_symlink() or CONFIG.exists()):
+        failed("installation-already-exists")
+    if not installing and (not ROOT.is_dir() or not CONFIG.is_file()):
+        failed("installation-not-found")
+    if journal:
+        settings = {"source": journal["source"], "deployUser": journal["deployUser"]}
+        if journal["phase"] != "prepared" and not CONFIG.is_file():
+            failed("installation-configuration-missing")
+    source_arg = args.source or settings.get("source") or discover_source()
+    source = Path(source_arg).expanduser().resolve()
+    if journal and (str(source) != journal["source"]
+                    or (args.deploy_user and args.deploy_user != journal["deployUser"])):
+        failed("install-source-mismatch")
+    if not (source / ".git").exists():
+        failed("locate-git-checkout")
+    user = deployment_user(args, settings)
+    values = None
+    if installing:
+        state = Path(journal["state"] if journal else args.state_dir).expanduser().resolve()
+        if journal and args.state_dir != DEFAULT_STATE and Path(args.state_dir).expanduser().resolve() != state:
+            failed("install-state-directory-mismatch")
+        if not state.parent.is_dir() or state == Path("/"):
+            failed("invalid-state-directory")
+        if not root_controlled_directory(state.parent):
+            failed("unsafe-state-parent")
+        if state.exists() and (not state.is_dir() or (
+                (not journal or journal["phase"] == "prepared") and any(state.iterdir()))):
+            failed("state-directory-not-empty")
+        if state.exists() and not journal:
+            info = state.lstat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                failed("unsafe-state-directory")
+        volume = state if state.exists() else state.parent
+        if not persistent_state_filesystem(volume):
+            failed("persistent-state-filesystem-required")
+        device = volume.stat().st_dev
+        if device in (Path("/").stat().st_dev, Path("/opt").stat().st_dev):
+            failed("independent-state-volume-required")
+    if installing and not (journal and CONFIG.exists()):
+        if not sys.stdin.isatty():
+            failed("interactive-credentials-required")
+        print("PostgreSQL session URL (without password): ", end="", file=sys.stderr, flush=True)
+        url = database_url(input().strip())
+        password = getpass.getpass("Database password: ")
+        if not password:
+            failed("database-password-required")
+        public = urlsplit(args.public_url)
+        if (not public.hostname or public.username or public.password or public.query
+                or public.fragment or public.path not in ("", "/")
+                or (public.scheme != "https" and not (
+                    public.scheme == "http" and public.hostname in ("localhost", "127.0.0.1")
+                ))):
+            failed("invalid-public-url")
+        values = {
+            "ORCHEO_DSN": url, "PGPASSWORD": password,
+            "ORCHEO_STATE_DIR": str(state), "ORCHEO_PUBLIC_URL": args.public_url.rstrip("/"),
+            "ORCHEO_PAYLOAD_KEY": base64.urlsafe_b64encode(os.urandom(32)).decode(),
+            "ORCHEO_CREDENTIAL_KEY": base64.urlsafe_b64encode(os.urandom(32)).decode(),
+            "ORCHEO_TOKEN": secrets.token_urlsafe(32),
+            "ORCHEO_BROKER_URL": "redis://127.0.0.1:6379/0",
+        }
+    if (installing and not journal) or not uv_binary() or not (PG_BIN / "pg_dump").exists():
+        prerequisites(installing and not journal)
+    if journal:
+        revision = journal["revision"]
+        release = Path(journal["release"])
+        marker = release / ".orcheo-deploy-revision"
+        if (not protected_release(release) or marker.is_symlink() or not marker.is_file()
+                or marker.read_text().strip() != revision
+                or ((ROOT.exists() or ROOT.is_symlink()) and ROOT.resolve() != release)):
+            failed("unsafe-install-release")
+    else:
+        revision = source_revision(source, user)
+        release = stage(source, user, revision)
+    check_units(release)
+    if not installing:
+        check_state_filesystem(release)
+        workspace_ready()
+    if not installing and ROOT.resolve() == release:
+        for unit in UNITS:
+            systemctl("is-active", f"orcheo-{unit}@default")
+        service_json("doctor")
+        record_installation(source, user)
+        return {"release": revision, "changed": False}
+    if installing:
+        try:
+            account = pwd.getpwnam("orcheo")
+        except KeyError:
+            run("create service account", [
+                "useradd", "--system", "--user-group", "--create-home", "--home-dir",
+                "/var/lib/orcheo", "--shell", "/usr/sbin/nologin", "orcheo",
+            ])
+            account = pwd.getpwnam("orcheo")
+        if not CONFIG.exists():
+            if not values:
+                failed("installation-configuration-required")
+            database_preflight(release, values)
+            journal = {
+                "phase": "prepared", "state": str(state), "source": str(source),
+                "release": str(release), "revision": revision, "deployUser": user.pw_name,
+            }
+            save_install_journal(journal)
+            write_config(values, account.pw_gid)
+        elif not journal:
+            failed("installation-already-exists")
+        if journal["phase"] == "prepared":
+            state.mkdir(mode=0o700, exist_ok=True)
+            os.chown(state, account.pw_uid, account.pw_gid)
+            os.chmod(state, 0o700)
+        check_state_filesystem(release)
+        if not ROOT.is_symlink():
+            switch_release(release)
+        if journal["phase"] == "initializing":
+            observed = initialization_state(release)
+            if observed == "unknown":
+                failed("initialization-outcome-unknown")
+            if observed == "ready":
+                journal["phase"] = "initialized"
+                save_install_journal(journal)
+        if journal["phase"] == "prepared" or (
+                journal["phase"] == "initializing" and observed == "empty"):
+            journal["phase"] = "initializing"
+            save_install_journal(journal)
+            progress("Initializing the workspace")
+            service_json("init", "--actor", "operator")
+            journal["phase"] = "initialized"
+            save_install_journal(journal)
+        service_json("doctor")
+        systemctl("enable", "--now", "orcheo-api@default")
+        wait_for_api()
+        service_json("workspace", "pause")
+    else:
+        backup_path = backup(release)
+        progress("Pausing and stopping services")
+        service_json("workspace", "pause")
+        stop_background_services()
+        systemctl("stop", "orcheo-api@default")
+        switch_release(release)
+        service_json("migrate")
+        systemctl("start", "orcheo-api@default")
+        wait_for_api()
+    progress("Checking runtime compatibility")
+    service_json("runtime", "check")
+    service_json("doctor")
+    service_json("workspace", "resume")
+    systemctl("enable", "--now", "orcheo-worker@default", "orcheo-beat@default")
+    for unit in UNITS:
+        systemctl("is-active", f"orcheo-{unit}@default")
+    record_installation(source, user)
+    if installing:
+        INSTALL_JOURNAL.unlink()
+        sync_directory(INSTALL_JOURNAL.parent)
+    return {"release": revision, "changed": True, **(
+        {"backup": backup_path} if not installing else {}
+    )}
+
+
+def standalone_main():
+    parser = argparse.ArgumentParser(prog="orcheo-deploy")
+    add_arguments(parser.add_subparsers(dest="operation", required=True))
+    args = parser.parse_args()
+    try:
+        data, diagnostics, code = execute(args)
+        result = envelope(data, diagnostics, ok=code == 0)
+    except Diagnostic as exc:
+        result, code = envelope(diagnostics=[exc.data], ok=False), exc.exit_code
+    except (OSError, ValueError, KeyError):
+        result, code = envelope(diagnostics=[{"code": "DEPLOY_FAILED", "step": "host-operation"}], ok=False), 1
+    print(json.dumps(result))
+    return code

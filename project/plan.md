@@ -1191,6 +1191,28 @@ notifications.
       and workflow dispatch. Verify paused admission and concurrent pause
       with synthetic providers and disposable PostgreSQL (2026-12-29).
 
+## ORCH-139 · Deployment CLI review follow-up
+
+- [x] Verify install preflight and journal recovery, trusted unit policy,
+      effective unit checks and persistent mount classification with synthetic
+      tests (2026-12-29). See the
+      [verification record](evidence/orch-139-recovery-2026-12-29.md).
+
+- [x] Reject local and unresolved PostgreSQL endpoints when filesystem
+      identity cannot be established. Verify synthetic proxy and alias cases
+      in the [namespace follow-up](evidence/orch-139-namespace-2026-12-29.md)
+      (2026-12-29).
+- [x] Verify release protection, unit contents, backup account, shared uv
+      selection and state device checks with synthetic regression tests.
+      Record results in the [verification record](evidence/orch-139-review-2026-12-29.md).
+- [ ] Verify the Ubuntu systemd installation and independent mount layout on a
+      disposable Ubuntu 24.04 host. Deferred 2026-12-29; this host runs macOS.
+- [ ] Run the database, Redis, Chromium and physical restore checks in CI.
+      The Chromium and Ubuntu systemd checks still require CI or a disposable
+      host (2026-12-29). See the
+      [latest verification](evidence/orch-139-recovery-2026-12-29.md) for local
+      PostgreSQL and Redis results.
+
 ## ORCH-140 · Stalwart identity enrollment
 
 - [x] Enroll by issuer with the `orcheo` client and confirm the authenticated

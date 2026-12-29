@@ -185,6 +185,7 @@ AI agents can use the same authoring and operating steps as MCP tools:
     ).add_subparsers(dest="operation", required=True)
     sub(workspace, "pause", "Pause dispatch")
     sub(workspace, "resume", "Resume verified history")
+    sub(workspace, "status", "Show the workspace execution state")
     sub(
         workspace, "acknowledge-loss", "Acknowledge incomplete restored history"
     ).add_argument("--reason", required=True)
@@ -229,6 +230,12 @@ AI agents can use the same authoring and operating steps as MCP tools:
     sub(
         commands, "migrate", "Apply database schema migrations from the installed build"
     )
+    deploy = sub(commands, "deploy", "Manage an Ubuntu installation").add_subparsers(
+        dest="operation", required=True
+    )
+    from .deploy import add_arguments
+
+    add_arguments(deploy)
     doctor = sub(
         commands,
         "doctor",
@@ -454,6 +461,10 @@ def local_service():
 
 def command(args):
     name = args.command
+    if name == "deploy":
+        from .deploy import execute
+
+        return execute(args)
     if name == "packages":
         if args.operation == "snapshot":
             snapshot = api("GET", "/packages")
@@ -564,6 +575,8 @@ def command(args):
         )
         return result, [], 0 if result["approved"] else 3
     if name == "workspace":
+        if args.operation == "status":
+            return api("GET", "/workspace"), [], 0
         return (
             api(
                 "POST",

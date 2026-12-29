@@ -1411,6 +1411,88 @@ Broker URL validation is independent of Celery application initialization.
 An invalid URL produces a `SERVICE_CONFIGURATION_REQUIRED` broker check and
 the remaining checks still run without exposing the URL or credentials.
 
+### Ubuntu deployment commands
+
+The deployment helper prepares a single default workspace on Ubuntu 24.04.
+The standalone `deploy/orcheo-deploy.py` exposes the commands before
+Orcheo is installed. Privileged operations require a root controlled bootstrap
+at `/opt/orcheo-bootstrap` or the installed helper snapshot. The operator
+guide describes provisioning the bootstrap from an independently reviewed,
+pinned official commit using root-owned read-only Git access, separately
+from the deployment user's checkout. The application
+environment cannot run privileged deployment commands. The helper installs
+the PostgreSQL client, Redis, system
+dependencies and a locked Python environment. The operator supplies a
+PostgreSQL session URL and enters the password at a hidden prompt. Remote
+connections use TLS verification. The installer generates the payload key,
+credential key and operator token in the protected workspace configuration.
+It initializes the workspace and installs the systemd units.
+Before creating configuration or state it checks database connectivity,
+endpoint independence and the absence of an existing workspace schema. It
+records a protected journal before publishing the configuration atomically.
+An interrupted install resumes with the same keys. After an uncertain init
+reply, it compares the database head, state head and operator grant without
+writing either store. Matching records permit continuation; two empty stores
+permit retry; any other outcome requires operator recovery.
+
+`orcheo-deploy upgrade` fetches the source checkout's `origin/main` as the
+deployment user and stages a release under `/opt`. It verifies a database
+backup before pausing the default workspace, stopping its services, switching
+the release link and applying migrations. It starts the API, runs compatibility
+and host checks, then resumes execution and starts the worker and scheduler.
+The previous release and backup remain available. A failed upgrade after
+pausing leaves execution paused for operator recovery. Migrations have no
+automatic reverse operation.
+
+The helper builds as the deployment user, then copies the build to new root
+owned files before marking it complete. It validates ownership, permissions,
+links and the revision marker before reusing a release. An incomplete or
+unprotected build is left in place and a new release is built. Unit contents
+are checked against a policy embedded in the trusted helper before installation.
+The copy defers links until the directory walk finishes and rejects conflicts
+when the build changes during the walk. Status uses the system systemctl with
+a restricted environment even before the privileged helper checks run.
+The helper rejects effective instance overrides, drop-ins and pending reloads.
+The helper snapshot uses isolated system Python and is never updated from a
+fetched release. Updating it requires an administrator to provision a reviewed
+bootstrap. Database backup
+code runs as the service account; the helper installs the Ubuntu Chromium
+packages through apt without executing staged Python as root. The helper uses
+the shared uv installation under /opt rather than a root user's PATH.
+
+The commands support one default workspace and the supplied systemd units on
+Ubuntu 24.04. Upgrades preserve the existing environment file and keys.
+The helper discovers the Orcheo Git checkout from the current directory or
+the bootstrap script. Upgrades prefer the saved checkout. An explicit
+`--source` overrides either choice. The installer defaults to
+`/mnt/orcheo-state/workspace`, which can be changed with `--state-dir`.
+This directory holds the history head and workspace lock files. The installer
+and doctor require a state device separate from the root and application
+filesystems. The doctor checks the running Python environment's filesystem;
+the installer also checks the release filesystem before changing the workspace.
+The state mount must use a supported persistent filesystem (ext2, ext3, ext4,
+XFS, Btrfs, ZFS or F2FS). Mount type alone cannot establish a separate failure
+domain.
+For a local or unresolved PostgreSQL endpoint they fail the independence check.
+The connected address is checked for loopback and local interfaces, including
+aliases. Unix sockets are local. A proxy or container can expose a PostgreSQL
+path from a different filesystem namespace, so a host stat of `data_directory`
+cannot establish the server's device. Remote database paths are never inspected
+on the host.
+The operator remains responsible for ensuring the volume is
+independent of the database and covered by the recovery plan.
+`orcheo-deploy status` reports the release and service states.
+`orcheo-deploy doctor` runs the host checks with the protected workspace
+environment. `orcheo workspace status` reports the authenticated workspace's
+pause and history verification state.
+
+`DEPLOY_FAILED` is a CLI diagnostic. Its `step` identifies the failed
+operation without including command output or credentials. A failed staging
+operation can leave a release directory for inspection. A previous installation
+directory is retained under `/opt/orcheo-before-<timestamp>` when adopting it.
+The deployment lock
+prevents concurrent installs and upgrades on the same host.
+
 ## Turning an MCP tool into a node
 
 A local server's tools become nodes through curation, below. A remote
@@ -2929,6 +3011,7 @@ that introduces it.
 
 | Code | Meaning |
 | --- | --- |
+| `DEPLOY_FAILED` | A deployment CLI operation failed. The step identifies the operation to inspect. |
 | `SERVER_PROFILE_UNAVAILABLE` | The worker has no profile for the connection's server. |
 | `BROWSER_NOT_INSTALLED` | The bundled browser server has no Chromium to drive. |
 | `BROWSER_INSTALL_FAILED` | `orcheo browser install` couldn't download Chromium. |

@@ -481,6 +481,21 @@ with a disposable PostgreSQL 17 instance. No live mailbox was contacted.
 The [review verification record](evidence/orch-138-review-2026-12-29.md)
 covers two-actor access, signed cancellation and the workspace pause fence.
 
+## ORCH-139 · Deployment review follow-up
+
+The [recovery and trust verification](evidence/orch-139-recovery-2026-12-29.md)
+records the latest synthetic checks, physical restore results and remaining
+Ubuntu deployment limits.
+
+The subsequent namespace review and its verification limits are recorded in
+[the 2026-12-29 follow-up](evidence/orch-139-namespace-2026-12-29.md).
+
+The [2026-12-29 verification record](evidence/orch-139-review-2026-12-29.md)
+records the deployment regression checks, suite results and platform limits.
+
+The [bootstrap provisioning guide verification](evidence/orch-139-bootstrap-guide-2026-12-29.md)
+records the documentation checks, deployment unit tests and platform limits.
+
 ## ORCH-140 · Stalwart identity enrollment
 
 On 2026-12-29, the focused enrollment, legacy profile, IMAP and SMTP TLS tests

@@ -9,7 +9,7 @@ from contextlib import contextmanager
 
 from .core import Diagnostic, canonical, digest
 from .mail_adapter import Grant, Refused, TOOLS, address, catalog, execute, validate_call
-from .mail_provider import MailProvider
+from .mail_provider import AuthenticationRejected, MailProvider
 from .mailbox_binding import _id
 from .remote import check_url, fingerprint
 
@@ -222,10 +222,7 @@ class DirectSession:
                              "AND mailbox_id=%s AND operation=%s AND key=%s", (sealed, *scope))
             return result
         except Exception as exc:
-            import imaplib
-            import smtplib
-
-            if isinstance(exc, (imaplib.IMAP4.error, smtplib.SMTPAuthenticationError)):
+            if isinstance(exc, AuthenticationRejected):
                 self.remotes.mark_required(self.record["id"], self.version_used)
             # Never include server replies, credentials or message content.
             raise Diagnostic("MCP_TOOL_ERROR") from None

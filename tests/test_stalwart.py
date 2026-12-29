@@ -2,7 +2,9 @@
 import base64
 import hashlib
 import hmac
+import imaplib
 import json
+import smtplib
 from contextlib import nullcontext
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -13,7 +15,7 @@ from cryptography.fernet import Fernet
 from orcheo import stalwart
 from orcheo.core import Diagnostic, canonical
 from orcheo.mail_adapter import Refused
-from orcheo.mail_provider import MailProvider
+from orcheo.mail_provider import MailProvider, PinnedIMAP
 from orcheo.remotes import Remotes
 from test_oauth_refresh import MemoryRemotes, MemoryStore
 
@@ -159,6 +161,88 @@ def direct_session(profile, connection_id, remotes):
     record = {"id": connection_id, "url": profile["issuer"],
               "directMailbox": stalwart.binding("ws_one", "ops")}
     return stalwart.DirectSession(remotes, record, 60)
+
+
+@pytest.mark.parametrize("auth,command_error,requires_sign_in", [
+    (("OK", [b"authenticated"]), imaplib.IMAP4.abort, False),
+    (("OK", [b"authenticated"]), imaplib.IMAP4.error, False),
+    (("NO", [b"[AUTHENTICATIONFAILED] private reply"]), None, True),
+    (("NO", [b"[UNAVAILABLE] private reply"]), None, False),
+    (("NO", [b"private reply"]), None, False),
+    (imaplib.IMAP4.abort, None, False),
+    (imaplib.IMAP4.error, None, False),
+])
+def test_direct_only_invalidates_on_authentication_rejection(
+        profile, monkeypatch, auth, command_error, requires_sign_in):
+    marked, commands = [], []
+    remotes = SimpleNamespace(workspace="ws_one", service=SimpleNamespace(lock_key=b"k" * 32),
+                              mark_required=lambda *args: marked.append(args))
+
+    class IMAP:
+        authenticate_xoauth2 = PinnedIMAP.authenticate_xoauth2
+        search_connection = False
+
+        def _simple_command(self, command, mechanism):
+            assert (command, mechanism) == ("AUTHENTICATE", "XOAUTH2")
+            commands.append(command)
+            if isinstance(auth, type):
+                raise auth("private reply")
+            return auth
+
+        def shutdown(self):
+            pass
+
+    def search(self, client, grant, args):
+        assert client.state == "AUTH"
+        commands.append("SEARCH")
+        raise command_error("private reply")
+
+    monkeypatch.setattr("orcheo.mail_provider.PinnedIMAP", lambda *a, **kw: IMAP())
+    monkeypatch.setattr(MailProvider, "search", search)
+    session = direct_session(profile, "conn_one", remotes)
+    session.token, session.version_used = "synthetic-token", "version-one"
+    with pytest.raises(Diagnostic, match="MCP_TOOL_ERROR") as error:
+        session.call_result(("search_emails", {"folder": "INBOX", "limit": 1}), "mail.search_emails")
+    assert "private reply" not in str(error.value)
+    assert "synthetic-token" not in str(error.value)
+    assert marked == ([("conn_one", "version-one")] if requires_sign_in else [])
+    assert commands == (["AUTHENTICATE", "SEARCH"] if command_error else ["AUTHENTICATE"])
+
+
+@pytest.mark.parametrize("auth_code,requires_sign_in", [(535, True), (454, False), (None, False)])
+def test_direct_smtp_rejection_is_limited_to_auth_handshake(
+        profile, monkeypatch, auth_code, requires_sign_in):
+    marked, sent = [], []
+    remotes = SimpleNamespace(workspace="ws_one", service=SimpleNamespace(lock_key=b"k" * 32),
+                              mark_required=lambda *args: marked.append(args))
+
+    class SMTP:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def ehlo_or_helo_if_needed(self):
+            pass
+
+        def auth(self, *args):
+            if auth_code:
+                raise smtplib.SMTPAuthenticationError(auth_code, b"private reply")
+
+        def send_message(self, *args, **kwargs):
+            sent.append(True)
+            raise smtplib.SMTPAuthenticationError(535, b"private reply")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("orcheo.mail_provider.PinnedSMTPSSL", SMTP)
+    session = direct_session(profile, "conn_one", remotes)
+    session.token, session.version_used = "synthetic-token", "version-one"
+    args = {"to": ["allowed@example.invalid"], "subject": "Test", "bodyText": "Test"}
+    with pytest.raises(Diagnostic, match="MCP_TOOL_ERROR") as error:
+        session.call_result(("send_email", args), "mail.send_email")
+    assert "private reply" not in str(error.value)
+    assert marked == ([("conn_one", "version-one")] if requires_sign_in else [])
+    assert sent == ([] if auth_code else [True])
 
 
 def test_direct_ids_are_bound_to_enrollment_and_profile(profile, monkeypatch):

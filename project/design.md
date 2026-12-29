@@ -1646,6 +1646,11 @@ fingerprints bind the same generation. Reusing an old key after reenrollment
 conflicts rather than returning a previous account's result or sending again.
 Legacy IDs without this binding are rejected.
 
+Direct credentials are marked for sign-in only on an explicit authentication
+rejection at the mail handshake. Transport failures and subsequent mail command
+errors do not invalidate credentials. A dispatched write still has an unknown
+outcome if its result cannot be established.
+
 A remote server skips curation. Its provider runs and changes it, so there
 is no build to pin, sandbox or contract-test. The
 [requirements](requirements.md#scope-decisions) record the decision to

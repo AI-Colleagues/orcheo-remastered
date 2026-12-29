@@ -51,6 +51,10 @@ RESPONSE_OVERHEAD = 16_384
 _RESOLVER_SLOTS = threading.BoundedSemaphore(8)
 
 
+class AuthenticationRejected(Exception):
+    """The mail server explicitly rejected authentication."""
+
+
 def parse_search_sections(raw_messages, full, deadline):
     """Decode untrusted mail outside the dispatch fence's process, with a deadline."""
     if not raw_messages:
@@ -181,6 +185,17 @@ class PinnedIMAP(imaplib.IMAP4_SSL):
         self.inbound_bytes = SEARCH_BYTES
         self.inbound_responses = SEARCH_RESPONSES
         super().__init__(*args, **kwargs)
+
+    def authenticate_xoauth2(self, payload):
+        # imaplib.authenticate raises the same error for a tagged NO and a
+        # protocol error. Inspect the tagged result before it is discarded.
+        self.literal = imaplib._Authenticator(lambda challenge: payload if not challenge else b"").process
+        typ, data = self._simple_command("AUTHENTICATE", "XOAUTH2")
+        if typ == "NO" and data and data[-1] and data[-1].upper().startswith(b"[AUTHENTICATIONFAILED]"):
+            raise AuthenticationRejected()
+        if typ != "OK":
+            raise Refused()
+        self.state = "AUTH"
 
     def open(self, host="", port=imaplib.IMAP4_SSL_PORT, timeout=None):
         super().open(host, port, timeout)
@@ -433,7 +448,7 @@ class MailProvider:
         try:
             if "accessToken" in config:
                 payload = xoauth2(config["username"], config["accessToken"])
-                ok(client.authenticate("XOAUTH2", lambda challenge: payload if not challenge else b""))
+                client.authenticate_xoauth2(payload)
             else:
                 ok(client.login(os.environ[config["usernameEnv"]], os.environ[config["passwordEnv"]]))
             if search:
@@ -909,7 +924,12 @@ class MailProvider:
             if "accessToken" in smtp:
                 payload = xoauth2(smtp["username"], smtp["accessToken"]).decode("ascii")
                 client.ehlo_or_helo_if_needed()
-                client.auth("XOAUTH2", lambda challenge=None: payload if challenge is None else "")
+                try:
+                    client.auth("XOAUTH2", lambda challenge=None: payload if challenge is None else "")
+                except smtplib.SMTPAuthenticationError as exc:
+                    if exc.smtp_code == 535:
+                        raise AuthenticationRejected() from None
+                    raise
             else:
                 client.login(os.environ[smtp["usernameEnv"]], os.environ[smtp["passwordEnv"]])
             yield client

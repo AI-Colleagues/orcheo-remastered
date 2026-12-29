@@ -73,6 +73,10 @@ revocation. When revocation cannot be confirmed, revoke the grant in
 Stalwart's Connected Applications. Revoked or expired grants may require
 signing in again.
 
+Transient mail connection failures and command errors do not require a new
+sign-in. If a dispatched write has an unknown outcome, reconcile it before
+submitting another write.
+
 Signed message, attachment and cursor IDs belong to one enrollment. Search
 again to obtain new IDs after reenrollment or an upgrade from the earlier ID
 format. A previously used idempotency key cannot be reused under a new

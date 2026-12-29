@@ -99,6 +99,10 @@ their configured client IDs, addresses, endpoints and permissions. Keep their
 configuration and registered clients available while those connections are in
 use. Existing adapter connections also remain supported.
 
+Sign-in ignores domain letter case when comparing a legacy profile address with
+UserInfo. The local part must match exactly. Keep the configured profile
+unchanged to preserve its policy digest.
+
 To migrate a legacy direct connection, register `orcheo` as described above.
 Configure any required endpoint and permission overrides for the workspace
 and issuer. Enroll a new connection using the server URL and confirm the

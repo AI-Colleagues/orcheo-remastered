@@ -1623,6 +1623,10 @@ control access. Existing `ORCHEO_STALWART_MAILBOXES` profiles retain their
 configured client IDs and continue to work. Migration creates a new connection
 and reviewed revisions.
 
+Address comparisons preserve the local part and normalize domain case for both
+the detected address and the configured address. Legacy profile values remain
+unchanged when computing their policy digest.
+
 The remote credential store serializes refreshes and attempts revocation on
 disconnect. Unconfirmed grants remain unusable and are retained encrypted for
 revocation if enrollment is abandoned. An unsuccessful revocation is reported

@@ -69,6 +69,23 @@ def test_subject_binding_requires_verified_stable_identity(profile):
     assert not stalwart.credential_matches(record, {**value, "_stalwartEnrollment": "other"})
 
 
+def test_legacy_mixed_case_domain_sign_in_preserves_policy_digest(profile, monkeypatch):
+    legacy = {**profile, "address": "Owner@Example.INVALID"}
+    monkeypatch.setenv("ORCHEO_STALWART_MAILBOXES",
+                       json.dumps({"ws_one": {"ops": legacy}}))
+    binding = stalwart.binding("ws_one", "ops")
+    record = {"url": legacy["issuer"], "directMailbox": binding}
+    checked = stalwart.checked(record, "ws_one")
+    identity = {"email": "Owner@example.invalid", "sub": "subject-one"}
+    assert stalwart.subject_binding(checked, identity, b"k" * 32) == stalwart.subject_binding(
+        {**checked, "address": identity["email"]}, identity, b"k" * 32)
+    assert checked["address"] == legacy["address"]
+    assert stalwart.checked(record, "ws_one") == legacy
+    assert binding["policy"] == stalwart.digest(legacy)
+    with pytest.raises(Diagnostic, match="SIGN_IN_FAILED"):
+        stalwart.subject_binding(checked, {**identity, "email": "owner@example.invalid"}, b"k" * 32)
+
+
 @pytest.mark.parametrize("changes", [
     {"issuer": "http://mail.example.invalid"},
     {"issuer": "https://user:pass@mail.example.invalid"},

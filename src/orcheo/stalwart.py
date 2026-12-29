@@ -142,9 +142,10 @@ def subject_binding(profile, identity, key):
         raise Diagnostic("SIGN_IN_FAILED")
     try:
         detected = address(identity.get("email"))
+        expected = address(profile["address"]) if profile.get("address") else None
     except Refused:
         raise Diagnostic("SIGN_IN_FAILED") from None
-    if profile.get("address") and detected != profile["address"]:
+    if expected is not None and detected != expected:
         raise Diagnostic("SIGN_IN_FAILED")
     subject = identity.get("sub")
     if (not isinstance(subject, str) or not 1 <= len(subject) <= 255

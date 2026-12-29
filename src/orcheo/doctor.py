@@ -410,8 +410,22 @@ def check_payload_key(report, env):
     return True
 
 
-def check_state_volume(report, path):
-    """Check that the configured state directory is usable by the service."""
+def data_directory_device(conn):
+    """Compatibility with installed deployment helpers that require this symbol.
+
+    Device separation is no longer required. The old helper interprets None as
+    no separation requirement; do not query or infer the server's filesystem.
+    Database connectivity and history are checked separately.
+    """
+    return None
+
+
+def check_state_volume(report, path, data_directory=None, application_directory=None):
+    """Check service access; accept the arguments used by older trusted helpers.
+
+    The legacy device arguments are intentionally unused: state may share a disk
+    with the application or a local PostgreSQL server.
+    """
     directory = Path(path)
     if not directory.is_absolute() or not directory.is_dir():
         return report.add(

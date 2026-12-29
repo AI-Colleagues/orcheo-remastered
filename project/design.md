@@ -1454,7 +1454,11 @@ a restricted environment even before the privileged helper checks run.
 The helper rejects effective instance overrides, drop-ins and pending reloads.
 The helper snapshot uses isolated system Python and is never updated from a
 fetched release. Updating it requires an administrator to provision a reviewed
-bootstrap. Database backup
+bootstrap. Releases retain the legacy `data_directory_device` and
+`check_state_volume` call signatures for installed snapshots. The former returns
+the legacy no-separation sentinel without inspecting the database host; the
+latter checks directory access and accepts the legacy device arguments. Database
+and history verification remain separate read-only checks before upgrade. Database backup
 code runs as the service account; the helper installs the Ubuntu Chromium
 packages through apt without executing staged Python as root. The helper uses
 the shared uv installation under /opt rather than a root user's PATH.

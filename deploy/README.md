@@ -160,6 +160,9 @@ have an administrator review and provision a new trusted bootstrap. With no
 deployment running, preserve the old helper directory, move it aside, then run
 the new bootstrap's upgrade command above. It installs the new snapshot after
 the upgrade succeeds. Keep the old snapshot until the new helper works.
+Existing helper snapshots can upgrade to releases that accept their legacy state
+checks. State may share a disk with the application or local PostgreSQL; the
+helper still checks service access and workspace history before pausing.
 If an upgrade fails after pausing, inspect `status` and `doctor`, then follow
 [Runtime and server updates](#runtime-and-server-updates) to recover. Check
 the workspace state before resuming. Do not restore a database backup merely

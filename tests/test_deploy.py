@@ -27,6 +27,20 @@ def test_state_on_system_disk_is_accepted(tmp_path):
     assert report.checks[0]["status"] == "pass"
 
 
+@pytest.mark.parametrize("host", ["127.0.0.1", "postgres.example.org"])
+def test_installed_legacy_helper_can_check_staged_state(tmp_path, host, monkeypatch):
+    # Match the calls made by the immutable helper shipped before ORCH-142.
+    conn = SimpleNamespace(info=SimpleNamespace(host=host, hostaddr=host))
+    from orcheo.doctor import Report, check_state_volume, data_directory_device
+
+    device = data_directory_device(conn)
+    assert device is None  # The old install preflight rejects any other value.
+    assert check_state_volume(Report(), tmp_path, device)
+    assert not check_state_volume(Report(), tmp_path / "missing", device)
+    monkeypatch.setattr(doctor.os, "access", lambda *args: False)
+    assert not check_state_volume(Report(), tmp_path, device)
+
+
 def test_deploy_doctor_returns_failed_checks_without_sensitive_details(monkeypatch):
     monkeypatch.setattr(deploy, "require_root", lambda: None)
     monkeypatch.setattr(deploy, "service_json", lambda *a, **k: {

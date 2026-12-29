@@ -62,6 +62,11 @@ def test_cards_fit_narrow_and_wide_viewports():
                     menu.focus()
                     menu.press("Enter")
                     assert menu.get_attribute("aria-expanded") == "true"
+                    assert page.locator(".connection-menu-options:visible").evaluate("""el => {
+                      const menu = el.getBoundingClientRect();
+                      const card = el.closest(".connection-card").getBoundingClientRect();
+                      return menu.left >= card.left && menu.right <= card.right;
+                    }""")
                     page.keyboard.press("Tab")
                     assert page.evaluate("document.activeElement.textContent") == "Rename"
                     page.keyboard.press("Escape")

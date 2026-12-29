@@ -623,6 +623,7 @@ a.brand:hover {
 }
 
 .connection-card {
+  position: relative;
   min-width: 0;
   padding: 14px 16px;
   overflow-wrap: anywhere;
@@ -684,14 +685,10 @@ a.brand:hover {
   overflow-wrap: anywhere;
 }
 
-.connection-menu {
-  position: relative;
-}
-
 .connection-menu-options {
   position: absolute;
   z-index: 2;
-  right: 0;
+  right: 12px;
   min-width: 140px;
   padding: 6px;
   display: flex;

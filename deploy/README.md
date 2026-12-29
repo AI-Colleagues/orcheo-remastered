@@ -1715,6 +1715,13 @@ See [Direct Stalwart mail](stalwart.md) to register the `orcheo` OAuth client,
 enroll by server URL, configure administrator policies and migrate existing
 connections.
 
+After mailbox confirmation, Orcheo discovers settings at the issuer's
+`/mail/config-v1.1.xml` over verified HTTPS. It prefers SMTP STARTTLS and IMAP
+implicit TLS when both modes are advertised. To use different listeners, set
+`ORCHEO_STALWART_ENDPOINTS` on the API and worker hosts and enroll a new
+connection. See the [endpoint guide](stalwart.md#configure-nonstandard-endpoints)
+for defaults and private host settings.
+
 Managed mail schedules are private to their creator. Use the signed
 `cancel_scheduled_email` operation to cancel a pending schedule or queued
 send. Generic run cancellation cannot cancel managed sends. A workspace pause

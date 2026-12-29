@@ -193,7 +193,7 @@ HINTS = {
     "MAIL_REQUEST_CONFLICT": "Retry with the original arguments or use a new key for a new request.",
     "MAIL_WRITE_UNKNOWN": "Check the mailbox or delivery records before submitting another request.",
     "MAILBOX_BINDING_INVALID": "Ask an administrator to verify the approved mailbox, adapter origin and policy. Review a new revision after a policy change.",
-    "STALWART_DISCOVERY_FAILED": "Ask an administrator to check Stalwart autoconfig or configure explicit IMAP and SMTP endpoints, then enroll a new connection.",
+    "STALWART_DISCOVERY_FAILED": "Ask an administrator to check the issuer's /mail/config-v1.1.xml and HTTPS certificate or configure explicit IMAP and SMTP endpoints in ORCHEO_STALWART_ENDPOINTS, then enroll a new connection.",
     "PIN_CONFLICT": "A connection this revision uses changed or was disabled. Resolve with refresh_policies or refreshed pins, then review and publish a new revision.",
     "LOCK_BASE_MISMATCH": "The lock doesn't belong to this workflow and base. Use the lock from get_revision for the base revision, or resolve against the base.",
     "LOCK_NOT_ISSUED_BY_SERVICE": "Pass a lock exactly as resolve_workflow, get_revision or publish_workflow returned it.",

@@ -1730,13 +1730,14 @@ catalogs and connection restrictions.
 
 New enrollments discover mail settings after the administrator confirms the
 UserInfo address. The issuer is not assumed to be a mail listener. Orcheo
-requests Stalwart's Mozilla autoconfig document over verified HTTPS at
-`autoconfig.<mail-domain>/mail/config-v1.1.xml`, then the domain's
-`/.well-known/autoconfig/mail/config-v1.1.xml` if unavailable. The verified
-address is the only query parameter; no OAuth credentials are sent to discovery.
+requests Stalwart's Mozilla autoconfig document over verified HTTPS at the
+configured issuer's `/mail/config-v1.1.xml`. It does not look up the mailbox
+domain. The verified address is the only query parameter; no OAuth credentials
+are sent to discovery.
 Redirects are not followed. The bounded XML parser accepts secure IMAP and
-SMTP settings, prefers implicit TLS when both secure modes are advertised,
-and rejects ambiguous settings within the preferred mode. Stalwart's format
+SMTP settings. It prefers STARTTLS for SMTP and implicit TLS for IMAP when both
+secure modes are advertised, and rejects ambiguous settings within the preferred
+mode. Stalwart's format
 advertises password authentication; Orcheo separately binds the verified
 OAuth subject and uses XOAUTH2 over verified TLS.
 
@@ -3174,7 +3175,7 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | `SIGN_IN_STATE_MISMATCH` | Another session started this sign-in. |
 | `SIGN_IN_ISSUER_MISMATCH` | The answer doesn't name the authorization server that was asked. |
 | `SIGN_IN_FAILED` | The provider issued no usable tokens for the code. |
-| `STALWART_DISCOVERY_FAILED` | Verified mailbox settings were unavailable, ambiguous or unsafe. Check autoconfig or configure explicit endpoints and enroll again. |
+| `STALWART_DISCOVERY_FAILED` | Verified mailbox settings were unavailable, ambiguous or unsafe. Check the issuer's `/mail/config-v1.1.xml` and HTTPS certificate, or configure explicit endpoints and enroll a new connection. |
 | `AUTHORIZATION_SERVER_UNAVAILABLE` | The authorization server's metadata couldn't be read. |
 | `PKCE_UNSUPPORTED` | The authorization server doesn't support PKCE with S256. |
 | `CLIENT_REGISTRATION_UNSUPPORTED` | The provider offers no way for Orcheo to register. |

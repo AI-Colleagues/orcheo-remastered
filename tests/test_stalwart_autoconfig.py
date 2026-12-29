@@ -17,6 +17,8 @@ XML = b"""<clientConfig version="1.1"><emailProvider>
     <socketType>STARTTLS</socketType></incomingServer>
   <outgoingServer type="smtp"><hostname>smtp.example.invalid</hostname><port>587</port>
     <socketType>STARTTLS</socketType></outgoingServer>
+  <outgoingServer type="smtp"><hostname>smtp.example.invalid</hostname><port>465</port>
+    <socketType>SSL</socketType></outgoingServer>
 </emailProvider></clientConfig>"""
 MAILBOX = "owner@example.invalid"
 ISSUER = "https://issuer.example.invalid"
@@ -26,24 +28,40 @@ def answers(host, port, deadline):
     return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", port))]
 
 
-def test_discovery_fallback_and_secure_modes(monkeypatch):
+def test_issuer_discovery_and_secure_modes(monkeypatch):
     calls = []
 
     def fetch(host, path, mailbox):
         calls.append((host, path, mailbox))
-        return None if len(calls) == 1 else XML
+        return XML
 
     monkeypatch.setattr(discovery, "fetch_xml", fetch)
     monkeypatch.setattr(discovery, "resolve_addresses", answers)
-    result = discovery.discover(MAILBOX, {})
+    result = discovery.discover(MAILBOX, {}, issuer=ISSUER)
     assert result == {
         "imap": {"host": "imap.example.invalid", "port": 993, "tls": "ssl"},
         "smtp": {"host": "smtp.example.invalid", "port": 587, "tls": "starttls"},
     }
-    assert calls == [
-        ("autoconfig.example.invalid", "/mail/config-v1.1.xml", MAILBOX),
-        ("example.invalid", "/.well-known/autoconfig/mail/config-v1.1.xml", MAILBOX),
-    ]
+    assert calls == [("issuer.example.invalid", "/mail/config-v1.1.xml", MAILBOX)]
+
+
+def test_discovery_uses_issuer_port_and_selects_overridden_mode(monkeypatch):
+    calls = []
+
+    def fetch(authority, path, mailbox):
+        calls.append((authority, path, mailbox))
+        return XML
+
+    monkeypatch.setattr(discovery, "fetch_xml", fetch)
+    monkeypatch.setattr(discovery, "resolve_addresses", answers)
+    result = discovery.discover(MAILBOX, {"smtp": {"tls": "ssl"}},
+                                issuer="https://issuer.example.invalid:8443")
+    assert calls == [("issuer.example.invalid:8443", "/mail/config-v1.1.xml", MAILBOX)]
+    assert result["smtp"] == {"host": "smtp.example.invalid", "port": 465, "tls": "ssl"}
+    monkeypatch.setattr(discovery, "fetch_xml", lambda *a: XML.replace(
+        b"<outgoingServer type=\"smtp\"><hostname>smtp.example.invalid</hostname><port>587</port>\n"
+        b"    <socketType>STARTTLS</socketType></outgoingServer>", b""))
+    assert discovery.discover(MAILBOX, {}, issuer=ISSUER)["smtp"]["tls"] == "ssl"
 
 
 @pytest.mark.parametrize("body", [
@@ -60,7 +78,7 @@ def test_invalid_or_ambiguous_documents_fail_without_details(monkeypatch, body):
     monkeypatch.setattr(discovery, "fetch_xml", lambda *a: body)
     monkeypatch.setattr(discovery, "resolve_addresses", answers)
     with pytest.raises(Diagnostic, match="STALWART_DISCOVERY_FAILED") as exc:
-        discovery.discover(MAILBOX, {})
+        discovery.discover(MAILBOX, {}, issuer=ISSUER)
     assert MAILBOX not in str(exc.value)
 
 
@@ -70,7 +88,7 @@ def test_network_failure_and_mixed_dns_are_closed(monkeypatch):
 
     monkeypatch.setattr(discovery, "fetch_xml", unavailable)
     with pytest.raises(Diagnostic, match="STALWART_DISCOVERY_FAILED") as exc:
-        discovery.discover(MAILBOX, {})
+        discovery.discover(MAILBOX, {}, issuer=ISSUER)
     assert "sensitive" not in str(exc.value)
     monkeypatch.setattr(discovery, "fetch_xml", lambda *a: XML)
     monkeypatch.setattr(discovery, "resolve_addresses", lambda host, port, deadline: [
@@ -78,14 +96,14 @@ def test_network_failure_and_mixed_dns_are_closed(monkeypatch):
         (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port)),
     ])
     with pytest.raises(Diagnostic, match="STALWART_DISCOVERY_FAILED"):
-        discovery.discover(MAILBOX, {}, allow_private=True)
+        discovery.discover(MAILBOX, {}, issuer=ISSUER, allow_private=True)
 
 
 def test_manual_hosts_and_partial_overrides(monkeypatch):
     monkeypatch.setattr(discovery, "resolve_addresses", answers)
     monkeypatch.setattr(discovery, "fetch_xml", lambda *a: XML)
     result = discovery.discover(MAILBOX, {"imap": {"host": "manual.example.invalid"},
-                                         "smtp": {"port": 465, "tls": "ssl"}})
+                                         "smtp": {"port": 465, "tls": "ssl"}}, issuer=ISSUER)
     assert result["imap"] == {"host": "manual.example.invalid", "port": 993, "tls": "ssl"}
     assert result["smtp"] == {"host": "smtp.example.invalid", "port": 465, "tls": "ssl"}
     monkeypatch.setattr(discovery, "fetch_xml", lambda *a: pytest.fail("manual hosts need no discovery"))
@@ -94,11 +112,11 @@ def test_manual_hosts_and_partial_overrides(monkeypatch):
     overrides = {"imap": {"host": "private.example.invalid", "port": 143, "tls": "starttls"},
                  "smtp": {"host": "private.example.invalid", "port": 465, "tls": "ssl"}}
     with pytest.raises(Diagnostic, match="STALWART_DISCOVERY_FAILED"):
-        discovery.discover(MAILBOX, overrides)
-    assert discovery.discover(MAILBOX, overrides, allow_private=True) == overrides
+        discovery.discover(MAILBOX, overrides, issuer=ISSUER)
+    assert discovery.discover(MAILBOX, overrides, issuer=ISSUER, allow_private=True) == overrides
     with pytest.raises(Diagnostic, match="STALWART_DISCOVERY_FAILED"):
         discovery.discover(MAILBOX, {"imap": {"host": "https://bad.invalid"},
-                                    "smtp": overrides["smtp"]}, allow_private=True)
+                                    "smtp": overrides["smtp"]}, issuer=ISSUER, allow_private=True)
 
 
 def test_https_request_has_verified_tls_and_no_credentials(monkeypatch):
@@ -125,7 +143,8 @@ def test_https_request_has_verified_tls_and_no_credentials(monkeypatch):
             seen["closed"] = True
 
     monkeypatch.setattr(discovery, "DiscoveryHTTPS", Connection)
-    assert discovery.fetch_xml("autoconfig.example.invalid", "/mail/config-v1.1.xml", MAILBOX) == XML
+    assert discovery.fetch_xml("issuer.example.invalid:8443", "/mail/config-v1.1.xml", MAILBOX) == XML
+    assert (seen["host"], seen["port"]) == ("issuer.example.invalid", 8443)
     assert seen["context"].check_hostname and seen["context"].verify_mode == ssl.CERT_REQUIRED
     assert seen["method"] == "GET" and seen["path"].endswith("emailaddress=owner%40example.invalid")
     assert set(seen["headers"]) == {"Accept", "Connection"}

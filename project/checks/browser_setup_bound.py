@@ -2,9 +2,11 @@
 import os
 from pathlib import Path
 import runpy
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -13,6 +15,113 @@ MODULE = runpy.run_path(str(SUPERVISOR))
 
 
 class BrowserSetupBound(unittest.TestCase):
+    def test_wrapper_forwards_cancellation_and_waits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sudo = root / "sudo"
+            sudo.write_text("#!/bin/sh\n"
+                            "case \"$2\" in\n"
+                            "  true) exit 0 ;;\n"
+                            "  kill) shift 2; kill \"$@\" ;;\n"
+                            "  *) exec \"$FAKE_SUPERVISOR\" ;;\n"
+                            "esac\n")
+            sudo.chmod(0o755)
+            fake = root / "supervisor"
+            fake.write_text(f"#!{sys.executable}\n"
+                            "import os, signal, time\n"
+                            "from pathlib import Path\n"
+                            "def stop(*args):\n"
+                            "    time.sleep(0.2)\n"
+                            "    Path(os.environ['FAKE_DONE']).touch()\n"
+                            "    raise SystemExit(143)\n"
+                            "signal.signal(signal.SIGTERM, stop)\n"
+                            "Path(os.environ['FAKE_READY']).touch()\n"
+                            "while True: time.sleep(1)\n")
+            fake.chmod(0o755)
+            ready, done = root / "ready", root / "done"
+            wrapper = subprocess.Popen(
+                ["bash", str(ROOT / "project/checks/install_browser_deps.sh")],
+                cwd=ROOT, env={**os.environ, "PATH": directory + os.pathsep + os.defpath,
+                               "FAKE_SUPERVISOR": str(fake), "FAKE_READY": str(ready),
+                               "FAKE_DONE": str(done)},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                deadline = time.monotonic() + 5
+                while not ready.exists() and wrapper.poll() is None:
+                    if time.monotonic() >= deadline:
+                        self.fail("synthetic supervisor did not start")
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists())
+                wrapper.terminate()
+                out, err = wrapper.communicate(timeout=5)
+                self.assertEqual(wrapper.returncode, 143, (out, err))
+                self.assertTrue(done.exists())
+            finally:
+                if wrapper.poll() is None:
+                    wrapper.kill()
+                    wrapper.communicate()
+
+    def test_wrapper_reports_startup_failure_without_raw_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sudo = Path(directory) / "sudo"
+            sudo.write_text("#!/bin/sh\n"
+                            "if [ \"$2\" = true ]; then exit 0; fi\n"
+                            "echo secret-token >&2\nexit 42\n")
+            sudo.chmod(0o755)
+            result = subprocess.run(
+                ["bash", str(ROOT / "project/checks/install_browser_deps.sh")],
+                cwd=ROOT, env={**os.environ, "PATH": directory + os.pathsep + os.defpath},
+                capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 42)
+            self.assertIn("Check the locked Python environment", result.stdout)
+            self.assertNotIn("secret-token", result.stdout + result.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux child subreaper")
+    def test_signals_stop_detached_descendants(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=sig), tempfile.TemporaryDirectory() as directory:
+                pidfile = Path(directory) / "pid"
+                child = ("import os,signal,time; os.setsid(); "
+                         "signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+                         f"open({str(pidfile)!r},'w').write(str(os.getpid())); time.sleep(60)")
+                launcher = ("import subprocess,sys,time; "
+                            f"subprocess.Popen([sys.executable,'-c',{child!r}]); time.sleep(60)")
+                harness = ("import runpy,sys; m=runpy.run_path(sys.argv[1]); "
+                           "m['install_signal_handlers'](); m['enable_subreaper'](); "
+                           "status,_,clean=m['attempt']([sys.executable,'-c',sys.argv[2]],"
+                           "timeout=30,grace=0.4); sys.exit(status if clean else 1)")
+                supervisor = subprocess.Popen(
+                    [sys.executable, "-I", "-c", harness, str(SUPERVISOR), launcher],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                child_stopped = False
+                try:
+                    deadline = time.monotonic() + 5
+                    while (not pidfile.exists() or not pidfile.read_text()) and supervisor.poll() is None:
+                        if time.monotonic() >= deadline:
+                            self.fail("synthetic child did not start")
+                        time.sleep(0.02)
+                    self.assertTrue(pidfile.exists())
+                    pid = int(pidfile.read_text())
+                    supervisor.send_signal(sig)
+                    out, err = supervisor.communicate(timeout=5)
+                    self.assertEqual(supervisor.returncode, 128 + sig, (out, err))
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+                    child_stopped = True
+                finally:
+                    if supervisor.poll() is None:
+                        supervisor.terminate()
+                        try:
+                            supervisor.communicate(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            supervisor.kill()
+                            supervisor.communicate()
+                    if not child_stopped and pidfile.exists() and pidfile.read_text():
+                        try:
+                            os.kill(int(pidfile.read_text()), signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+
     def test_categories_do_not_expose_output(self):
         script = "import sys; print('Failed to fetch secret-token'); sys.exit(1)"
         if sys.platform != "linux":

@@ -570,12 +570,23 @@ a code failure or a guaranteed package installation time.
 Each shard now permits two attempts of 240 seconds, with a five second delay
 and bounded TERM and KILL cleanup periods of 15 seconds each. The supervisor
 waits for descendants and checks apt and dpkg locks before retrying. It reports
-safe failure categories without printing installer output. The step has a ten minute
+safe failure categories without printing installer output. SIGINT and SIGTERM
+trigger the same bounded cleanup and prevent retries. The wrapper reports a
+fixed diagnostic if the supervisor fails to start or exits unsuccessfully,
+preserving its exit status. The step has a ten minute
 outer timeout. A failed setup fails its shard and the required aggregate check;
 Chromium installation and tests still run only after successful setup.
 Run `uv run --locked python -I project/checks/browser_setup_bound.py` for the
 synthetic check. Linux checks include a detached TERM-ignoring child and a
-held advisory lock. No check invokes sudo or installs packages.
+held advisory lock, including cancellation by both signals. A fake sudo
+exercises wrapper startup failure and cancellation forwarding. No check
+invokes real sudo or installs packages.
+
+[Run 52565964413](https://github.com/AI-Colleagues/orcheo-remastered/actions/runs/52565964413)
+completed successfully: all four shards, the aggregate acceptance check and
+restore drills passed. Dependency and Chromium installation succeeded on all
+shards. The available job summaries do not include step durations; timing of
+the new cancellation changes remains to be verified in the next hosted run.
 
 To retry a failed setup, inspect the failed shard's step and its timeout or
 exit status, then use **Re-run failed jobs** in the GitHub Actions run (or

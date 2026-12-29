@@ -1238,5 +1238,6 @@ notifications.
 - [x] Bound dependency installation attempts and preserve required checks.
 - [x] Exercise failure handling synthetically and document retry steps.
 - [x] Supervise descendants and check package locks before retrying.
+- [x] Clean up on cancellation and report supervisor failures safely.
 - [ ] Record hosted setup timing and required check results on the PR run.
       Deferred until hosted CI completes (2026-12-29).

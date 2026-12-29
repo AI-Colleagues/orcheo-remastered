@@ -3373,6 +3373,11 @@ limit per attempt and one retry. A root-owned Linux supervisor adopts orphaned d
 on expiry, and waits for the entire child tree to exit. Before retrying it
 checks the apt and dpkg advisory locks, failing if they remain held. Installer
 output is classified into safe failure categories without printing raw output.
+SIGINT and SIGTERM request the same bounded cleanup before the supervisor
+exits with the signal status. Cancellation also stops waits and prevents retries.
+The shell wrapper forwards cancellation through sudo and waits for cleanup.
+It preserves the supervisor's exit status and prints a fixed
+diagnostic on failure, including when Python or subreaper initialization fails.
 The step also has a ten minute outer limit. Failure stops
 the shard, and therefore the aggregate check. The locked Playwright installation
 still selects the Chromium build. A synthetic check exercises the retry wrapper

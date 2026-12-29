@@ -622,6 +622,95 @@ a.brand:hover {
   gap: 16px;
 }
 
+.connection-card {
+  position: relative;
+  min-width: 0;
+  padding: 14px 16px;
+  overflow-wrap: anywhere;
+}
+
+.connection-heading,
+.connection-status,
+.connection-actions,
+.connection-value {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.connection-heading {
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px 12px;
+}
+
+.connection-identity {
+  min-width: 0;
+  flex: 1 1 130px;
+}
+
+.connection-status {
+  min-width: 0;
+}
+
+.connection-card .card-subtitle,
+.connection-mailbox,
+.connection-count {
+  margin: 3px 0 0;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.connection-actions {
+  margin-top: 12px;
+}
+
+.connection-details:not([hidden]),
+.connection-panel:not(:empty) {
+  min-width: 0;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.connection-card [hidden] {
+  display: none;
+}
+
+.connection-value > code,
+.connection-card .id-value > .mono {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.connection-menu {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  max-width: 100%;
+}
+
+.connection-menu-options {
+  box-sizing: border-box;
+  min-width: min(140px, 100%);
+  max-width: 100%;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.connection-menu-options[hidden] {
+  display: none;
+}
+
 /* Key-value lists ------------------------------------------------------------ */
 
 .kv {

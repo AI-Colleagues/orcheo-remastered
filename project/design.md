@@ -1324,6 +1324,22 @@ local connections.
 | Pause or resume execution | `orcheo workspace pause`, `orcheo workspace resume` | Pause closes dispatch under the send lock and remains set across restarts. The worker keeps running while paused, without claiming runs or recovering interrupted ones, and resumes claiming when execution resumes, so neither operation needs a restart. Unverified history still stops the worker. Resuming requires the database's history head to match the external state exactly, with no pending transaction. |
 | Acknowledge a loss | `orcheo workspace acknowledge-loss --reason <text>` | Allowed only while paused with incomplete history, as [backup and restore](#backup-and-restore) describes. Pauses every trigger, because a sender may redeliver a webhook whose run the restore lost, and the new epoch would give it a new request key. |
 
+The Connections console uses the same compact summary for built-in, local and
+remote connections: alias, provider or host, status and tool count. Details
+discloses the full URL and identifiers with copy controls, sign-in method and
+disabled tools. Tools opens the stored catalog; Refresh tools performs the
+existing remote listing and retains its change summary and affected published
+steps after the cards reload. Required sign-in and token replacement remain
+visible. Rename, disconnect and remove are in the actions disclosure and
+retain their impact previews and confirmations. Both disclosures expose
+their expanded state and support keyboard navigation.
+
+The connection view projects a direct Stalwart mailbox address only after a
+stored subject confirms enrollment. For legacy profiles it resolves the
+address from the validated workspace profile; a missing or changed profile
+reports unavailable without blocking other cards. Unconfirmed enrollments
+report pending. The private subject and credentials are never projected.
+
 #### Removing a connection
 
 Disabling or disconnecting a connection can be undone. Removing it can't, and

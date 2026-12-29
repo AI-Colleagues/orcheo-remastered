@@ -1080,6 +1080,14 @@ connections in the console or through Orcheo MCP. Sign in or enter access
 tokens on the console's Connections page. Connections can also be declared
 from the host, as below.
 
+Connections shows each alias, provider or host, status and tool count.
+Select **Details** to inspect and copy the full URL or IDs and see the
+sign-in method and disabled tools. **Tools** opens the stored catalog.
+Administrators can use **Refresh tools** to list the server again and review
+the changes and affected published steps on the card. Use **…** for rename,
+disconnect and remove; consequential changes still show their confirmation
+and impact. Required sign-in and token replacement appear on the card.
+
 ### Supabase persistence
 
 Before enabling persistence, review the [Supabase contract](../project/supabase-persistence-contract.md).
@@ -1235,7 +1243,7 @@ Before each call, Orcheo checks that the tool's schema and read-only hint
 still match the pin. If the server changed them, the step fails with
 `TOOL_CONTRACT_CHANGED` before anything is sent; resolve the workflow again,
 refreshing that step's pin, and publish. A change to a tool the run doesn't
-use doesn't stop it. **List again** on the connection shows which published
+use doesn't stop it. **Refresh tools** on the connection shows which published
 steps a change affects.
 
 A tool whose schema takes more than five seconds, or more than 224 MiB of

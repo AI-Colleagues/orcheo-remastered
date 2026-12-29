@@ -411,13 +411,16 @@ def test_the_built_in_server_is_listed_apart_and_cannot_be_removed(tmp_path):
         ];
         dom.mount(await import("./console/page-connections.js"));
         await dom.settle();
-        report({ shown: dom.text(), removes: dom.buttons("Remove").length });
+        const menus = dom.all((node) => node.getAttribute("aria-label")?.startsWith("More actions for"));
+        await dom.press("…");
+        report({ shown: dom.text(), removes: dom.buttons("Remove").length, menus: menus.length });
         """,
     )
     shown = result["shown"]
     assert shown.index("Built into Orcheo") < shown.index("builtin_browser")
     assert shown.index("builtin_browser") < shown.index("conn_1")
     assert shown.count("builtin_browser") == 1 and result["removes"] == 1
+    assert result["menus"] == 1
 
 
 def test_a_check_says_why_the_browser_did_not_start(tmp_path):

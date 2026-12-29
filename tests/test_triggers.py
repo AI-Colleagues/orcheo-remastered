@@ -1118,7 +1118,7 @@ const authorize = () => {
   box.checked = true;
   box.dispatch("change");
 };
-await wait();
+await dom.waitFor(() => dom.buttons("Edit")[0], "the initial trigger table");
 """
 
 

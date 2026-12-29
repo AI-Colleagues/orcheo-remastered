@@ -1229,5 +1229,6 @@ notifications.
 - [x] Partition the full pytest collection across four independent runners and
       retain the required acceptance check and physical restore job.
 - [x] Verify deterministic assignment and local collection coverage.
-- [ ] Compare hosted PR run duration and shard balance with baseline. Pending
-      the first hosted run of this change as of 2026-12-29.
+- [x] Compare hosted PR run duration and shard balance with baseline.
+      The successful 2026-12-29 run and timing limitations are recorded in
+      [the acceptance report](acceptance.md#ci-sharding-and-timing-2026-12-29).

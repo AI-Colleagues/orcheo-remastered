@@ -523,11 +523,35 @@ depends on runner availability.
 
 Four independent shards preserve the full collection and service prerequisites.
 A local Python 3.12 collection contained 1,370 tests, assigned 334, 343, 349
-and 344 to the respective shards. These counts do not measure execution time.
-The ideal evenly distributed pytest time is 147–168 seconds per shard, before
-setup and scheduling overhead. Actual hosted results must be compared using
-the longest shard and total workflow elapsed time after the PR run completes.
-Restore remains a separate job. Each shard reports its slowest pytest phases.
+and 344 to the respective shards, with no overlap or omissions.
+
+The successful [hosted PR run](https://github.com/AI-Colleagues/orcheo-remastered/actions/runs/52532968098)
+at `a4f0081` passed all four shards, the aggregate acceptance check and
+restore drills. Pytest reported 1,357 passed and 13 skipped across shards.
+
+| Measurement | Baseline 52513165218 | Baseline 52506045242 | Sharded 52532968098 |
+| --- | --- | --- | --- |
+| Acceptance job / longest shard job | 742s | 652s | 256s |
+| Pytest / longest pytest shard | 672s | 586s | 204.91s |
+| Restore job | 66s | 54s | 51s |
+
+The shard pytest times were 126.66s, 178.82s, 156.58s and 204.91s
+for shards 0–3. The baseline pytest log timings were 670.32s and 585.08s. The longest
+pytest shard was about 69% and 65% shorter than those timings. The aggregate job took 2s and
+restore pytest took 18.56s. The workflow was created at 13:41:01 UTC and
+updated at 13:45:39 UTC, an elapsed 278s on 2026-12-29. This includes
+workflow scheduling and completion overhead. Job logs span approximately
+270s from first shard start to aggregate completion, excluding initial queue
+time. Baseline acceptance job times and the sharded longest job time compare
+job durations, while the 278s figure describes the whole workflow.
+
+Shard setup before pytest took approximately 38–49s each. Browser and triage
+tests feature among the slowest phases, and the 78s spread between fastest
+and slowest pytest shards leaves room for better balancing. Each shard
+repeats setup and services, increasing total runner cost. Runner availability,
+queue time and setup vary between runs. This is one successful hosted
+measurement at `a4f0081`; the subsequent documentation-only head requires
+its own CI run.
 
 To reproduce selection locally, use
 `uv run --locked python -I -m pytest -p project.checks.pytest_shard --ci-shard=0/4 --durations=20`

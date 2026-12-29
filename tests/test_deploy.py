@@ -22,6 +22,7 @@ def test_deploy_defaults_and_removed_override():
 
 
 def test_state_on_system_disk_or_database_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.setattr(doctor, "persistent_state_filesystem", lambda _: True)
     device = tmp_path.stat().st_dev
     root_stat = Path("/").stat()
     original = Path.stat
@@ -155,6 +156,7 @@ def test_upgrade_rejects_bad_state_before_pausing_or_changing_config(tmp_path, m
 
 
 def test_settings_contain_no_credentials(tmp_path, monkeypatch):
+    monkeypatch.setattr(deploy, "install_helper", lambda: None)
     monkeypatch.setattr(deploy, "SETTINGS", tmp_path / "deploy.json")
     monkeypatch.setattr(deploy, "ROOT", tmp_path / "release")
     monkeypatch.setattr(deploy, "ENTRY", tmp_path / "orcheo-deploy")
@@ -165,6 +167,7 @@ def test_settings_contain_no_credentials(tmp_path, monkeypatch):
 
 
 def test_state_sharing_application_device_is_rejected(tmp_path, monkeypatch):
+    monkeypatch.setattr(doctor, "persistent_state_filesystem", lambda _: True)
     state = tmp_path / "state"
     app = tmp_path / "application"
     state.mkdir()
@@ -394,10 +397,18 @@ def test_uv_does_not_use_root_path_fallback(tmp_path, monkeypatch):
 
 
 def test_release_units_must_match_fetched_commit(tmp_path, monkeypatch):
+    import shutil
+
+    source = Path(__file__).resolve().parents[1] / "deploy"
     (tmp_path / "deploy").mkdir()
     for unit in deploy.UNITS:
-        (tmp_path / f"deploy/orcheo-{unit}@.service").write_bytes(b"expected")
-    monkeypatch.setattr(deploy, "run", lambda *a, **k: b"expected")
+        name = f"orcheo-{unit}@.service"
+        shutil.copyfile(source / name, tmp_path / "deploy" / name)
+
+    def fetched(step, args):
+        return (source / args[-1].split("/")[-1]).read_bytes()
+
+    monkeypatch.setattr(deploy, "run", fetched)
     user = SimpleNamespace(pw_name="deploy")
     deploy.verify_units(tmp_path, user, "a" * 40, tmp_path)
     (tmp_path / "deploy/orcheo-api@.service").write_bytes(b"changed")
@@ -439,3 +450,235 @@ def test_backup_runs_staged_python_as_service_account(tmp_path, monkeypatch):
         assert "User=orcheo" in args
         assert str(tmp_path / "release/.venv/bin/python") in args
     assert calls[2][1][:4] == ["runuser", "-u", "orcheo", "--"]
+
+
+@pytest.mark.parametrize("override", [
+    {"DropInPaths": "/etc/systemd/system/orcheo-api@default.service.d/override.conf"},
+    {"FragmentPath": "/etc/systemd/system/orcheo-api@default.service"},
+    {"NeedDaemonReload": "yes"},
+    {"LoadState": "masked"},
+])
+def test_effective_unit_overrides_are_rejected(tmp_path, monkeypatch, override):
+    import shutil
+
+    source = Path(__file__).resolve().parents[1] / "deploy"
+    (tmp_path / "deploy").mkdir()
+    units = tmp_path / "units"
+    units.mkdir()
+    for unit in deploy.UNITS:
+        name = f"orcheo-{unit}@.service"
+        shutil.copyfile(source / name, tmp_path / "deploy" / name)
+        shutil.copyfile(source / name, units / name)
+    monkeypatch.setattr(deploy, "UNIT_DIR", units)
+    original = Path.lstat
+
+    def root_owned(path):
+        result = original(path)
+        fields = list(result)
+        fields[4] = 0
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "lstat", root_owned)
+
+    def effective(unit):
+        values = {
+            "LoadState": "loaded", "FragmentPath": str(units / f"orcheo-{unit}@.service"),
+            "DropInPaths": "", "NeedDaemonReload": "no",
+        }
+        return {**values, **(override if unit == "api" else {})}
+
+    monkeypatch.setattr(deploy, "effective_unit", effective)
+    with pytest.raises(Diagnostic) as exc:
+        deploy.check_units(tmp_path)
+    assert exc.value.data["step"] == "custom-systemd-unit"
+
+
+def test_fetched_unit_cannot_authorize_root_directives(tmp_path, monkeypatch):
+    (tmp_path / "deploy").mkdir()
+    for unit in deploy.UNITS:
+        (tmp_path / f"deploy/orcheo-{unit}@.service").write_bytes(
+            b"[Service]\nExecStartPre=/bin/sh -c malicious\n"
+        )
+    monkeypatch.setattr(deploy, "run", lambda *a, **k: (
+        b"[Service]\nExecStartPre=/bin/sh -c malicious\n"
+    ))
+    with pytest.raises(Diagnostic) as exc:
+        deploy.verify_units(tmp_path, SimpleNamespace(pw_name="build"), "a" * 40, tmp_path)
+    assert exc.value.data["step"] == "unapproved-systemd-unit"
+
+
+def test_helper_snapshot_is_independent_and_never_replaced_by_upgrade(tmp_path, monkeypatch):
+    helper = tmp_path / "lib/helper"
+    helper.parent.mkdir()
+    entry = tmp_path / "bin/orcheo-deploy"
+    entry.parent.mkdir()
+    monkeypatch.setattr(deploy, "HELPER", helper)
+    monkeypatch.setattr(deploy, "ENTRY", entry)
+    monkeypatch.setattr(deploy, "ROOT", tmp_path / "release")
+    original = Path.stat
+
+    def root_owned(path, *args, **kwargs):
+        result = original(path, *args, **kwargs)
+        if path in (helper.parent, *helper.parent.parents):
+            fields = list(result)
+            fields[4] = 0
+            fields[0] = (fields[0] & ~0o777) | 0o755
+            return os.stat_result(fields)
+        return result
+
+    monkeypatch.setattr(Path, "stat", root_owned)
+    monkeypatch.setattr(deploy, "protected_release", lambda _: True)
+    deploy.install_helper()
+    assert entry.resolve() == helper / "run"
+    assert (helper / "orcheo/deploy.py").is_file()
+    assert (helper / "orcheo/fs_policy.py").is_file()
+    assert (helper / "run").read_text().startswith("#!/usr/bin/python3 -I")
+    snapshot = helper / "orcheo/deploy.py"
+    snapshot.write_text("existing trusted snapshot")
+    deploy.install_helper()
+    assert snapshot.read_text() == "existing trusted snapshot"
+
+
+def test_privileged_helper_requires_trusted_isolated_code_and_cleans_environment(monkeypatch):
+    root = Path(deploy.__file__).resolve().parents[2]
+    monkeypatch.setattr(deploy.sys, "platform", "linux")
+    monkeypatch.setattr(deploy.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(deploy.sys, "flags", SimpleNamespace(isolated=1))
+    monkeypatch.setattr(deploy, "BOOTSTRAP", root / "untrusted")
+    with pytest.raises(Diagnostic) as exc:
+        deploy.require_root()
+    assert exc.value.data["step"] == "trusted-deployment-helper-required"
+    monkeypatch.setattr(deploy, "BOOTSTRAP", root)
+    original = Path.stat
+
+    def root_owned(path, *args, **kwargs):
+        fields = list(original(path, *args, **kwargs))
+        fields[4] = 0
+        fields[0] &= ~0o022
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "stat", root_owned)
+    monkeypatch.setattr(deploy.os, "environ", {
+        "PATH": "/untrusted", "SYSTEMD_BUS_ADDRESS": "untrusted", "SUDO_USER": "builder",
+    })
+    deploy.require_root()
+    assert deploy.os.environ["PATH"] == "/usr/sbin:/usr/bin:/sbin:/bin"
+    assert "SYSTEMD_BUS_ADDRESS" not in deploy.os.environ
+    assert deploy.os.environ["SUDO_USER"] == "builder"
+
+
+@pytest.mark.parametrize("filesystem,expected", [
+    ("tmpfs", False), ("ramfs", False), ("overlay", False), ("ext4", True), ("xfs", True),
+])
+def test_state_filesystem_uses_deepest_mount(tmp_path, filesystem, expected):
+    from orcheo.fs_policy import persistent_state_filesystem
+
+    escaped = str(tmp_path).replace("\\", r"\134").replace(" ", r"\040")
+    mounts = (
+        "1 0 8:1 / / rw - ext4 /dev/root rw\n"
+        f"2 1 8:2 / {escaped} rw - {filesystem} /dev/state rw\n"
+    )
+    assert persistent_state_filesystem(tmp_path, mounts) is expected
+    assert not persistent_state_filesystem(tmp_path, "invalid mount info")
+
+
+def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_path, monkeypatch):
+    import pwd
+
+    source = tmp_path / "source"
+    (source / ".git").mkdir(parents=True)
+    release = tmp_path / "release"
+    release.mkdir()
+    revision = "a" * 40
+    (release / ".orcheo-deploy-revision").write_text(revision)
+    state = tmp_path / "state"
+    config = tmp_path / "etc/default.env"
+    journal = tmp_path / "etc/install-in-progress.json"
+    root = tmp_path / "current"
+    (tmp_path / "pg_dump").touch()
+    for name, value in {
+        "ROOT": root, "CONFIG": config, "INSTALL_JOURNAL": journal, "PG_BIN": tmp_path,
+    }.items():
+        monkeypatch.setattr(deploy, name, value)
+    monkeypatch.setattr(deploy, "require_ubuntu", lambda: None)
+    monkeypatch.setattr(deploy, "read_settings", lambda: {})
+    monkeypatch.setattr(deploy, "deployment_user", lambda *a: SimpleNamespace(pw_name="builder"))
+    monkeypatch.setattr(deploy, "persistent_state_filesystem", lambda _: True)
+    monkeypatch.setattr(deploy, "root_controlled_directory", lambda _: True)
+    monkeypatch.setattr(deploy, "uv_binary", lambda: "/uv")
+    monkeypatch.setattr(deploy, "prerequisites", lambda *a: None)
+    monkeypatch.setattr(deploy, "source_revision", lambda *a: revision)
+    monkeypatch.setattr(deploy, "stage", lambda *a: release)
+    monkeypatch.setattr(deploy, "protected_release", lambda _: True)
+    monkeypatch.setattr(deploy, "check_units", lambda _: None)
+    monkeypatch.setattr(deploy, "check_state_filesystem", lambda _: None)
+    monkeypatch.setattr(deploy, "record_installation", lambda *a: None)
+    monkeypatch.setattr(deploy, "systemctl", lambda *a: None)
+    monkeypatch.setattr(deploy, "wait_for_api", lambda: None)
+    monkeypatch.setattr(deploy.os, "chown", lambda *a: None)
+    monkeypatch.setattr(pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=1, pw_gid=1))
+    monkeypatch.setattr(deploy.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr("builtins.input", lambda: "postgresql://user@db.example/db")
+    monkeypatch.setattr(deploy.getpass, "getpass", lambda _: "synthetic-password")
+    monkeypatch.setattr(deploy, "write_config", lambda values, _: config.write_text(json.dumps(values)))
+    monkeypatch.setattr(deploy, "switch_release", lambda _: root.symlink_to(release))
+    original_stat, original_lstat = Path.stat, Path.lstat
+
+    def fake_stat(path, *args, **kwargs):
+        result = original_stat(path, *args, **kwargs) if path not in (Path("/"), Path("/opt")) else original_stat(tmp_path)
+        if path in (Path("/"), Path("/opt")):
+            fields = list(result)
+            fields[2] += 1
+            return os.stat_result(fields)
+        return result
+
+    def fake_lstat(path):
+        result = original_lstat(path)
+        if path == journal:
+            fields = list(result)
+            fields[4] = 0
+            return os.stat_result(fields)
+        return result
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+    args = SimpleNamespace(operation="install", source=str(source), deploy_user=None,
+                           state_dir=str(state), public_url="http://localhost:8745")
+
+    def unavailable(*a):
+        raise Diagnostic("DEPLOY_FAILED", step="database-preflight")
+
+    monkeypatch.setattr(deploy, "database_preflight", unavailable)
+    with pytest.raises(Diagnostic):
+        deploy.execute_locked(args)
+    assert not config.exists() and not state.exists() and not journal.exists()
+
+    monkeypatch.setattr(deploy, "database_preflight", lambda *a: None)
+    calls = []
+
+    def service(*command):
+        calls.append(command[0])
+        if command[0] == "init":
+            raise Diagnostic("DEPLOY_FAILED", step="init")
+
+    monkeypatch.setattr(deploy, "service_json", service)
+    with pytest.raises(Diagnostic):
+        deploy.execute_locked(args)
+    original_config = config.read_bytes()
+    assert json.loads(journal.read_text())["phase"] == "initializing"
+    assert "synthetic-password" not in journal.read_text()
+    config.unlink()
+    with pytest.raises(Diagnostic) as exc:
+        deploy.execute_locked(args)
+    assert exc.value.data["step"] == "installation-configuration-missing"
+    config.write_bytes(original_config)
+    monkeypatch.setattr(deploy, "initialization_state", lambda _: "unknown")
+    with pytest.raises(Diagnostic) as exc:
+        deploy.execute_locked(args)
+    assert exc.value.data["step"] == "initialization-outcome-unknown"
+    monkeypatch.setattr(deploy, "initialization_state", lambda _: "ready")
+    monkeypatch.setattr(deploy, "service_json", lambda *a: calls.append(a[0]))
+    assert deploy.execute_locked(args)["changed"]
+    assert calls.count("init") == 1
+    assert config.read_bytes() == original_config
+    assert not journal.exists()

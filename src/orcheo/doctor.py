@@ -23,6 +23,7 @@ from urllib.request import ProxyHandler, build_opener
 
 from . import __version__, bundled
 from .core import Diagnostic, parse_json
+from .fs_policy import persistent_state_filesystem
 
 BWRAP = "/usr/bin/bwrap"
 # Kernel settings that decide whether an unprivileged user may create the
@@ -432,6 +433,13 @@ def check_state_volume(report, path, data_directory=None, application_directory=
             "STATE_VOLUME_NOT_WRITABLE",
             "Give the service account write access to ORCHEO_STATE_DIR, including "
             "its lock files.",
+            path=str(path),
+        )
+    if not persistent_state_filesystem(directory):
+        return report.add(
+            "state volume", "fail", "STATE_VOLUME_NOT_INDEPENDENT",
+            "Mount state on a supported persistent filesystem (ext4, XFS, Btrfs, "
+            "ZFS or F2FS). Memory and overlay filesystems cannot hold history.",
             path=str(path),
         )
     if data_directory is False:

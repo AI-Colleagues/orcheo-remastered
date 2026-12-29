@@ -9,22 +9,28 @@ database. It installs a local Redis broker for a new workspace. The
 sections cover custom units and multiple workspaces.
 
 On a fresh host, mount the persistent state volume at `/mnt/orcheo-state`
-first. The installer creates its `workspace` directory. Clone the repository
-as the user who will have GitHub access for future upgrades.
+first. The installer creates its `workspace` directory. Provision
+`/opt/orcheo-bootstrap` from an independently verified, reviewed release
+artifact. Keep the bootstrap and all its parent directories owned by root and
+unwritable by other users. It must contain `deploy/orcheo-deploy.py` and
+`src/orcheo/`. Do not run a user writable checkout as root. Clone the
+repository separately as the user who will have GitHub access for upgrades.
 
 ```sh
 sudo apt update
 sudo apt install -y git python3
 git clone git@github.com:AI-Colleagues/orcheo-remastered.git ~/orcheo-src
 cd ~/orcheo-src
-sudo python3 deploy/orcheo-deploy.py install
+sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py \
+  install --source "$HOME/orcheo-src" --deploy-user "$(id -un)"
 ```
 
-The helper finds the checkout automatically. Use `--source /path/to/checkout`
-to select another checkout and `--state-dir /path/to/workspace` to choose
+Use `--source /path/to/checkout` to select another deployment checkout and
+`--state-dir /path/to/workspace` to choose
 another state directory. The state directory stores Orcheo's history head
 and lock files. Keep it on a persistent volume independent of the database
-so a database restore cannot also roll back the history head.
+so a database restore cannot also roll back the history head. The parent
+directory must be owned by root and unwritable by other users.
 
 The installer asks for a PostgreSQL session URL and password. For Supabase,
 use the direct or session pooler URL on port 5432, for example
@@ -44,7 +50,8 @@ The helper does not configure a public proxy.
 The state filesystem must be independent of the system disk, application
 filesystem and database. Mount it persistently before installation and exclude
 it from database backups and host snapshots. The installer and doctor reject
-state on the system or application filesystem. They reject local and unresolved
+state on the system or application filesystem and require ext2, ext3, ext4,
+XFS, Btrfs, ZFS or F2FS. They reject memory and overlay filesystems and local and unresolved
 database endpoints, including Unix sockets, loopback addresses and host names
 resolving to a local interface. A local proxy or container can expose a path
 from another filesystem namespace. Connect directly to a separate database
@@ -63,30 +70,59 @@ The upgrade fetches `origin/main` from the saved checkout as the deployment
 user. It stages the release and Chromium, verifies a PostgreSQL backup under
 `/var/backups/orcheo`, pauses execution, migrates, checks compatibility and
 starts the services. The previous release is retained. The helper seals each
-build into root owned files and checks the systemd units against the fetched
-commit. It runs database backup code as the service account and installs
+build into root owned files. It checks systemd units against its reviewed
+policy and rejects instance units, drop-ins and pending systemd reloads.
+It runs database backup code as the service account and installs
 Chromium system packages with apt. The Git user must have access to the
 repository. If SSH authentication relies on an agent,
 preserve only `SSH_AUTH_SOCK` through sudo if your sudo policy permits it.
 
-To adopt an existing installation after the helper has been merged into
-`main`, clone the repository and run the following once.
+To adopt an existing installation, provision the trusted bootstrap and clone
+the deployment checkout as above, then run:
 
 ```sh
 cd ~/orcheo-src
-sudo python3 deploy/orcheo-deploy.py upgrade
+sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py \
+  upgrade --source "$HOME/orcheo-src" --deploy-user "$(id -un)"
 ```
 
 The helper supports the standard units and one `default` workspace. It preserves
 the existing environment file and keys. A previous `/opt/orcheo` directory is
 renamed under `/opt/orcheo-before-<timestamp>` when switching releases. It
 stops if it finds custom unit files or additional workspace environment files.
+The installed `orcheo-deploy` entry runs a root owned snapshot under
+`/usr/local/lib/orcheo-deploy` with isolated system Python. Upgrades never
+replace that helper from the fetched release. Privileged commands from the
+application environment are refused. To update the helper or its unit policy,
+have an administrator review and provision a new trusted bootstrap. With no
+deployment running, preserve the old helper directory, move it aside, then run
+the new bootstrap's upgrade command above. It installs the new snapshot after
+the upgrade succeeds. Keep the old snapshot until the new helper works.
 If an upgrade fails after pausing, inspect `status` and `doctor`, then follow
 [Runtime and server updates](#runtime-and-server-updates) to recover. Check
 the workspace state before resuming. Do not restore a database backup merely
 to undo a migration. An incomplete or unprotected staging directory is retained for inspection.
 The helper builds a fresh release on retry. Inspect and remove abandoned
 directories after confirming no service uses them.
+
+### Resume a failed installation
+
+The installer checks database connectivity, endpoint independence and the
+absence of an existing Orcheo schema before writing the configuration or
+creating the state directory. Correct a failed preflight and repeat the
+install command. Once preparation starts, a root owned journal at
+`/etc/orcheo/install-in-progress.json` records the release and state path.
+Repeat the same install command to resume with the original keys and data.
+If the helper has not yet been installed, use the bootstrap command above.
+
+If initialization lost its reply, the helper reads the database head, state
+head and operator grant. It continues when they agree, retries when both
+stores are empty, and stops when the outcome is uncertain. In that case keep
+the configuration, journal and state intact. Inspect the database and state
+using the [restore checklist](#restore-checklist) and a verified
+backup before taking corrective action. Do not delete the journal or initialize
+the workspace again to bypass the check. If systemd reports a pending reload,
+inspect the installed units and drop-ins before reloading and retrying.
 
 ### Migrate an existing state directory
 

@@ -55,8 +55,9 @@ For a single workspace on Ubuntu 24.04, the
 [quick deployment commands](deploy/README.md#quick-deployment) install and
 upgrade Orcheo with a Supabase connection. Mount a separate persistent state
 filesystem first; the installer defaults to `/mnt/orcheo-state/workspace`.
-From a checkout, run `sudo python3 deploy/orcheo-deploy.py install`. After
-installation, use `sudo orcheo-deploy status`, `doctor` or `upgrade`.
+Provision the trusted bootstrap at `/opt/orcheo-bootstrap` as described in
+the operator guide, then run its installer with a separate deployment checkout.
+After installation, use `sudo orcheo-deploy status`, `doctor` or `upgrade`.
 Existing hosts should follow the [state migration guide](deploy/README.md#migrate-an-existing-state-directory)
 before upgrading if state is on the system disk.
 

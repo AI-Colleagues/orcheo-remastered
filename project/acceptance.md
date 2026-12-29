@@ -483,6 +483,10 @@ covers two-actor access, signed cancellation and the workspace pause fence.
 
 ## ORCH-139 · Deployment review follow-up
 
+The [recovery and trust verification](evidence/orch-139-recovery-2026-12-29.md)
+records the latest synthetic checks, physical restore results and remaining
+Ubuntu deployment limits.
+
 The subsequent namespace review and its verification limits are recorded in
 [the 2026-12-29 follow-up](evidence/orch-139-namespace-2026-12-29.md).
 

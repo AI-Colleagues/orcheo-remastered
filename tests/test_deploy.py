@@ -454,6 +454,74 @@ def test_progress_does_not_write_to_json_stdout(capsys):
     assert captured.err == "Installing synthetic dependency\n"
 
 
+def test_package_steps_report_only_fixed_progress(tmp_path, monkeypatch, capsys):
+    original_run = deploy.run
+    original_exists = Path.exists
+    calls = []
+
+    def exists(path):
+        if str(path).startswith(("/usr/lib/postgresql/", "/usr/share/postgresql-common/",
+                                "/etc/apt/sources.list.d/pgdg")):
+            return False
+        return original_exists(path)
+
+    def synthetic_run(step, args, **kwargs):
+        calls.append((step, kwargs.get("message")))
+        # Exercise the real progress path without running package commands.
+        return original_run(step, [sys.executable, "-c", "print('private-output')",
+                                   "private-argument"], message=kwargs.get("message"))
+
+    monkeypatch.setattr(Path, "exists", exists)
+    monkeypatch.setattr(deploy, "UV", tmp_path / "uv/bin/uv")
+    monkeypatch.setattr(deploy, "uv_binary", lambda: None)
+    monkeypatch.setattr(deploy, "run", synthetic_run)
+    monkeypatch.setattr(deploy, "systemctl", lambda *args: None)
+    def execute(args):
+        deploy.prerequisites(installing=True)
+        return {"changed": True}, [], 0
+
+    monkeypatch.setattr(deploy, "execute", execute)
+    monkeypatch.setattr(sys, "argv", ["orcheo-deploy", "install"])
+    assert deploy.standalone_main() == 0
+    captured = capsys.readouterr()
+    assert [step for step, _ in calls] == [
+        "apt update", "install prerequisites", "install PostgreSQL package tools",
+        "configure PostgreSQL packages", "update PostgreSQL packages",
+        "install PostgreSQL client", "create uv environment", "install uv",
+    ]
+    assert all(message for _, message in calls)
+    assert json.loads(captured.out) == {
+        "ok": True, "version": 1, "data": {"changed": True}, "diagnostics": [],
+    }
+    assert all(message in captured.err for _, message in calls)
+    assert "private-argument" not in captured.err
+    assert "private-output" not in captured.err
+
+
+def test_long_package_step_emits_heartbeat_without_command_details(monkeypatch, capsys):
+    class SlowProcess:
+        returncode = 0
+        attempts = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def communicate(self, **kwargs):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise deploy.subprocess.TimeoutExpired("private-command", 30)
+            return b"private-output", None
+
+    monkeypatch.setattr(deploy.subprocess, "Popen", lambda *a, **k: SlowProcess())
+    assert deploy.run("synthetic", ["private-command"], message="Updating packages") == b"private-output"
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "Updating packages\nUpdating packages (still running)\n"
+
+
 def test_fetched_unit_cannot_authorize_root_directives(tmp_path, monkeypatch):
     (tmp_path / "deploy").mkdir()
     for unit in deploy.UNITS:

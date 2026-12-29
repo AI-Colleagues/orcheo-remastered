@@ -175,7 +175,8 @@ path. Inspect `systemctl show orcheo-api@default -p FragmentPath -p DropInPaths 
 global or unit overrides can weaken the supplied sandbox and resource limits.
 Only after reviewing dependencies, remove or adjust the unapproved override,
 run `sudo systemctl daemon-reload`, and retry. Do not disable the helper's
-hardening checks. Package, dependency and Chromium progress appears on stderr;
+hardening checks. Package, PostgreSQL, uv, dependency and Chromium progress
+appears on stderr, with a message every 30 seconds during long commands;
 the final JSON result remains on stdout.
 
 To adopt an existing installation, provision the trusted bootstrap and clone

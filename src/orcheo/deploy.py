@@ -224,8 +224,10 @@ def prerequisites(installing):
     postgres_client(17)
     if not uv_binary():
         UV.parent.parent.parent.mkdir(parents=True, exist_ok=True)
-        run("create uv environment", ["/usr/bin/python3.12", "-m", "venv", UV.parents[1]])
-        run("install uv", [UV.parents[1] / "bin/python", "-m", "pip", "install", "uv"])
+        run("create uv environment", ["/usr/bin/python3.12", "-m", "venv", UV.parents[1]],
+            message="Creating the uv environment")
+        run("install uv", [UV.parents[1] / "bin/python", "-m", "pip", "install", "uv"],
+            message="Installing uv")
     if installing:
         systemctl("enable", "--now", "redis-server")
 
@@ -239,15 +241,17 @@ def postgres_client(major):
     if not script.exists():
         run("install PostgreSQL package tools", [
             *env, "apt-get", "install", "-y", "postgresql-common",
-        ])
+        ], message="Installing PostgreSQL package tools")
     if not Path("/etc/apt/sources.list.d/pgdg.sources").exists() and not Path(
         "/etc/apt/sources.list.d/pgdg.list"
     ).exists():
-        run("configure PostgreSQL packages", [script], input=b"\n")
-    run("update PostgreSQL packages", [*env, "apt-get", "update"])
+        run("configure PostgreSQL packages", [script], input=b"\n",
+            message="Configuring PostgreSQL packages")
+    run("update PostgreSQL packages", [*env, "apt-get", "update"],
+        message="Updating PostgreSQL package lists")
     run("install PostgreSQL client", [
         *env, "apt-get", "install", "-y", f"postgresql-client-{major}",
-    ])
+    ], message="Installing the PostgreSQL client")
     return directory
 
 

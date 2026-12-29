@@ -1456,7 +1456,9 @@ It checks the systemd manager and the unit search paths before installing
 packages or staging a release, including global drop-ins for absent templates.
 The diagnostic identifies the unit and conflicting paths without reading their
 contents. The helper repeats verification against the staged units before
-switching. Long operations report fixed progress messages on stderr; stdout
+switching. Package setup, PostgreSQL repository and client installation, uv
+bootstrap, locked dependency sync and Chromium installation report fixed progress
+messages on stderr, with a heartbeat every 30 seconds while a command runs; stdout
 contains the final JSON envelope. A successful install returns console access
 and secure token retrieval instructions without returning credentials.
 The helper snapshot uses isolated system Python and is never updated from a

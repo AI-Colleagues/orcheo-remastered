@@ -885,10 +885,22 @@ the recorded tools of a remote connection. With administer permission, use
 The add tool detects the sign-in method by default. Supply `auth` as
 `oauth` or `token` to declare a connection without contacting it, then
 complete sign-in in the console. Never pass credentials through MCP.
-New connection URLs cannot contain a query, fragment or user information.
-This also applies to the console and `connections apply`. Existing connection
-views omit URL queries. If an earlier URL contained a credential, rotate it and
-replace the connection with a query-free URL.
+New connection URLs cannot contain fragments or user information. Query options
+are accepted only for these hosted endpoints:
+
+- `https://mcp.cloudflare.com/mcp?codemode=false` disables Code Mode.
+- `https://mcp.supabase.com/mcp?features=database&project_ref=abcdefghijklmnopqrst&read_only=true`
+  selects the database feature and read only mode. Replace the example project
+  reference with your 20 character lowercase letter or digit project reference.
+  Each of these three options is optional and may appear once.
+
+Use the same URLs in the console, MCP or `connections apply`. Other options,
+including tokens and `skip_elicitations`, are refused. Reviewed options are
+shown in connection views and sorted for identity. Changing options requires
+a new connection and revision; sign in separately and review its tool policy.
+OAuth requests use the full scoped URL. Scoped connections refuse redirects
+that change the path or query. Views omit unreviewed legacy queries. Rotate
+any credentials previously included in a URL and replace that connection.
 Use `update_remote_connection`, `refresh_remote_connection`,
 `disconnect_remote_connection` and `remove_remote_connection` to manage it.
 For changes that block revisions, review a `dry_run` and pass its

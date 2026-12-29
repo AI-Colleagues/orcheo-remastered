@@ -812,7 +812,7 @@ def list_connection_tools(server, args, cancelled):
     "administer",
     "Contact a remote MCP server to identify its sign-in method and suggest a "
     "package name. This does not add a connection.",
-    {"url": {"type": "string", "minLength": 1, "description": "Server URL without a query, fragment or credentials."}},
+    {"url": {"type": "string", "minLength": 1, "description": "Server URL; only reviewed provider options are accepted. No credentials or fragments."}},
     ["url"],
     changes(destructive=False, idempotent=True, open_world=True),
 )
@@ -830,7 +830,7 @@ def probe_remote_server(server, args, cancelled):
     "connection without contacting the server. A person must then sign in or "
     "enter the token in the console. Never pass credentials here.",
     {
-        "url": {"type": "string", "minLength": 1, "description": "Server URL without a query, fragment or credentials."},
+        "url": {"type": "string", "minLength": 1, "description": "Server URL; only reviewed provider options are accepted. No credentials or fragments."},
         "package": {"type": "string", "minLength": 1},
         "alias": {"type": "string", "minLength": 1},
         "auth": {"type": "string", "enum": ["oauth", "token"]},

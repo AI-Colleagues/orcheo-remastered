@@ -140,11 +140,47 @@ def check_url(url, *, code="INVALID_REMOTE_URL"):
 
 
 def check_connection_url(url):
-    """Connection URLs are returned to readers, so they cannot carry queries."""
+    """Accept only reviewed, nonsecret options on exact hosted MCP endpoints."""
     parts = check_url(url)
-    if "?" in url or "#" in url:
+    if "#" in url or any(ord(c) < 32 or ord(c) == 127 for c in url):
         raise Diagnostic("INVALID_REMOTE_URL")
+    if "?" in url:
+        # Match the raw spelling too: encoded names, duplicate keys and alternate
+        # paths must never acquire the privileges of a reviewed URL.
+        host = parts.hostname.lower()
+        if (
+            parts.scheme != "https"
+            or parts.netloc.lower() not in (host, host + ":443")
+            or parts.path != "/mcp"
+            or host not in ("mcp.cloudflare.com", "mcp.supabase.com")
+        ):
+            raise Diagnostic("INVALID_REMOTE_URL")
+        options = {}
+        for pair in parts.query.split("&"):
+            key, separator, value = pair.partition("=")
+            if not separator or key in options:
+                raise Diagnostic("INVALID_REMOTE_URL")
+            if host == "mcp.cloudflare.com":
+                valid = key == "codemode" and value == "false"
+            else:
+                valid = (
+                    (key == "project_ref" and re.fullmatch(r"[a-z0-9]{20}", value))
+                    or (key == "features" and value == "database")
+                    or (key == "read_only" and value == "true")
+                )
+            if not valid:
+                raise Diagnostic("INVALID_REMOTE_URL")
+            options[key] = value
     return parts
+
+
+def canonical_connection_url(url):
+    """One identity for a reviewed option set, preserving query-free URLs."""
+    parts = check_connection_url(url)
+    if not parts.query:
+        return url
+    query = "&".join(sorted(parts.query.split("&")))
+    return urlunsplit((parts.scheme, parts.hostname.lower(), parts.path, query, ""))
 
 
 def this_host(host):
@@ -1113,6 +1149,10 @@ class HTTPSession:
         else:
             path = location if location.startswith("/") else None
         if not path:
+            raise Diagnostic("MCP_REDIRECT_REFUSED", status=response.status)
+        # A query may select a project or restrict tools. Never follow a
+        # redirect that can discard or replace those restrictions.
+        if self.parts.query and path != target(self.parts):
             raise Diagnostic("MCP_REDIRECT_REFUSED", status=response.status)
         return path
 

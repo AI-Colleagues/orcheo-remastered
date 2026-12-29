@@ -487,7 +487,7 @@ class Remotes:
             if client["kind"] == "stalwart":
                 p = stalwart.profile(self.workspace, client["mailbox"])
             else:
-                resolver = stalwart.default_profile if client.get("defaults") == 2 else stalwart.enrollment_profile
+                resolver = stalwart.default_profile if client.get("defaults") in (2, 3) else stalwart.enrollment_profile
                 p = resolver(self.workspace, client["issuer"])
             if digest(p) != client["policy"] or p["clientId"] != client["id"]:
                 stalwart.denied()
@@ -1030,7 +1030,7 @@ class Remotes:
 
         self.person(token)
         issuer = _origin(issuer)
-        p = stalwart.default_profile(self.workspace, issuer)
+        policy = stalwart.discovery_policy(self.workspace, issuer)
         self.callback_url()
         if self.cipher is None:
             raise Diagnostic("CREDENTIAL_KEY_REQUIRED", exit_code=1)
@@ -1047,8 +1047,9 @@ class Remotes:
                 "auth": "oauth", "enabled": True, "disabledTools": [],
                 "timeout": DEFAULT_TIMEOUT, "policyVersion": new_id(),
                 "directMailbox": {"workspaceId": self.workspace, "mailboxId": "mbx_" + new_id(),
-                                  "policy": digest(p), "enrollment": new_id()},
-                "stalwartEnrollment": {"issuer": issuer, "defaults": 2},
+                                  "policy": policy,
+                                  "enrollment": new_id()},
+                "stalwartEnrollment": {"issuer": issuer, "defaults": 3},
             }
             conn.execute("INSERT INTO connections VALUES (%s,%s,%s)",
                          (self.workspace, record["id"], Jsonb(record)))
@@ -1334,7 +1335,7 @@ class Remotes:
                 "authorization_response_iss_parameter_supported": True,
             }
             if "stalwartEnrollment" in record:
-                resolver = (stalwart.default_profile if record["stalwartEnrollment"].get("defaults") == 2
+                resolver = (stalwart.default_profile if record["stalwartEnrollment"].get("defaults") in (2, 3)
                             else stalwart.enrollment_profile)
                 policy = resolver(self.workspace, issuer)
                 client = {"kind": "stalwart-enrollment", "id": policy["clientId"],
@@ -1537,8 +1538,11 @@ class Remotes:
                         with self.storage.transaction() as (conn, _, _):
                             current = self.remote(conn, connection_id)
                         p = stalwart.checked(current, self.workspace)
+                        expected_policy = (digest(stalwart.default_profile(self.workspace, p["issuer"]))
+                                           if current["stalwartEnrollment"].get("defaults") == 3
+                                           else current["directMailbox"]["policy"])
                         if (p["issuer"] != pending["issuer"]
-                                or current["directMailbox"]["policy"] != pending["client"]["policy"]):
+                                or expected_policy != pending["client"]["policy"]):
                             stalwart.denied()
                     if (len(tokens["access"]) > 8192 or any(
                         ord(c) < 33 or ord(c) > 126 for c in tokens["access"]
@@ -1673,6 +1677,33 @@ class Remotes:
         connection_id = row["connection_id"]
         with self.refresh_lock(connection_id):
             previous = self.existing(connection_id)
+            endpoints = None
+            observed = None
+            observed_address = None
+            if accept:
+                # Read the session-bound confirmation first. Discovery uses only
+                # the verified address, outside the workspace transaction.
+                with self.storage.transaction() as (conn, _, _):
+                    self.service.authorize(conn, token, "administer")
+                    row = conn.execute(
+                        "SELECT sealed FROM remote_sign_ins WHERE workspace_id=%s AND state_hash=%s "
+                        "AND connection_id=%s AND binding=%s AND consumed IS NULL "
+                        "AND expires > clock_timestamp()",
+                        (self.workspace, hashed(confirmation), connection_id, binding),
+                    ).fetchone()
+                    if not row:
+                        raise conflict("SIGN_IN_EXPIRED")
+                    staged = self.unseal(row["sealed"])
+                    observed = self.remote(conn, connection_id)
+                    if (staged.get("kind") != "stalwart-confirmation" or not observed.get("enabled")
+                            or "stalwartEnrollment" not in observed
+                            or "address" in observed["stalwartEnrollment"] or observed.get("stalwartSubject")):
+                        raise conflict("SIGN_IN_STATE_MISMATCH")
+                    stalwart.checked(observed, self.workspace)
+                    observed_address = staged["address"]
+                if observed["stalwartEnrollment"].get("defaults") == 3:
+                    endpoints = stalwart.discover_endpoints(
+                        self.workspace, observed["url"], staged["address"])
             with self.storage.transaction(write=True) as (conn, _, _):
                 actor = self.service.authorize(conn, token, "administer")
                 row = conn.execute(
@@ -1687,15 +1718,25 @@ class Remotes:
                 if staged.get("kind") != "stalwart-confirmation":
                     raise conflict("SIGN_IN_EXPIRED")
                 record = self.remote(conn, connection_id)
+                if observed is not None and record != observed:
+                    raise conflict("SIGN_IN_STATE_MISMATCH")
                 if (not record.get("enabled") or "stalwartEnrollment" not in record
                         or "address" in record["stalwartEnrollment"] or record.get("stalwartSubject")):
                     raise conflict("SIGN_IN_STATE_MISMATCH")
                 stalwart.checked(record, self.workspace)
+                if record["stalwartEnrollment"].get("defaults") == 3 and accept:
+                    if endpoints is None or staged["address"] != observed_address:
+                        raise conflict("SIGN_IN_STATE_MISMATCH")
                 conn.execute("DELETE FROM remote_sign_ins WHERE workspace_id=%s AND state_hash=%s",
                              (self.workspace, hashed(confirmation)))
                 if accept:
+                    if endpoints is not None:
+                        record = {**record, "directMailbox": {
+                            **record["directMailbox"], "policy": stalwart.discovery_policy(
+                                self.workspace, record["url"], endpoints)}}
                     record = {**record, "stalwartEnrollment": {
-                        **record["stalwartEnrollment"], "address": staged["address"]},
+                        **record["stalwartEnrollment"], "address": staged["address"],
+                        **({"endpoints": endpoints} if endpoints is not None else {})},
                         "directMailbox": {**record["directMailbox"],
                                           "mailboxId": "mbx_" + staged["subject"][:32]},
                         "stalwartSubject": staged["subject"]}

@@ -1728,12 +1728,30 @@ bind exact arguments and recipients to the approval; scheduling follows the
 same permissions. Generic remote MCP discovery continues to use upstream
 catalogs and connection restrictions.
 
-The default endpoints use the issuer hostname with certificate-verified IMAP
-TLS on 993 and SMTP STARTTLS on 587. `ORCHEO_STALWART_ENDPOINTS` supplies
-optional workspace and issuer specific endpoint overrides. Fields merge
-individually with defaults. The profile digest is pinned to the connection.
+New enrollments discover mail settings after the administrator confirms the
+UserInfo address. The issuer is not assumed to be a mail listener. Orcheo
+requests Stalwart's Mozilla autoconfig document over verified HTTPS at
+`autoconfig.<mail-domain>/mail/config-v1.1.xml`, then the domain's
+`/.well-known/autoconfig/mail/config-v1.1.xml` if unavailable. The verified
+address is the only query parameter; no OAuth credentials are sent to discovery.
+Redirects are not followed. The bounded XML parser accepts secure IMAP and
+SMTP settings, prefers implicit TLS when both secure modes are advertised,
+and rejects ambiguous settings within the preferred mode. Stalwart's format
+advertises password authentication; Orcheo separately binds the verified
+OAuth subject and uses XOAUTH2 over verified TLS.
+
+The administrator can supply workspace and issuer specific
+`ORCHEO_STALWART_ENDPOINTS` overrides. An explicit host uses the protocol
+defaults (IMAP 993/SSL, SMTP 587/STARTTLS) for omitted fields; port and TLS
+overrides without a host apply to discovery. Private destinations require an
+explicit host and `allowPrivate`. Every DNS answer is checked at preflight
+and again when connecting; sockets connect to the checked address with TLS
+verification against the original hostname. Discovery failures leave the
+grant unusable. The confirmed endpoints and explicit configuration are pinned
+in the connection policy digest; execution does not rediscover them.
 Existing issuer enrollments retain their `ORCHEO_STALWART_POLICIES` restrictions
-and digest, and legacy mailbox profiles retain their configured client IDs,
+and digest, previous version 2 enrollments retain their original endpoint
+defaults and digest, and legacy mailbox profiles retain their configured client IDs,
 addresses and permissions. Migration creates a new connection and reviewed
 revisions. Connection cards show the confirmed address or a pending state.
 
@@ -3156,6 +3174,7 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | `SIGN_IN_STATE_MISMATCH` | Another session started this sign-in. |
 | `SIGN_IN_ISSUER_MISMATCH` | The answer doesn't name the authorization server that was asked. |
 | `SIGN_IN_FAILED` | The provider issued no usable tokens for the code. |
+| `STALWART_DISCOVERY_FAILED` | Verified mailbox settings were unavailable, ambiguous or unsafe. Check autoconfig or configure explicit endpoints and enroll again. |
 | `AUTHORIZATION_SERVER_UNAVAILABLE` | The authorization server's metadata couldn't be read. |
 | `PKCE_UNSUPPORTED` | The authorization server doesn't support PKCE with S256. |
 | `CLIENT_REGISTRATION_UNSUPPORTED` | The provider offers no way for Orcheo to register. |

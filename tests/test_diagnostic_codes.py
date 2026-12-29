@@ -17,7 +17,7 @@ NOT_CODES = {
     # Environment variables given to local servers
     "HOME", "LANG", "PATH", "PLAYWRIGHT_BROWSERS_PATH",
     # Deployment environment and operating system fields
-    "PGPASSWORD", "SUDO_USER", "VERSION_ID",
+    "PGPASSWORD", "SSH_AUTH_SOCK", "SUDO_USER", "VERSION_ID",
     # The file Playwright writes beside a browser it has installed
     "INSTALLATION_COMPLETE",
     # Command-line placeholders

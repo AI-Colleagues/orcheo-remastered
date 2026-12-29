@@ -35,3 +35,15 @@ Ubuntu systemd installation, actual mount isolation and a hosted Supabase
 connection were not exercised. Verify them on a disposable Ubuntu 24.04 host
 before deployment. The physical restore drill uses its own clusters; it does
 not verify the deployment helper on systemd.
+
+## Follow-up validation
+
+The helper now defers destination links until the copy walk completes and
+uses the system systemctl with a restricted environment. Regression tests
+cover a changing build tree and the status environment. The diagnostic
+inventory also recognizes `SSH_AUTH_SOCK` as an environment variable.
+
+The full synthetic suite passed 996 tests, with 348 skipped. The LangGraph
+check passed 9 tests, Ruff passed, and `git diff --check` passed. The previous
+CI acceptance run failed on the inventory entry; the next run must confirm
+the correction. Database and restore coverage remains as recorded above.

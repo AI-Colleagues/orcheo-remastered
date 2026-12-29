@@ -386,6 +386,52 @@ def test_sealing_rejects_hardlinks(tmp_path):
         deploy.seal_release(release, os.getuid())
 
 
+def test_sealing_rejects_source_link_swapped_to_directory(tmp_path, monkeypatch):
+    release = tmp_path / "release"
+    release.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (release / "escape").symlink_to(outside, target_is_directory=True)
+    fwalk = os.fwalk
+    swapped = []
+
+    def swap_after_root(build, **kwargs):
+        for item in fwalk(build, **kwargs):
+            yield item
+            if Path(item[0]) == build:
+                # The build user can retain a directory descriptor across rename.
+                link = build / "escape"
+                link.unlink()
+                link.mkdir()
+                (link / "root-created").write_text("payload")
+                swapped.append(True)
+
+    monkeypatch.setattr(deploy.os, "fwalk", swap_after_root)
+    with pytest.raises(Diagnostic, match="DEPLOY_FAILED"):
+        deploy.seal_release(release, os.getuid())
+    assert swapped
+    assert not (outside / "root-created").exists()
+
+
+def test_status_uses_trusted_systemctl_and_environment(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("SYSTEMD_BUS_ADDRESS", "unix:path=/untrusted")
+    monkeypatch.setattr(deploy.sys, "platform", "linux")
+
+    def invoke(args, **kwargs):
+        calls.append((args, kwargs))
+        return SimpleNamespace(stdout="active\n")
+
+    monkeypatch.setattr(deploy.subprocess, "run", invoke)
+    data, _, code = deploy.execute(SimpleNamespace(operation="status"))
+    assert code == 0 and set(data["services"].values()) == {"active"}
+    assert len(calls) == len(deploy.UNITS)
+    for args, kwargs in calls:
+        assert args[0] == "/usr/bin/systemctl"
+        assert kwargs["env"] == {"PATH": deploy.SYSTEM_PATH, "LANG": "C.UTF-8"}
+
+
 def test_uv_does_not_use_root_path_fallback(tmp_path, monkeypatch):
     monkeypatch.setattr(deploy, "UV", tmp_path / "shared/uv")
     monkeypatch.setattr(deploy.shutil, "which", lambda _: "/root/.local/bin/uv")

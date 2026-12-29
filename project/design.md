@@ -1446,6 +1446,9 @@ owned files before marking it complete. It validates ownership, permissions,
 links and the revision marker before reusing a release. An incomplete or
 unprotected build is left in place and a new release is built. Unit contents
 are checked against a policy embedded in the trusted helper before installation.
+The copy defers links until the directory walk finishes and rejects conflicts
+when the build changes during the walk. Status uses the system systemctl with
+a restricted environment even before the privileged helper checks run.
 The helper rejects effective instance overrides, drop-ins and pending reloads.
 The helper snapshot uses isolated system Python and is never updated from a
 fetched release. Updating it requires an administrator to provision a reviewed

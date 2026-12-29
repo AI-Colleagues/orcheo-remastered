@@ -72,6 +72,9 @@ user. It stages the release and Chromium, verifies a PostgreSQL backup under
 starts the services. The previous release is retained. The helper seals each
 build into root owned files. It checks systemd units against its reviewed
 policy and rejects instance units, drop-ins and pending systemd reloads.
+If the build changes during sealing, the helper rejects conflicting paths
+and leaves the incomplete release for inspection. Status uses the system
+systemctl with a restricted environment.
 It runs database backup code as the service account and installs
 Chromium system packages with apt. The Git user must have access to the
 repository. If SSH authentication relies on an agent,

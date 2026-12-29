@@ -35,6 +35,8 @@ INSTALL_JOURNAL = Path("/etc/orcheo/install-in-progress.json")
 BACKUPS = Path("/var/backups/orcheo")
 UV = Path("/opt/orcheo-tools/uv/bin/uv")
 PG_BIN = Path("/usr/lib/postgresql/17/bin")
+SYSTEMCTL = "/usr/bin/systemctl"
+SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 DEFAULT_STATE = "/mnt/orcheo-state/workspace"
 UNITS = ("api", "worker", "beat")
 # Reviewed unit policy. Updating a unit requires updating the trusted helper.
@@ -121,7 +123,7 @@ def require_root():
     retained = {key: os.environ[key] for key in ("SUDO_USER", "SSH_AUTH_SOCK") if key in os.environ}
     os.environ.clear()
     os.environ.update({
-        "PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8", **retained,
+        "PATH": SYSTEM_PATH, "HOME": "/root", "LANG": "C.UTF-8", **retained,
     })
 
 
@@ -174,16 +176,20 @@ def service_json(*command, release=ROOT, allow_failed=False):
 
 
 def systemctl(action, *units):
-    return run("systemctl " + action, ["systemctl", action, *units])
+    return run("systemctl " + action, [SYSTEMCTL, action, *units])
 
 
 def status():
     services = {}
     for unit in UNITS:
-        result = subprocess.run(
-            ["systemctl", "is-active", f"orcheo-{unit}@default"],
-            capture_output=True, text=True, check=False,
-        ) if sys.platform == "linux" else None
+        try:
+            result = subprocess.run(
+                [SYSTEMCTL, "--no-pager", "is-active", f"orcheo-{unit}@default"],
+                env={"PATH": SYSTEM_PATH, "LANG": "C.UTF-8"},
+                capture_output=True, text=True, check=False,
+            ) if sys.platform == "linux" else None
+        except OSError:
+            result = None
         services[unit] = result.stdout.strip() if result else "unavailable"
     return {
         "release": str(ROOT.resolve()) if ROOT.exists() else None,
@@ -330,8 +336,15 @@ def seal_release(release, uid):
     def onerror(exc):
         raise exc
 
+    # Do not create any destination links while the source can still change.
+    # A source link can become a directory between fwalk's yields; creating
+    # the link early would let a later root write traverse it outside release.
+    links = []
+    copied_dirs = {Path(".")}
     for directory, dirs, files, fd in os.fwalk(build, follow_symlinks=False, onerror=onerror):
         relative = Path(directory).relative_to(build)
+        if relative not in copied_dirs:
+            failed("unsafe-release-build")
         dest = release / relative
         if os.fstat(fd).st_uid != uid:
             failed("unsafe-release-build")
@@ -341,10 +354,11 @@ def seal_release(release, uid):
                 failed("unsafe-release-build")
             target = dest / name
             if stat.S_ISLNK(info.st_mode):
-                target.symlink_to(os.readlink(name, dir_fd=fd))
+                links.append((target, os.readlink(name, dir_fd=fd)))
             elif stat.S_ISDIR(info.st_mode):
                 target.mkdir(mode=0o755)
                 target.chmod(0o755)
+                copied_dirs.add(relative / name)
             elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
                 source_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
                 with os.fdopen(source_fd, "rb") as source:
@@ -357,6 +371,12 @@ def seal_release(release, uid):
                     target.chmod(0o644 | (current.st_mode & 0o111))
             else:
                 failed("unsafe-release-build")
+    # Every parent above was created as a directory by this process. Reject
+    # names that became directories during the walk before creating links.
+    if any(target.exists() or target.is_symlink() for target, _ in links):
+        failed("unsafe-release-build")
+    for target, value in links:
+        target.symlink_to(value)
     if not protected_release(release):
         failed("release-protection-required")
     shutil.rmtree(holding)
@@ -582,7 +602,7 @@ else:
 def effective_unit(unit):
     try:
         result = subprocess.run([
-            "systemctl", "show", f"orcheo-{unit}@default.service", "--no-pager", "--all",
+            SYSTEMCTL, "show", f"orcheo-{unit}@default.service", "--no-pager", "--all",
             "--property=LoadState,FragmentPath,DropInPaths,NeedDaemonReload",
         ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False)
     except OSError:
@@ -825,7 +845,7 @@ sys.exit(0 if valid else 1)
 
 def stop_background_services():
     group = run("read worker cgroup", [
-        "systemctl", "show", "-p", "ControlGroup", "--value", "orcheo-worker@default",
+        SYSTEMCTL, "show", "-p", "ControlGroup", "--value", "orcheo-worker@default",
     ]).decode().strip()
     if not group.startswith("/") or ".." in Path(group).parts:
         failed("read worker cgroup")

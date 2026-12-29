@@ -217,9 +217,9 @@ workflow = graph.compile(name="triage", output={})
     fixtures = {"success.json": {
         "inputs": {},
         "steps": {
-            "search": {"expectTarget": target(lock, "search", "mail.search_emails"),
+            "search": {"expectTarget": {**target(lock, "search", "mail.search_emails"), "connection": "mail"},
                        "expectArgs": {"folder": "INBOX", "limit": 1}, "returns": {"items": []}},
-            "send": {"expectTarget": target(lock, "send", "mail.send_email"),
+            "send": {"expectTarget": {**target(lock, "send", "mail.send_email"), "connection": "mail"},
                      "expectArgs": {"to": ["allowed@example.invalid"], "subject": "Test", "bodyText": "Synthetic"},
                      "returns": {"status": "accepted"}},
         }, "expectCalls": ["search", "send"], "expectOutputs": {},

@@ -295,6 +295,8 @@ class LiveExecutor(Executor):
         answered = False
         try:
             session = self.prepare(definition, args)
+            if definition["effect"] == "write" and hasattr(session, "admit_write"):
+                session.admit_write()
             with storage.lock():
                 with storage.transaction(
                     write=True, execution=True, session=self.worker.session, locked=True
@@ -407,6 +409,9 @@ class LiveExecutor(Executor):
                         self.service.update_run(conn, run)
                 raise Diagnostic("DISPATCH_WITHHELD", step=step, path=path) from None
             raise
+        finally:
+            if "session" in locals() and hasattr(session, "release_execution"):
+                session.release_execution()
         self.outcome(step, "succeeded", sent=True)
         if answered:
             check_result(contract, result, step)

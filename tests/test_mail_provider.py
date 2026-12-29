@@ -11,7 +11,8 @@ import pytest
 from starlette.testclient import TestClient
 
 from orcheo.core import Diagnostic
-from orcheo.mail_adapter import Grant, Refused, TOOLS, create_app, execute
+from legacy_mail_adapter import create_app
+from orcheo.mail_contracts import Grant, Refused, TOOLS, execute
 from orcheo.mail_provider import (HEADER_BATCH, MAX_HEADER, MAX_MESSAGE, SEARCH_BYTES,
                                   SEARCH_COMMANDS, SEARCH_SECONDS, DeadlineReader, MailProvider, PinnedIMAP)
 from orcheo.remote import decode
@@ -182,7 +183,7 @@ def test_published_mail_recipient_must_be_literal():
     from orcheo.catalog import Catalog
     from orcheo.compiler import compile_source
     from orcheo.core import Diagnostic
-    from orcheo.mail_adapter import catalog
+    from orcheo.mail_contracts import catalog
     from orcheo.remote import manifest
 
     package = manifest("mail_ops", "ops-mail", {t["name"]: t for t in catalog()})

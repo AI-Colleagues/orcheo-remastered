@@ -9,7 +9,7 @@ import pytest
 from psycopg import sql
 
 from orcheo.catalog import Catalog
-from orcheo.mail_adapter import Grants
+from legacy_mail_adapter import Grants
 
 ROOT = Path(__file__).resolve().parents[1]
 _original_init = Catalog.__init__

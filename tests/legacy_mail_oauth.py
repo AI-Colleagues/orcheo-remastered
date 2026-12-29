@@ -14,8 +14,8 @@ import time
 from dataclasses import dataclass
 from urllib.parse import quote_plus
 
-from .mailbox_binding import _origin
-from .remote import check_url, fetch, origin
+from orcheo.mailbox_binding import _origin
+from orcheo.remote import check_url, fetch, origin
 
 SCOPE = "mailbox"
 

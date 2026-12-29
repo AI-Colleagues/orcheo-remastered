@@ -61,6 +61,7 @@ from .remotes import Remotes, is_remote, safe_remote
 from .runtime import test_fixtures
 from .schemas import caller_checks
 from .storage import Storage
+from .mail_scope import managed_trigger, visible as mail_visible, visible_reference
 from .triggers import Triggers, clear_drain, pause_for_run
 from .triggers import expired as firings_expired
 from .triggers import prune as prune_firings
@@ -472,7 +473,7 @@ class Service:
 
     def recipes(self, token):
         with self.storage.transaction() as (conn, _, _):
-            self.authorize(conn, token, "read")
+            actor = self.authorize(conn, token, "read")
             rows = conn.execute(
                 """
                 SELECT r.id, r.head, h.record->>'created' AS created,
@@ -482,12 +483,13 @@ class Service:
                     (SELECT jsonb_build_object('id', u.id, 'revision', u.revision,
                             'state', u.record->>'state', 'created', u.record->>'created')
                         FROM runs u WHERE u.workspace_id=r.workspace_id AND u.recipe=r.id
+                          AND """ + visible_reference("u.workspace_id", "u.record->>'trigger'") + """
                         ORDER BY u.created DESC, u.id DESC LIMIT 1) AS last_run
                 FROM recipes r JOIN revisions h
                     ON h.workspace_id=r.workspace_id AND h.recipe=r.id AND h.id=r.head
                 WHERE r.workspace_id=%s ORDER BY r.id
                 """,
-                (self.workspace,),
+                (actor, self.workspace),
             ).fetchall()
             return [
                 {
@@ -1205,7 +1207,7 @@ class Service:
                     raise conflict("HISTORY_UNVERIFIED")
                 epoch = self.storage.db_head(conn)["epoch"]
                 events, cursor = read_events(
-                    conn, self.workspace, epoch, after, recipe, limit
+                    conn, self.workspace, epoch, after, recipe, limit, actor=grant["actor"]
                 )
             result = {"events": events, "cursor": cursor}
             if not verified:
@@ -1262,8 +1264,12 @@ class Service:
 
     def get_run(self, token, id):
         with self.storage.transaction(snapshot=True) as (conn, _, verified):
-            self.authorize(conn, token, "read" if verified else "administer")
-            result = self.safe_run(self.run_record(conn, id), include_outputs=verified)
+            actor = self.authorize(conn, token, "read" if verified else "administer")
+            run = self.run_record(conn, id)
+            trigger = managed_trigger(conn, self.workspace, run.get("trigger"))
+            if trigger and not mail_visible(trigger, actor):
+                raise conflict("RUN_NOT_FOUND")
+            result = self.safe_run(run, include_outputs=verified)
             if not verified:
                 result["recoveryStatus"] = "unverified_snapshot"
             return result
@@ -1283,8 +1289,9 @@ class Service:
         ):
             raise Diagnostic("INVALID_REQUEST")
         with self.storage.transaction(snapshot=True) as (conn, _, verified):
-            self.authorize(conn, token, "read" if verified else "administer")
-            conditions, params = ["workspace_id=%s"], [self.workspace]
+            actor = self.authorize(conn, token, "read" if verified else "administer")
+            conditions = ["workspace_id=%s", visible_reference("runs.workspace_id", "runs.record->>'trigger'")]
+            params = [self.workspace, actor]
             if recipe is not None:
                 conditions.append("recipe=%s")
                 params.append(recipe)
@@ -1293,8 +1300,9 @@ class Service:
                 params.append(state)
             if before is not None:
                 anchor = conn.execute(
-                    "SELECT created FROM runs WHERE workspace_id=%s AND id=%s",
-                    (self.workspace, before),
+                    "SELECT created FROM runs WHERE workspace_id=%s AND id=%s AND "
+                    + visible_reference("runs.workspace_id", "runs.record->>'trigger'"),
+                    (self.workspace, before, actor),
                 ).fetchone()
                 if not anchor:
                     raise conflict("RUN_NOT_FOUND")
@@ -1317,8 +1325,15 @@ class Service:
 
     def cancel(self, token, id):
         with self.storage.transaction(write=True) as (conn, _, _):
-            self.authorize(conn, token, "execute")
+            actor = self.authorize(conn, token, "execute")
             run = self.run_record(conn, id)
+            trigger = managed_trigger(conn, self.workspace, run.get("trigger"))
+            if trigger:
+                if not mail_visible(trigger, actor):
+                    raise conflict("RUN_NOT_FOUND")
+                # Managed sends require signed cancellation through
+                # cancel_scheduled, even for the owner.
+                raise conflict("ACCESS_DENIED")
             if run["state"] in ("queued", "running"):
                 run["cancelRequested"] = True
                 if run["state"] == "queued":

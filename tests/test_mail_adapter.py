@@ -9,7 +9,8 @@ from starlette.testclient import TestClient
 
 from orcheo import mailbox_integration as integration
 from orcheo.core import Diagnostic
-from orcheo.mail_adapter import Grant, Grants, Refused, TOOLS, create_app
+from legacy_mail_adapter import Grants, create_app
+from orcheo.mail_contracts import Grant, Refused, TOOLS
 from orcheo.mail_provider import MailProvider, public_socket
 
 
@@ -47,24 +48,6 @@ def rpc(client, token, name, args):
     return client.post("/mcp", headers={"Authorization": "Bearer " + token},
                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                              "params": {"name": name, "arguments": args}})
-
-
-def test_cli_hides_database_connection_errors(monkeypatch, capsys):
-    import psycopg
-    from orcheo import mail_adapter
-
-    monkeypatch.setattr("sys.argv", ["orcheo-mail-adapter", "--database-env", "MAIL_TEST_DSN",
-                                     "revoke"])
-    monkeypatch.setenv("MAIL_TEST_DSN", "synthetic-secret")
-
-    def fail(dsn):
-        raise psycopg.OperationalError(dsn)
-
-    monkeypatch.setattr(mail_adapter, "Grants", fail)
-    with pytest.raises(SystemExit) as exc:
-        mail_adapter.main()
-    assert exc.value.code == 2
-    assert "synthetic-secret" not in capsys.readouterr().err
 
 
 def test_authenticated_binding_and_cross_workspace(setup):

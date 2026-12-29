@@ -854,22 +854,18 @@ ending one of the browser's processes doesn't stop the worker. The
 [Linux browser verification](../project/evidence/browser-linux-2026-12-27.md)
 records a successful isolated cgroup OOM drill.
 
-## Proposed mailbox adapter
+## Integrated mailbox tools
 
-The [email adapter contract](../project/email-adapter-contract.md) describes a
-planned separately operated service. Mailbox enrollment and enforcement are
-not available in this build. Do not connect a live mailbox through the generic
-remote connection path as a substitute for these checks.
+Enroll a direct Stalwart connection as described in [Direct Stalwart mail](stalwart.md).
+The agent sees enabled mailbox operations with read access and write operations
+with execute access as well. Each call names a workspace connection ID.
+Write previews return a signed approval for the exact arguments and resolved
+recipients. Review both with the user before submitting the approval and
+request key. Reconcile unknown outcomes before using a new key.
 
-Before enabling a future implementation, an operator must verify the adapter
-origin and explicitly authorize each workspace and immutable mailbox pair.
-Issue a separate scoped token for each pair and confirm its binding through
-the adapter's protected administration channel. Review the allowed operations,
-recipient policy and connection ID before publishing a workflow. Rotate only
-within the same binding, revoke the old token at the adapter and disable the
-Orcheo connection when withdrawing access. Review queued runs and any
-uncertain writes before re-enabling or retrying. The contract lists the
-required synthetic checks and the limits of workspace-wide access.
+Previously enrolled external adapter connections remain available for reviewed
+workflows. The standalone hosting command has been removed. See the
+[legacy migration guide](mail-adapter.md) for retiring an external installation.
 
 ## Remote MCP servers
 
@@ -922,9 +918,8 @@ Use `update_remote_connection`, `refresh_remote_connection`,
 For changes that block revisions, review a `dry_run` and pass its
 `impactDigest` as `accept_impact` to apply the change.
 
-Generic remote connections do not authorize mailbox access. For a protected
-mailbox adapter, configure the operator allowlist and follow the enrollment,
-revocation and dispatch guidance in [mailbox adapter operations](mail-adapter.md).
+Generic remote connections do not authorize mailbox access. For direct mailbox
+access, follow [Direct Stalwart mail](stalwart.md).
 
 Set `ORCHEO_CREDENTIAL_KEY` in the workspace's environment file first, and
 restart the API, worker and Beat. It encrypts sign-ins and access tokens, kept
@@ -1461,10 +1456,17 @@ inspection. An unknown write is never automatically replayed.
 
 ## Mailbox adapter
 
-See the [mailbox adapter operator guide](mail-adapter.md) for separate hosting,
-mailbox grants, enrollment, rotation and scheduled sends.
+See the [legacy migration guide](mail-adapter.md) for existing external adapters.
+The standalone adapter command is no longer distributed.
 
 ## Direct Stalwart mail
 
 See [Direct Stalwart mail](stalwart.md) to register an OAuth client, connect
 a mailbox and migrate an existing adapter connection.
+
+Managed mail schedules are private to their creator. Use the signed
+`cancel_scheduled_email` operation to cancel a pending schedule or queued
+send. Generic run cancellation cannot cancel managed sends. A workspace pause
+waits for admitted direct mailbox writes to settle. See the
+[direct mail guide](stalwart.md#schedule-a-send) for cancellation and
+reconciliation.

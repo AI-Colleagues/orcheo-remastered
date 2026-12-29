@@ -1521,13 +1521,50 @@ are separate requests, so a change can still race with dispatch. A pinned
 server build, restricted access and conservative write outcome handling
 remain necessary.
 
-### Email adapter
+### Integrated mailbox tools
 
-[ORCH-125](email-adapter-contract.md) defines the separately operated HTTPS
-mailbox adapter and one explicitly enrolled remote connection per workspace
-and mailbox. Agents use reviewed workflows. The adapter and Orcheo enforce
-binding and revocation as described below. Direct Stalwart connections also
-use the reviewed mail contracts and provider implementation in the worker.
+Direct Stalwart connections expose the 17 mailbox operations through Orcheo MCP.
+Discovery returns operations enabled on at least one current workspace
+connection. Calls name the connection ID and are checked again against the
+workspace, grant, enabled operation and pinned profile. Reads require read
+access. Writes require read and execute access. The two scheduling tools
+provide private, owner-scoped listing and cancellation.
+
+For each write, the client requests a preview with a fresh request key.
+The server signs the actor, workspace, connection enrollment, operation,
+complete arguments, request key, schedule and resolved recipients. The client
+reviews the arguments and recipients with the user and supplies the returned
+approval unchanged. The provider checks the recipients again at dispatch,
+including recipients derived from replies, drafts and invitations. The shared
+connection fence protects dispatch against disconnect. Claims commit before
+provider I/O and store encrypted results. Interrupted claims remain unknown and
+are never sent again automatically. A repeated key with different arguments
+conflicts.
+
+A scheduled send uses send_email with a schedule referring to an executable,
+reviewed one-off workflow containing exactly the selected send_email call.
+The preview verifies the resolved arguments and connection against that
+revision. The normal trigger scheduler queues the run. Only the creating actor
+can list or cancel these schedules. Cancellation under the workspace lock stops
+a pending schedule or cancels a queued run. A running or completed run is
+reported as dispatched or unknown and cannot be recalled. Generic trigger edits
+and deletion are denied for these managed schedules. Generic trigger reads,
+firing history, run inspection, recipe summaries and events apply the same
+creator scope. Generic run cancellation rejects managed sends even for the
+creator. Use the signed schedule cancellation operation to cancel them.
+
+Direct mailbox writes acquire a shared workspace execution fence before the
+final execution check. The fence spans provider dispatch outside the history
+transaction. Pause and resume take the exclusive side before changing workspace
+state, so a pause waits for admitted mailbox writes to settle and prevents new
+ones until execution resumes. The same fence applies to direct writes in
+reviewed workflows. Mailbox reads and previews remain available while paused.
+
+The reviewed workflow path and previously enrolled external adapter connections
+remain supported. External adapters must continue enforcing their own binding
+and revocation checks. The standalone adapter server, grant administration and
+OAuth resource host have been removed from this distribution. Existing external
+installations must be migrated explicitly. See the [operator guide](../deploy/stalwart.md).
 
 ### Remote servers
 
@@ -1549,94 +1586,19 @@ integration requires separate verification of binary handling, permissions,
 metadata and the source of bytes. Existing remote write approval and unknown
 outcome rules continue to apply.
 
-#### Mailbox adapter and binding checks
+#### External adapter compatibility
 
-The separately hosted [mailbox adapter](email-adapter-contract.md) exposes
-IMAP and SMTP operations over Streamable HTTP. Its PostgreSQL grant database
-stores token verifiers, OAuth subject bindings and immutable mailbox policy
-records. The adapter can advertise OAuth protected-resource metadata for a
-configured external authorization server. It validates each access token by
-authenticated introspection, checking issuer, audience, expiry, issue time,
-scope and subject. Operators bind each subject to a mailbox and policy before
-sign-in. A new binding requires a newly issued token. Orcheo uses its existing
-OAuth client flow and verifies the mailbox binding before saving credentials.
-Different subjects can connect to different mailboxes at the same origin.
-The 17 legacy mailbox operation names are preserved in the adapter catalog.
-A shared advisory dispatch lock fences provider operations against exclusive
-policy changes and revocation. A separate exclusive admission lock serializes
-entry; policy changes hold it while draining dispatches and committing, so
-later calls cannot bypass a waiting revocation. PostgreSQL transactions end before
-provider I/O. Revocation waits for already-started operations to finish. Durable claims prevent
-automatic replay of interrupted keyed sends and drafts. Signed IDs bind
-messages and attachments to the workspace, mailbox and UID generation.
-Batch IMAP mutations return an MCP error if any item fails or has an uncertain
-outcome. The error carries per-item statuses and stops the batch after a
-connection error. Orcheo records the dispatched write as unknown. Thread reads
-match the selected message's ID and its reference IDs within the bounded
-folder scan. Sending a saved draft retains its plain-text and HTML body
-alternatives and bounded attachments. Invitation replies preserve the event
-sequence and recurrence ID when present and reject unsupported instances.
-IMAP searches use bounded UID windows below UIDNEXT. Each page permits 16
-SEARCH/FETCH commands and 8,000,000 inbound bytes, including response lines,
-literals and unsolicited responses. Parsing also permits at most 4,096 lines
-per page. Fetches reserve space for response overhead before dispatch. A
-10-second deadline covers DNS, TCP, TLS, greeting, login, selection and search
-work together, leaving room within the default 30-second HTTP client deadline.
-The remaining time is
-applied to each underlying socket read and send, including partial responses.
-Search header decoding and MIME parsing run in a subprocess with the remaining
-deadline. The subprocess rejects sections containing more than 256 encoded-word
-markers or 128 Content-Type markers before parsing. It returns only summaries
-and attachment presence through pipes. A parse failure or timeout retains the
-unfinished UID for continuation, and fails the request if no progress was made.
-If a later SEARCH or FETCH times out, the page retains completed results and
-resumes before the unfinished work. An IMAP abort or socket failure discards
-the connection immediately and follows the same boundary rule; without safe
-progress it fails the request. A refused or malformed FETCH likewise retains
-completed results and resumes before the failed UID; without progress it fails
-the request. Only validated oversized messages and missing UIDs are skipped.
-An expired deadline without cursor progress
-fails the request. Search connections
-are closed without waiting for LOGOUT. Login and selection are outside the
-command count. Other operations retain a separate 30-second connection and
-login deadline. Resolver threads are limited to eight outstanding
-calls because system DNS calls cannot be cancelled.
-Connection attempts share the remaining time across checked public addresses.
-All resolved addresses are checked before any connection is attempted.
-Ordinary searches fetch headers in batches of eight with a 256,000 byte limit
-per header. Attachment filtering fetches one bounded message at a time and
-returns a cursor before the first UID that did not fit the budget. Search
-cursors can continue through empty windows and remain valid across expunges in
-the same UID generation. Thread and contact scans stop after ten windows of 1,000 UIDs.
-They fetch at most eight UIDs per command, requesting message size and a partial
-header with PEEK. Each returned literal must match a requested UID and size;
-headers exceeding 256,000 bytes, messages exceeding 4,000,000 bytes or malformed
-responses are refused.
+The historical [adapter contract](email-adapter-contract.md) describes the
+previous external service. Existing remote connections retain their original
+binding and credentials. Orcheo verifies the configured origin and mailbox
+binding at enrollment and dispatch. External operators remain responsible for
+their service and revocation fence. New deployments should enroll direct
+Stalwart connections.
 
-The operator configures approved origins and mailbox IDs through
-`ORCHEO_MAILBOX_ADAPTERS`. Remote enrollment authenticates the binding over
-HTTPS, checks the workspace and approved mailbox, and stores the binding
-metadata with the encrypted token. Generic unbound connections to configured
-origins are rejected. Revisions pin the binding and connection policy.
-The worker checks the current adapter binding before dispatch, and the adapter
-checks the grant again while holding its revocation fence. Token rotation
-preserves the binding. Policy changes require a new connection and revision.
-Webhook previews for mailbox revisions omit resolved inputs to protect fixed values.
-Triggers for mailbox revisions encrypt fixed inputs and omit them from
-responses. Replacing or reviewing those inputs requires entering them again
-in the console. Re-pointing a protected trigger requires fresh fixed inputs,
-so a new revision cannot expose previously stored values through its outputs.
-Validation diagnostics omit paths that could contain protected input keys,
-including in firing records. The scheduler decrypts fixed inputs to prepare an
-authorized run. Explicitly selected workflow outputs remain available through
-authorized run inspection.
-
-`mailbox_binding.py` validates the trusted records and rejects missing,
-invalid, revoked, mismatched and stale authority. `mailbox_integration.py`
-obtains the binding from the authenticated control endpoint. The adapter
-operator remains responsible for its build, provider credentials and policy.
-The [operator guide](../deploy/mail-adapter.md) describes deployment,
-limitations and recovery. Use a reviewed one-off workflow schedule for deferred sends.
+Mailbox workflow triggers encrypt fixed inputs and omit them from responses.
+Re-pointing a protected trigger requires fresh inputs. Validation diagnostics
+omit protected input paths. Authorized run inspection can show explicitly
+selected workflow outputs.
 
 #### Direct Stalwart connections
 
@@ -2929,6 +2891,9 @@ that introduces it.
 | `CONNECTION_REMOVED` | The connection was removed from the workspace, for good. |
 | `INVALID_CONNECTION_CONFIG` | The connections file doesn't have the required shape. |
 | `INVALID_CONNECTION_POLICY` | A connection's policy isn't valid for its package. |
+| `MAIL_APPROVAL_INVALID` | Mailbox write or cancellation approval does not match the request. |
+| `MAIL_REQUEST_CONFLICT` | The request key was already used for a different mailbox request. |
+| `MAIL_WRITE_UNKNOWN` | A mailbox write may have been dispatched. Reconcile before submitting a new request. |
 | `MAILBOX_BINDING_INVALID` | A mailbox binding failed the identity, policy or revocation check; the reason contains no input values. |
 | `INVALID_NEW_CONNECTION_ID` | A new connection's ID doesn't carry the current epoch. |
 | `CONNECTION_PACKAGE_IMMUTABLE` | A connection can't change its package. |

@@ -14,7 +14,7 @@ from cryptography.fernet import Fernet
 
 from orcheo import stalwart
 from orcheo.core import Diagnostic, canonical
-from orcheo.mail_adapter import Refused
+from orcheo.mail_contracts import Refused
 from orcheo.mail_provider import MailProvider, PinnedIMAP
 from orcheo.remotes import Remotes
 from test_oauth_refresh import MemoryRemotes, MemoryStore
@@ -477,6 +477,231 @@ workflow = graph.compile(name="triage", output={})
     work(service)
     assert service.get_run(TOKEN, run["id"])["state"] == "succeeded"
     assert dispatched == [("ops", "search_emails"), ("ops", "send_email")]
+    # Exercise the integrated path against this synthetic enrollment and database.
+    from datetime import UTC, datetime, timedelta
+    from orcheo import mail_tools
+    from test_remote import OTHER, READER
+
+    def recipients(self, grant, operation, args):
+        return list(args.get("to", []))
+
+    monkeypatch.setattr(Provider, "approval_recipients", recipients, raising=False)
+    assert mail_tools.discover(service, READER)["mailboxes"][0]["operations"] == [
+        "search_emails", "get_email"]
+    args = {"to": ["allowed@example.invalid"], "subject": "Test", "bodyText": "Synthetic"}
+    request = {"connection": added["id"], "arguments": args, "requestKey": "direct_request_0001"}
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        mail_tools.call(service, READER, "send_email", {**request, "preview": True})
+    preview = mail_tools.call(service, TOKEN, "send_email", {**request, "preview": True})
+    approved = {**request, "approval": preview["approval"]}
+    assert mail_tools.call(service, TOKEN, "send_email", approved)["status"] == "accepted"
+    assert mail_tools.call(service, TOKEN, "send_email", approved)["status"] == "accepted"
+    assert dispatched.count(("ops", "send_email")) == 2
+
+    # Pause rejects new direct writes and waits for an admitted send to settle.
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    def admin(conn):
+        return service.authorize(conn, TOKEN, "administer")
+
+    paused_request = {**request, "requestKey": "direct_pause_0001"}
+    paused_request["approval"] = mail_tools.call(
+        service, TOKEN, "send_email", {**paused_request, "preview": True}
+    )["approval"]
+    service.storage.pause(admin, True)
+    before = len(dispatched)
+    with pytest.raises(Diagnostic, match="WORKSPACE_PAUSED"):
+        mail_tools.call(service, TOKEN, "send_email", paused_request)
+    assert len(dispatched) == before
+    service.storage.pause(admin, False)
+
+    entered, finish, pausing = threading.Event(), threading.Event(), threading.Event()
+    original_call = Provider.call
+
+    def blocking_call(self, mailbox, operation, arguments, grant):
+        if operation == "send_email":
+            entered.set()
+            assert finish.wait(10)
+        return original_call(self, mailbox, operation, arguments, grant)
+
+    def pause_workspace():
+        pausing.set()
+        return service.storage.pause(admin, True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Provider, "call", blocking_call)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            sending = pool.submit(mail_tools.call, service, TOKEN, "send_email", paused_request)
+            try:
+                assert entered.wait(10)
+                pausing_future = pool.submit(pause_workspace)
+                assert pausing.wait(10)
+                from concurrent.futures import TimeoutError
+                with pytest.raises(TimeoutError):
+                    pausing_future.result(timeout=0.2)
+            finally:
+                finish.set()
+            assert sending.result(timeout=10)["status"] == "accepted"
+            assert pausing_future.result(timeout=10)["paused"]
+    service.storage.pause(admin, False)
+
+    send_source = """from orcheo import END, START, StateGraph, tool
+send = tool("mail.send_email")
+graph = StateGraph(inputs={})
+graph.add_node("send", send(to=["allowed@example.invalid"], subject="Test", bodyText="Synthetic"))
+graph.add_edge(START, "send")
+graph.add_edge("send", END)
+workflow = graph.compile(name="scheduled-mail", output={})
+"""
+    candidate = service.resolve(TOKEN, "scheduled-mail", send_source, "new", None)
+    lock = candidate["lock"]
+    fixture = {"success.json": {
+        "inputs": {}, "steps": {"send": {
+            "expectTarget": {**target(lock, "send", "mail.send_email"), "connection": "mail"},
+            "expectArgs": args, "returns": {"status": "accepted"}}},
+        "expectCalls": ["send"], "expectOutputs": {},
+    }}
+    published = service.publish(TOKEN, "scheduled-mail", send_source, "new", lock,
+                                candidate["planDigest"], fixture, candidate["planDigest"])
+    from orcheo.compiler import approval
+    reviewed = approval(service.workspace, "scheduled-mail", published["revision"],
+                        published["planDigest"])
+    at = (datetime.now(UTC) + timedelta(hours=1)).replace(microsecond=0)
+    schedule = {"recipe": "scheduled-mail", "revision": published["revision"], "inputs": {},
+                "approval": reviewed, "at": at.isoformat()}
+    scheduled = {**request, "requestKey": "direct_schedule_0001", "schedule": schedule}
+    preview = mail_tools.call(service, TOKEN, "send_email", {**scheduled, "preview": True})
+    scheduled["approval"] = preview["approval"]
+    created = mail_tools.call(service, TOKEN, "send_email", scheduled)
+    assert mail_tools.call(service, TOKEN, "send_email", scheduled) == created
+    assert mail_tools.list_scheduled(service, TOKEN)["scheduled"][0]["status"] == "pending"
+    assert mail_tools.list_scheduled(service, OTHER)["scheduled"] == []
+    with pytest.raises(Diagnostic, match="TRIGGER_NOT_FOUND"):
+        mail_tools.cancel_scheduled(service, OTHER, created["id"], True)
+    cancel = mail_tools.cancel_scheduled(service, TOKEN, created["id"], True)
+    assert mail_tools.cancel_scheduled(service, TOKEN, created["id"], approval=cancel["approval"])["status"] == "cancelled"
+
+    scheduled["requestKey"] = "direct_schedule_0002"
+    scheduled["approval"] = mail_tools.call(service, TOKEN, "send_email",
+                                            {**scheduled, "preview": True})["approval"]
+    created = mail_tools.call(service, TOKEN, "send_email", scheduled)
+    service.triggers.fire_due(at)
+    trigger_id = created["id"]
+    trigger = service.triggers.get(TOKEN, trigger_id)
+    run_id = trigger["lastRun"]
+    assert trigger_id in {t["id"] for t in service.triggers.list(TOKEN)["triggers"]}
+    assert trigger_id not in {t["id"] for t in service.triggers.list(OTHER)["triggers"]}
+    assert run_id in {r["id"] for r in service.list_runs(TOKEN)["runs"]}
+    assert run_id not in {r["id"] for r in service.list_runs(OTHER)["runs"]}
+    assert all((r["lastRun"] or {}).get("id") != run_id for r in service.recipes(OTHER))
+    for read, code in (
+        (lambda: service.triggers.get(OTHER, trigger_id), "TRIGGER_NOT_FOUND"),
+        (lambda: service.triggers.firings(OTHER, trigger_id), "TRIGGER_NOT_FOUND"),
+        (lambda: service.triggers.update(OTHER, trigger_id, {"paused": True}), "TRIGGER_NOT_FOUND"),
+        (lambda: service.triggers.delete(OTHER, trigger_id), "TRIGGER_NOT_FOUND"),
+        (lambda: service.triggers.rotate_secret(OTHER, trigger_id), "TRIGGER_NOT_FOUND"),
+        (lambda: service.get_run(OTHER, run_id), "RUN_NOT_FOUND"),
+        (lambda: service.list_runs(OTHER, before=run_id), "RUN_NOT_FOUND"),
+    ):
+        with pytest.raises(Diagnostic, match=code):
+            read()
+    assert service.triggers.firings(TOKEN, trigger_id)["firings"]
+    for actor, code in ((OTHER, "RUN_NOT_FOUND"), (TOKEN, "ACCESS_DENIED")):
+        with pytest.raises(Diagnostic, match=code):
+            service.cancel(actor, run_id)
+    with pytest.raises(Diagnostic, match="MAIL_APPROVAL_INVALID"):
+        mail_tools.cancel_scheduled(service, TOKEN, trigger_id)
+    assert service.get_run(TOKEN, run_id)["state"] == "queued"
+    cancel = mail_tools.cancel_scheduled(service, TOKEN, created["id"], True)
+    assert cancel["status"] == "queued"
+    assert mail_tools.cancel_scheduled(service, TOKEN, created["id"], approval=cancel["approval"])["status"] == "cancelled"
+    assert any(e.get("run") == run_id for e in service.list_events(TOKEN)["events"])
+    assert all(e.get("run") != run_id and e.get("trigger") != trigger_id
+               for e in service.list_events(OTHER)["events"])
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        service.triggers.update(TOKEN, created["id"], {"paused": False})
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        service.triggers.delete(TOKEN, created["id"])
+
+    scheduled["requestKey"] = "direct_schedule_0003"
+    scheduled["approval"] = mail_tools.call(service, TOKEN, "send_email",
+                                            {**scheduled, "preview": True})["approval"]
+    created = mail_tools.call(service, TOKEN, "send_email", scheduled)
+    service.triggers.fire_due(at)
+    work(service)
+    cancel = mail_tools.cancel_scheduled(service, TOKEN, created["id"], True)
+    assert cancel["status"] == "dispatched_or_unknown"
+    assert mail_tools.cancel_scheduled(service, TOKEN, created["id"], approval=cancel["approval"])["status"] == "dispatched_or_unknown"
+    assert cancel["at"] == at.isoformat()
+
+    # A workflow using the same direct transport obeys the pause fence too.
+    from orcheo.core import new_id
+
+    key = service.epoch(TOKEN)["epoch"] + ":" + new_id()
+    run = service.submit(TOKEN, "scheduled-mail", published["revision"], {},
+                         ["send"], reviewed, key)
+    entered.clear()
+    finish.clear()
+    pausing.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(Provider, "call", blocking_call)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            running = pool.submit(work, service)
+            try:
+                assert entered.wait(10)
+                pausing_future = pool.submit(pause_workspace)
+                assert pausing.wait(10)
+                with pytest.raises(TimeoutError):
+                    pausing_future.result(timeout=0.2)
+            finally:
+                finish.set()
+            running.result(timeout=10)
+            assert pausing_future.result(timeout=10)["paused"]
+    service.storage.pause(admin, False)
+    assert service.get_run(TOKEN, run["id"])["state"] == "succeeded"
+
+    # Policy revocation waits for an admitted dispatch, while new calls
+    # observe the changed policy before they can dispatch.
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered, release = threading.Event(), threading.Event()
+    original_call = Provider.call
+
+    def blocking_call(self, mailbox, operation, arguments, grant):
+        entered.set()
+        assert release.wait(10)
+        return original_call(self, mailbox, operation, arguments, grant)
+
+    pending = {**request, "requestKey": "direct_race_00001"}
+    pending["approval"] = mail_tools.call(service, TOKEN, "send_email",
+                                          {**pending, "preview": True})["approval"]
+    change = {"disabledTools": ["mail.send_email"]}
+    impact = service.remotes.update(TOKEN, added["id"], {**change, "dryRun": True})
+    monkeypatch.setattr(Provider, "call", blocking_call)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        sending = pool.submit(mail_tools.call, service, TOKEN, "send_email", pending)
+        try:
+            assert entered.wait(5)
+            disabling = pool.submit(service.remotes.update, TOKEN, added["id"],
+                                    {**change, "acceptImpact": impact["impactDigest"]})
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with service.storage.connect() as conn:
+                    current = service.remotes.remote(conn, added["id"])
+                if current["disabledTools"]:
+                    break
+                time.sleep(0.01)
+            assert current["disabledTools"] and not disabling.done()
+            with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+                mail_tools.call(service, TOKEN, "send_email", pending)
+        finally:
+            release.set()
+        assert sending.result(timeout=5)["status"] == "accepted"
+        assert disabling.result(timeout=5)["connection"]["disabledTools"] == ["mail.send_email"]
+
     impact = service.remotes.disconnect(TOKEN, added["id"], dry_run=True)
     disconnected = service.remotes.disconnect(TOKEN, added["id"], accept=impact["impactDigest"])
     assert disconnected["revoked"] is True

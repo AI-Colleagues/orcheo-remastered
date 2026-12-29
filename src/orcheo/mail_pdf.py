@@ -5,7 +5,7 @@ import subprocess
 import sys
 import threading
 
-from .mail_adapter import Refused
+from .mail_contracts import Refused
 
 
 def extract(data, limit):

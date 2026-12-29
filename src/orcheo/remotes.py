@@ -1780,7 +1780,8 @@ class Remotes:
                     raise conflict("ALIAS_IN_USE", alias=new_alias)
             policy_changed = (
                 updated["disabledTools"] != record["disabledTools"]
-                or ("mailbox" in record and not record["enabled"] and updated["enabled"])
+                or (("mailbox" in record or "directMailbox" in record)
+                    and not record["enabled"] and updated["enabled"])
             )
             blocked = (
                 self.pinned(conn, connection_id)
@@ -1835,7 +1836,13 @@ class Remotes:
                 **change,
                 policyVersion=updated["policyVersion"],
             )
-            return {**result, "connection": self.view(conn, updated)}
+            answer = {**result, "connection": self.view(conn, updated)}
+        # Wait outside the workspace transaction. Calls holding the shared
+        # dispatch fence may need that transaction to finish their claims.
+        if "directMailbox" in record and (policy_changed or not updated["enabled"]):
+            with stalwart.disconnect_fence(self, connection_id):
+                pass
+        return answer
 
     def disconnect(self, token, connection_id, dry_run=False, accept=None):
         """Disable the connection, revoke its tokens at the provider and

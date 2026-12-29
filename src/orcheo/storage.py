@@ -463,8 +463,31 @@ class Storage:
             if session is None:
                 conn.close()
 
+    @contextmanager
+    def execution_fence(self, *, exclusive=False):
+        """Fence direct mailbox dispatch against workspace pause.
+
+        This session lock spans provider I/O without holding the history lock
+        or a database transaction. Pause takes it before the history lock.
+        """
+        conn = self.connect()
+        try:
+            conn.autocommit = True
+            conn.execute("SET lock_timeout = '90000'")
+            function = "pg_advisory_lock" if exclusive else "pg_advisory_lock_shared"
+            conn.execute(
+                f"SELECT {function}(hashtextextended(%s, 0))",
+                (f"orcheo-mail-execution:{self.workspace}",),
+            )
+            yield
+        finally:
+            conn.close()
+
     def pause(self, authorize, paused):
-        with self.lock(), self.connect() as conn:
+        # Reject unauthorized callers before they can wait on active sends.
+        with self.transaction(snapshot=True) as (conn, _, _):
+            authorize(conn)
+        with self.execution_fence(exclusive=True), self.lock(), self.connect() as conn:
             state, verified = self.verify(conn)
             authorize(conn)
             if not paused and not verified:

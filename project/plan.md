@@ -1169,3 +1169,24 @@ notifications.
       endpoints, canonicalize connection identity, and hide unreviewed queries.
       Verify scoped requests, OAuth resources, redirects and policy changes
       with synthetic servers and storage (2026-12-29).
+
+
+## ORCH-138 · Integrated mailbox tools
+
+- [x] Integrate direct mailbox operations with workspace permissions, exact
+      write approvals, recipient checks and durable claims.
+- [x] Add owner-scoped one-off send listing and cancellation using workflow
+      schedules, and retire the standalone hosting command.
+- [x] Verify PostgreSQL dispatch races and synthetic Stalwart enrollment
+      with a disposable PostgreSQL 17 instance.
+- [ ] Verify against a disposable Stalwart instance. Deferred 2026-12-29
+      because no disposable Stalwart instance was available.
+
+### ORCH-138 review follow-up
+
+- [x] Enforce creator scope on generic trigger, run, recipe and event views,
+      and require signed cancellation for managed sends. Verify with two actors
+      against disposable PostgreSQL (2026-12-29).
+- [x] Fence direct mailbox writes against workspace pause for both MCP calls
+      and workflow dispatch. Verify paused admission and concurrent pause
+      with synthetic providers and disposable PostgreSQL (2026-12-29).

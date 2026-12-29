@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 
 from .core import Diagnostic, canonical, digest, new_id
-from .mail_adapter import Grant, Refused, TOOLS, address, catalog, execute, validate_call
+from .mail_contracts import Grant, MutationUncertain, Refused, TOOLS, address, catalog, execute, validate_call
 from .mail_provider import AuthenticationRejected, MailProvider
 from .mailbox_binding import _id
 from .remote import check_url, fingerprint
@@ -129,6 +129,7 @@ class DirectSession:
         self.args = {}
         self.token = None
         self.fence = None
+        self.execution_fence = None
 
     def list_tools(self):
         return {t["name"]: t for t in catalog() if t["name"] in self.p["operations"]}
@@ -161,7 +162,10 @@ class DirectSession:
                        (self.lock_key(),))
             with self.remotes.db() as conn:
                 current = self.remotes.remote(conn, self.record["id"])
-                if not current["enabled"] or current.get("directMailbox") != self.record["directMailbox"]:
+                from .github_pr import oauth_disabled
+                if (not current["enabled"] or current.get("directMailbox") != self.record["directMailbox"]
+                        or current["policyVersion"] != self.record["policyVersion"]
+                        or any(oauth_disabled(current, q) for q in expected)):
                     denied()
                 checked(current, self.remotes.workspace)
             self.fence = db
@@ -170,6 +174,26 @@ class DirectSession:
             raise
         self.expected = dict(expected)
         self.args = {q: digest(a) for q, a in (arguments or {}).items()}
+
+    def admit_write(self):
+        # Acquire before the final history check. Pause acquires the exclusive
+        # side before changing the workspace state.
+        if self.execution_fence is not None:
+            return
+        fence = self.remotes.storage.execution_fence()
+        fence.__enter__()
+        self.execution_fence = fence
+        try:
+            with self.remotes.storage.transaction(execution=True):
+                pass
+        except BaseException:
+            self.release_execution()
+            raise
+
+    def release_execution(self):
+        if self.execution_fence is not None:
+            self.execution_fence.__exit__(None, None, None)
+            self.execution_fence = None
 
     def lock_key(self):
         return f"orcheo-stalwart-dispatch:{self.remotes.workspace}:{self.record['id']}"
@@ -198,10 +222,8 @@ class DirectSession:
         return digest([self.record["id"], self.record["directMailbox"]["policy"],
                        self.record["directMailbox"]["enrollment"]])
 
-    def call_result(self, handle, qualified, contract=None):
-        operation, args = handle
+    def provider(self):
         grant = self.grant()
-        name = grant.mailbox
         p = self.p
         config = {"address": p["address"], "signature": p.get("signature", "")}
         for protocol in ("imap", "smtp"):
@@ -210,9 +232,15 @@ class DirectSession:
         for key in ("draftsFolder", "sentFolder", "archiveFolder", "trashFolder", "junkFolder", "inboxFolder"):
             if key in p:
                 config[key] = p[key]
+        return MailProvider({(grant.workspace, grant.mailbox): config}, self.remotes.service.lock_key)
+
+    def call_result(self, handle, qualified, contract=None, *, approved_recipients=None):
+        operation, args = handle
+        grant = self.grant()
+        name = grant.mailbox
         try:
-            provider = MailProvider({(grant.workspace, grant.mailbox): config},
-                                    self.remotes.service.lock_key)
+            provider = self.provider()
+            provider.approved_recipients = approved_recipients
             validate_call(grant, operation, args)
             key = args.get("idempotencyKey")
             if key is None:
@@ -244,6 +272,10 @@ class DirectSession:
                 conn.execute("UPDATE stalwart_claims SET result=%s WHERE workspace_id=%s "
                              "AND mailbox_id=%s AND operation=%s AND key=%s", (sealed, *scope))
             return result
+        except MutationUncertain:
+            if approved_recipients is not None:
+                raise
+            raise Diagnostic("MCP_TOOL_ERROR") from None
         except Exception as exc:
             if isinstance(exc, AuthenticationRejected):
                 self.remotes.mark_required(self.record["id"], self.version_used)
@@ -253,6 +285,7 @@ class DirectSession:
             self.release()
 
     def release(self):
+        self.release_execution()
         if self.fence is not None:
             self.fence.close()
             self.fence = None

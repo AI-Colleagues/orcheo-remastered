@@ -1148,31 +1148,58 @@ def test_the_console_keeps_the_numbers_of_a_webhook(hooks, tmp_path):
         tmp_path,
         server,
         """
-        await press("Edit");
+        await dom.press("Edit");
+        await dom.waitFor(() => dom.buttons("Save")[0], "the edit form");
         const shown = dom.labelled("Conditions").value;
+        const oldEdit = dom.buttons("Edit")[0];
+        // Hold the list refresh after saving. The old table can still open a
+        // preview until the refreshed table replaces its panel.
+        const fetchConsole = globalThis.fetch;
+        let releaseReload, reloadStarted = false;
+        const reloadGate = new Promise((resolve) => { releaseReload = resolve; });
+        globalThis.fetch = async (url, init) => {
+          if (init?.method === "GET" && url.pathname.endsWith("/triggers")) {
+            reloadStarted = true;
+            await reloadGate;
+          }
+          return fetchConsole(url, init);
+        };
         enter("Queue limit", "3");
-        await press("Save");
+        await dom.press("Save");
+        await dom.waitFor(() => reloadStarted, "the save's list refresh");
 
-        await press("Preview delivery");
+        await dom.press("Preview delivery");
+        const oldSample = dom.labelled("Sample delivery");
+        releaseReload();
+        await dom.waitFor(() => dom.buttons("Edit")[0]?.isConnected && dom.buttons("Edit")[0] !== oldEdit, "the refreshed trigger table");
+        const replaced = !oldSample.isConnected;
+        globalThis.fetch = fetchConsole;
+
+        // Use the refreshed table's panel for the delivery assertion.
+        await dom.press("Preview delivery");
         enter("Sample delivery", sample);
-        await press("Preview");
+        await dom.press("Preview");
+        await dom.waitFor(() => dom.text().includes("This delivery would start a run"), "the delivery result");
         const matches = dom.text().includes("This delivery would start a run");
 
-        await press("New trigger");
+        await dom.press("New trigger");
+        await dom.waitFor(() => dom.all((node) => node.tagName === "OPTION" && node.value === recipe)[0], "the workflow list");
         enter("Workflow", recipe);
-        await wait();
+        await dom.waitFor(() => !dom.labelled("Revision").disabled && dom.labelled("Revision").value, "the revision list");
         enter("Kind", "webhook");
         enter("Fixed inputs", '{"owner": "acme"}');
         enter("Conditions", '{"/version": 2.0}');
-        await press("Review approval");
+        await dom.press("Review approval");
+        await dom.waitFor(() => dom.buttons("Create webhook")[0], "the approval review");
         authorize();
-        await press("Create webhook");
-        report({ shown, matches });
+        await dom.press("Create webhook");
+        await dom.waitFor(() => dom.text().includes("Copy this webhook secret now"), "the created webhook");
+        report({ shown, matches, replaced });
         """,
         sample=json.dumps(delivery),
         recipe=RECIPE,
     )
-    assert '"/version": 1.0' in result["shown"] and result["matches"]
+    assert '"/version": 1.0' in result["shown"] and result["matches"] and result["replaced"]
     changed = service.triggers.get(TOKEN, trigger["id"])["webhook"]
     assert changed["queueLimit"] == 3
     # 1.0 sent back as 1 would no longer match a delivery that carries 1.0.

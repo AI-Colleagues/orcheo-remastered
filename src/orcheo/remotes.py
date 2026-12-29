@@ -466,9 +466,11 @@ class Remotes:
         form["client_id"] = client["id"]
         secret = client.get("secret")
         if client.get("kind") in ("stalwart", "stalwart-enrollment"):
-            p = (stalwart.profile(self.workspace, client["mailbox"])
-                 if client["kind"] == "stalwart" else
-                 stalwart.enrollment_profile(self.workspace, client["issuer"]))
+            if client["kind"] == "stalwart":
+                p = stalwart.profile(self.workspace, client["mailbox"])
+            else:
+                resolver = stalwart.default_profile if client.get("defaults") == 2 else stalwart.enrollment_profile
+                p = resolver(self.workspace, client["issuer"])
             if digest(p) != client["policy"] or p["clientId"] != client["id"]:
                 stalwart.denied()
             secret = os.environ.get(p.get("clientSecretEnv", "")) if p.get("clientSecretEnv") else None
@@ -853,8 +855,19 @@ class Remotes:
             if statuses.get(record["id"]) == "active"
             else "required"
         )
+        mailbox_display = {}
+        if "directMailbox" in record:
+            confirmed = bool(record.get("stalwartSubject"))
+            email = None
+            if confirmed:
+                try:
+                    email = stalwart.checked(record, self.workspace).get("address")
+                except Diagnostic:
+                    pass
+            mailbox_display = {"stalwartMailbox": {"email": email, "pending": not confirmed}}
         return {
             **safe_remote(record),
+            **mailbox_display,
             "alias": self.alias(conn, record["id"]),
             "signIn": sign_in,
             "snapshot": latest
@@ -1004,7 +1017,7 @@ class Remotes:
 
         self.person(token)
         issuer = _origin(issuer)
-        p = stalwart.enrollment_profile(self.workspace, issuer)
+        p = stalwart.default_profile(self.workspace, issuer)
         self.callback_url()
         if self.cipher is None:
             raise Diagnostic("CREDENTIAL_KEY_REQUIRED", exit_code=1)
@@ -1022,7 +1035,7 @@ class Remotes:
                 "timeout": DEFAULT_TIMEOUT, "policyVersion": new_id(),
                 "directMailbox": {"workspaceId": self.workspace, "mailboxId": "mbx_" + new_id(),
                                   "policy": digest(p), "enrollment": new_id()},
-                "stalwartEnrollment": {"issuer": issuer},
+                "stalwartEnrollment": {"issuer": issuer, "defaults": 2},
             }
             conn.execute("INSERT INTO connections VALUES (%s,%s,%s)",
                          (self.workspace, record["id"], Jsonb(record)))
@@ -1308,9 +1321,12 @@ class Remotes:
                 "authorization_response_iss_parameter_supported": True,
             }
             if "stalwartEnrollment" in record:
-                policy = stalwart.enrollment_profile(self.workspace, issuer)
+                resolver = (stalwart.default_profile if record["stalwartEnrollment"].get("defaults") == 2
+                            else stalwart.enrollment_profile)
+                policy = resolver(self.workspace, issuer)
                 client = {"kind": "stalwart-enrollment", "id": policy["clientId"],
-                          "issuer": issuer, "policy": digest(policy)}
+                          "issuer": issuer, "policy": digest(policy),
+                          "defaults": record["stalwartEnrollment"].get("defaults")}
             else:
                 client = {"kind": "stalwart", "id": p["clientId"],
                           "mailbox": record["directMailbox"]["mailboxId"],

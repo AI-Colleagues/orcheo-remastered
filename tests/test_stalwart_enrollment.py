@@ -171,8 +171,8 @@ def test_issuer_only_enrollment_with_confirmation(tmp_path, monkeypatch):
         newer = remotes.remote(conn, replacement["id"])
     assert newer["directMailbox"]["mailboxId"] == record["directMailbox"]["mailboxId"]
     assert newer["directMailbox"]["enrollment"] != record["directMailbox"]["enrollment"]
-    monkeypatch.setenv("ORCHEO_STALWART_POLICIES", json.dumps({
-        service.workspace: {issuer: {"operations": ["get_email"]}}}))
+    monkeypatch.setenv("ORCHEO_STALWART_ENDPOINTS", json.dumps({
+        service.workspace: {issuer: {"imap": {"port": 143, "tls": "starttls"}}}}))
     with pytest.raises(Diagnostic):
         stalwart.checked(newer, service.workspace)
 
@@ -246,3 +246,69 @@ def test_abandoned_confirmation_can_be_revoked(tmp_path, monkeypatch):
     remotes.begin_sign_in(TOKEN, added["id"])
     assert remotes.disconnect(TOKEN, added["id"])["revoked"]
     assert set(revoked) == {"synthetic-access", "synthetic-refresh"}
+
+
+def test_new_defaults_and_legacy_policy_isolation(monkeypatch):
+    issuer = "https://mail.example.invalid"
+    monkeypatch.setenv("ORCHEO_STALWART_POLICIES", json.dumps({
+        "ws_one": {issuer: {"operations": ["get_email"], "recipients": []}}
+    }))
+    monkeypatch.delenv("ORCHEO_STALWART_ENDPOINTS", raising=False)
+    current = stalwart.default_profile("ws_one", issuer)
+    legacy = stalwart.enrollment_profile("ws_one", issuer)
+    assert set(current["operations"]) == set(stalwart.TOOLS)
+    assert legacy["operations"] == ["get_email"]
+    grant = Grant("ws_one", "box", issuer, "v2", tuple(current["operations"]), (), open_recipients=True)
+    validate_call(grant, "send_email", {"to": ["recipient@example.invalid"], "subject": "Test", "bodyText": "Test"})
+    legacy_grant = Grant("ws_one", "box", issuer, "v1", tuple(legacy["operations"]), ())
+    with pytest.raises(Refused):
+        validate_call(legacy_grant, "send_email", {"to": ["recipient@example.invalid"], "subject": "Test", "bodyText": "Test"})
+    monkeypatch.setenv("ORCHEO_STALWART_ENDPOINTS", json.dumps({
+        "ws_one": {issuer: {"imap": {"host": "imap.example.invalid", "tls": "starttls"}}}
+    }))
+    assert stalwart.default_profile("ws_one", issuer)["imap"]["host"] == "imap.example.invalid"
+    assert stalwart.default_profile("ws_two", issuer)["imap"]["host"] == "mail.example.invalid"
+    assert stalwart.enrollment_profile("ws_one", issuer) == legacy
+
+
+def test_direct_discovery_and_card_addresses(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from orcheo import mail_tools
+    from orcheo.core import digest
+    from orcheo.remotes import Remotes
+
+    issuer = "https://mail.example.invalid"
+    monkeypatch.delenv("ORCHEO_STALWART_ENDPOINTS", raising=False)
+    monkeypatch.setenv("ORCHEO_STALWART_POLICIES", "{}")
+    profile = stalwart.default_profile("ws_one", issuer)
+    record = {"id": "conn_one", "kind": "remote", "package": "stalwart", "url": issuer, "auth": "oauth",
+              "enabled": True, "disabledTools": [], "policyVersion": "v1",
+              "directMailbox": {"workspaceId": "ws_one", "mailboxId": "box",
+                                "policy": digest(profile), "enrollment": "a" * 32},
+              "stalwartEnrollment": {"issuer": issuer, "defaults": 2, "address": "owner@example.invalid"},
+              "stalwartSubject": "subject"}
+    generic = {"id": "other", "enabled": True, "url": "https://other.example.invalid"}
+    conn = SimpleNamespace(execute=lambda *args: SimpleNamespace(
+        fetchall=lambda: [{"record": record}, {"record": generic}]))
+    service = SimpleNamespace(workspace="ws_one", storage=SimpleNamespace(
+        transaction=lambda: nullcontext((conn, None, None))),
+        caller=lambda *args: {"permissions": ["read", "execute"]})
+    monkeypatch.setattr(mail_tools, "permissions", lambda *args: "actor")
+    discovered = mail_tools.discover(service, "token")
+    assert set(discovered["mailboxes"][0]["operations"]) == set(stalwart.TOOLS)
+    assert discovered["scheduled"] and len(discovered["mailboxes"]) == 1
+    service.caller = lambda *args: {"permissions": ["read"]}
+    reads = mail_tools.discover(service, "token")["mailboxes"][0]["operations"]
+    assert set(reads) == {name for name, (_, read) in stalwart.TOOLS.items() if read}
+
+    view = SimpleNamespace(workspace="ws_one", latest=lambda *args: None, alias=lambda *args: "stalwart")
+    assert Remotes.view(view, conn, record, {})["stalwartMailbox"]["email"] == "owner@example.invalid"
+    pending = {**record, "stalwartEnrollment": {"issuer": issuer, "defaults": 2}}
+    pending.pop("stalwartSubject")
+    assert Remotes.view(view, conn, pending, {})["stalwartMailbox"] == {"email": None, "pending": True}
+    legacy = {**profile, "address": "legacy@example.invalid", "operations": ["get_email"]}
+    monkeypatch.setenv("ORCHEO_STALWART_MAILBOXES", json.dumps({"ws_one": {"legacy": legacy}}))
+    old = {**record, "directMailbox": stalwart.binding("ws_one", "legacy")}
+    old.pop("stalwartEnrollment")
+    assert Remotes.view(view, conn, old, {})["stalwartMailbox"]["email"] == "legacy@example.invalid"

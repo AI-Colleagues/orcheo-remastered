@@ -105,6 +105,35 @@ def enrollment_profile(workspace, issuer):
         denied()
 
 
+def default_profile(workspace, issuer):
+    """Resolve the current enrollment defaults and optional endpoint overrides."""
+    from .mailbox_binding import _origin
+
+    _id(workspace)
+    issuer = _origin(issuer)
+    try:
+        endpoints = json.loads(os.environ.get("ORCHEO_STALWART_ENDPOINTS", "{}"))
+        options = endpoints.get(workspace, {}).get(issuer, {})
+        allowed = {"imap", "smtp", "allowPrivate", "draftsFolder", "sentFolder",
+                   "archiveFolder", "trashFolder", "junkFolder", "inboxFolder"}
+        if not isinstance(options, dict) or set(options) - allowed:
+            denied()
+        host = check_url(issuer).hostname
+        p = {"issuer": issuer, "address": "unconfirmed@example.invalid", "clientId": "orcheo",
+             "policy": "v2", "operations": list(TOOLS), "recipients": [], **options}
+        for protocol, defaults in (("imap", {"host": host, "port": 993}),
+                                   ("smtp", {"host": host, "port": 587, "tls": "starttls"})):
+            override = options.get(protocol, {})
+            if not isinstance(override, dict):
+                denied()
+            p[protocol] = {**defaults, **override}
+        p = validated_profile(p)
+        del p["address"]
+        return p
+    except (ValueError, KeyError, TypeError, AttributeError):
+        denied()
+
+
 def profile(workspace, name):
     p = profiles(workspace).get(name)
     if p is None:
@@ -127,9 +156,12 @@ def checked(record, workspace):
         p = profile(workspace, b["mailboxId"])
         policy = digest(p)
     else:
-        if not isinstance(enrollment, dict) or set(enrollment) - {"issuer", "address"}:
+        if not isinstance(enrollment, dict) or set(enrollment) - {"issuer", "address", "defaults"}:
             denied()
-        p = enrollment_profile(workspace, enrollment.get("issuer"))
+        if "defaults" in enrollment and enrollment["defaults"] != 2:
+            denied()
+        resolver = default_profile if enrollment.get("defaults") == 2 else enrollment_profile
+        p = resolver(workspace, enrollment.get("issuer"))
         policy = digest(p)
         if "address" in enrollment:
             try:
@@ -178,6 +210,36 @@ class DirectSession:
     remote = True
     version = "direct-stalwart"
     server_info = {"name": "orcheo-stalwart"}
+
+    @staticmethod
+    def workflow_recipients(definition, args):
+        """Use only recipients literally bound by the reviewed revision.
+
+        Mailbox-derived recipients cannot be covered by a revision approval.
+        Those operations require the direct tool's recipient preview instead.
+        """
+        from .compiler import is_dynamic, literal_value
+
+        operation = definition["tool"].partition(".")[2]
+        if operation in ("reply_to_email", "send_email_draft", "respond_to_email_invitation"):
+            raise Diagnostic("DISPATCH_WITHHELD")
+        if operation not in ("send_email", "save_email_draft", "forward_email"):
+            return None
+        result = []
+        try:
+            for field in ("to", "cc", "bcc"):
+                expr = definition["args"].get(field, [])
+                if is_dynamic(expr):
+                    raise Refused()
+                values = literal_value(expr)
+                if values != args.get(field, []):
+                    raise Refused()
+                result.extend(address(value) for value in values)
+            if not result:
+                raise Refused()
+        except (Refused, TypeError):
+            raise Diagnostic("DISPATCH_WITHHELD") from None
+        return result
 
     def __init__(self, remotes, record, lifetime):
         self.remotes = remotes
@@ -276,7 +338,8 @@ class DirectSession:
         name = self.record["directMailbox"]["mailboxId"]
         return Grant(self.remotes.workspace, name, p["issuer"], p["policy"],
                      tuple(p["operations"]), tuple(p["recipients"]),
-                     self.authority_generation())
+                     self.authority_generation(),
+                     self.record.get("stalwartEnrollment", {}).get("defaults") == 2)
 
     def authority_generation(self):
         # A new enrollment gets a new connection ID, even if a profile is
@@ -301,6 +364,9 @@ class DirectSession:
         grant = self.grant()
         name = grant.mailbox
         try:
+            if operation in ("send_email", "save_email_draft", "forward_email", "reply_to_email",
+                             "send_email_draft", "respond_to_email_invitation") and approved_recipients is None:
+                raise Refused()
             provider = self.provider()
             provider.approved_recipients = approved_recipients
             validate_call(grant, operation, args)

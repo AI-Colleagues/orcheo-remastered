@@ -43,6 +43,7 @@ class Grant:
     operations: tuple[str, ...]
     recipients: tuple[str, ...]
     authority_generation: str = ""
+    open_recipients: bool = False
 
     def validate(self):
         for value in (self.workspace, self.mailbox, self.policy):
@@ -173,7 +174,8 @@ def validate_call(grant, name, args):
                 raise Refused()
     if "to" in args and name in ("send_email", "save_email_draft", "forward_email"):
         allowed = {address(a) for a in grant.recipients}
-        if any(address(a) not in allowed for field in ("to", "cc", "bcc") for a in args.get(field, [])):
+        recipients = [address(a) for field in ("to", "cc", "bcc") for a in args.get(field, [])]
+        if not grant.open_recipients and any(a not in allowed for a in recipients):
             raise Refused()
     # Derived recipients must also be checked by the provider before any send.
 

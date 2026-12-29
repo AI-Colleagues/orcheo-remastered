@@ -1615,7 +1615,12 @@ The server signs the actor, workspace, connection enrollment, operation,
 complete arguments, request key, schedule and resolved recipients. The client
 reviews the arguments and recipients with the user and supplies the returned
 approval unchanged. The provider checks the recipients again at dispatch,
-including recipients derived from replies, drafts and invitations. The shared
+including recipients derived from replies, drafts and invitations. The
+workflow worker binds literal To, Cc and Bcc addresses from the reviewed plan
+to each dispatch and rejects dynamic recipient expressions. Reply, draft-send
+and invitation response operations derive addresses from mailbox content and
+are withheld in workflows; use the direct tool preview to approve those
+recipients. The shared
 connection fence protects dispatch against disconnect. Claims commit before
 provider I/O and store encrypted results. Interrupted claims remain unknown and
 are never sent again automatically. A repeated key with different arguments
@@ -1692,19 +1697,20 @@ then stores the address and a private keyed binding of the issuer and subject.
 Subsequent sign-ins must match both, including after disconnect. A reassigned
 address requires a new connection and reviewed revision.
 
-New enrollment policies are resolved by workspace and issuer from
-`ORCHEO_STALWART_POLICIES`. The default endpoints use the issuer hostname
-with certificate-verified IMAP TLS on 993 and SMTP STARTTLS on 587. Endpoint
-configuration is independent of OAuth identity. Administrators may override
-hosts, ports and TLS modes (`ssl` or `starttls`), permitted operations and
-recipients. Endpoint fields merge individually with defaults; TLS mode changes
-do not change ports. STARTTLS is required before authentication when selected.
-Defaults
-permit read operations only and no recipients. The policy digest is pinned
-with each revision and changes invalidate the connection. Workspace grants
-control access. Existing `ORCHEO_STALWART_MAILBOXES` profiles retain their
-configured client IDs and continue to work. Migration creates a new connection
-and reviewed revisions.
+New enrollments enable all 17 mailbox operations. Read access is required
+for reads and execute access additionally for writes. Direct write previews
+bind exact arguments and recipients to the approval; scheduling follows the
+same permissions. Generic remote MCP discovery continues to use upstream
+catalogs and connection restrictions.
+
+The default endpoints use the issuer hostname with certificate-verified IMAP
+TLS on 993 and SMTP STARTTLS on 587. `ORCHEO_STALWART_ENDPOINTS` supplies
+optional workspace and issuer specific endpoint overrides. Fields merge
+individually with defaults. The profile digest is pinned to the connection.
+Existing issuer enrollments retain their `ORCHEO_STALWART_POLICIES` restrictions
+and digest, and legacy mailbox profiles retain their configured client IDs,
+addresses and permissions. Migration creates a new connection and reviewed
+revisions. Connection cards show the confirmed address or a pending state.
 
 Address comparisons preserve the local part and normalize domain case for both
 the detected address and the configured address. Legacy profile values remain

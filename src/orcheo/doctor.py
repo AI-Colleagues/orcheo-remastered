@@ -411,9 +411,7 @@ def check_payload_key(report, env):
 
 
 def check_state_volume(report, path, data_directory=None):
-    """Report the volume's fitness and return whether the services can use it
-    at all. A volume that isn't independent still works, so history can still
-    be checked on it."""
+    """Require a writable state filesystem separate from the system and database."""
     directory = Path(path)
     if not directory.is_absolute() or not directory.is_dir():
         return report.add(
@@ -435,7 +433,7 @@ def check_state_volume(report, path, data_directory=None):
         )
     device = directory.stat().st_dev
     if data_directory is not None and device == data_directory:
-        report.add(
+        return report.add(
             "state volume",
             "fail",
             "STATE_VOLUME_NOT_INDEPENDENT",
@@ -443,18 +441,16 @@ def check_state_volume(report, path, data_directory=None):
             "loss can take both. Mount the state volume independently.",
             path=str(path),
         )
-        return True
     if device == Path("/").stat().st_dev:
-        report.add(
+        return report.add(
             "state volume",
-            "warn",
+            "fail",
             "STATE_VOLUME_NOT_INDEPENDENT",
             "ORCHEO_STATE_DIR is on the system disk. Mount the state volume "
             "independently of the system disk and the database, and leave it out "
             "of database backups and host snapshots.",
             path=str(path),
         )
-        return True
     if directory.stat().st_mode & 0o022:
         report.add(
             "state volume",
@@ -622,16 +618,22 @@ def check_database(report, env, storage):
 
 
 def data_directory_device(conn):
-    """The device of the database's data directory, when it is on this host
-    and the login may read its location."""
+    """Return the database device only for a local PostgreSQL connection.
+
+    A remote server's directory belongs to another host and must never be
+    interpreted as a path on this host.
+    """
     import psycopg
 
+    host = conn.info.host
+    if host and not (host.startswith("/") or host in ("localhost", "127.0.0.1", "::1")):
+        return None
     try:
         path = conn.execute("SHOW data_directory").fetchone()["data_directory"]
         return Path(path).stat().st_dev
     except (psycopg.Error, OSError):
         conn.rollback()
-        return None
+        return False
 
 
 def check_history(report, storage, head):
@@ -1179,13 +1181,24 @@ def diagnose(env=None, *, root=Path("/")):
         opened = check_database(report, env, storage)
         conn = opened[0] if opened else None
         try:
+            database_device = data_directory_device(conn) if conn else None
             volume_ok = check_state_volume(
                 report,
                 env["ORCHEO_STATE_DIR"],
-                data_directory_device(conn) if conn else None,
+                database_device if database_device is not False else None,
             )
+            if database_device is False:
+                report.add(
+                    "state volume", "fail", "STATE_VOLUME_NOT_INDEPENDENT",
+                    "Can't verify the local database filesystem. Grant the database "
+                    "login access to data_directory and its host path, or use a "
+                    "separate database host.",
+                )
+                volume_ok = False
             if conn is not None:
-                if volume_ok:
+                # History inspection is read only and remains useful when the
+                # filesystem is present but fails the independence check.
+                if volume_ok or Path(env["ORCHEO_STATE_DIR"]).is_dir():
                     verified = check_history(report, storage, opened[1])
                 else:
                     verified = report.skip("history", "state volume unusable") and False

@@ -1,5 +1,113 @@
 # Private MVP operator guide
 
+## Quick deployment
+
+The deployment helper manages one default workspace on Ubuntu 24.04 with
+systemd. It installs a PostgreSQL client matching the server and supports a hosted Supabase
+database. It installs a local Redis broker for a new workspace. The
+[manual installation](#installation) and [runtime updates](#runtime-and-server-updates)
+sections cover custom units and multiple workspaces.
+
+On a fresh host, mount the persistent state volume at `/mnt/orcheo-state`
+first. The installer creates its `workspace` directory. Clone the repository
+as the user who will have GitHub access for future upgrades.
+
+```sh
+sudo apt update
+sudo apt install -y git python3
+git clone git@github.com:AI-Colleagues/orcheo-remastered.git ~/orcheo-src
+cd ~/orcheo-src
+sudo python3 deploy/orcheo-deploy.py install
+```
+
+The helper finds the checkout automatically. Use `--source /path/to/checkout`
+to select another checkout and `--state-dir /path/to/workspace` to choose
+another state directory. The state directory stores Orcheo's history head
+and lock files. Keep it on a persistent volume independent of the database
+so a database restore cannot also roll back the history head.
+
+The installer asks for a PostgreSQL session URL and password. For Supabase,
+use the direct or session pooler URL on port 5432, for example
+`postgresql://postgres.PROJECT_REF@REGION.pooler.supabase.com:5432/postgres`.
+Enter the password at the hidden prompt. The helper adds TLS verification
+for remote connections. See [Hosted databases](#hosted-databases) for role
+permissions and API access restrictions. The installer does not create a
+Supabase project or configure its permissions.
+
+Use `--public-url https://orcheo.example.com` when a TLS reverse proxy is
+configured. The default is `http://localhost:8745` for an SSH tunnel. The
+helper generates the operator token and encryption keys in
+`/etc/orcheo/default.env`. Keep that file and the keys secure. Configure
+email sign-in or the reverse proxy using the sections below when needed.
+The helper does not configure a public proxy.
+
+The state filesystem must be independent of the system disk and database.
+Mount it persistently before installation and exclude it from database backups
+and host snapshots. The installer and doctor reject state on the system disk.
+For local PostgreSQL they also check the database device and stop if it cannot
+be verified. A separate device alone does not establish a separate failure domain.
+
+After installation, use these commands from any directory.
+
+```sh
+sudo orcheo-deploy status
+sudo orcheo-deploy doctor
+sudo orcheo-deploy upgrade
+```
+
+The upgrade fetches `origin/main` from the saved checkout as the deployment
+user. It stages the release and Chromium, verifies a PostgreSQL backup under
+`/var/backups/orcheo`, pauses execution, migrates, checks compatibility and
+starts the services. The previous release is retained. The Git user must
+have access to the repository. If SSH authentication relies on an agent,
+preserve only `SSH_AUTH_SOCK` through sudo if your sudo policy permits it.
+
+To adopt an existing installation after the helper has been merged into
+`main`, clone the repository and run the following once.
+
+```sh
+cd ~/orcheo-src
+sudo python3 deploy/orcheo-deploy.py upgrade
+```
+
+The helper supports the standard units and one `default` workspace. It preserves
+the existing environment file and keys. A previous `/opt/orcheo` directory is
+renamed under `/opt/orcheo-before-<timestamp>` when switching releases. It
+stops if it finds custom unit files or additional workspace environment files.
+If an upgrade fails after pausing, inspect `status` and `doctor`, then follow
+[Runtime and server updates](#runtime-and-server-updates) to recover. Check
+the workspace state before resuming. Do not restore a database backup merely
+to undo a migration. A failed staging directory is retained for inspection
+and must be removed or moved by an operator before retrying that release.
+
+### Migrate an existing state directory
+
+If the current state is on the system disk, migrate it before using the helper.
+Provision and persistently mount a filesystem independent of the system disk
+and database at `/mnt/orcheo-state`. Verify its failure domain and recovery
+policy with the storage operator. Keep it out of database backups and host
+snapshots. Do not initialize a new workspace or generate replacement keys.
+
+1. Pause the workspace with the installed CLI and stop Beat, the worker and
+   the API. Confirm all processes and other writers are stopped. Keep the
+   database and original state intact.
+2. Copy the complete state directory to the empty destination, preserving
+   ownership, permissions and files, for example with `rsync -a --numeric-ids`.
+   Keep the original directory for recovery. Verify the copy and ensure only
+   the service account can write to the destination.
+3. Edit `ORCHEO_STATE_DIR` in `/etc/orcheo/default.env` securely to point to
+   `/mnt/orcheo-state/workspace`. Keep the database URL, token and keys unchanged.
+   Run the installed host checks and confirm history is verified against the
+   database. If verification fails, keep execution paused and follow the
+   [restore checklist](#restore-checklist).
+4. Start the API, verify the workspace is still paused and its history is
+   verified, then resume execution and start the worker and Beat. Once all
+   services are healthy, run the helper's upgrade as described above.
+
+For installations predating Beat or using custom units, follow the
+[runtime update procedure](#runtime-and-server-updates) and the cutover steps
+below before adopting the helper.
+
 ## Celery workflow cutover
 
 Provision a private Redis broker before upgrading. Set `ORCHEO_BROKER_URL`

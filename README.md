@@ -51,6 +51,15 @@ offline as above. It has no commands to publish, run or manage triggers.
 
 ## Private deployment
 
+For a single workspace on Ubuntu 24.04, the
+[quick deployment commands](deploy/README.md#quick-deployment) install and
+upgrade Orcheo with a Supabase connection. Mount a separate persistent state
+filesystem first; the installer defaults to `/mnt/orcheo-state/workspace`.
+From a checkout, run `sudo python3 deploy/orcheo-deploy.py install`. After
+installation, use `sudo orcheo-deploy status`, `doctor` or `upgrade`.
+Existing hosts should follow the [state migration guide](deploy/README.md#migrate-an-existing-state-directory)
+before upgrading if state is on the system disk.
+
 See the [operator guide](deploy/README.md) for installing the API and worker
 on Linux, curating MCP server artifacts and connections, publishing a workflow,
 approving a write, and recovering interrupted execution. The API listens on
@@ -184,7 +193,7 @@ field names. A Python source file can have any filename.
 
 ## Acceptance checks
 
-**The M6 release gate was accepted on 2026-12-26.** The owner waived the independent-volume requirement for the production host. See the [acceptance report](project/acceptance.md) for verification limits and the [delivery plan](project/plan.md) for follow-up work.
+**The M6 release gate was accepted on 2026-12-26.** The [acceptance report](project/acceptance.md) records the historical waiver and verification limits. Current deployments require an independent state filesystem. See the [delivery plan](project/plan.md) for follow-up work.
 
 ```sh
 uv run --locked python project/checks/langgraph_semantics.py

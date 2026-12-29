@@ -1411,6 +1411,50 @@ Broker URL validation is independent of Celery application initialization.
 An invalid URL produces a `SERVICE_CONFIGURATION_REQUIRED` broker check and
 the remaining checks still run without exposing the URL or credentials.
 
+### Ubuntu deployment commands
+
+`orcheo deploy install` prepares a single default workspace on Ubuntu 24.04.
+The standalone `deploy/orcheo-deploy.py` exposes the same commands before
+Orcheo is installed. It installs the PostgreSQL client, Redis, system
+dependencies and a locked Python environment. The operator supplies a
+PostgreSQL session URL and enters the password at a hidden prompt. Remote
+connections use TLS verification. The installer generates the payload key,
+credential key and operator token in the protected workspace configuration.
+It initializes the workspace and installs the systemd units.
+
+`orcheo deploy upgrade` fetches the source checkout's `origin/main` as the
+deployment user and stages a release under `/opt`. It verifies a database
+backup before pausing the default workspace, stopping its services, switching
+the release link and applying migrations. It starts the API, runs compatibility
+and host checks, then resumes execution and starts the worker and scheduler.
+The previous release and backup remain available. A failed upgrade after
+pausing leaves execution paused for operator recovery. Migrations have no
+automatic reverse operation.
+
+The commands support one default workspace and the supplied systemd units on
+Ubuntu 24.04. Upgrades preserve the existing environment file and keys.
+The helper discovers the Orcheo Git checkout from the current directory or
+the bootstrap script. Upgrades prefer the saved checkout. An explicit
+`--source` overrides either choice. The installer defaults to
+`/mnt/orcheo-state/workspace`, which can be changed with `--state-dir`.
+This directory holds the history head and workspace lock files. The installer
+and doctor require a state device separate from the root filesystem. For a
+local PostgreSQL connection they also check the database device and fail if it
+cannot be verified. Remote database paths are never inspected as host paths.
+The operator remains responsible for ensuring the volume is
+independent of the database and covered by the recovery plan.
+`orcheo deploy status` reports the release and service states.
+`orcheo deploy doctor` runs the host checks with the protected workspace
+environment. `orcheo workspace status` reports the authenticated workspace's
+pause and history verification state.
+
+`DEPLOY_FAILED` is a CLI diagnostic. Its `step` identifies the failed
+operation without including command output or credentials. A failed staging
+operation can leave a release directory for inspection. A previous installation
+directory is retained under `/opt/orcheo-before-<timestamp>` when adopting it.
+The deployment lock
+prevents concurrent installs and upgrades on the same host.
+
 ## Turning an MCP tool into a node
 
 A local server's tools become nodes through curation, below. A remote
@@ -2912,6 +2956,7 @@ that introduces it.
 
 | Code | Meaning |
 | --- | --- |
+| `DEPLOY_FAILED` | A deployment CLI operation failed. The step identifies the operation to inspect. |
 | `SERVER_PROFILE_UNAVAILABLE` | The worker has no profile for the connection's server. |
 | `BROWSER_NOT_INSTALLED` | The bundled browser server has no Chromium to drive. |
 | `BROWSER_INSTALL_FAILED` | `orcheo browser install` couldn't download Chromium. |

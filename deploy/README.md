@@ -44,10 +44,12 @@ The helper does not configure a public proxy.
 The state filesystem must be independent of the system disk, application
 filesystem and database. Mount it persistently before installation and exclude
 it from database backups and host snapshots. The installer and doctor reject
-state on the system or application filesystem. For local PostgreSQL they also
-check the database device and stop if it cannot be verified. This includes
-loopback addresses and host names resolving to a local interface. A separate
-device alone does not establish a separate failure domain.
+state on the system or application filesystem. They reject local and unresolved
+database endpoints, including Unix sockets, loopback addresses and host names
+resolving to a local interface. A local proxy or container can expose a path
+from another filesystem namespace. Connect directly to a separate database
+host, such as the Supabase endpoint. A separate device alone does not establish
+a separate failure domain.
 
 After installation, use these commands from any directory.
 

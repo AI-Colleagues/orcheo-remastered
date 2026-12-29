@@ -220,11 +220,91 @@ def test_local_database_addresses_and_unverified_paths(tmp_path, monkeypatch):
         info=SimpleNamespace(host="server.example", hostaddr="192.0.2.10"),
         execute=lambda _: SimpleNamespace(fetchone=lambda: {"data_directory": str(tmp_path)}),
     )
-    assert doctor.data_directory_device(conn) == tmp_path.stat().st_dev
-    conn.execute = lambda _: SimpleNamespace(fetchone=lambda: {"data_directory": "relative"})
+    # Even a readable host path says nothing about a local server's namespace.
     assert doctor.data_directory_device(conn) is False
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: (_ for _ in ()).throw(OSError()))
     assert doctor.data_directory_device(conn) is False
+
+
+@pytest.mark.parametrize("host,hostaddr", [
+    ("localhost", "127.0.0.1"),
+    ("alias.example", "127.0.1.1"),
+    ("ipv6.example", "::1"),
+    ("mapped.example", "::ffff:127.0.0.1"),
+    ("server.example", "192.0.2.10"),
+    ("/var/run/postgresql", ""),
+    ("", ""),
+])
+def test_local_proxy_cannot_claim_host_data_directory(host, hostaddr, tmp_path, monkeypatch):
+    import socket
+
+    class LocalProbe:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def bind(self, address):
+            pass
+
+    def addresses(name, *args, **kwargs):
+        try:
+            import ipaddress
+            ip = ipaddress.ip_address(name)
+        except ValueError:
+            ip = ipaddress.ip_address("192.0.2.10")
+        family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+        return [(family, socket.SOCK_STREAM, 0, "", (str(ip), 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", addresses)
+    monkeypatch.setattr(socket, "socket", lambda *args: LocalProbe())
+    # A container can report this existing host path while using a different
+    # device in its own namespace. A host stat cannot establish identity.
+    conn = SimpleNamespace(
+        info=SimpleNamespace(host=host, hostaddr=hostaddr),
+        execute=lambda _: pytest.fail(f"must not trust server path {tmp_path}"),
+    )
+    device = doctor.data_directory_device(conn)
+    assert device is False
+    report = doctor.Report()
+    assert not doctor.check_state_volume(report, tmp_path, device)
+    assert report.checks[0]["code"] == "STATE_VOLUME_NOT_INDEPENDENT"
+
+
+def test_remote_connected_address_does_not_read_server_path(monkeypatch):
+    import errno
+    import socket
+
+    class RemoteProbe:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def bind(self, address):
+            raise OSError(errno.EADDRNOTAVAIL, "not local")
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [
+        (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.20", 0)),
+    ])
+    monkeypatch.setattr(socket, "socket", lambda *args: RemoteProbe())
+    conn = SimpleNamespace(
+        info=SimpleNamespace(host="region.pooler.supabase.com", hostaddr="192.0.2.20"),
+        execute=lambda _: pytest.fail("must not inspect remote paths"),
+    )
+    assert doctor.data_directory_device(conn) is None
+
+
+def test_mapped_loopback_is_local_without_a_successful_bind(monkeypatch):
+    import socket
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [
+        (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::ffff:127.0.0.1", 0, 0, 0)),
+    ])
+    monkeypatch.setattr(socket, "socket", lambda *a: pytest.fail("must recognize loopback"))
+    assert doctor.local_database_host("mapped.example") is True
 
 
 def trusted_test_parents(monkeypatch, parent):

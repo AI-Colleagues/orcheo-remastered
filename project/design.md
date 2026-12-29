@@ -1450,10 +1450,12 @@ This directory holds the history head and workspace lock files. The installer
 and doctor require a state device separate from the root and application
 filesystems. The doctor checks the running Python environment's filesystem;
 the installer also checks the release filesystem before changing the workspace.
-For a local PostgreSQL connection they check the database device and fail if it
-cannot be verified. Locality uses the connected address, including loopback
-and host interface addresses. Remote database paths are never inspected as
-host paths.
+For a local or unresolved PostgreSQL endpoint they fail the independence check.
+The connected address is checked for loopback and local interfaces, including
+aliases. Unix sockets are local. A proxy or container can expose a PostgreSQL
+path from a different filesystem namespace, so a host stat of `data_directory`
+cannot establish the server's device. Remote database paths are never inspected
+on the host.
 The operator remains responsible for ensuring the volume is
 independent of the database and covered by the recovery plan.
 `orcheo deploy status` reports the release and service states.

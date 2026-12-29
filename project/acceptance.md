@@ -483,5 +483,8 @@ covers two-actor access, signed cancellation and the workspace pause fence.
 
 ## ORCH-139 · Deployment review follow-up
 
+The subsequent namespace review and its verification limits are recorded in
+[the 2026-12-29 follow-up](evidence/orch-139-namespace-2026-12-29.md).
+
 The [2026-12-29 verification record](evidence/orch-139-review-2026-12-29.md)
 records the deployment regression checks, suite results and platform limits.

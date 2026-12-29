@@ -434,6 +434,13 @@ def check_state_volume(report, path, data_directory=None, application_directory=
             "its lock files.",
             path=str(path),
         )
+    if data_directory is False:
+        return report.add(
+            "state volume", "fail", "STATE_VOLUME_NOT_INDEPENDENT",
+            "Can't verify the database filesystem through a local or "
+            "unresolved endpoint. Use a separate database host and "
+            "connect to it directly, without a local proxy.",
+        )
     device = directory.stat().st_dev
     if data_directory is not None and device == data_directory:
         return report.add(
@@ -654,7 +661,9 @@ def local_database_host(host):
         return None
     for family, kind, proto, _, address in addresses:
         try:
-            if ipaddress.ip_address(address[0].split("%", 1)[0]).is_loopback:
+            ip = ipaddress.ip_address(address[0].split("%", 1)[0])
+            mapped = getattr(ip, "ipv4_mapped", None)
+            if ip.is_loopback or (mapped is not None and mapped.is_loopback):
                 return True
             with socket.socket(family, kind, proto) as probe:
                 probe.bind(address)
@@ -668,24 +677,18 @@ def local_database_host(host):
 
 
 def data_directory_device(conn):
-    """Return a local PostgreSQL device, None for remote, False if unverified."""
-    import psycopg
+    """Return None for a remote endpoint, False when the device is unverified.
 
-    # libpq supplies the address it actually connected to when available.
+    A local endpoint may be a container port forward or a proxy. PostgreSQL's
+    data_directory is in the server's filesystem namespace, so statting that
+    path on this host cannot establish the server's device.
+    """
+    # libpq supplies the address actually connected to, including for aliases.
     host = getattr(conn.info, "hostaddr", None) or conn.info.host
     local = local_database_host(host)
-    if local is None:
-        return False
-    if not local:
+    if local is False:
         return None
-    try:
-        path = Path(conn.execute("SHOW data_directory").fetchone()["data_directory"])
-        if not path.is_absolute():
-            return False
-        return path.stat().st_dev
-    except (psycopg.Error, OSError):
-        conn.rollback()
-        return False
+    return False
 
 
 def check_history(report, storage, head):
@@ -1237,16 +1240,8 @@ def diagnose(env=None, *, root=Path("/")):
             volume_ok = check_state_volume(
                 report,
                 env["ORCHEO_STATE_DIR"],
-                database_device if database_device is not False else None,
+                database_device,
             )
-            if database_device is False:
-                report.add(
-                    "state volume", "fail", "STATE_VOLUME_NOT_INDEPENDENT",
-                    "Can't verify the local database filesystem. Grant the database "
-                    "login access to data_directory and its host path, or use a "
-                    "separate database host.",
-                )
-                volume_ok = False
             if conn is not None:
                 # History inspection is read only and remains useful when the
                 # filesystem is present but fails the independence check.

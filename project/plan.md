@@ -1193,6 +1193,10 @@ notifications.
 
 ## ORCH-139 · Deployment CLI review follow-up
 
+- [x] Reject local and unresolved PostgreSQL endpoints when filesystem
+      identity cannot be established. Verify synthetic proxy and alias cases
+      in the [namespace follow-up](evidence/orch-139-namespace-2026-12-29.md)
+      (2026-12-29).
 - [x] Verify release protection, unit contents, backup account, shared uv
       selection and state device checks with synthetic regression tests.
       Record results in the [verification record](evidence/orch-139-review-2026-12-29.md).

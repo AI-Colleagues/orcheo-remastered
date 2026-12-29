@@ -597,7 +597,7 @@ from psycopg.rows import dict_row
 from orcheo.doctor import Report, check_state_volume, data_directory_device
 with psycopg.connect(os.environ['ORCHEO_DSN'], row_factory=dict_row) as conn:
     device = data_directory_device(conn)
-    valid = device is not False and check_state_volume(
+    valid = check_state_volume(
         Report(), os.environ['ORCHEO_STATE_DIR'], device)
 sys.exit(0 if valid else 1)
 """

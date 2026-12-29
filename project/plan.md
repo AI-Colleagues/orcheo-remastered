@@ -1190,3 +1190,14 @@ notifications.
 - [x] Fence direct mailbox writes against workspace pause for both MCP calls
       and workflow dispatch. Verify paused admission and concurrent pause
       with synthetic providers and disposable PostgreSQL (2026-12-29).
+
+## ORCH-139 · Deployment CLI review follow-up
+
+- [x] Verify release protection, unit contents, backup account, shared uv
+      selection and state device checks with synthetic regression tests.
+      Record results in the [verification record](evidence/orch-139-review-2026-12-29.md).
+- [ ] Verify the Ubuntu systemd installation and independent mount layout on a
+      disposable Ubuntu 24.04 host. Deferred 2026-12-29; this host runs macOS.
+- [ ] Run the database, Redis, Chromium and physical restore checks in CI.
+      Deferred 2026-12-29; local PostgreSQL initialization hit the macOS
+      shared memory limit and the other prerequisites were not provisioned.

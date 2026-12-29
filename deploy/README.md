@@ -41,11 +41,13 @@ helper generates the operator token and encryption keys in
 email sign-in or the reverse proxy using the sections below when needed.
 The helper does not configure a public proxy.
 
-The state filesystem must be independent of the system disk and database.
-Mount it persistently before installation and exclude it from database backups
-and host snapshots. The installer and doctor reject state on the system disk.
-For local PostgreSQL they also check the database device and stop if it cannot
-be verified. A separate device alone does not establish a separate failure domain.
+The state filesystem must be independent of the system disk, application
+filesystem and database. Mount it persistently before installation and exclude
+it from database backups and host snapshots. The installer and doctor reject
+state on the system or application filesystem. For local PostgreSQL they also
+check the database device and stop if it cannot be verified. This includes
+loopback addresses and host names resolving to a local interface. A separate
+device alone does not establish a separate failure domain.
 
 After installation, use these commands from any directory.
 
@@ -58,8 +60,11 @@ sudo orcheo-deploy upgrade
 The upgrade fetches `origin/main` from the saved checkout as the deployment
 user. It stages the release and Chromium, verifies a PostgreSQL backup under
 `/var/backups/orcheo`, pauses execution, migrates, checks compatibility and
-starts the services. The previous release is retained. The Git user must
-have access to the repository. If SSH authentication relies on an agent,
+starts the services. The previous release is retained. The helper seals each
+build into root owned files and checks the systemd units against the fetched
+commit. It runs database backup code as the service account and installs
+Chromium system packages with apt. The Git user must have access to the
+repository. If SSH authentication relies on an agent,
 preserve only `SSH_AUTH_SOCK` through sudo if your sudo policy permits it.
 
 To adopt an existing installation after the helper has been merged into
@@ -77,8 +82,9 @@ stops if it finds custom unit files or additional workspace environment files.
 If an upgrade fails after pausing, inspect `status` and `doctor`, then follow
 [Runtime and server updates](#runtime-and-server-updates) to recover. Check
 the workspace state before resuming. Do not restore a database backup merely
-to undo a migration. A failed staging directory is retained for inspection
-and must be removed or moved by an operator before retrying that release.
+to undo a migration. An incomplete or unprotected staging directory is retained for inspection.
+The helper builds a fresh release on retry. Inspect and remove abandoned
+directories after confirming no service uses them.
 
 ### Migrate an existing state directory
 

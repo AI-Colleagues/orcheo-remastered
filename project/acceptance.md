@@ -480,3 +480,8 @@ with a disposable PostgreSQL 17 instance. No live mailbox was contacted.
 
 The [review verification record](evidence/orch-138-review-2026-12-29.md)
 covers two-actor access, signed cancellation and the workspace pause fence.
+
+## ORCH-139 · Deployment review follow-up
+
+The [2026-12-29 verification record](evidence/orch-139-review-2026-12-29.md)
+records the deployment regression checks, suite results and platform limits.

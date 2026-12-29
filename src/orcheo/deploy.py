@@ -12,6 +12,8 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
+import stat
+import tempfile
 import sys
 import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -19,6 +21,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from .core import Diagnostic, envelope
 
 
+RELEASES = Path("/opt")
 ROOT = Path("/opt/orcheo")
 CONFIG = Path("/etc/orcheo/default.env")
 SETTINGS = Path("/etc/orcheo/deploy.json")
@@ -28,6 +31,18 @@ UV = Path("/opt/orcheo-tools/uv/bin/uv")
 PG_BIN = Path("/usr/lib/postgresql/17/bin")
 DEFAULT_STATE = "/mnt/orcheo-state/workspace"
 UNITS = ("api", "worker", "beat")
+# Ubuntu 24.04 Chromium and tools packages from Playwright 1.66.1.
+# Install these with apt; never run code from a staged release as root.
+CHROMIUM_PACKAGES = (
+    "xvfb", "fonts-noto-color-emoji", "fonts-unifont", "libfontconfig1",
+    "libfreetype6", "xfonts-cyrillic", "xfonts-scalable", "fonts-liberation",
+    "fonts-ipafont-gothic", "fonts-wqy-zenhei", "fonts-tlwg-loma-otf",
+    "fonts-freefont-ttf", "libasound2t64", "libatk-bridge2.0-0t64",
+    "libatk1.0-0t64", "libatspi2.0-0t64", "libcairo2", "libcups2t64",
+    "libdbus-1-3", "libdrm2", "libgbm1", "libglib2.0-0t64", "libnspr4",
+    "libnss3", "libpango-1.0-0", "libx11-6", "libxcb1", "libxcomposite1",
+    "libxdamage1", "libxext6", "libxfixes3", "libxkbcommon0", "libxrandr2",
+)
 
 
 def add_arguments(commands):
@@ -183,7 +198,9 @@ def postgres_client(major):
 
 
 def uv_binary():
-    return UV if UV.exists() else shutil.which("uv")
+    # A root user's PATH may select an executable under /root, which the
+    # deployment user cannot traverse. Use the shared installation only.
+    return UV if UV.is_file() and os.access(UV, os.X_OK) else None
 
 
 def deployment_user(args, settings):
@@ -213,7 +230,7 @@ def discover_source():
 def source_revision(source, user):
     if not (source / ".git").exists():
         failed("locate-git-checkout")
-    git = as_user(user.pw_name, "git", "-C", source)
+    git = as_user(user.pw_name, "git", "--no-replace-objects", "-C", source)
     run("fetch main", [*git, "fetch", "origin", "refs/heads/main:refs/remotes/origin/main"])
     revision = run("resolve main", [*git, "rev-parse", "--verify", "origin/main^{commit}"])
     revision = revision.decode().strip()
@@ -225,17 +242,124 @@ def source_revision(source, user):
     return revision
 
 
+def protected_release(release, owner=0):
+    """Check every entry and its ancestors without following directory links."""
+    try:
+        if (release.is_symlink() or not release.is_dir()
+                or release.parent.resolve(strict=True) != release.parent):
+            return False
+        for parent in (release.parent, *release.parent.parents):
+            info = parent.stat()
+            if info.st_uid != owner or info.st_mode & 0o022:
+                return False
+        base = release.resolve(strict=True)
+
+        def onerror(exc):
+            raise exc
+
+        for directory, dirs, files in os.walk(release, followlinks=False, onerror=onerror):
+            for entry in [Path(directory), *(Path(directory) / n for n in dirs + files)]:
+                info = entry.lstat()
+                if info.st_uid != owner:
+                    return False
+                if stat.S_ISLNK(info.st_mode):
+                    target = entry.resolve(strict=True)
+                    if target != base and base not in target.parents:
+                        if target != Path("/usr/bin/python3.12"):
+                            return False
+                        for path in (target, *target.parents):
+                            st = path.stat()
+                            if st.st_uid != owner or st.st_mode & 0o022:
+                                return False
+                elif (not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))
+                      or info.st_mode & 0o022
+                      or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1)):
+                    return False
+        return True
+    except (OSError, RuntimeError):
+        return False
+
+
+def seal_release(release, uid):
+    """Copy the build to new root-owned inodes before making it reusable.
+
+    Chown alone cannot revoke writable descriptors held by the build user.
+    Open source entries relative to directory descriptors without following
+    links; never copy special files or hard links.
+    """
+    holding = Path(tempfile.mkdtemp(prefix=".orcheo-build-", dir=release.parent))
+    build = holding / "tree"
+    release.rename(build)
+    release.mkdir(mode=0o755)
+    release.chmod(0o755)
+
+    def onerror(exc):
+        raise exc
+
+    for directory, dirs, files, fd in os.fwalk(build, follow_symlinks=False, onerror=onerror):
+        relative = Path(directory).relative_to(build)
+        dest = release / relative
+        if os.fstat(fd).st_uid != uid:
+            failed("unsafe-release-build")
+        for name in dirs + files:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if info.st_uid != uid:
+                failed("unsafe-release-build")
+            target = dest / name
+            if stat.S_ISLNK(info.st_mode):
+                target.symlink_to(os.readlink(name, dir_fd=fd))
+            elif stat.S_ISDIR(info.st_mode):
+                target.mkdir(mode=0o755)
+                target.chmod(0o755)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                source_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                with os.fdopen(source_fd, "rb") as source:
+                    current = os.fstat(source.fileno())
+                    if (not stat.S_ISREG(current.st_mode) or current.st_uid != uid
+                            or current.st_nlink != 1):
+                        failed("unsafe-release-build")
+                    with target.open("xb") as out:
+                        shutil.copyfileobj(source, out)
+                    target.chmod(0o644 | (current.st_mode & 0o111))
+            else:
+                failed("unsafe-release-build")
+    if not protected_release(release):
+        failed("release-protection-required")
+    shutil.rmtree(holding)
+
+
+def verify_units(source, user, revision, release):
+    # Unit files are installed by root. Compare them with the fetched commit,
+    # even if a build user retained a descriptor while the build was copied.
+    for unit in UNITS:
+        name = f"deploy/orcheo-{unit}@.service"
+        expected = run("read release unit", as_user(
+            user.pw_name, "git", "--no-replace-objects", "-C", source,
+            "show", revision + ":" + name,
+        ))
+        if (release / name).read_bytes() != expected:
+            failed("release-unit-mismatch", unit=unit)
+
+
 def stage(source, user, revision):
-    release = Path("/opt") / ("orcheo-release-" + revision[:7])
-    marker = release / ".orcheo-deploy-revision"
-    if release.exists():
-        if marker.is_file() and marker.read_text().strip() == revision:
-            return release
-        failed("release-directory-already-exists", release=str(release))
+    release = RELEASES / ("orcheo-release-" + revision[:7])
+    marker_name = ".orcheo-deploy-revision"
+    # Never trust a marker until the whole tree and its parent are protected.
+    candidates = [release, *release.parent.glob(release.name + "-*")]
+    for candidate in candidates:
+        if protected_release(candidate):
+            marker = candidate / marker_name
+            if not marker.is_symlink() and marker.is_file() and marker.read_text().strip() == revision:
+                verify_units(source, user, revision, candidate)
+                return candidate
+    if release.exists() or release.is_symlink():
+        # Leave an incomplete or untrusted build untouched.
+        release = release.with_name(release.name + "-" + secrets.token_hex(8))
     progress("Preparing release " + revision[:7])
     release.mkdir(mode=0o755)
+    release.chmod(0o755)
     os.chown(release, user.pw_uid, user.pw_gid)
-    git = as_user(user.pw_name, "git", "-C", source, "archive", revision)
+    git = as_user(user.pw_name, "git", "--no-replace-objects", "-C", source, "archive", revision)
     try:
         archive = subprocess.Popen(git, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
@@ -252,7 +376,7 @@ def stage(source, user, revision):
         browser_path = b"0"
         if CONFIG.exists():
             browser_path = run("read browser location", service_command(
-                ["/usr/bin/python3", "-c",
+                ["/usr/bin/python3", "-I", "-c",
                  "import os; print(os.environ.get('PLAYWRIGHT_BROWSERS_PATH') or '0')"],
                 root=True, release=release,
             )).strip()
@@ -261,17 +385,20 @@ def stage(source, user, revision):
             run("install Chromium", as_user(user.pw_name, "env", "PLAYWRIGHT_BROWSERS_PATH=0", *browser))
         else:
             run("install Chromium", service_command(browser, release=release))
-        run("protect release", ["chown", "-R", "-h", "root:root", release])
+        seal_release(release, user.pw_uid)
+        verify_units(source, user, revision, release)
         run("install Chromium system libraries", [
-            "env", "DEBIAN_FRONTEND=noninteractive", release / ".venv/bin/python",
-            "-I", "-m", "playwright", "install-deps", "chromium",
+            "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y",
+            *CHROMIUM_PACKAGES,
         ])
-        marker.write_text(revision + "\n")
+        marker = release / marker_name
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "w") as file:
+            file.write(revision + "\n")
     except Diagnostic as exc:
         exc.data["release"] = str(release)
         raise
     except OSError:
-        # Preserve the directory for inspection if staging fails.
         failed("stage-release", release=str(release))
     return release
 
@@ -362,18 +489,8 @@ if any(k not in names for k in params):
     sys.exit(1)
 env = dict(os.environ)
 env.update({names[k]: v for k, v in params.items()})
-path, bin_dir = sys.argv[1:]
-os.umask(0o077)
-fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-try:
-    with os.fdopen(fd, "wb") as out:
-        subprocess.run([bin_dir + "/pg_dump", "-Fc"], env=env, stdout=out,
-                       stderr=subprocess.DEVNULL, check=True)
-    subprocess.run([bin_dir + "/pg_restore", "-l", path],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-except Exception:
-    os.unlink(path)
-    sys.exit(1)
+subprocess.run([sys.argv[1] + "/pg_dump", "-Fc"], env=env,
+               stdout=sys.stdout.buffer, stderr=subprocess.DEVNULL, check=True)
 """
 
 
@@ -384,7 +501,7 @@ def backup(release):
          "import os,psycopg; "
          "c=psycopg.connect(os.environ['ORCHEO_DSN']); "
          "print(c.info.server_version // 10000); c.close()"],
-        root=True, release=release,
+        release=release,
     ))
     try:
         major = int(version.strip())
@@ -394,13 +511,23 @@ def backup(release):
         failed("unsupported-PostgreSQL-version")
     bin_dir = postgres_client(major)
     BACKUPS.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if BACKUPS.stat().st_uid != 0 or BACKUPS.stat().st_mode & 0o077:
+    info = BACKUPS.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
         failed("backup-directory-permissions")
     path = BACKUPS / ("pre-deploy-" + str(time.time_ns()) + ".dump")
-    run("database backup", service_command(
-        [release / ".venv/bin/python", "-c", BACKUP_CODE, path, bin_dir],
-        root=True, release=release,
-    ))
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            run("database backup", service_command(
+                [release / ".venv/bin/python", "-c", BACKUP_CODE, bin_dir],
+                release=release,
+            ), stdout=out)
+        with path.open("rb") as dump:
+            run("verify database backup", as_user("orcheo", bin_dir / "pg_restore", "-l"),
+                stdin=dump, stdout=subprocess.DEVNULL)
+    except (Diagnostic, OSError):
+        path.unlink(missing_ok=True)
+        raise
     return str(path)
 
 
@@ -524,7 +651,7 @@ def execute_locked(args):
         if state.exists() and (not state.is_dir() or any(state.iterdir())):
             failed("state-directory-not-empty")
         device = (state if state.exists() else state.parent).stat().st_dev
-        if device == Path("/").stat().st_dev:
+        if device in (Path("/").stat().st_dev, Path("/opt").stat().st_dev):
             failed("independent-state-volume-required")
         if not sys.stdin.isatty():
             failed("interactive-credentials-required")

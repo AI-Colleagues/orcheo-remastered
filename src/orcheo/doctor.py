@@ -10,10 +10,13 @@ raise later, often far from its cause, with a hint for the fix.
 
 from __future__ import annotations
 
+import errno
 import hmac
+import ipaddress
 import os
 import socket
 import subprocess
+import sys
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, build_opener
@@ -410,8 +413,8 @@ def check_payload_key(report, env):
     return True
 
 
-def check_state_volume(report, path, data_directory=None):
-    """Require a writable state filesystem separate from the system and database."""
+def check_state_volume(report, path, data_directory=None, application_directory=None):
+    """Require state separate from the system, application and database."""
     directory = Path(path)
     if not directory.is_absolute() or not directory.is_dir():
         return report.add(
@@ -449,6 +452,24 @@ def check_state_volume(report, path, data_directory=None):
             "ORCHEO_STATE_DIR is on the system disk. Mount the state volume "
             "independently of the system disk and the database, and leave it out "
             "of database backups and host snapshots.",
+            path=str(path),
+        )
+    # The application may live on a separate mount from / (for example /opt).
+    # Check the actual environment containing the running application.
+    application = Path(application_directory or sys.prefix)
+    try:
+        application_device = application.stat().st_dev
+    except OSError:
+        return report.add(
+            "state volume", "fail", "STATE_VOLUME_NOT_INDEPENDENT",
+            "Can't verify the application filesystem. Restore the application "
+            "directory before checking state independence.",
+        )
+    if device == application_device:
+        return report.add(
+            "state volume", "fail", "STATE_VOLUME_NOT_INDEPENDENT",
+            "ORCHEO_STATE_DIR shares the application filesystem. Mount state "
+            "independently of the application and database.",
             path=str(path),
         )
     if directory.stat().st_mode & 0o022:
@@ -617,20 +638,51 @@ def check_database(report, env, storage):
         return None
 
 
-def data_directory_device(conn):
-    """Return the database device only for a local PostgreSQL connection.
+def local_database_host(host):
+    """Recognize local addresses, including names and nonstandard loopbacks.
 
-    A remote server's directory belongs to another host and must never be
-    interpreted as a path on this host.
+    Return None if locality cannot be established. Binding an ephemeral socket
+    checks the host's interfaces without contacting the database.
     """
+    if not host or host.startswith("/"):
+        return True
+    try:
+        addresses = socket.getaddrinfo(host, 0, type=socket.SOCK_STREAM)
+    except OSError:
+        return None
+    if not addresses:
+        return None
+    for family, kind, proto, _, address in addresses:
+        try:
+            if ipaddress.ip_address(address[0].split("%", 1)[0]).is_loopback:
+                return True
+            with socket.socket(family, kind, proto) as probe:
+                probe.bind(address)
+            return True
+        except OSError as exc:
+            if exc.errno != errno.EADDRNOTAVAIL:
+                return None
+        except ValueError:
+            return None
+    return False
+
+
+def data_directory_device(conn):
+    """Return a local PostgreSQL device, None for remote, False if unverified."""
     import psycopg
 
-    host = conn.info.host
-    if host and not (host.startswith("/") or host in ("localhost", "127.0.0.1", "::1")):
+    # libpq supplies the address it actually connected to when available.
+    host = getattr(conn.info, "hostaddr", None) or conn.info.host
+    local = local_database_host(host)
+    if local is None:
+        return False
+    if not local:
         return None
     try:
-        path = conn.execute("SHOW data_directory").fetchone()["data_directory"]
-        return Path(path).stat().st_dev
+        path = Path(conn.execute("SHOW data_directory").fetchone()["data_directory"])
+        if not path.is_absolute():
+            return False
+        return path.stat().st_dev
     except (psycopg.Error, OSError):
         conn.rollback()
         return False

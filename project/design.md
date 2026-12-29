@@ -1431,6 +1431,15 @@ The previous release and backup remain available. A failed upgrade after
 pausing leaves execution paused for operator recovery. Migrations have no
 automatic reverse operation.
 
+The helper builds as the deployment user, then copies the build to new root
+owned files before marking it complete. It validates ownership, permissions,
+links and the revision marker before reusing a release. An incomplete or
+unprotected build is left in place and a new release is built. Unit contents
+are checked against the fetched commit before installation. Database backup
+code runs as the service account; the helper installs the Ubuntu Chromium
+packages through apt without executing staged Python as root. The helper uses
+the shared uv installation under /opt rather than a root user's PATH.
+
 The commands support one default workspace and the supplied systemd units on
 Ubuntu 24.04. Upgrades preserve the existing environment file and keys.
 The helper discovers the Orcheo Git checkout from the current directory or
@@ -1438,9 +1447,13 @@ the bootstrap script. Upgrades prefer the saved checkout. An explicit
 `--source` overrides either choice. The installer defaults to
 `/mnt/orcheo-state/workspace`, which can be changed with `--state-dir`.
 This directory holds the history head and workspace lock files. The installer
-and doctor require a state device separate from the root filesystem. For a
-local PostgreSQL connection they also check the database device and fail if it
-cannot be verified. Remote database paths are never inspected as host paths.
+and doctor require a state device separate from the root and application
+filesystems. The doctor checks the running Python environment's filesystem;
+the installer also checks the release filesystem before changing the workspace.
+For a local PostgreSQL connection they check the database device and fail if it
+cannot be verified. Locality uses the connected address, including loopback
+and host interface addresses. Remote database paths are never inspected as
+host paths.
 The operator remains responsible for ensuring the volume is
 independent of the database and covered by the recovery plan.
 `orcheo deploy status` reports the release and service states.

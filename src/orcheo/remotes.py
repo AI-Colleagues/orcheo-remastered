@@ -150,7 +150,25 @@ def safe_remote(record):
         result["mailbox"] = record["mailbox"]
     if "directMailbox" in record:
         result["directMailbox"] = record["directMailbox"]
+    if record.get("mailboxPending"):
+        result["mailboxPending"] = True
     return result
+
+
+def stalwart_display(record, workspace):
+    """Project only a confirmed mailbox address, never its subject or credentials."""
+    if "directMailbox" not in record:
+        return None
+    if not record.get("stalwartSubject"):
+        return {"email": None, "pending": True}
+    try:
+        profile = stalwart.checked(record, workspace)
+    except Diagnostic:
+        # A retired or changed profile must not prevent listing other connections.
+        return {"email": None, "pending": False}
+    if not profile.get("address"):
+        return {"email": None, "pending": True}
+    return {"email": profile["address"], "pending": False}
 
 
 def b64(data):
@@ -855,19 +873,14 @@ class Remotes:
             if statuses.get(record["id"]) == "active"
             else "required"
         )
-        mailbox_display = {}
-        if "directMailbox" in record:
-            confirmed = bool(record.get("stalwartSubject"))
-            email = None
-            if confirmed:
-                try:
-                    email = stalwart.checked(record, self.workspace).get("address")
-                except Diagnostic:
-                    pass
-            mailbox_display = {"stalwartMailbox": {"email": email, "pending": not confirmed}}
+        # Older direct connections may have a stored grant without a verified
+        # subject. They must sign in again before the grant can be used.
+        if "directMailbox" in record and not record.get("stalwartSubject"):
+            sign_in = "required"
         return {
             **safe_remote(record),
-            **mailbox_display,
+            **({"stalwartMailbox": stalwart_display(record, self.workspace)}
+               if "directMailbox" in record else {}),
             "alias": self.alias(conn, record["id"]),
             "signIn": sign_in,
             "snapshot": latest

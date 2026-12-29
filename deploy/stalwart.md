@@ -33,6 +33,12 @@ connection to the issuer and subject. Signing in again requires the same
 subject and address. If an address has been reassigned, create a new
 connection and review and publish replacement revisions.
 
+The connection card shows the confirmed mailbox. An enrollment awaiting
+confirmation shows **mailbox pending**; **Details** shows its mailbox state
+and IDs. Existing direct connections show the address from their validated
+legacy profile once their subject is confirmed. An unavailable profile is
+reported in Details.
+
 After confirmation, Orcheo discovers IMAP and SMTP settings from the verified
 mailbox domain using Stalwart's [Mozilla autoconfig](https://stalw.art/docs/server/autoconfig/).
 The domain needs working HTTPS and a trusted certificate for

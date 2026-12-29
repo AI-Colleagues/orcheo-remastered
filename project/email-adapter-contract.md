@@ -1,3 +1,7 @@
+> Historical contract. The standalone adapter is no longer distributed.
+> Existing external connections retain their binding checks. New deployments
+> use [direct Stalwart enrollment](../deploy/stalwart.md).
+
 # Email adapter hosting and authorization contract
 
 The implemented interface preserves the 17 legacy mailbox operation names.

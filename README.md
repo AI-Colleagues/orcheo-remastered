@@ -138,6 +138,8 @@ checks every call:
 | publish | `resolve_workflow`, `publish_workflow` |
 | execute | `new_request_key`, `submit_run`, `cancel_run` |
 | read and execute | `create_reminder`, `update_reminder`, `cancel_reminder` |
+| read | Enabled Stalwart mailbox reads, `list_scheduled_emails` |
+| read and execute | Enabled Stalwart mailbox writes, `cancel_scheduled_email` |
 | administer | `pause_execution`, `resume_execution`, `check_runtime`, `probe_remote_server`, `add_remote_connection`, `update_remote_connection`, `refresh_remote_connection`, `disconnect_remote_connection`, `remove_remote_connection` |
 
 Use `list_connections` to find connection IDs and `list_connection_tools` with
@@ -146,6 +148,12 @@ for a tool's schemas. `search_nodes` searches the combined catalog and returns
 up to 20 matches. Administrators can add and manage remote connections through
 MCP. Review dry-run impacts before accepting changes. OAuth sign-in and token
 entry still take place in the console. Never pass credentials to MCP tools.
+
+Direct mailbox calls name an enrolled Stalwart connection. Preview writes with a
+fresh request key, review the arguments and recipients with the user, and pass
+the returned approval on submission. A send can use a reviewed one-off workflow
+to schedule delivery. See [Direct Stalwart mail](deploy/stalwart.md) for the
+request format and recovery guidance.
 
 Read the `orcheo://dialect` MCP resource for the workflow language, graph rules
 and runnable examples. It is available without workspace permissions.

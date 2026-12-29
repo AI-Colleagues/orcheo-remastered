@@ -31,7 +31,7 @@ from email.parser import BytesParser
 from email.utils import formatdate, getaddresses, make_msgid, parsedate_to_datetime
 from html.parser import HTMLParser
 
-from .mail_adapter import MutationUncertain, Refused, address
+from .mail_contracts import MutationUncertain, Refused, address
 
 MAX_MESSAGE = 4_000_000
 MAX_ATTACHMENT = 500_000
@@ -900,8 +900,55 @@ class MailProvider:
             main, sub = item["contentType"].split("/", 1)
             message.add_attachment(data, maintype=main, subtype=sub, filename=item["filename"])
 
+    def approval_recipients(self, grant, operation, args):
+        """Resolve recipients for a write preview without mutating the mailbox."""
+        self.preflight(grant, args)
+        if operation in ("send_email", "save_email_draft", "forward_email"):
+            return self.recipients([a for k in ("to", "cc", "bcc") for a in args.get(k, [])], grant)
+        if operation not in ("reply_to_email", "send_email_draft", "respond_to_email_invitation"):
+            return []
+        config = self.config(grant)
+        with self.imap(config["imap"]) as client:
+            if operation == "send_email_draft":
+                folder, _, uid = self.resolve(client, grant, args["messageId"])
+                if folder != config.get("draftsFolder"):
+                    raise Refused()
+                flags = ok(client.uid("FETCH", uid, "(FLAGS)"))
+                if not any(isinstance(x, bytes) and b"\\Draft" in x for x in flags):
+                    raise Refused()
+                original = self.fetch(client, uid)
+            else:
+                original = self.get_original(client, grant, args["messageId"])
+            if operation == "respond_to_email_invitation":
+                calendar = next((p for p in original.walk() if p.get_content_type() == "text/calendar"), None)
+                if not calendar:
+                    raise Refused()
+                text = re.sub(r"\r?\n[ \t]", "", calendar.get_content())
+                events = re.findall(r"(?ims)^BEGIN:VEVENT\r?\n(.*?)^END:VEVENT\r?$", text)
+                if len(events) != 1:
+                    raise Refused()
+                organizers = re.findall(r"(?im)^ORGANIZER(?:;[^:\r\n]*)?:mailto:([^\r\n]+)\r?$", events[0])
+                if len(organizers) != 1:
+                    raise Refused()
+                values = organizers
+            else:
+                keys = ("To", "Cc", "Bcc") if operation == "send_email_draft" else (
+                    ("Reply-To" if original.get("Reply-To") else "From",)
+                    + (("To", "Cc") if args.get("replyAll") else ())
+                )
+                values = [a for _, a in getaddresses([str(original.get(k, "")) for k in keys])
+                          if a and (operation == "send_email_draft" or
+                                    a.lower() != address(config["address"]).lower())]
+            return self.recipients(values, grant)
+
+    def check_approved_recipients(self, recipients):
+        expected = getattr(self, "approved_recipients", None)
+        if expected is not None and list(recipients) != list(expected):
+            raise Refused()
+
     def send(self, config, grant, message, recipients):
         recipients = self.recipients(recipients, grant)
+        self.check_approved_recipients(recipients)
         with self.smtp(config) as client:
             # No retry, even if the server disconnects after accepting DATA.
             refused = client.send_message(message, from_addr=address(config["address"]), to_addrs=recipients)
@@ -1033,6 +1080,7 @@ class MailProvider:
 
     def send_composed(self, client, config, grant, message, recipients, save=False):
         recipients = self.recipients(recipients, grant)
+        self.check_approved_recipients(recipients)
         if save:
             return self.draft(client, config, message)
         result = self.send(config, grant, message, recipients)

@@ -442,8 +442,9 @@ def test_unreachable_api_reports_how_to_recover(monkeypatch):
     monkeypatch.setenv("ORCHEO_URL", f"http://127.0.0.1:{port}")
     monkeypatch.setenv("ORCHEO_TOKEN", STUB_TOKEN)
     server = Server()
-    # The grant can't be read, so every tool is listed and the API decides.
-    assert names(server) == list(TOOLS)
+    # Ordinary tools remain available for retry. Mail requires a verified listing.
+    from orcheo.mcp_server import MAIL_NAMES
+    assert names(server) == [name for name in TOOLS if name not in MAIL_NAMES]
     detail = problem(server, "workspace_status")
     assert detail["code"] == "SERVICE_UNAVAILABLE" and "ORCHEO_URL" in detail["hint"]
 
@@ -603,7 +604,8 @@ def test_agent_publishes_runs_and_administers(tmp_path, monkeypatch):
     monkeypatch.delenv("ORCHEO_CATALOG", raising=False)
     try:
         agent = Server()
-        assert names(agent) == list(TOOLS)
+        from orcheo.mcp_server import MAIL_NAMES
+        assert names(agent) == [name for name in TOOLS if name not in MAIL_NAMES]
         status = data(agent, "workspace_status")
         assert status["permissions"] == ["administer", "execute", "publish", "read"]
 

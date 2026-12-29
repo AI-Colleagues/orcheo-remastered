@@ -468,3 +468,10 @@ The [R2 contract investigation](r2-transfer-contract.md) records public
 documentation reviewed on 2026-12-29 and the limits of the evidence. Run
 `uv run --locked pytest -q tests/test_r2_contract.py` for synthetic boundary
 checks. These checks do not contact Cloudflare or validate a deployed adapter.
+
+## ORCH-138 · Integrated mailbox tools
+
+The [verification record](evidence/orch-138-2026-12-29.md) covers direct
+discovery, authorization, exact approval, recipient changes, durable claims,
+scheduled sends and revocation. Tests use synthetic mail and OAuth providers
+with a disposable PostgreSQL 17 instance. No live mailbox was contacted.

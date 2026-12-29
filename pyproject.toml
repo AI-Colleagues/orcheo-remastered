@@ -27,7 +27,6 @@ dependencies = [
 
 [project.scripts]
 orcheo = "orcheo.cli:main"
-orcheo-mail-adapter = "orcheo.mail_adapter:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/orcheo"]

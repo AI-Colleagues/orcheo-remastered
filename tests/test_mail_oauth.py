@@ -4,8 +4,9 @@ import time
 import pytest
 from starlette.testclient import TestClient
 
-from orcheo.mail_adapter import Grant, Refused, TOOLS, create_app
-from orcheo.mail_oauth import MailOAuth, OAuthSubject
+from legacy_mail_adapter import create_app
+from orcheo.mail_contracts import Grant, Refused, TOOLS
+from legacy_mail_oauth import MailOAuth, OAuthSubject
 
 ORIGIN = "https://mail.example.invalid"
 ISSUER = "https://identity.example.invalid/realm"
@@ -35,13 +36,15 @@ def setup(mail_grants, monkeypatch):
         calls.append((method, url, kwargs))
         return 200, claims
 
-    monkeypatch.setattr("orcheo.mail_oauth.fetch", introspect)
+    monkeypatch.setattr("legacy_mail_oauth.fetch", introspect)
     grants = mail_grants()
     grant = Grant("ws_one", "mb_one", ORIGIN, "v1", ("list_email_folders",), ())
     grants.bind(OAuthSubject(ISSUER, "person-one"), grant)
     # A token issued after binding is required.
-    claims["iat"] = now + 1
-    monkeypatch.setattr("orcheo.mail_oauth.time.time", lambda: now + 2)
+    claims["iat"] = int(time.time()) + 1
+    claims["exp"] = claims["iat"] + 300
+    frozen = claims["iat"] + 1
+    monkeypatch.setattr("legacy_mail_oauth.time.time", lambda: frozen)
     provider = Provider()
     client = TestClient(create_app(grants, provider, MailOAuth(CONFIG)))
     return client, grants, grant, claims, provider, calls
@@ -112,7 +115,7 @@ def test_rebinding_requires_new_policy_and_fresh_authentication(setup, monkeypat
         grants.bind(subject, Grant("ws_other", "mb_other", ORIGIN, "v3", ("list_email_folders",), ()))
     old_auth = claims["iat"]
     claims["iat"] += 4
-    monkeypatch.setattr("orcheo.mail_oauth.time.time", lambda: claims["iat"] + 1)
+    monkeypatch.setattr("legacy_mail_oauth.time.time", lambda: claims["iat"] + 1)
     claims["auth_time"] = old_auth
     assert rpc(client).status_code == 403
     claims["auth_time"] = claims["iat"]
@@ -157,7 +160,7 @@ def test_orcheo_oauth_enrollment_pins_mailbox_and_executes(mail_grants, tmp_path
     def introspect(*args, **kwargs):
         return 200, tokens.get(kwargs["form"]["token"], {"active": False})
 
-    monkeypatch.setattr("orcheo.mail_oauth.fetch", introspect)
+    monkeypatch.setattr("legacy_mail_oauth.fetch", introspect)
 
     def factory(origin, grants):
         grants.bind(OAuthSubject(ISSUER, "person-one"),

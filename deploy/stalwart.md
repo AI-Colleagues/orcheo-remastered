@@ -64,10 +64,9 @@ a package and alias. Sign in as the configured primary email address and
 approve consent. Orcheo checks the address and stable OIDC subject through
 UserInfo before storing tokens. Signing in again requires the same subject,
 even after disconnect. If an address has been reassigned, create a new
-connection and review and publish replacement revisions. Review and publish a
-workflow using the connection's tools. Sending
-requires the normal write approval and the recipient must be allowed by the
-profile. Empty recipients allow no sends.
+connection and review and publish replacement revisions. Agents can call enabled mailbox tools directly. Existing reviewed workflows
+continue to work. Sending requires write approval and an allowed recipient.
+Empty recipients allow no sends.
 
 Changing any profile setting invalidates its pinned connections. Disconnect
 the old connection and enroll a new one, then review and publish affected
@@ -97,3 +96,34 @@ allowed test recipient. Disconnect the adapter connection after reviewing
 its impact. Existing revisions retain their original connection and cannot
 be silently redirected. If a send has an unknown outcome, check the mailbox
 or Stalwart delivery records before deciding whether to send again.
+
+
+## Direct agent calls
+
+The MCP tool list contains the enabled operations across the caller's workspace
+connections. Use list_connections to identify a connection. Pass its ID as
+connection and the operation fields as arguments. Read access is required for
+all calls and execute access is required for writes.
+
+For a write, choose a fresh requestKey of 16 to 128 letters, digits, underscores
+or hyphens. Call the tool with preview=true. Review the arguments and returned
+recipients with the user, then repeat the call with the same requestKey and
+the returned approval. Reply, draft-send and invitation recipients are resolved
+from the mailbox and checked again at dispatch. A changed recipient requires
+a new preview. Repeating an identical approved request returns its recorded
+result. An unknown result requires mailbox or delivery-log reconciliation.
+
+## Schedule a send
+
+Prepare and review a one-off workflow containing exactly one send_email call
+on the selected connection. Preview the revision with the intended inputs.
+Call send_email with the same arguments and a schedule containing the recipe,
+revision, inputs, preview approval and an offset-aware ISO timestamp within
+30 days. Preview this request and submit its approval as for any write.
+The response contains the trigger ID and pending status.
+
+list_scheduled_emails shows schedules created by the current actor.
+Preview cancel_scheduled_email with the ID, then supply the returned approval.
+A pending schedule or queued run can be cancelled. A running or completed
+send is reported as dispatched_or_unknown. Check delivery records before
+considering another send. Cancellation cannot recall mail.

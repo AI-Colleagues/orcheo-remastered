@@ -196,6 +196,36 @@ def _connections(call):
     return call.service.connections(call.token)
 
 
+@API("GET", "/mailboxes/tools")
+def _mailbox_tools(call):
+    from .mail_tools import discover
+    return discover(call.service, call.token)
+
+
+@API("POST", "/mailboxes/call/{operation}")
+def _mailbox_call(call):
+    from .mail_tools import call as mailbox_call
+    call.service.authorize_ahead(call.token, "read")
+    return mailbox_call(call.service, call.token, call["operation"], fields(call.body))
+
+
+@API("GET", "/mailboxes/scheduled")
+def _scheduled_mail(call):
+    from .mail_tools import list_scheduled
+    return list_scheduled(call.service, call.token)
+
+
+@API("POST", "/mailboxes/scheduled/{id}/cancel")
+def _cancel_scheduled_mail(call):
+    from .mail_tools import cancel_scheduled
+    call.service.authorize_ahead(call.token, "read")
+    body = only(call.body, {"preview", "approval"})
+    if type(body.get("preview", False)) is not bool:
+        raise Diagnostic("INVALID_REQUEST")
+    return cancel_scheduled(call.service, call.token, call["id"],
+                            body.get("preview", False), body.get("approval"))
+
+
 @API("GET", "/connections/stalwart")
 def _stalwart_profiles(call):
     return call.service.remotes.direct_profiles(call.token)

@@ -1,5 +1,6 @@
 """Check connection card layout and keyboard controls in a local browser."""
 
+import os
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -9,6 +10,7 @@ import pytest
 from playwright.sync_api import sync_playwright
 
 from console_page import CONSOLE
+from orcheo import bundled
 
 
 class QuietConsole(SimpleHTTPRequestHandler):
@@ -16,18 +18,44 @@ class QuietConsole(SimpleHTTPRequestHandler):
         pass
 
 
-def test_cards_fit_narrow_and_wide_viewports():
+def use_installed_shell(monkeypatch):
+    # Orcheo installs only the headless shell. Playwright's executable_path
+    # points to the full Chromium build, which need not be installed.
+    if bundled.installed():
+        configured, _ = bundled.locations(os.environ)
+        # Set this before starting the Playwright driver.
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", configured)
+        return True
+    return False
+
+
+def browser_launch_options(playwright, shell):
+    if shell:
+        return {}
+    chromium = Path(playwright.chromium.executable_path)
+    chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    executable = chromium if chromium.exists() else chrome
+    if not executable.exists():
+        pytest.skip("Chromium or local Chrome is not installed")
+    return {"executable_path": str(executable)}
+
+
+def test_shell_only_install_uses_playwright_default(monkeypatch):
+    monkeypatch.setattr(bundled, "installed", lambda: True)
+    assert use_installed_shell(monkeypatch)
+    # The full Chromium executable need not exist or even be queried.
+    assert browser_launch_options(object(), True) == {}
+
+
+def test_cards_fit_narrow_and_wide_viewports(monkeypatch):
+    shell = use_installed_shell(monkeypatch)
     with sync_playwright() as playwright:
-        bundled = Path(playwright.chromium.executable_path)
-        chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-        executable = bundled if bundled.exists() else chrome
-        if not executable.exists():
-            pytest.skip("Chromium or local Chrome is not installed")
+        options = browser_launch_options(playwright, shell)
         server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietConsole, directory=str(CONSOLE)))
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            browser = playwright.chromium.launch(executable_path=str(executable))
+            browser = playwright.chromium.launch(**options)
             try:
                 page = browser.new_page()
                 page.route("**/cards-test.html", lambda route: route.fulfill(

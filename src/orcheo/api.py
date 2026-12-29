@@ -233,8 +233,14 @@ def _stalwart_profiles(call):
 
 @API("POST", "/connections/stalwart")
 def _add_stalwart(call):
-    body = only(call.body, {"mailbox", "package", "alias"})
-    return call.service.remotes.add_direct(call.token, body["mailbox"], body["package"], body["alias"])
+    body = only(call.body, {"issuer"})
+    return call.service.remotes.add_stalwart_issuer(call.token, body["issuer"])
+
+
+@API("POST", "/connections/stalwart/confirm")
+def _confirm_stalwart(call):
+    body = only(call.body, {"token", "accept"})
+    return call.service.remotes.confirm_stalwart(call.token, body["token"], body["accept"])
 
 
 @API("POST", "/connections/remote/probe")

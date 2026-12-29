@@ -6,37 +6,54 @@ connections remain supported.
 
 ## Register the client
 
-In Stalwart, register an OAuth client with the authorization code and refresh
-token grants. Register the exact callback URI formed from your Orcheo public
-URL and `/connections/oauth/callback`. Enable S256 PKCE and allow the
-`urn:ietf:params:oauth:scope:mail` and `openid` scopes. Use a public client
-or a confidential client with a secret sent in the token request body.
+In Stalwart, register a client with ID `orcheo` for new enrollments. Enable the
+authorization code and refresh token grants, S256 PKCE, and the
+`urn:ietf:params:oauth:scope:mail` and `openid` scopes. Register the exact
+callback URI formed from the Orcheo public URL and
+`/connections/oauth/callback`. A public client is the default. For a confidential
+client, configure `clientSecretEnv` in the administrator policy below and
+provide the named environment variable on the API and worker hosts. Keep
+secrets out of the policy JSON.
+
 See the Stalwart guides for [client registration](https://stalw.art/docs/auth/oauth/register-client/),
 [authorization](https://stalw.art/docs/auth/oauth/authorization/) and
 [mail protocols](https://stalw.art/docs/auth/oauth/mail-clients/).
 
 The browser must reach Stalwart's `/login` and the Orcheo callback. API and
-worker hosts must reach Stalwart's HTTPS `/auth/token`, `/auth/userinfo` and
-`/auth/revoke` endpoints. Workers also need access to IMAP over TLS and SMTP
-submission over implicit TLS or STARTTLS. Use certificates trusted by the host
-and matching the configured names. Configure Orcheo's public URL and
-credential encryption key on the API and worker hosts. Keep the key stable
-and protect it with the same controls as other Orcheo credentials.
+worker hosts must reach the HTTPS `/auth/token`, `/auth/userinfo` and
+`/auth/revoke` endpoints. Workers also need access to IMAP and SMTP submission.
+Use certificates trusted by the host and matching the configured names.
+Configure Orcheo's public URL and credential encryption key on the API and
+worker hosts. Keep the key stable and protect it with the same controls as other
+Orcheo credentials.
 
-## Configure a mailbox
+## Enroll a mailbox
 
-Set `ORCHEO_STALWART_MAILBOXES` in the API and worker environments to the
-same JSON object. The first key is the Orcheo workspace ID and the second is
-a mailbox ID. The example uses synthetic addresses and names.
+In Connections, select **Connect Stalwart**, enter the HTTPS server URL and
+sign in. After consent, confirm the email address returned by authenticated
+UserInfo. Orcheo requires a valid email and stable subject and binds the
+connection to the issuer and subject. Signing in again requires the same
+subject and address. If an address has been reassigned, create a new
+connection and review and publish replacement revisions.
+
+The new connection uses the issuer hostname for IMAP over implicit TLS on
+port 993 and SMTP submission with STARTTLS on port 587. These are endpoint
+defaults. OAuth consent establishes identity and does not verify the mail
+listeners. Verify the server's actual mail endpoints and certificates before
+use. By default only read operations are enabled and no send recipients are
+allowed.
+
+## Set administrator policies
+
+To override endpoints or enable operations, set
+`ORCHEO_STALWART_POLICIES` to the same JSON on the API and worker hosts.
+The keys are the Orcheo workspace ID and canonical HTTPS issuer origin.
+The example uses synthetic addresses. Omitted settings retain the defaults.
 
 ```json
 {
   "ws_demo": {
-    "ops": {
-      "issuer": "https://mail.example.invalid",
-      "address": "ops@example.invalid",
-      "clientId": "orcheo-client",
-      "clientSecretEnv": "STALWART_CLIENT_SECRET",
+    "https://mail.example.invalid": {
       "policy": "v1",
       "imap": {"host": "imap.example.invalid", "port": 993},
       "smtp": {"host": "smtp.example.invalid", "port": 465, "tls": "ssl"},
@@ -47,33 +64,22 @@ a mailbox ID. The example uses synthetic addresses and names.
 }
 ```
 
-Omit `clientSecretEnv` for a public client. For a confidential client supply
-the secret through the named environment variable on the API and worker.
-Never put the secret value in the profile. Configure `tls` as `starttls` for
-a submission listener that requires STARTTLS. Optional folder settings
-include `draftsFolder`, `sentFolder`, `archiveFolder`, `trashFolder`,
-`junkFolder` and `inboxFolder`. Match their names to the server.
+IMAP uses certificate-verified implicit TLS. SMTP supports `starttls` and
+`ssl`, with certificate verification required. Plaintext is rejected. For
+trusted private mail endpoints set `allowPrivate` to true and restrict network
+egress to those endpoints. Optional folder settings include `draftsFolder`,
+`sentFolder`, `archiveFolder`, `trashFolder`, `junkFolder` and `inboxFolder`.
+Only administrators can enroll connections. Workspace grants govern access,
+and the policy controls permitted operations and recipients. Sending requires
+write approval and an allowed recipient. Empty recipients allow no sends.
 
-Mail connections default to public addresses. For a trusted private
-self-hosted mail server, set `allowPrivate` to true in that profile and
-restrict network egress to the configured endpoints. TLS verification remains
-enabled. HTTPS endpoints are explicitly configured by the operator.
-
-In Connections, select **Connect Stalwart**, choose the mailbox and enter
-a package and alias. Sign in as the configured primary email address and
-approve consent. Orcheo checks the address and stable OIDC subject through
-UserInfo before storing tokens. Signing in again requires the same subject,
-even after disconnect. If an address has been reassigned, create a new
-connection and review and publish replacement revisions. Agents can call enabled mailbox tools directly. Existing reviewed workflows
-continue to work. Sending requires write approval and an allowed recipient.
-Empty recipients allow no sends.
-
-Changing any profile setting invalidates its pinned connections. Disconnect
-the old connection and enroll a new one, then review and publish affected
-revisions. Keep the old profile available until disconnect has attempted
-revocation. When revocation cannot be confirmed, revoke the grant in
-Stalwart's Connected Applications. Revoked or expired grants may require
-signing in again.
+Changing a policy invalidates its pinned connections. Disconnect affected
+connections before changing the policy so Orcheo can attempt revocation using
+the old configuration. Enroll new connections and review and publish affected
+revisions after the change. If revocation
+cannot be confirmed, revoke the grant in Stalwart's Connected Applications.
+Unconfirmed grants remain encrypted and unusable until confirmation. Disconnect
+or remove an abandoned connection to attempt revocation.
 
 Transient mail connection failures and command errors do not require a new
 sign-in. If a dispatched write has an unknown outcome, reconcile it before
@@ -81,11 +87,27 @@ submitting another write.
 
 Signed message, attachment and cursor IDs belong to one enrollment. Refreshing
 tokens preserves that enrollment. Search again to obtain new IDs after creating
-a new connection. Connections created before enrollment identities were added
-must be replaced with a new connection and reviewed revisions. A previously used
-idempotency key cannot be reused under a new
-enrollment. Reconcile any uncertain send against the original mailbox before
-deliberately submitting a new operation with a new key and write approval.
+a new connection. A previously used idempotency key cannot be reused under a
+new enrollment for the same mailbox. Reconcile any uncertain send against the
+original mailbox before deliberately submitting a new operation with a new key
+and write approval.
+
+## Existing client IDs and connections
+
+Existing `ORCHEO_STALWART_MAILBOXES` profiles and direct connections retain
+their configured client IDs, addresses, endpoints and permissions. Keep their
+configuration and registered clients available while those connections are in
+use. Existing adapter connections also remain supported.
+
+To migrate a legacy direct connection, register `orcheo` as described above.
+Configure any required endpoint and permission overrides for the workspace
+and issuer. Enroll a new connection using the server URL and confirm the
+address. Review and publish replacement revisions, then repoint triggers with
+their write approvals. Verify reads and any explicitly approved send to a
+permitted test recipient. Disconnect the old connection after reviewing its
+impact and confirm revocation. Remove the old client and profile only after
+all dependent connections have been retired. Check the original mailbox or
+delivery records before retrying any uncertain send.
 
 ## Migrate from the adapter
 

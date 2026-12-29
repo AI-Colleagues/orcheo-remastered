@@ -340,6 +340,15 @@ class Remotes:
             (self.workspace, connection_id, sealed),
         )
 
+    def write_pending_grants(self, conn, connection_id, value):
+        """Keep unconfirmed grants available for revocation, never for dispatch."""
+        conn.execute(
+            "INSERT INTO remote_credentials(workspace_id,connection_id,sealed,status) "
+            "VALUES (%s,%s,%s,'sign_in_required') ON CONFLICT(workspace_id,connection_id) "
+            "DO UPDATE SET sealed=excluded.sealed,status='sign_in_required',updated=clock_timestamp()",
+            (self.workspace, connection_id, self.seal(value)),
+        )
+
     def load_credentials(self, connection_id):
         with self.db() as conn:
             row = conn.execute(
@@ -456,13 +465,17 @@ class Remotes:
         headers = {}
         form["client_id"] = client["id"]
         secret = client.get("secret")
-        if client.get("kind") == "stalwart":
-            p = stalwart.profile(self.workspace, client["mailbox"])
+        if client.get("kind") in ("stalwart", "stalwart-enrollment"):
+            p = (stalwart.profile(self.workspace, client["mailbox"])
+                 if client["kind"] == "stalwart" else
+                 stalwart.enrollment_profile(self.workspace, client["issuer"]))
             if digest(p) != client["policy"] or p["clientId"] != client["id"]:
                 stalwart.denied()
             secret = os.environ.get(p.get("clientSecretEnv", "")) if p.get("clientSecretEnv") else None
             if p.get("clientSecretEnv") and not secret:
-                raise Diagnostic("SERVICE_CONFIGURATION_REQUIRED", exit_code=1, setting="ORCHEO_STALWART_MAILBOXES")
+                setting = ("ORCHEO_STALWART_MAILBOXES" if client["kind"] == "stalwart"
+                           else "ORCHEO_STALWART_POLICIES")
+                raise Diagnostic("SERVICE_CONFIGURATION_REQUIRED", exit_code=1, setting=setting)
         if client.get("kind") == "configured":
             # Its secret is never stored: read it from the settings.
             secret = next(
@@ -985,33 +998,38 @@ class Remotes:
             self.service.authorize(conn, token, "administer")
         return {"mailboxes": sorted(stalwart.profiles(self.workspace))}
 
-    def add_direct(self, token, mailbox, package, alias):
+    def add_stalwart_issuer(self, token, issuer):
+        """Create an unbound connection. OAuth confirmation establishes its identity."""
+        from .mailbox_binding import _origin
+
         self.person(token)
-        p = stalwart.profile(self.workspace, mailbox)
+        issuer = _origin(issuer)
+        p = stalwart.enrollment_profile(self.workspace, issuer)
         self.callback_url()
         if self.cipher is None:
             raise Diagnostic("CREDENTIAL_KEY_REQUIRED", exit_code=1)
         with self.storage.transaction(write=True) as (conn, state, _):
             actor = self.service.authorize(conn, token, "administer")
-            self.check_names(conn, package, alias)
+            taken = self.taken_packages(conn) | set(self.service.aliases(conn))
+            name = propose("stalwart", None, taken)
+            if name is None:
+                raise conflict("PACKAGE_NAME_IN_USE", package="stalwart")
+            self.check_names(conn, name, name)
             record = {
                 "id": "conn_" + state["committed"]["epoch"] + "_" + new_id(),
-                "kind": "remote", "package": package, "url": p["issuer"],
+                "kind": "remote", "package": name, "url": issuer,
                 "auth": "oauth", "enabled": True, "disabledTools": [],
                 "timeout": DEFAULT_TIMEOUT, "policyVersion": new_id(),
-                "directMailbox": stalwart.binding(self.workspace, mailbox),
+                "directMailbox": {"workspaceId": self.workspace, "mailboxId": "mbx_" + new_id(),
+                                  "policy": digest(p), "enrollment": new_id()},
+                "stalwartEnrollment": {"issuer": issuer},
             }
             conn.execute("INSERT INTO connections VALUES (%s,%s,%s)",
                          (self.workspace, record["id"], Jsonb(record)))
             conn.execute("INSERT INTO aliases VALUES (%s,%s,%s)",
-                         (self.workspace, alias, record["id"]))
+                         (self.workspace, name, record["id"]))
             self.storage.audit(conn, actor, "stalwart-connection-add",
-                               connection=record["id"], alias=alias)
-        # Publish the static reviewed catalog without contacting Stalwart.
-        snapshot = self.listing(record, alias)
-        with self.storage.transaction(write=True) as (conn, _, _):
-            self.service.authorize(conn, token, "administer")
-            self.save_snapshot(conn, snapshot)
+                               connection=record["id"], alias=name)
             return self.view(conn, record)
 
     def add(self, token, url, package, alias, static=None):
@@ -1289,9 +1307,14 @@ class Remotes:
                 "revocation_endpoint": issuer + "/auth/revoke",
                 "authorization_response_iss_parameter_supported": True,
             }
-            client = {"kind": "stalwart", "id": p["clientId"],
-                      "mailbox": record["directMailbox"]["mailboxId"],
-                      "policy": record["directMailbox"]["policy"]}
+            if "stalwartEnrollment" in record:
+                policy = stalwart.enrollment_profile(self.workspace, issuer)
+                client = {"kind": "stalwart-enrollment", "id": policy["clientId"],
+                          "issuer": issuer, "policy": digest(policy)}
+            else:
+                client = {"kind": "stalwart", "id": p["clientId"],
+                          "mailbox": record["directMailbox"]["mailboxId"],
+                          "policy": record["directMailbox"]["policy"]}
             challenge = {}
             resource = {}
             configured = None
@@ -1412,6 +1435,8 @@ class Remotes:
                     raise conflict("SIGN_IN_EXPIRED")
                 if row["binding"] != binding:
                     raise conflict("SIGN_IN_STATE_MISMATCH")
+                if self.unseal(row["sealed"]).get("kind") == "stalwart-confirmation":
+                    raise conflict("SIGN_IN_EXPIRED")
                 conn.execute(
                     "UPDATE remote_sign_ins SET consumed=clock_timestamp() WHERE workspace_id=%s AND state_hash=%s",
                     (self.workspace, hashed(state)),
@@ -1434,7 +1459,7 @@ class Remotes:
             "code_verifier": pending["verifier"],
             "resource": pending["resource"],
         }
-        if pending["client"].get("kind") == "stalwart":
+        if pending["client"].get("kind") in ("stalwart", "stalwart-enrollment"):
             form.pop("resource", None)
         headers = self.client_auth(pending["client"], form)
         # Serialize with refresh and disconnect. The pending row is the
@@ -1476,8 +1501,16 @@ class Remotes:
                 "resource": pending["resource"],
             }
             try:
-                if pending["client"].get("kind") == "stalwart":
-                    p = stalwart.profile(self.workspace, pending["client"]["mailbox"])
+                if pending["client"].get("kind") in ("stalwart", "stalwart-enrollment"):
+                    if pending["client"]["kind"] == "stalwart":
+                        p = stalwart.profile(self.workspace, pending["client"]["mailbox"])
+                    else:
+                        with self.storage.transaction() as (conn, _, _):
+                            current = self.remote(conn, connection_id)
+                        p = stalwart.checked(current, self.workspace)
+                        if (p["issuer"] != pending["issuer"]
+                                or current["directMailbox"]["policy"] != pending["client"]["policy"]):
+                            stalwart.denied()
                     if (len(tokens["access"]) > 8192 or any(
                         ord(c) < 33 or ord(c) > 126 for c in tokens["access"]
                     )):
@@ -1491,6 +1524,27 @@ class Remotes:
                     if status != 200:
                         raise Diagnostic("SIGN_IN_FAILED")
                     subject = stalwart.subject_binding(p, identity, self.service.lock_key)
+                    if pending["client"]["kind"] == "stalwart-enrollment" and "address" not in p:
+                        # Keep the exchanged grant encrypted and unusable until the
+                        # same administrator confirms the detected address.
+                        confirmation = secrets.token_urlsafe(32)
+                        value["_credentialId"] = new_id()
+                        staged = {"kind": "stalwart-confirmation", "value": value,
+                                  "subject": subject, "address": stalwart.address(identity["email"])}
+                        with self.storage.lock():
+                            with self.db() as conn:
+                                changed = conn.execute(
+                                    "UPDATE remote_sign_ins SET state_hash=%s,sealed=%s,consumed=NULL "
+                                    "WHERE workspace_id=%s AND state_hash=%s AND connection_id=%s "
+                                    "AND consumed IS NOT NULL AND expires > clock_timestamp() RETURNING state_hash",
+                                    (hashed(confirmation), self.seal(staged), self.workspace, hashed(state), connection_id),
+                                ).fetchone()
+                                if not changed:
+                                    raise conflict("SIGN_IN_EXPIRED")
+                                saved = previous.copy() if previous else {"kind": "discarded"}
+                                saved.setdefault("_discarded", []).append(value)
+                                self.write_pending_grants(conn, connection_id, saved)
+                        return {"confirmation": {"email": staged["address"], "token": confirmation}}
                 # Verify mailbox authority outside the workspace transaction.
                 with self.storage.transaction() as (conn, _, _):
                     enrollment_record = self.remote(conn, connection_id)
@@ -1571,6 +1625,92 @@ class Remotes:
         if listing:
             result["listing"] = listing
         return result
+
+    def confirm_stalwart(self, token, confirmation, accept):
+        """Confirm or discard a session-bound, encrypted enrollment exchange."""
+        self.person(token)
+        if not isinstance(confirmation, str) or not confirmation or type(accept) is not bool:
+            raise Diagnostic("INVALID_REQUEST")
+        with self.storage.transaction() as (conn, _, _):
+            self.service.authorize(conn, token, "administer")
+            binding = self.binding(conn, token)
+            row = conn.execute(
+                "SELECT connection_id FROM remote_sign_ins WHERE workspace_id=%s AND state_hash=%s "
+                "AND binding=%s AND consumed IS NULL AND expires > clock_timestamp()",
+                (self.workspace, hashed(confirmation), binding),
+            ).fetchone()
+        if not row:
+            raise conflict("SIGN_IN_EXPIRED")
+        connection_id = row["connection_id"]
+        with self.refresh_lock(connection_id):
+            previous = self.existing(connection_id)
+            with self.storage.transaction(write=True) as (conn, _, _):
+                actor = self.service.authorize(conn, token, "administer")
+                row = conn.execute(
+                    "SELECT sealed FROM remote_sign_ins WHERE workspace_id=%s AND state_hash=%s "
+                    "AND connection_id=%s AND binding=%s AND consumed IS NULL "
+                    "AND expires > clock_timestamp() FOR UPDATE",
+                    (self.workspace, hashed(confirmation), connection_id, binding),
+                ).fetchone()
+                if not row:
+                    raise conflict("SIGN_IN_EXPIRED")
+                staged = self.unseal(row["sealed"])
+                if staged.get("kind") != "stalwart-confirmation":
+                    raise conflict("SIGN_IN_EXPIRED")
+                record = self.remote(conn, connection_id)
+                if (not record.get("enabled") or "stalwartEnrollment" not in record
+                        or "address" in record["stalwartEnrollment"] or record.get("stalwartSubject")):
+                    raise conflict("SIGN_IN_STATE_MISMATCH")
+                stalwart.checked(record, self.workspace)
+                conn.execute("DELETE FROM remote_sign_ins WHERE workspace_id=%s AND state_hash=%s",
+                             (self.workspace, hashed(confirmation)))
+                if accept:
+                    record = {**record, "stalwartEnrollment": {
+                        **record["stalwartEnrollment"], "address": staged["address"]},
+                        "directMailbox": {**record["directMailbox"],
+                                          "mailboxId": "mbx_" + staged["subject"][:32]},
+                        "stalwartSubject": staged["subject"]}
+                    value = {**staged["value"], "_stalwartSubject": staged["subject"],
+                             "_stalwartEnrollment": record["directMailbox"]["enrollment"],
+                             "_signInGeneration": record.get("signInGeneration"), "_credentialId": new_id()}
+                    if previous:
+                        old = previous.copy()
+                        discarded = [grant for grant in old.pop("_discarded", [])
+                                     if grant.get("_credentialId") != staged["value"].get("_credentialId")]
+                        if old.get("kind") == "oauth":
+                            discarded.append(old)
+                        if discarded:
+                            value["_discarded"] = discarded
+                    conn.execute("UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
+                                 (Jsonb(record), self.workspace, connection_id))
+                    self.write_credentials(conn, connection_id, self.seal(value))
+                    self.storage.audit(conn, actor, "remote-sign-in", connection=connection_id,
+                                       alias=self.alias(conn, connection_id))
+                else:
+                    # Remove this pending copy before disposing of the exchange.
+                    # Other deferred grants remain available for disconnect.
+                    if previous and previous.get("kind") == "discarded":
+                        remaining = [grant for grant in previous.get("_discarded", [])
+                                     if grant.get("_credentialId") != staged["value"].get("_credentialId")]
+                        previous = {"kind": "discarded", "_discarded": remaining} if remaining else None
+                        if previous:
+                            self.write_pending_grants(conn, connection_id, previous)
+                        else:
+                            conn.execute("DELETE FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
+                                         (self.workspace, connection_id))
+            if not accept:
+                self.discard_exchange(connection_id, confirmation, staged["value"], previous)
+                return {"cancelled": True}
+        # The catalog is local and reviewed. No provider request is needed.
+        with self.storage.transaction() as (conn, _, _):
+            alias = self.alias(conn, connection_id)
+        snapshot = self.listing(record, alias)
+        with self.storage.transaction(write=True) as (conn, _, _):
+            current = self.remote(conn, connection_id)
+            if current.get("signInGeneration") != record.get("signInGeneration"):
+                raise conflict("SIGN_IN_EXPIRED")
+            self.save_snapshot(conn, snapshot)
+            return {"connection": self.view(conn, current)}
 
     def discard_exchange(self, connection_id, state, value, previous):
         """Dispose of a canceled exchange while holding the connection session lock.

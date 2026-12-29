@@ -80,37 +80,27 @@ export function mount(root, ctx) {
     }
   }
 
-  async function openStalwart() {
-    try {
-      const { mailboxes } = await api.stalwartProfiles({ signal: ctx.signal });
-      if (!ctx.alive()) return;
-      const mailbox = h("select", { class: "input" }, mailboxes.map((name) => h("option", { value: name }, name)));
-      const pkg = h("input", { class: "input mono", placeholder: "mail_ops" });
-      const alias = h("input", { class: "input mono", placeholder: "mail_ops" });
-      const status = h("div", { "aria-live": "polite" });
-      const submit = button("Connect and sign in", { kind: "primary" });
-      submit.disabled = !mailboxes.length;
-      submit.addEventListener("click", async () => {
-        submit.disabled = true;
-        try {
-          const connection = await api.addStalwart({ mailbox: mailbox.value, package: pkg.value.trim(), alias: alias.value.trim() }, { signal: ctx.signal });
-          if (ctx.alive()) await signIn(connection, status);
-        } catch (error) {
-          if (ctx.alive()) replace(status, errorCallout(error));
-          submit.disabled = false;
-        }
-      });
-      replace(adder, card({
-        title: "Connect a Stalwart mailbox",
-        subtitle: "Choose an operator-configured mailbox and authorize it with Stalwart.",
-        actions: button("Cancel", { size: "sm", onClick: () => replace(adder) }),
-        body: [mailboxes.length ? field("Mailbox", mailbox) : h("p", null, "No Stalwart mailboxes are configured."),
-          field("Package", pkg), field("Alias", alias), submit, status],
-      }));
-      adder.scrollIntoView({ block: "nearest" });
-    } catch (error) {
-      if (ctx.alive()) replace(adder, errorCallout(error));
-    }
+  function openStalwart() {
+    const issuer = h("input", { class: "input mono", type: "url", placeholder: "https://mail.example.com" });
+    const status = h("div", { "aria-live": "polite" });
+    const submit = button("Connect and sign in", { kind: "primary" });
+    submit.addEventListener("click", async () => {
+      submit.disabled = true;
+      try {
+        const connection = await api.addStalwart({ issuer: issuer.value.trim() }, { signal: ctx.signal });
+        if (ctx.alive()) await signIn(connection, status);
+      } catch (error) {
+        if (ctx.alive()) replace(status, errorCallout(error));
+        submit.disabled = false;
+      }
+    });
+    replace(adder, card({
+      title: "Connect a Stalwart mailbox",
+      subtitle: "Enter the Stalwart server URL. After consent, confirm the detected mailbox.",
+      actions: button("Cancel", { size: "sm", onClick: () => replace(adder) }),
+      body: [field("Stalwart URL", issuer), submit, status],
+    }));
+    adder.scrollIntoView({ block: "nearest" });
   }
 
   function openAdder() {
@@ -524,6 +514,27 @@ async function callback(root, ctx) {
   try {
     const result = await api.finishSignIn(values, { signal: ctx.signal });
     if (!ctx.alive()) return;
+    if (result.confirmation) {
+      const { email, token } = result.confirmation;
+      const status = h("div", { "aria-live": "polite" });
+      async function decide(accept) {
+        try {
+          await api.confirmStalwart({ token, accept }, { signal: ctx.signal });
+          if (!ctx.alive()) return;
+          replace(body, callout("success", accept ? "Mailbox connected" : "Enrollment cancelled",
+            button("Back to connections", { size: "sm", href: "#/connections" })));
+        } catch (error) {
+          if (ctx.alive()) replace(status, errorCallout(error));
+        }
+      }
+      replace(body, card({
+        title: "Confirm detected mailbox",
+        body: [h("p", null, "Stalwart returned ", h("strong", null, email), ". Connect this mailbox?"),
+          button("Confirm mailbox", { kind: "primary", onClick: () => decide(true) }),
+          button("Cancel", { onClick: () => decide(false) }), status],
+      }));
+      return;
+    }
     const connection = result.connection;
     replace(
       body,

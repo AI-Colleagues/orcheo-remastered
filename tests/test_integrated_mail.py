@@ -191,6 +191,27 @@ def test_changed_reply_recipient_is_rejected_at_dispatch():
     assert not smtp.sent
 
 
+@pytest.mark.parametrize("operation", ["reply_to_email", "send_email_draft", "respond_to_email_invitation"])
+def test_workflow_withholds_mailbox_derived_recipients(operation):
+    from orcheo.stalwart import DirectSession
+
+    with pytest.raises(Diagnostic, match="DISPATCH_WITHHELD"):
+        DirectSession.workflow_recipients({"tool": "mail." + operation, "args": {}}, {})
+
+
+@pytest.mark.parametrize("operation", ["send_email", "save_email_draft", "forward_email"])
+def test_workflow_binds_reviewed_literal_recipients(operation):
+    from orcheo.stalwart import DirectSession
+
+    args = {"to": ["one@example.invalid"], "cc": ["two@example.invalid"]}
+    definition = {"tool": "mail." + operation, "args": args}
+    assert DirectSession.workflow_recipients(definition, args) == ["one@example.invalid", "two@example.invalid"]
+    with pytest.raises(Diagnostic, match="DISPATCH_WITHHELD"):
+        DirectSession.workflow_recipients(definition, {**args, "to": ["changed@example.invalid"]})
+    with pytest.raises(Diagnostic, match="DISPATCH_WITHHELD"):
+        DirectSession.workflow_recipients({**definition, "args": {"to": [{"$state": "recipient"}]}}, args)
+
+
 def test_scheduled_send_binds_approval_and_never_repeats(direct, monkeypatch):
     service, state = direct
     scheduled = []

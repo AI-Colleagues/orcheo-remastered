@@ -1617,7 +1617,12 @@ The server signs the actor, workspace, connection enrollment, operation,
 complete arguments, request key, schedule and resolved recipients. The client
 reviews the arguments and recipients with the user and supplies the returned
 approval unchanged. The provider checks the recipients again at dispatch,
-including recipients derived from replies, drafts and invitations. The shared
+including recipients derived from replies, drafts and invitations. The
+workflow worker binds literal To, Cc and Bcc addresses from the reviewed plan
+to each dispatch and rejects dynamic recipient expressions. Reply, draft-send
+and invitation response operations derive addresses from mailbox content and
+are withheld in workflows; use the direct tool preview to approve those
+recipients. The shared
 connection fence protects dispatch against disconnect. Claims commit before
 provider I/O and store encrypted results. Interrupted claims remain unknown and
 are never sent again automatically. A repeated key with different arguments

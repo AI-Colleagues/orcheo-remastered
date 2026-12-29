@@ -1343,7 +1343,8 @@ class MailProvider:
                 mark = None if operation == "manage_email_messages" else operation == "mark_emails_read"
                 return self.change_messages(client, config, grant, args, mark)
             if operation == "save_email_draft":
-                message, _ = self.compose_fields(config, grant, args, draft=True)
+                message, recipients = self.compose_fields(config, grant, args, draft=True)
+                self.check_approved_recipients(recipients)
                 return self.draft(client, config, message)
             if operation == "send_email_draft":
                 folder, _, uid = self.resolve(client, grant, args["messageId"])

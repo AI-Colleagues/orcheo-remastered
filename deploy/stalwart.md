@@ -135,6 +135,11 @@ from the mailbox and checked again at dispatch. A changed recipient requires
 a new preview. Repeating an identical approved request returns its recorded
 result. An unknown result requires mailbox or delivery-log reconciliation.
 
+Workflow sends, drafts and forwards must specify literal recipients in the
+reviewed revision. Reply, draft-send and invitation response recipients come
+from mailbox content, so workflow dispatch withholds those operations. Use
+the direct tool preview to review and approve their resolved recipients.
+
 ## Schedule a send
 
 Prepare and review a one-off workflow containing exactly one send_email call

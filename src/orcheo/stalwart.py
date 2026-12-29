@@ -211,6 +211,36 @@ class DirectSession:
     version = "direct-stalwart"
     server_info = {"name": "orcheo-stalwart"}
 
+    @staticmethod
+    def workflow_recipients(definition, args):
+        """Use only recipients literally bound by the reviewed revision.
+
+        Mailbox-derived recipients cannot be covered by a revision approval.
+        Those operations require the direct tool's recipient preview instead.
+        """
+        from .compiler import is_dynamic, literal_value
+
+        operation = definition["tool"].partition(".")[2]
+        if operation in ("reply_to_email", "send_email_draft", "respond_to_email_invitation"):
+            raise Diagnostic("DISPATCH_WITHHELD")
+        if operation not in ("send_email", "save_email_draft", "forward_email"):
+            return None
+        result = []
+        try:
+            for field in ("to", "cc", "bcc"):
+                expr = definition["args"].get(field, [])
+                if is_dynamic(expr):
+                    raise Refused()
+                values = literal_value(expr)
+                if values != args.get(field, []):
+                    raise Refused()
+                result.extend(address(value) for value in values)
+            if not result:
+                raise Refused()
+        except (Refused, TypeError):
+            raise Diagnostic("DISPATCH_WITHHELD") from None
+        return result
+
     def __init__(self, remotes, record, lifetime):
         self.remotes = remotes
         self.record = record
@@ -334,6 +364,9 @@ class DirectSession:
         grant = self.grant()
         name = grant.mailbox
         try:
+            if operation in ("send_email", "save_email_draft", "forward_email", "reply_to_email",
+                             "send_email_draft", "respond_to_email_invitation") and approved_recipients is None:
+                raise Refused()
             provider = self.provider()
             provider.approved_recipients = approved_recipients
             validate_call(grant, operation, args)

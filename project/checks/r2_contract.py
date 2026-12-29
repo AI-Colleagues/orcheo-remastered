@@ -48,6 +48,7 @@ def public_url(policy, bucket, key):
         return None
     origin = policy.public_origin
     parsed = urlsplit(origin)
+    labels = parsed.netloc.split(".")
     # A configured custom domain must be an HTTPS origin without a path,
     # credentials, port, query or fragment. Provisioning verifies its binding.
     if (
@@ -55,8 +56,12 @@ def public_url(policy, bucket, key):
         or parsed.scheme != "https"
         or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", parsed.netloc)
         or "." not in parsed.netloc
-        or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", p)
-               for p in parsed.netloc.split("."))
+        or len(parsed.netloc) > 253
+        or any(len(p) > 63 or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", p)
+               for p in labels)
+        # Browsers interpret a final numeric or hexadecimal label as an IPv4
+        # address, including shorthand forms that ipaddress does not parse.
+        or re.fullmatch(r"(?:[0-9]+|0x[0-9a-f]*)", labels[-1])
         or parsed.path or parsed.query or parsed.fragment
     ):
         raise ValueError("public origin denied")

@@ -11,7 +11,7 @@ or connection is enabled by this investigation.
 | --- | --- | --- |
 | [Cloudflare MCP servers](https://developers.cloudflare.com/agents/model-context-protocol/cloudflare/servers-for-cloudflare/) | The hosted API server uses Streamable HTTP at `https://mcp.cloudflare.com/mcp`. Default Code Mode provides `search` and `execute` with JavaScript code, alongside other tools. OAuth and bearer tokens are documented. | No live tool listing or account-specific permission test was performed. An `execute` grant cannot be treated as permission for one R2 operation. |
 | [Cloudflare MCP README](https://github.com/cloudflare/mcp#disable-code-mode) | `?codemode=false` registers endpoint tools with path, query, headers and body groups. Code Mode normally truncates large results and supports a per-call truncation override. | The exact R2 tool name, generated input and output schema, annotations, binary body representation and behavior through the actual MCP transport are unverified. Disabling Code Mode alone does not restrict the tool set. |
-| [Upload Object API](https://developers.cloudflare.com/api/r2/objects/methods/put/) | `PUT /accounts/{account_id}/r2/buckets/{bucket_name}/objects/{object_key}` takes an `application/octet-stream` binary body. Optional headers include content type and length. The documented response has `success` and a result with optional key, size (a string), ETag, storage class, upload time and version. | This HTTP schema does not establish how a generated MCP tool represents binary data or whether it forwards content type. It does not promise a SHA-256 checksum or a public URL. |
+| [Upload Object API](https://developers.cloudflare.com/api/r2/objects/methods/put/) | `PUT /accounts/{account_id}/r2/buckets/{bucket_name}/objects/{object_key}` takes an `application/octet-stream` binary body, with a 300 MB limit for this REST endpoint. Optional headers include content type and length. The documented response has `success` and a result with optional key, size (a string), ETag, storage class, upload time and version. | This HTTP schema does not establish how a generated MCP tool represents binary data or whether it forwards content type. It does not promise a SHA-256 checksum or a public URL. |
 | [Upload objects](https://developers.cloudflare.com/r2/objects/upload-objects/) | Single PUT supports up to 5 GiB. Multipart has a 5 MiB minimum for each non-final part and supports up to 10,000 parts. Workers bindings support binary streams and HTTP metadata. | A Worker binding is a separate execution environment. Its capabilities do not imply that the hosted MCP accepts streams or multipart data. |
 | [Public buckets](https://developers.cloudflare.com/r2/buckets/public-buckets/) | Buckets are private by default. Custom domains and development `r2.dev` access are independently enabled. Cloudflare recommends custom domains for production. | An upload response does not establish public access, domain ownership or a bucket-to-domain mapping. |
 | [S3 API compatibility](https://developers.cloudflare.com/r2/api/s3/api/) | The S3-compatible endpoint is account-specific. The compatibility table distinguishes checksum algorithms and full-object versus composite checksums. | S3 credentials, signing, supported request features and checksum behavior need separate verification. ETags cannot be assumed to be SHA-256. |
@@ -39,6 +39,8 @@ limit would also widen payload exposure and resource consumption.
   restrictions and durable reconciliation. No such adapter is implemented
   here. A presigned URL is a credential and must never appear in workflow
   outputs, logs or records.
+* The general 5 GiB single PUT limit does not override the REST endpoint's
+  300 MB limit. Choose limits for the actual transport used.
 * For a small object, the synthetic contract below tests a proposed 1 MiB raw
   limit. A real integration still needs a bounded source of bytes. The
   existing remote decoder cannot turn an arbitrary binary MCP result into
@@ -73,6 +75,10 @@ only bounded safe metadata and the configured public URL, where applicable.
 Treat ETag as opaque. An error, timeout, malformed response or lost reply
 after sending leaves the outcome unknown. Never automatically repeat the
 write. Reconcile against the destination before a deliberate new submission.
+The current generic worker settles a non-error MCP reply without validating
+this R2 response shape. A future adapter or runtime gate must enforce the
+response contract and report malformed or unsuccessful replies as unknown
+after dispatch; these offline checks do not add that gate.
 A preflight rejection sends nothing. Network operations stay outside workspace
 transactions and the existing revision-specific write approval and dispatch
 reservation remain mandatory.

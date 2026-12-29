@@ -73,6 +73,8 @@ def test_public_url_uses_only_configured_origin_and_encodes_key():
     for origin in ["http://assets.example.invalid", "https://user@assets.example.invalid",
                    "https://assets.example.invalid/path", "https://assets.example.invalid?x=1",
                    "https://assets.example.invalid:444", "https://127.0.0.1",
+                   "https://127.1", "https://0x7f.0x0.0x0.0x1", "https://example.0x",
+                   "https://" + "a" * 64 + ".example.invalid",
                    "https://assets.example.invalid\n"]:
         with pytest.raises(ValueError):
             public_url(Policy(POLICY.bucket, "exports/", origin), POLICY.bucket, "exports/x")

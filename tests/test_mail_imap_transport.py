@@ -1,4 +1,5 @@
 """Read from a loopback-only synthetic IMAP mailbox over real TLS."""
+import base64
 import ipaddress
 import socket
 import socketserver
@@ -9,6 +10,8 @@ from datetime import UTC, datetime, timedelta
 from email import policy
 from email.message import EmailMessage
 
+import pytest
+
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -18,7 +21,8 @@ from orcheo.mail_adapter import Grant
 from orcheo.mail_provider import MailProvider
 
 
-def test_imap_tls_mailbox_workflows_and_peek(tmp_path, monkeypatch):
+@pytest.mark.parametrize("oauth", [False, True])
+def test_imap_tls_mailbox_workflows_and_peek(tmp_path, monkeypatch, oauth):
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
     now = datetime.now(UTC)
@@ -42,7 +46,7 @@ def test_imap_tls_mailbox_workflows_and_peek(tmp_path, monkeypatch):
     message.set_content("Test body")
     message.add_attachment(b"Text attachment", maintype="text", subtype="plain", filename="test.txt")
     folders = {"INBOX": {"1": [message.as_bytes(), ""]}, "Drafts": {}, "Trash": {}}
-    commands, peek_commands = [], []
+    commands, peek_commands, auth = [], [], []
 
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
@@ -53,7 +57,7 @@ def test_imap_tls_mailbox_workflows_and_peek(tmp_path, monkeypatch):
                 verb = command.split(b" ", 1)[0].upper()
                 commands.append(verb)
                 if verb == b"CAPABILITY":
-                    self.wfile.write(b"* CAPABILITY IMAP4rev1 UIDPLUS MOVE\r\n")
+                    self.wfile.write(b"* CAPABILITY IMAP4rev1 UIDPLUS MOVE AUTH=XOAUTH2\r\n")
                 elif verb in (b"EXAMINE", b"SELECT"):
                     folder = command.split(b" ", 1)[1].strip(b'"').decode()
                     if folder not in folders:
@@ -109,6 +113,10 @@ def test_imap_tls_mailbox_workflows_and_peek(tmp_path, monkeypatch):
                         del folders[folder][uid]
                     else:
                         raise AssertionError("Unexpected UID command")
+                elif verb == b"AUTHENTICATE":
+                    assert command == b"AUTHENTICATE XOAUTH2"
+                    self.wfile.write(b"+ \r\n")
+                    auth.append(base64.b64decode(self.rfile.readline().strip()))
                 elif verb == b"LOGOUT":
                     self.wfile.write(b"* BYE closing\r\n" + tag + b" OK logout\r\n")
                     return
@@ -133,6 +141,8 @@ def test_imap_tls_mailbox_workflows_and_peek(tmp_path, monkeypatch):
             config = {"address": "owner@example.invalid", "draftsFolder": "Drafts", "trashFolder": "Trash",
                       "imap": {"host": "127.0.0.1", "port": server.server_address[1],
                                "usernameEnv": "TEST_IMAP_USER", "passwordEnv": "TEST_IMAP_PASSWORD"}}
+            if oauth:
+                config["imap"].update(username="owner@example.invalid", accessToken="synthetic-token")
             provider = MailProvider({("ws", "box"): config}, b"k" * 32)
             grant = Grant("ws", "box", "https://mail.example.invalid", "v1",
                           ("search_emails", "get_email", "get_email_thread", "read_email_attachment",
@@ -166,6 +176,9 @@ def test_imap_tls_mailbox_workflows_and_peek(tmp_path, monkeypatch):
             assert provider.call("box", "send_email_draft", {"messageId": draft}, grant)["draftRemoved"] is True
             assert provider.call("box", "manage_email_messages", {"messageIds": [mid], "action": "delete"}, grant)["items"][0]["status"] == "changed"
             assert len(sent) == 2 and folders["Trash"] and not folders["Drafts"]
+            if oauth:
+                assert auth and all(a == b"user=owner@example.invalid\x01auth=Bearer synthetic-token\x01\x01" for a in auth)
+                assert b"LOGIN" not in commands
         finally:
             server.shutdown()
             thread.join(timeout=5)

@@ -303,3 +303,11 @@ and provides no account or workspace selector in tool arguments. A legacy
 scheduled message must be reconciled before an operator creates a replacement
 schedule. The adapter does not import legacy pending jobs or their idempotency
 keys.
+
+
+## Migrate to direct Stalwart
+
+Existing adapter connections remain available unchanged. For Stalwart,
+follow the [direct connection guide](stalwart.md) to create a new connection,
+review and publish revisions using its alias, and retire the old connection
+after checking the impact on pinned revisions and triggers.

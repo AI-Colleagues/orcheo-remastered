@@ -1,10 +1,13 @@
 """Real SMTP over TLS to a loopback-only synthetic test mailbox."""
+import base64
 import ipaddress
 import socket
 import socketserver
 import ssl
 import threading
 from datetime import UTC, datetime, timedelta
+
+import pytest
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -15,7 +18,8 @@ from orcheo.mail_adapter import Grant
 from orcheo.mail_provider import MailProvider
 
 
-def test_smtp_tls_delivers_only_to_approved_envelope(tmp_path, monkeypatch):
+@pytest.mark.parametrize("oauth", [False, True])
+def test_smtp_tls_delivers_only_to_approved_envelope(tmp_path, monkeypatch, oauth):
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
     now = datetime.now(UTC)
@@ -32,7 +36,7 @@ def test_smtp_tls_delivers_only_to_approved_envelope(tmp_path, monkeypatch):
     monkeypatch.setenv("TEST_SMTP_PASSWORD", "synthetic")
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(pem)
-    messages, recipients = [], []
+    messages, recipients, auth = [], [], []
 
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
@@ -40,8 +44,9 @@ def test_smtp_tls_delivers_only_to_approved_envelope(tmp_path, monkeypatch):
             while line := self.rfile.readline(65537):
                 command = line.split(b" ", 1)[0].strip().upper()
                 if command == b"EHLO":
-                    self.wfile.write(b"250-synthetic\r\n250 AUTH PLAIN\r\n")
+                    self.wfile.write(b"250-synthetic\r\n250 AUTH PLAIN XOAUTH2\r\n")
                 elif command == b"AUTH":
+                    auth.append(line)
                     self.wfile.write(b"235 authenticated\r\n")
                 elif command == b"RCPT":
                     recipients.append(line)
@@ -79,6 +84,8 @@ def test_smtp_tls_delivers_only_to_approved_envelope(tmp_path, monkeypatch):
         config = {"address": "owner@example.invalid",
                   "smtp": {"host": "127.0.0.1", "port": server.server_address[1], "tls": "ssl",
                            "usernameEnv": "TEST_SMTP_USER", "passwordEnv": "TEST_SMTP_PASSWORD"}}
+        if oauth:
+            config["smtp"].update(username="owner@example.invalid", accessToken="synthetic-token")
         message, envelope = provider.compose_fields(config, grant, {
             "to": ["visible@example.invalid"], "bcc": ["blind@example.invalid"],
             "subject": "Synthetic", "bodyText": "Test message"})
@@ -87,3 +94,7 @@ def test_smtp_tls_delivers_only_to_approved_envelope(tmp_path, monkeypatch):
         assert not thread.is_alive()
         assert len(messages) == 1 and len(recipients) == 2
         assert b"Bcc:" not in messages[0] and b"blind@example.invalid" not in messages[0]
+        if oauth:
+            mechanism, encoded = auth[0].strip().split(b" ")[1:]
+            assert mechanism == b"XOAUTH2"
+            assert base64.b64decode(encoded) == b"user=owner@example.invalid\x01auth=Bearer synthetic-token\x01\x01"

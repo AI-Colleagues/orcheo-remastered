@@ -111,7 +111,7 @@ def resolve_addresses(host, port, deadline):
     return value
 
 
-def public_socket(host, port, timeout=TIMEOUT):
+def public_socket(host, port, timeout=TIMEOUT, *, allow_private=False):
     """Connect only to a checked public address, without resolving it again."""
     try:
         deadline = time.monotonic() + (TIMEOUT if timeout is None else timeout)
@@ -120,7 +120,7 @@ def public_socket(host, port, timeout=TIMEOUT):
             ip = ipaddress.ip_address(endpoint)
             ip = getattr(ip, "ipv4_mapped", None) or ip
             return ip.is_global and not (ip.is_multicast or ip.is_reserved or ip.is_unspecified)
-        if not addresses or any(not public(a[4][0]) for a in addresses):
+        if not addresses or (not allow_private and any(not public(a[4][0]) for a in addresses)):
             raise Refused()
         failure = OSError()
         for index, (family, kind, proto, _, endpoint) in enumerate(addresses):
@@ -238,7 +238,9 @@ class PinnedIMAP(imaplib.IMAP4_SSL):
 
     def _create_socket(self, timeout):
         deadline = self.search_deadline
-        sock = public_socket(self.host, self.port, time_left(deadline))
+        sock = (public_socket(self.host, self.port, time_left(deadline), allow_private=True)
+                if getattr(self, "allow_private", False)
+                else public_socket(self.host, self.port, time_left(deadline)))
         try:
             sock.settimeout(time_left(deadline))
             wrapped = self.ssl_context.wrap_socket(sock, server_hostname=self.host)
@@ -260,12 +262,35 @@ class PinnedSMTP(smtplib.SMTP):
 
 class PinnedSMTPSSL(smtplib.SMTP_SSL):
     def _get_socket(self, host, port, timeout):
-        sock = public_socket(host, port, timeout)
+        sock = (public_socket(host, port, timeout, allow_private=True)
+                if getattr(self, "allow_private", False) else public_socket(host, port, timeout))
         try:
             return self.context.wrap_socket(sock, server_hostname=host)
         except BaseException:
             sock.close()
             raise
+
+
+class PrivateIMAP(PinnedIMAP):
+    allow_private = True
+
+
+class PrivateSMTP(PinnedSMTP):
+    def _get_socket(self, host, port, timeout):
+        return public_socket(host, port, timeout, allow_private=True)
+
+
+class PrivateSMTPSSL(PinnedSMTPSSL):
+    allow_private = True
+
+
+def xoauth2(username, token):
+    # Reject control characters before constructing the SASL message.
+    if not isinstance(username, str) or not isinstance(token, str) or not token:
+        raise Refused()
+    if any(ord(c) < 33 or ord(c) > 126 for c in username + token):
+        raise Refused()
+    return f"user={username}\x01auth=Bearer {token}\x01\x01".encode("ascii")
 
 
 class TextHTML(HTMLParser):
@@ -389,12 +414,17 @@ class MailProvider:
         # operations retain their separate connection timeout.
         deadline = time.monotonic() + SEARCH_SECONDS if search else None
         options = {"deadline": deadline} if search else {}
-        client = PinnedIMAP(config["host"], config.get("port", 993), ssl_context=self.tls,
+        imap_class = PrivateIMAP if config.get("allowPrivate") is True else PinnedIMAP
+        client = imap_class(config["host"], config.get("port", 993), ssl_context=self.tls,
                             timeout=TIMEOUT, **options)
         if search:
             client.search_connection = True
         try:
-            ok(client.login(os.environ[config["usernameEnv"]], os.environ[config["passwordEnv"]]))
+            if "accessToken" in config:
+                payload = xoauth2(config["username"], config["accessToken"])
+                ok(client.authenticate("XOAUTH2", lambda challenge: payload if not challenge else b""))
+            else:
+                ok(client.login(os.environ[config["usernameEnv"]], os.environ[config["passwordEnv"]]))
             if search:
                 time_left(deadline)
             else:
@@ -859,11 +889,18 @@ class MailProvider:
             raise Refused()
         cls = PinnedSMTPSSL if smtp.get("tls", "ssl") == "ssl" else PinnedSMTP
         kwargs = {"context": self.tls} if cls is PinnedSMTPSSL else {}
+        if smtp.get("allowPrivate") is True:
+            cls = PrivateSMTPSSL if cls is PinnedSMTPSSL else PrivateSMTP
         client = cls(smtp["host"], smtp.get("port", 465), timeout=TIMEOUT, **kwargs)
         try:
-            if cls is PinnedSMTP:
+            if cls in (PinnedSMTP, PrivateSMTP):
                 client.starttls(context=self.tls)
-            client.login(os.environ[smtp["usernameEnv"]], os.environ[smtp["passwordEnv"]])
+            if "accessToken" in smtp:
+                payload = xoauth2(smtp["username"], smtp["accessToken"]).decode("ascii")
+                client.ehlo_or_helo_if_needed()
+                client.auth("XOAUTH2", lambda challenge=None: payload if challenge is None else "")
+            else:
+                client.login(os.environ[smtp["usernameEnv"]], os.environ[smtp["passwordEnv"]])
             yield client
         finally:
             try:

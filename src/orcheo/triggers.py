@@ -517,7 +517,7 @@ def protect_inputs(service, trigger):
 
 
 def mailbox_plan(plan):
-    return any("mailbox" in step["pin"] for step in flat_steps(plan).values())
+    return any({"mailbox", "directMailbox"} & step["pin"].keys() for step in flat_steps(plan).values())
 
 
 class Triggers:

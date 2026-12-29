@@ -1,0 +1,245 @@
+"""Direct Stalwart connections using operator-owned mailbox profiles."""
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import time
+from contextlib import contextmanager
+
+from .core import Diagnostic, canonical, digest
+from .mail_adapter import Grant, Refused, TOOLS, address, catalog, execute, validate_call
+from .mail_provider import MailProvider
+from .mailbox_binding import _id
+from .remote import check_url, fingerprint
+
+SCOPE = "urn:ietf:params:oauth:scope:mail"
+
+
+def denied():
+    raise Diagnostic("MAILBOX_BINDING_INVALID", exit_code=3, reason="mismatch")
+
+
+def profiles(workspace):
+    """Read operator configuration, validating before using any endpoint."""
+    try:
+        raw = json.loads(os.environ.get("ORCHEO_STALWART_MAILBOXES", "{}"))
+        result = {}
+        for name, p in raw.get(workspace, {}).items():
+            _id(workspace)
+            _id(name)
+            if set(p) - {"issuer", "address", "policy", "clientId", "clientSecretEnv", "allowPrivate",
+                         "imap", "smtp", "operations", "recipients", "signature", "draftsFolder",
+                         "sentFolder", "archiveFolder", "trashFolder", "junkFolder", "inboxFolder"}:
+                denied()
+            issuer = p["issuer"].rstrip("/")
+            url = check_url(issuer)
+            if url.scheme != "https" or url.path or url.query:
+                denied()
+            address(p["address"])
+            _id(p["policy"])
+            if not isinstance(p["clientId"], str) or not p["clientId"]:
+                denied()
+            if p.get("clientSecretEnv") and not isinstance(p["clientSecretEnv"], str):
+                denied()
+            if type(p.get("allowPrivate", False)) is not bool:
+                denied()
+            for protocol in ("imap", "smtp"):
+                config = p[protocol]
+                if set(config) - ({"host", "port"} if protocol == "imap" else {"host", "port", "tls"}):
+                    denied()
+                host = config["host"]
+                if not isinstance(host, str) or not host or any(c.isspace() or c in "/@\\" for c in host):
+                    denied()
+                if type(config["port"]) is not int or not 1 <= config["port"] <= 65535:
+                    denied()
+            if p["smtp"].get("tls") not in ("ssl", "starttls"):
+                denied()
+            if not isinstance(p["operations"], list) or not p["operations"] or not set(p["operations"]) <= set(TOOLS):
+                denied()
+            if not isinstance(p["recipients"], list):
+                denied()
+            for recipient in p["recipients"]:
+                address(recipient)
+            result[name] = {**p, "issuer": issuer}
+        return result
+    except (ValueError, KeyError, TypeError, AttributeError, Refused):
+        denied()
+
+
+def profile(workspace, name):
+    p = profiles(workspace).get(name)
+    if p is None:
+        denied()
+    return p
+
+
+def binding(workspace, name):
+    p = profile(workspace, name)
+    return {"workspaceId": workspace, "mailboxId": name, "policy": digest(p)}
+
+
+def checked(record, workspace):
+    b = record.get("directMailbox")
+    if not isinstance(b, dict) or set(b) != {"workspaceId", "mailboxId", "policy"}:
+        denied()
+    expected = binding(workspace, b["mailboxId"])
+    p = profile(workspace, b["mailboxId"])
+    if b != expected or record["url"] != p["issuer"]:
+        denied()
+    return p
+
+
+class DirectSession:
+    """Worker transport for the same reviewed contracts as the mail adapter."""
+
+    remote = True
+    version = "direct-stalwart"
+    server_info = {"name": "orcheo-stalwart"}
+
+    def __init__(self, remotes, record, lifetime):
+        self.remotes = remotes
+        self.record = record
+        self.p = checked(record, remotes.workspace)
+        self.deadline = time.monotonic() + lifetime
+        self.tools = self.list_tools()
+        self.expected = {}
+        self.args = {}
+        self.token = None
+        self.fence = None
+
+    def list_tools(self):
+        return {t["name"]: t for t in catalog() if t["name"] in self.p["operations"]}
+
+    def prepare(self, expected, arguments=None):
+        self.release()
+        checked(self.record, self.remotes.workspace)
+        for qualified, fp in expected.items():
+            tool = self.tools.get(qualified.partition(".")[2])
+            if not tool or fingerprint(tool) != fp:
+                raise Diagnostic("TOOL_CONTRACT_CHANGED", tool=qualified)
+        # Refresh before acquiring the dispatch fence. Disconnect waits for
+        # active dispatches after disabling the connection.
+        from .remotes import Credentials
+
+        authorization, self.version_used = Credentials(
+            self.remotes, self.record["id"]
+        ).header_with_version()
+        self.token = authorization.removeprefix("Bearer ")
+        for qualified, args in (arguments or {}).items():
+            try:
+                validate_call(self.grant(), qualified.partition(".")[2], args)
+            except Refused:
+                raise Diagnostic("MCP_INVALID_ARGUMENT") from None
+        db = self.remotes.storage.connect()
+        try:
+            db.autocommit = True
+            db.execute("SET lock_timeout = '90000'")
+            db.execute("SELECT pg_advisory_lock_shared(hashtextextended(%s, 0))",
+                       (self.lock_key(),))
+            with self.remotes.db() as conn:
+                current = self.remotes.remote(conn, self.record["id"])
+                if not current["enabled"] or current.get("directMailbox") != self.record["directMailbox"]:
+                    denied()
+                checked(current, self.remotes.workspace)
+            self.fence = db
+        except BaseException:
+            db.close()
+            raise
+        self.expected = dict(expected)
+        self.args = {q: digest(a) for q, a in (arguments or {}).items()}
+
+    def lock_key(self):
+        return f"orcheo-stalwart-dispatch:{self.remotes.workspace}:{self.record['id']}"
+
+    def validate_call(self, qualified, args):
+        if (qualified not in self.expected or self.args.get(qualified) != digest(args)
+                or self.fence is None or time.monotonic() >= self.deadline):
+            raise Diagnostic("MCP_TOOL_NOT_VERIFIED")
+
+    def send_call(self, qualified, args):
+        # The worker durably reserves the call before invoking call_result.
+        # The dispatch fence remains held until that operation settles.
+        self.validate_call(qualified, args)
+        return qualified.partition(".")[2], args
+
+    def grant(self):
+        p = self.p
+        name = self.record["directMailbox"]["mailboxId"]
+        return Grant(self.remotes.workspace, name, p["issuer"], p["policy"],
+                     tuple(p["operations"]), tuple(p["recipients"]))
+
+    def call_result(self, handle, qualified, contract=None):
+        operation, args = handle
+        grant = self.grant()
+        name = grant.mailbox
+        p = self.p
+        config = {"address": p["address"], "signature": p.get("signature", "")}
+        for protocol in ("imap", "smtp"):
+            config[protocol] = {**p[protocol], "username": p["address"],
+                                "accessToken": self.token, "allowPrivate": p.get("allowPrivate", False)}
+        for key in ("draftsFolder", "sentFolder", "archiveFolder", "trashFolder", "junkFolder", "inboxFolder"):
+            if key in p:
+                config[key] = p[key]
+        try:
+            provider = MailProvider({(grant.workspace, grant.mailbox): config},
+                                    self.remotes.service.lock_key)
+            validate_call(grant, operation, args)
+            key = args.get("idempotencyKey")
+            if key is None:
+                return execute(provider, grant, operation, args)
+            scope = (self.remotes.workspace, name, operation, key)
+            fingerprint = hmac.digest(self.remotes.service.lock_key, canonical(args), "sha256").hex()
+            with self.remotes.db() as conn:
+                claimed = conn.execute(
+                    "INSERT INTO stalwart_claims VALUES (%s,%s,%s,%s,%s,NULL) "
+                    "ON CONFLICT DO NOTHING RETURNING key", (*scope, fingerprint)
+                ).fetchone()
+                if not claimed:
+                    row = conn.execute(
+                        "SELECT fingerprint,result FROM stalwart_claims WHERE workspace_id=%s "
+                        "AND mailbox_id=%s AND operation=%s AND key=%s", scope
+                    ).fetchone()
+                    if not row or row["fingerprint"] != fingerprint or row["result"] is None:
+                        raise Refused()
+                    return self.remotes.service.decrypt(row["result"])
+            # The claim commits before provider I/O. An interrupted send is
+            # never repeated, even if its outcome is unknown.
+            result = execute(provider, grant, operation, args)
+            sealed = self.remotes.service.encrypt(result)
+            with self.remotes.db() as conn:
+                conn.execute("UPDATE stalwart_claims SET result=%s WHERE workspace_id=%s "
+                             "AND mailbox_id=%s AND operation=%s AND key=%s", (sealed, *scope))
+            return result
+        except Exception as exc:
+            import imaplib
+            import smtplib
+
+            if isinstance(exc, (imaplib.IMAP4.error, smtplib.SMTPAuthenticationError)):
+                self.remotes.mark_required(self.record["id"], self.version_used)
+            # Never include server replies, credentials or message content.
+            raise Diagnostic("MCP_TOOL_ERROR") from None
+        finally:
+            self.release()
+
+    def release(self):
+        if self.fence is not None:
+            self.fence.close()
+            self.fence = None
+        self.token = None
+
+    def close(self):
+        self.release()
+
+
+@contextmanager
+def disconnect_fence(remotes, connection_id):
+    db = remotes.storage.connect()
+    try:
+        db.autocommit = True
+        db.execute("SET lock_timeout = '90000'")
+        db.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))",
+                   (f"orcheo-stalwart-dispatch:{remotes.workspace}:{connection_id}",))
+        yield
+    finally:
+        db.close()

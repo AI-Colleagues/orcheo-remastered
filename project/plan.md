@@ -1144,3 +1144,11 @@ notifications.
 - [x] Fence cached and prepared credentials after disconnect, and retain
       replaced OAuth grants for deferred revocation. Verify concurrent
       dispatch and both provider revocation modes (2026-12-28).
+
+
+## ORCH-134 · Direct Stalwart OAuth
+
+- [x] Add workspace-scoped Stalwart enrollment, encrypted OAuth credentials and direct TLS mail transport.
+- [x] Reuse reviewed mail contracts, recipient policy, write approval and uncertain outcomes.
+- [x] Document operator configuration and adapter migration.
+- [ ] Verify against a disposable Stalwart mailbox. Deferred 2026-12-29 because no disposable Stalwart instance is available in this environment.

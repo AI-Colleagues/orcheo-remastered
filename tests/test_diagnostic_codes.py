@@ -21,7 +21,7 @@ NOT_CODES = {
     # Command-line placeholders
     "CRON", "INPUT_JSON_FILE", "JSON_FILE", "JSON_FILE_OR_DIR", "VARIABLE",
     # Header, SQL, protocol and recipe words
-    "DENY", "DESC", "PUBLIC", "S256", "SAMEORIGIN", "START", "UTF8",
+    "DENY", "DESC", "PUBLIC", "S256", "SAMEORIGIN", "START", "UTF8", "XOAUTH2",
     # RFC 5545 recurrence fields and frequencies
     "BYDAY", "BYMONTH", "BYMONTHDAY", "BYSETPOS", "COUNT", "DAILY",
     "FREQ", "INTERVAL", "MONTHLY", "RRULE", "UNTIL", "WEEKLY", "WKST", "YEARLY",

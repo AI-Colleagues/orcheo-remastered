@@ -438,3 +438,10 @@ The regression test verifies that OAuth enrollment preserves mailbox authority
 and rejects retargeting on reauthorization. All 9 LangGraph semantics checks,
 Ruff F/E9 and the diff check passed. Physical restore and browser checks remain
 subject to their documented CI prerequisites.
+
+## R2 transfer contract investigation
+
+The [R2 contract investigation](r2-transfer-contract.md) records public
+documentation reviewed on 2026-12-29 and the limits of the evidence. Run
+`uv run --locked pytest -q tests/test_r2_contract.py` for synthetic boundary
+checks. These checks do not contact Cloudflare or validate a deployed adapter.

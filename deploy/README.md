@@ -1576,6 +1576,14 @@ any trigger, but never see a webhook secret.
 
 ## Runtime and server updates
 
+Custom nodes accept Unicode JSON, including characters outside the BMP. If a
+run reports `NODE_OUTPUT_LIMIT`, reduce the result size and publish a tested
+revision. The 64 KiB limit includes JSON escapes and the result envelope.
+`NODE_LIMIT` indicates an input, time, memory or computation limit; costly
+computation or traversal can reach it before the output size is known.
+Invalid JSON results are reported as `NODE_INVALID_RESULT`; check the node's
+return value and annotation with a synthetic fixture.
+
 Install a new Orcheo build or a patched server build with execution paused.
 Run local `orcheo` commands as in [Installation](#installation).
 

@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -8,7 +9,7 @@ from fixture_assertions import assert_fixtures_pass, run_fixture
 
 from orcheo.compiler import compile_source
 from orcheo.core import Diagnostic
-from orcheo.nodes import definition, guest, invoke
+from orcheo.nodes import MAX_OUTPUT, definition, guest, invoke
 
 
 def spec(source):
@@ -29,10 +30,11 @@ def test_rejects_unsupported_nodes_without_running(body):
 def test_isolated_guest_limits_and_no_shared_state():
     assert guest("marker = 1\nprint(marker)") == "1\n"
     assert guest("print('marker' in globals())") == "False\n"
-    for code in ("while True: pass", "print('x' * 100000)"):
+    for code, expected in (("while True: pass", "NODE_LIMIT"),
+                           ("print('x' * 100000)", "NODE_OUTPUT_LIMIT")):
         with pytest.raises(Diagnostic) as exc:
             guest(code)
-        assert exc.value.data["code"] == "NODE_LIMIT"
+        assert exc.value.data["code"] == expected
     with pytest.raises(Diagnostic) as exc:
         guest("raise Exception('private guest output')")
     assert "private" not in str(exc.value.data)
@@ -157,11 +159,180 @@ def test_malformed_guest_output_is_rejected(monkeypatch):
     from orcheo import nodes
 
     function = spec("@node\ndef f(x: int) -> int:\n    return x")
-    for output in ("private traceback", '{"result": 1}\nextra', '{"other": 1}'):
-        monkeypatch.setattr(nodes, "guest", lambda _code: output)
+    for output in ("private traceback", '{"result": 1}\nextra', '{"other": 1}',
+                   '{"result": 1, "result": 2}', '{"result": NaN}',
+                   r'{"result": "\ud800"}'):
+        monkeypatch.setattr(nodes, "guest", lambda _code, **_kwargs: output)
         with pytest.raises(Diagnostic) as exc:
             nodes.invoke(function, {"x": 1})
         assert exc.value.data == {"code": "NODE_INVALID_RESULT"}
+
+
+def test_nested_unicode_round_trip_and_output_budget():
+    function = spec("@node\ndef f(value: dict) -> dict:\n    return value")
+    data = {"日本語😀": ["café", {"العربية": "𐐷 👩🏽‍💻\n\\\""}], "é": None}
+    assert invoke(function, {"value": data}) == data
+    assert invoke(function, {"value": {"text": "😀" * 1000}}) == {"text": "😀" * 1000}
+    with pytest.raises(Diagnostic) as exc:
+        invoke(function, {"value": {"text": "x" * (2 * 1024 * 1024)}})
+    assert exc.value.data == {"code": "NODE_LIMIT"}
+    with pytest.raises(Diagnostic) as exc:
+        invoke(function, {"value": {"text": "\ud800"}})
+    assert exc.value.data == {"code": "NODE_INVALID_RESULT"}
+
+
+@pytest.mark.parametrize("body,result_type", [
+    ("return 'x' * 70000", "str"),
+    ("return {'nested': ['é🚀' * 20000]}", "dict"),
+    ("""return '"' * 40000""", "str"),
+    (r"return '\n' * 40000", "str"),
+    (r"return '\r' * 33000", "str"),
+    ("""return '"' * 65520""", "str"),
+    (r"return {'nested': ['\r\n\t\x00\x08\\\"é🚀' * 4000]}", "dict"),
+])
+def test_custom_node_reports_oversized_results(body, result_type):
+    function = spec(f"@node\ndef f() -> {result_type}:\n    {body}")
+    with pytest.raises(Diagnostic) as exc:
+        invoke(function, {})
+    assert exc.value.data == {"code": "NODE_OUTPUT_LIMIT"}
+
+
+@pytest.mark.parametrize("body", [
+    """return 'a' * 32 + '"' * 40000""",
+    r"return 'a' * 32 + '\x00' * 12000",
+    r"return 'a' * 20000 + '\r' * 25000",
+    r"return '\x1e' * 12000",
+    r"return '\x1f' * 12000",
+    # No single escape dominates, and the escaped suffix starts late.
+    f"return {{'nested': ['a' * 4000 + {''.join(chr(i) for i in range(32))!r} * 400]}}",
+    """return ['a' * 30000, 'a' * 32 + '"' * 18000]""",
+])
+def test_custom_node_reports_late_and_mixed_escapes(body):
+    function = spec(f"@node\ndef f() -> dict:\n    {body}")
+    with pytest.raises(Diagnostic) as exc:
+        invoke(function, {})
+    assert exc.value.data == {"code": "NODE_OUTPUT_LIMIT"}
+
+
+@pytest.mark.parametrize("expression,expected", [
+    ("'a' * 65520", "a" * 65520),
+    ("""'"' * 32760""", '"' * 32760),
+    (r"'a' * 32 + '\x00' * 10000", "a" * 32 + "\x00" * 10000),
+    (r"('\x1e' + '\x1f') * 5450", "\x1e\x1f" * 5450),
+])
+def test_large_results_within_budget_are_not_misclassified(expression, expected):
+    function = spec(f"@node\ndef f() -> str:\n    return {expression}")
+    assert invoke(function, {}) == expected
+
+
+@pytest.mark.parametrize("expression", [
+    repr("".join(chr(i) for i in range(32)) + '"\\é😀'),
+    repr({"nested": ["\b\f\x1e", "é😀", None, True, 12, 1.5]}),
+    "{1: 'one', None: 'none', (2, 3): 'tuple'}",
+])
+def test_result_wire_matches_micro_python_json_byte_budget(expression, monkeypatch):
+    from orcheo import nodes
+
+    function = spec(f"@node\ndef f() -> dict:\n    return {{'value': {expression}}}")
+    # Include the outer object in the reference, matching the node result.
+    reference = guest(f"import json\nprint(json.dumps({{'result': {{'value': {expression}}}}}))\n")
+    size = len(reference.encode("utf-8"))
+    monkeypatch.setattr(nodes, "MAX_OUTPUT", size)
+    assert nodes.invoke(function, {}) == json.loads(reference)["result"]
+    monkeypatch.setattr(nodes, "MAX_OUTPUT", size - 1)
+    with pytest.raises(Diagnostic) as exc:
+        nodes.invoke(function, {})
+    assert exc.value.data == {"code": "NODE_OUTPUT_LIMIT"}
+
+
+@pytest.mark.parametrize("wire", [
+    '{"result": \x1ex}',
+    '{"result": \x1ex\x1fX\x1e}',
+    '{"result": \x1ex\x1f\x1e}',
+    '{"result": \x1ex\x1e, "result": 2}',
+    '{"result": NaN}',
+    '{"result": \x1ex\x1e} trailing',
+    '{"result": \x1dtrailing',
+])
+def test_result_wire_rejects_malformed_frames(wire, monkeypatch):
+    from orcheo import nodes
+
+    function = spec("@node\ndef f() -> str:\n    return 'x'")
+    monkeypatch.setattr(nodes, "guest", lambda _code, **_kwargs: wire)
+    with pytest.raises(Diagnostic) as exc:
+        nodes.invoke(function, {})
+    assert exc.value.data == {"code": "NODE_INVALID_RESULT"}
+
+
+@pytest.mark.parametrize("fragment", ["x", "\r", '"', "\\", "\x00", "é🚀", "\r\n\t\x08\\\"é🚀"])
+def test_custom_node_escaped_results_at_budget(fragment):
+    import json
+
+    def encoded_size(value):
+        return len((json.dumps({"result": {"nested": [value]}},
+                               ensure_ascii=False, separators=(", ", ": ")) + "\n").encode())
+    count = (MAX_OUTPUT - encoded_size("")) // (encoded_size(fragment) - encoded_size(""))
+    # Construct the result in the guest rather than spending its fuel on
+    # decoding a large input. Small results also exercise the encoder.
+    for n in (10, count + 1):
+        function = spec(f"@node\ndef f() -> dict:\n    return {{'nested': [{fragment!r} * {n}]}}")
+        if n == 10:
+            assert invoke(function, {}) == {"nested": [fragment * n]}
+        else:
+            with pytest.raises(Diagnostic) as exc:
+                invoke(function, {})
+            assert exc.value.data == {"code": "NODE_OUTPUT_LIMIT"}
+
+
+@pytest.mark.parametrize("fragment", ["x", "\r", '"', "😀"])
+def test_custom_node_valid_result_near_byte_budget(fragment, monkeypatch):
+    from orcheo import nodes
+
+    # Lower the wrapper's budget so valid JSON serialization fits guest fuel.
+    monkeypatch.setattr(nodes, "MAX_OUTPUT", 1024)
+    import json
+    unit_size = len(json.dumps(fragment, ensure_ascii=False).encode()) - 2
+    count = (1024 - 15) // unit_size
+    function = spec(f"@node\ndef f() -> str:\n    return {fragment!r} * {count}")
+    assert invoke(function, {}) == fragment * count
+    function = spec(f"@node\ndef f() -> str:\n    return {fragment!r} * {count + 1}")
+    with pytest.raises(Diagnostic) as exc:
+        invoke(function, {})
+    assert exc.value.data == {"code": "NODE_OUTPUT_LIMIT"}
+
+
+@pytest.mark.parametrize("fragment", ["x", r"\n", "😀"])
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_guest_output_byte_boundary(fragment, delta):
+    size = len(fragment.encode("utf-8"))
+    count, remainder = divmod(MAX_OUTPUT + delta, size)
+    code = (f"import sys\nsys.stdout.write({fragment!r} * {count}"
+            f" + 'x' * {remainder})\n")
+    if delta > 0:
+        with pytest.raises(Diagnostic) as exc:
+            guest(code)
+        assert exc.value.data == {"code": "NODE_OUTPUT_LIMIT"}
+    else:
+        assert len(guest(code).encode("utf-8")) == MAX_OUTPUT + delta
+
+
+def test_guest_combined_stream_budget():
+    with pytest.raises(Diagnostic) as exc:
+        guest(f"import sys\nsys.stdout.write('x' * {MAX_OUTPUT - 1})\n"
+              "sys.stderr.write('xx')\n")
+    assert exc.value.data == {"code": "NODE_OUTPUT_LIMIT"}
+
+
+@pytest.mark.parametrize("body", [
+    "return 'x' * 65530",
+    "return '😀' * 16384",
+    r"return '\n' * 32768",
+])
+def test_custom_node_reports_results_over_budget_at_boundary(body):
+    function = spec(f"@node\ndef f() -> str:\n    {body}")
+    with pytest.raises(Diagnostic) as exc:
+        invoke(function, {})
+    assert exc.value.data == {"code": "NODE_OUTPUT_LIMIT"}
 
 
 def test_stored_node_cannot_bypass_ast_validation():

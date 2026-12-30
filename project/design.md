@@ -371,14 +371,28 @@ Keep the single-file authoring syntax in [pr_triage.py](examples/pr_triage.py).
    rejected.
 2. At execution, pass only the selected definition and its bounded JSON
    arguments to a disposable worker. A generated guest wrapper decodes
-   the arguments as data and calls the function. Leave host callbacks and
+   base64-encoded UTF-8 JSON as data and calls the function. This preserves
+   supplementary Unicode characters that the guest JSON decoder cannot
+   combine from escaped surrogate pairs. Leave host callbacks and
    directory mounts disabled. Provide no network, credentials or graph
    context. Discard the instance after every call, including failures.
 3. Require a single JSON envelope on stdout, such as `{"result": "ready"}`.
+   Reject duplicate keys, non-finite numbers and invalid Unicode on the host.
    Validate the result against the declared return type before updating
    LangGraph state. Reject extra output, malformed JSON and schema mismatches.
    Report a safe step error for unsupported code, traps and timeouts.
    Never retry the function in host Python.
+
+   The guest frames raw UTF-8 strings and escapes the two framing bytes to
+   avoid exhausting fuel while JSON escaping large strings. Each framing
+   byte needs six bytes in JSON, so the framed stream is no larger than the
+   JSON representation. The guest checks a lower bound before escaping
+   framing bytes, and the host decodes the frames, strictly parses the
+   resulting JSON and counts its bytes, including escapes, the envelope and
+   the newline. The combined stream and the decoded JSON each retain the
+   64 KiB limit. Either overflow reports `NODE_OUTPUT_LIMIT`. Computation or
+   traversal that exhausts fuel, time or memory before producing the result
+   still reports `NODE_LIMIT`.
 
 The [compatibility check](checks/micropython_nodes.py) uses a 16 MiB guest
 memory limit, 20 million units of Wasmtime fuel and a one-second epoch
@@ -3317,6 +3331,7 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | `INVALID_CUSTOM_NODE` | A custom function uses unsupported syntax or names. |
 | `NODE_RUNTIME_MISMATCH` | The custom node or its runtime differs from its pinned digest. |
 | `NODE_LIMIT` | The isolated custom node exceeded a resource limit. |
+| `NODE_OUTPUT_LIMIT` | The isolated custom node exceeded its combined output budget. |
 | `NODE_FAILED` | The isolated custom node failed or trapped. |
 | `NODE_INVALID_RESULT` | The isolated custom node did not return a valid JSON envelope. |
 | `MISSING_STATE_VALUE` | A value read from state isn't there. |

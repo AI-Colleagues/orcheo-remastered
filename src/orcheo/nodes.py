@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import base64
 import copy
 import hashlib
 import importlib.metadata
@@ -14,7 +15,7 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
-from .core import Diagnostic, canonical, digest, exceeds
+from .core import Diagnostic, canonical, digest, exceeds, parse_json
 
 MICROPYTHON_VERSION = "0.1a2"
 WASMTIME_VERSION = "51.0.0"
@@ -22,6 +23,63 @@ WASM_SHA256 = "1c054a4d21d4a6589bc568821ebf562889988ddaaf8a17a2e2985a56cf228051"
 MAX_SOURCE = 64 * 1024
 MAX_OUTPUT = 64 * 1024
 WALL_SECONDS = 5
+# Frame strings as raw UTF-8, escaping only the two framing bytes. Both
+# framing bytes require six bytes in JSON, so the wire never exceeds JSON.
+RESULT_WRITER = r"""
+class _OutputLimit(_b.Exception):
+    pass
+
+def _write_result(_v):
+    if _b.isinstance(_v, _b.str):
+        _n = _b.len(_v.encode('utf-8')) + 2
+        if _n > _limit:
+            raise _OutputLimit()
+        # Avoid exhausting fuel replacing a string already known to be too
+        # large. Each framing byte needs six bytes in JSON.
+        _markers = _v.count('\x1e') + _v.count('\x1f')
+        _n += 5 * _markers
+        if _n > _limit:
+            raise _OutputLimit()
+        if _markers:
+            _v = _v.replace('\x1f', '\x1f\x1f').replace('\x1e', '\x1f\x1e')
+        _sys.stdout.write('\x1e')
+        _sys.stdout.write(_v)
+        _sys.stdout.write('\x1e')
+        return
+    if _b.isinstance(_v, (_b.list, _b.tuple)):
+        _sys.stdout.write('[')
+        _sep = ''
+        for _item in _v:
+            _sys.stdout.write(_sep)
+            _write_result(_item)
+            _sep = ', '
+        _sys.stdout.write(']')
+        return
+    if _b.isinstance(_v, _b.dict):
+        _sys.stdout.write('{')
+        _sep = ''
+        for _key in _v:
+            _sys.stdout.write(_sep)
+            if _b.isinstance(_key, _b.str):
+                _write_result(_key)
+            else:
+                # Preserve the JSON encoder's conversion of non-string keys.
+                _sys.stdout.write(_json.dumps({_key: None})[1:-7])
+            _sys.stdout.write(': ')
+            _write_result(_v[_key])
+            _sep = ', '
+        _sys.stdout.write('}')
+        return
+    _json.dump(_v, _sys.stdout)
+_sys.stdout.write('{"result": ')
+try:
+    _write_result(_value)
+except _OutputLimit:
+    _sys.stdout.write('\x1d')
+else:
+    _sys.stdout.write('}\n')
+"""
+
 BUILTINS = {
     "abs", "all", "any", "bool", "dict", "enumerate", "float", "int", "len",
     "isinstance", "list", "max", "min", "range", "reversed", "round", "sorted", "str", "sum",
@@ -179,7 +237,9 @@ def guest(code):
             raise Diagnostic("NODE_LIMIT") from None
     except OSError:
         raise Diagnostic("NODE_FAILED") from None
-    if proc.returncode in (73, -signal.SIGXCPU) or len(out) > MAX_OUTPUT:
+    if proc.returncode == 75 or len(out) > MAX_OUTPUT:
+        raise Diagnostic("NODE_OUTPUT_LIMIT")
+    if proc.returncode in (73, -signal.SIGXCPU):
         raise Diagnostic("NODE_LIMIT")
     if proc.returncode != 0:
         raise Diagnostic("NODE_FAILED")
@@ -189,20 +249,69 @@ def guest(code):
         raise Diagnostic("NODE_INVALID_RESULT") from None
 
 
+def decode_result(wire):
+    """Decode framed strings and enforce the original JSON byte budget."""
+    data = wire.encode("utf-8")
+    decoded = bytearray()
+    extra = 0
+    pos = 0
+    while pos < len(data):
+        start = data.find(b"\x1e", pos)
+        limit = data.find(b"\x1d", pos)
+        if limit >= 0 and (start < 0 or limit < start):
+            if limit != len(data) - 1:
+                raise ValueError("Invalid result frame")
+            raise Diagnostic("NODE_OUTPUT_LIMIT")
+        if start < 0:
+            decoded.extend(data[pos:])
+            break
+        decoded.extend(data[pos:start])
+        pos = start + 1
+        raw = bytearray()
+        while True:
+            end = data.find(b"\x1e", pos)
+            escape = data.find(b"\x1f", pos)
+            if end < 0:
+                raise ValueError("Truncated result frame")
+            if escape < 0 or end < escape:
+                raw.extend(data[pos:end])
+                pos = end + 1
+                break
+            raw.extend(data[pos:escape])
+            if escape + 1 >= len(data) or data[escape + 1] not in (0x1e, 0x1f):
+                raise ValueError("Invalid result escape")
+            raw.append(data[escape + 1])
+            pos = escape + 2
+        value = raw.decode("utf-8", "strict")
+        decoded.extend(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+        # MicroPython uses six byte escapes for backspace and form feed;
+        # CPython's JSON encoder uses two byte escapes for them.
+        extra += 4 * (raw.count(b"\x08") + raw.count(b"\x0c"))
+    value = parse_json(decoded.decode("utf-8", "strict"))
+    if len(decoded) + extra > MAX_OUTPUT:
+        raise Diagnostic("NODE_OUTPUT_LIMIT")
+    return value
+
+
 def invoke(spec, args):
     if spec["runtime"] != provenance() or digest({k: v for k, v in spec.items() if k != "digest"}) != spec["digest"]:
         raise Diagnostic("NODE_RUNTIME_MISMATCH")
     validate_spec(canonical(spec))
-    if exceeds(args):
-        raise Diagnostic("NODE_LIMIT")
-    payload = json.dumps(args, ensure_ascii=True, allow_nan=False)
+    try:
+        if exceeds(args):
+            raise Diagnostic("NODE_LIMIT")
+        # MicroPython's JSON decoder does not combine escaped surrogate pairs.
+        # Transport UTF-8 as ASCII so it sees actual Unicode characters.
+        payload = base64.b64encode(canonical(args)).decode("ascii")
+    except (ValueError, TypeError, RecursionError):
+        raise Diagnostic("NODE_INVALID_RESULT") from None
     code = (
-        spec["source"] + "\nimport json\n"
-        + f"_value = {spec['name']}(**json.loads({payload!r}))\n"
-        + "print(json.dumps({'result': _value}))\n"
+        spec["source"] + "\nimport json as _json, binascii as _bin, sys as _sys, builtins as _b\n"
+        + f"_value = {spec['name']}(**_json.loads(_bin.a2b_base64({payload!r}).decode('utf-8')))\n"
+        + f"_limit = {MAX_OUTPUT}\n" + RESULT_WRITER
     )
     try:
-        value = json.loads(guest(code))
+        value = decode_result(guest(code))
         if not isinstance(value, dict) or set(value) != {"result"}:
             raise ValueError
         canonical(value)

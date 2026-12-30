@@ -100,7 +100,7 @@ def mailbox(tmp_path, monkeypatch):
     }
     monkeypatch.setenv("ORCHEO_STALWART_MAILBOXES", json.dumps({service.workspace: {"ops": profile}}))
     record = {
-        "id": "conn_one", "package": "mail_one", "url": profile["issuer"],
+        "id": "conn_one", "kind": "remote", "package": "mail_one", "url": profile["issuer"],
         "enabled": True, "disabledTools": [], "policyVersion": 1,
         "stalwartSubject": "synthetic-subject",
         "directMailbox": stalwart.binding(service.workspace, "ops"),

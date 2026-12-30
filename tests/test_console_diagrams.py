@@ -256,6 +256,7 @@ def test_selected_revision_and_fallback(tmp_path):
     result = run_page(tmp_path, PLAN + """
 const page = await import("./console/page-recipe.js");
 api.history = async () => [{ revision: "new" }, { revision: "old" }];
+api.workflow = async () => ({ head: "new", deletedAt: null });
 api.revisionText = async (_, revision) => ({
   revision, parent: "new", lock: { plan: revision === "new" ? simple("newstep") : simple("oldstep") },
 });

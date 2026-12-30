@@ -437,6 +437,64 @@ class Service:
         ).fetchone()
         return row["head"] if row else "new"
 
+    def workflow(self, conn, recipe):
+        row = conn.execute(
+            "SELECT head, deleted_at FROM recipes WHERE workspace_id=%s AND id=%s",
+            (self.workspace, recipe),
+        ).fetchone()
+        if not row:
+            raise conflict("WORKFLOW_NOT_FOUND")
+        return row
+
+    def require_workflow(self, conn, recipe):
+        if self.workflow(conn, recipe)["deleted_at"] is not None:
+            raise conflict("WORKFLOW_DELETED")
+
+    def workflow_status(self, token, recipe):
+        with self.storage.transaction() as (conn, _, _):
+            self.authorize(conn, token, "read")
+            row = self.workflow(conn, recipe)
+            return {"recipe": recipe, "head": row["head"],
+                    "deletedAt": row["deleted_at"].isoformat() if row["deleted_at"] else None}
+
+    def delete_workflow(self, token, recipe):
+        # All trigger changes, submissions and publications use the same
+        # workspace write lock, so none can slip past these checks.
+        with self.storage.transaction(write=True) as (conn, _, _):
+            actor = self.authorize(conn, token, "publish")
+            self.require_workflow(conn, recipe)
+            # The fence covers all work, including creator-scoped mail. Only
+            # count visible work in diagnostics, and avoid identifying hidden
+            # blockers by their type or number.
+            active = conn.execute(
+                "SELECT count(*) AS total, count(*) FILTER (WHERE "
+                "NOT (record ? 'mailConnection') OR record->>'owner'=%s) AS visible "
+                "FROM triggers WHERE workspace_id=%s "
+                "AND record->>'recipe'=%s AND (record->>'state'='active' "
+                "OR record->>'drainRun' IS NOT NULL)",
+                (actor, self.workspace, recipe),
+            ).fetchone()
+            if active["visible"]:
+                raise conflict("WORKFLOW_TRIGGERS_ACTIVE", count=active["visible"])
+            running = conn.execute(
+                "SELECT count(*) AS total, count(*) FILTER (WHERE "
+                + visible_reference("runs.workspace_id", "runs.record->>'trigger'") + ") AS visible "
+                "FROM runs WHERE workspace_id=%s AND recipe=%s "
+                "AND record->>'state' IN ('queued','running')",
+                (actor, self.workspace, recipe),
+            ).fetchone()
+            if running["visible"]:
+                raise conflict("WORKFLOW_RUNS_ACTIVE", count=running["visible"])
+            if active["total"] or running["total"]:
+                raise conflict("WORKFLOW_IN_USE")
+            row = conn.execute(
+                "UPDATE recipes SET deleted_at=clock_timestamp() "
+                "WHERE workspace_id=%s AND id=%s RETURNING deleted_at",
+                (self.workspace, recipe),
+            ).fetchone()
+            self.storage.audit(conn, actor, "workflow-delete", recipe=recipe)
+            return {"recipe": recipe, "deletedAt": row["deleted_at"].isoformat()}
+
     def revision(self, conn, recipe, revision):
         row = conn.execute(
             "SELECT record FROM revisions WHERE workspace_id=%s AND recipe=%s AND id=%s",
@@ -450,7 +508,9 @@ class Service:
         return [
             row["record"]
             for row in conn.execute(
-                "SELECT record FROM revisions WHERE workspace_id=%s", (self.workspace,)
+                "SELECT v.record FROM revisions v JOIN recipes r "
+                "ON r.workspace_id=v.workspace_id AND r.id=v.recipe "
+                "WHERE v.workspace_id=%s AND r.deleted_at IS NULL", (self.workspace,)
             )
         ]
 
@@ -474,12 +534,12 @@ class Service:
             self.authorize(conn, token, "read")
             return self.revision(conn, recipe, revision)
 
-    def recipes(self, token):
+    def recipes(self, token, include_deleted=False):
         with self.storage.transaction() as (conn, _, _):
             actor = self.authorize(conn, token, "read")
             rows = conn.execute(
                 """
-                SELECT r.id, r.head, h.record->>'created' AS created,
+                SELECT r.id, r.head, r.deleted_at, h.record->>'created' AS created,
                     h.record->>'author' AS author, h.record->'lock'->'plan' AS plan,
                     (SELECT count(*) FROM revisions v
                         WHERE v.workspace_id=r.workspace_id AND v.recipe=r.id) AS revisions,
@@ -490,9 +550,9 @@ class Service:
                         ORDER BY u.created DESC, u.id DESC LIMIT 1) AS last_run
                 FROM recipes r JOIN revisions h
                     ON h.workspace_id=r.workspace_id AND h.recipe=r.id AND h.id=r.head
-                WHERE r.workspace_id=%s ORDER BY r.id
+                WHERE r.workspace_id=%s AND (%s OR r.deleted_at IS NULL) ORDER BY r.id
                 """,
-                (actor, self.workspace),
+                (actor, self.workspace, include_deleted),
             ).fetchall()
             return [
                 {
@@ -504,6 +564,7 @@ class Service:
                     "steps": len(row["plan"]["route"]),
                     "writeSet": write_set(row["plan"]),
                     "lastRun": row["last_run"],
+                    **({"deletedAt": row["deleted_at"].isoformat()} if row["deleted_at"] else {}),
                 }
                 for row in rows
             ]
@@ -536,6 +597,12 @@ class Service:
         }
 
     def verify_base(self, conn, recipe, base):
+        row = conn.execute(
+            "SELECT deleted_at FROM recipes WHERE workspace_id=%s AND id=%s",
+            (self.workspace, recipe),
+        ).fetchone()
+        if row and row["deleted_at"] is not None:
+            raise conflict("WORKFLOW_DELETED")
         head = self.head(conn, recipe)
         if base != head:
             raise conflict("STALE_BASE", currentRevision=head)
@@ -666,6 +733,7 @@ class Service:
             return
         with self.storage.transaction() as (conn, _, _):
             self.authorize(conn, token, "publish")
+            self.verify_base(conn, recipe, base)
             try:
                 previous = (
                     flat_steps(self.revision(conn, recipe, base)["lock"]["plan"])
@@ -898,7 +966,7 @@ class Service:
             }
             if base == "new":
                 conn.execute(
-                    "INSERT INTO recipes VALUES (%s,%s,%s)",
+                    "INSERT INTO recipes(workspace_id,id,head) VALUES (%s,%s,%s)",
                     (self.workspace, recipe, revision),
                 )
             else:
@@ -999,6 +1067,7 @@ class Service:
         self.set_evidence(conn, "fixture", self.evidence_key(record, builds), passed)
 
     def executable(self, conn, record):
+        self.require_workflow(conn, record["recipe"])
         builds = self.build_map(conn, record)
         if not self.evidence(conn, "fixture", self.evidence_key(record, builds)):
             raise conflict("FIXTURE_EVIDENCE_REQUIRED")

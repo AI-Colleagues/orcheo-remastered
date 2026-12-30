@@ -343,7 +343,22 @@ def _apply_connections(call):
 @API("GET", "/workflows")
 @API("GET", "/recipes")
 def _recipes(call):
-    return call.service.recipes(call.token)
+    query = query_params(call.query, {"include_deleted"})
+    if query.get("include_deleted", "0") not in ("0", "1"):
+        raise ValueError("Invalid include_deleted")
+    return call.service.recipes(call.token, query.get("include_deleted") == "1")
+
+
+@API("GET", "/workflows/{recipe}")
+@API("GET", "/recipes/{recipe}")
+def _workflow(call):
+    return call.service.workflow_status(call.token, call["recipe"])
+
+
+@API("DELETE", "/workflows/{recipe}")
+@API("DELETE", "/recipes/{recipe}")
+def _delete_workflow(call):
+    return call.service.delete_workflow(call.token, call["recipe"])
 
 
 def resolve_recipe(call, recipe):

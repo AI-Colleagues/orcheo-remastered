@@ -25,7 +25,7 @@ from .remotes import SCHEMA as REMOTES_SCHEMA
 from .triggers import SCHEMA as TRIGGERS_SCHEMA
 from .triggers import pause_all as pause_triggers
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS recipes (
     workspace_id text REFERENCES workspaces, id text, head text,
     PRIMARY KEY(workspace_id, id)
 );
+ALTER TABLE recipes ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
 CREATE TABLE IF NOT EXISTS revisions (
     workspace_id text, recipe text, id text, record jsonb NOT NULL,
     created timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -377,7 +378,7 @@ class Storage:
                         )
         with self.connect() as conn:
             conn.execute(
-                "INSERT INTO schema_migrations(version) VALUES (7), (%s) ON CONFLICT DO NOTHING",
+                "INSERT INTO schema_migrations(version) VALUES (7), (9), (%s) ON CONFLICT DO NOTHING",
                 (SCHEMA_VERSION,),
             )
 

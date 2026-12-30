@@ -31,7 +31,7 @@ USERNS_SYSCTLS = {
         "sys/kernel/apparmor_restrict_unprivileged_userns"
     ),
 }
-SCHEMA_VERSIONS = {1, 2, 3, 4, 5, 6, 7, 8, 9}
+SCHEMA_VERSIONS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
 MIN_POSTGRESQL = 170000
 # Repairs for the worker's own profile diagnostics, raised by launch().
 PROFILE_HINTS = {
@@ -1038,6 +1038,7 @@ def check_connections(report, env, profiles, conn, workspace):
 def check_recipes(report, service, conn):
     rows = conn.execute(
         "SELECT id, head FROM recipes WHERE workspace_id=%s AND head IS NOT NULL "
+        "AND deleted_at IS NULL "
         "ORDER BY id",
         (service.workspace,),
     ).fetchall()

@@ -112,6 +112,11 @@ def check_context(service, conn, state):
             (row["recipe"], row["id"])
             for row in rows("SELECT recipe,id FROM revisions WHERE workspace_id=%s")
         },
+        "deletedWorkflows": {
+            row["id"] for row in rows(
+                "SELECT id FROM recipes WHERE workspace_id=%s AND deleted_at IS NOT NULL"
+            )
+        },
         "recommended": {
             row["package"]: row["version"]
             for row in rows(

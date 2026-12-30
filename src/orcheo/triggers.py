@@ -552,6 +552,7 @@ class Triggers:
     def target(self, conn, recipe, revision, reviewed):
         """The revision's record and write set, checking its approval as
         POST /runs does."""
+        self.service.require_workflow(conn, recipe)
         record = self.service.revision(conn, recipe, revision)
         plan = record["lock"]["plan"]
         writes = write_set(plan)
@@ -771,6 +772,8 @@ class Triggers:
                 raise conflict("TRIGGER_NOT_FOUND")
             if "mailConnection" in trigger:
                 raise conflict("ACCESS_DENIED")
+            if body.get("paused") is False:
+                self.service.require_workflow(conn, trigger["recipe"])
             if "revision" in body and "sealedInputs" in trigger and "inputs" not in body:
                 # A new revision could expose protected values through its outputs.
                 raise Diagnostic("INVALID_INPUT", path="/inputs")

@@ -133,6 +133,7 @@ const MESSAGES = {
   WORKFLOW_DELETED: ["Workflow deleted", "Its history remains readable. Publish a workflow under a new name to run it again."],
   WORKFLOW_TRIGGERS_ACTIVE: ["Workflow has active triggers", "Pause or delete its active triggers before deleting the workflow."],
   WORKFLOW_RUNS_ACTIVE: ["Workflow has unfinished runs", "Wait for queued or running runs to finish, or cancel them before deleting the workflow."],
+  WORKFLOW_IN_USE: ["Workflow is in use", "Wait for active work to finish or ask the workflow owner for help before deleting it."],
   RUNTIME_CHANGED: ["The runtime or server builds changed", "The run stopped because its execution environment changed after it started."],
   RUNTIME_STATE_CHECK: ["Checked at run time", "The compiler can't prove this value is present, so the runtime checks it before the step's call. A missing or invalid value fails the step without calling the tool."],
   RUN_CANCELLED: ["The run was cancelled"],

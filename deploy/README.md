@@ -842,6 +842,8 @@ triggers first, and finish or cancel any queued or running runs. Deletion
 prevents future runs, revisions and trigger activation. Existing revisions and
 run records remain readable. Choose **Show deleted** on the Workflows page to
 find them. The name remains reserved; use a new name for a replacement.
+If the console reports that the workflow is in use without listing a blocker,
+wait for active work to finish or ask the workflow owner for help.
 
 ## Web console
 

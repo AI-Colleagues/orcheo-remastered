@@ -184,6 +184,7 @@ HINTS = {
     "WORKFLOW_DELETED": "The history remains readable. Publish under a new name to run a replacement.",
     "WORKFLOW_TRIGGERS_ACTIVE": "Pause or delete the workflow's active triggers before deleting it.",
     "WORKFLOW_RUNS_ACTIVE": "Wait for or cancel queued and running runs before deleting the workflow.",
+    "WORKFLOW_IN_USE": "Wait for active work to finish or ask the workflow owner for help before deleting it.",
     "ITEM_LIMIT": "Reduce the number of items or nested collections. Each collection allows at most 100 items and a run allows 10,000 child invocations.",
     "INVALID_CUSTOM_NODE": "Use a typed @node function with supported expressions and no external names.",
     "NODE_RUNTIME_MISMATCH": "Ask the operator to install the pinned runtime and resolve the workflow again.",

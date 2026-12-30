@@ -640,6 +640,9 @@ Deleted workflows are omitted from the default list and can be included with
 `include_deleted=1`. Deletion requires all triggers to be paused or deleted
 and all queued and running runs to be finished or cancelled. The workspace
 write lock serializes deletion with publication, submission and trigger changes.
+Deletion also fences creator-scoped mail work. Blocker counts include only work
+visible to the caller. When only hidden work blocks deletion, `WORKFLOW_IN_USE`
+reports no type or count.
 After deletion, publishing, submitting and activating triggers are refused.
 Paused triggers remain available for inspection and deletion. The API records
 the deletion in the audit log. Revision and run inspection remain available.
@@ -3103,6 +3106,7 @@ that introduces it.
 | `WORKFLOW_DELETED` | The workflow was deleted and cannot be published or run again. |
 | `WORKFLOW_TRIGGERS_ACTIVE` | Pause or delete active triggers before deleting the workflow. |
 | `WORKFLOW_RUNS_ACTIVE` | Finish or cancel queued and running runs before deleting the workflow. |
+| `WORKFLOW_IN_USE` | Wait for active work to finish or ask the workflow owner for help before deleting the workflow. No private blocker details are returned. |
 | `REVISION_NOT_FOUND` | The workflow has no such revision. |
 | `EXACT_REVISION_REQUIRED` | A revision wasn't named as `recipe@revision`. |
 | `LOCK_REQUIRED` | The command needs a lock and none was given. |

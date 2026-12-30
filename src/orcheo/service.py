@@ -463,21 +463,30 @@ class Service:
         with self.storage.transaction(write=True) as (conn, _, _):
             actor = self.authorize(conn, token, "publish")
             self.require_workflow(conn, recipe)
+            # The fence covers all work, including creator-scoped mail. Only
+            # count visible work in diagnostics, and avoid identifying hidden
+            # blockers by their type or number.
             active = conn.execute(
-                "SELECT count(*) AS n FROM triggers WHERE workspace_id=%s "
+                "SELECT count(*) AS total, count(*) FILTER (WHERE "
+                "NOT (record ? 'mailConnection') OR record->>'owner'=%s) AS visible "
+                "FROM triggers WHERE workspace_id=%s "
                 "AND record->>'recipe'=%s AND (record->>'state'='active' "
                 "OR record->>'drainRun' IS NOT NULL)",
-                (self.workspace, recipe),
-            ).fetchone()["n"]
-            if active:
-                raise conflict("WORKFLOW_TRIGGERS_ACTIVE", count=active)
+                (actor, self.workspace, recipe),
+            ).fetchone()
+            if active["visible"]:
+                raise conflict("WORKFLOW_TRIGGERS_ACTIVE", count=active["visible"])
             running = conn.execute(
-                "SELECT count(*) AS n FROM runs WHERE workspace_id=%s AND recipe=%s "
+                "SELECT count(*) AS total, count(*) FILTER (WHERE "
+                + visible_reference("runs.workspace_id", "runs.record->>'trigger'") + ") AS visible "
+                "FROM runs WHERE workspace_id=%s AND recipe=%s "
                 "AND record->>'state' IN ('queued','running')",
-                (self.workspace, recipe),
-            ).fetchone()["n"]
-            if running:
-                raise conflict("WORKFLOW_RUNS_ACTIVE", count=running)
+                (actor, self.workspace, recipe),
+            ).fetchone()
+            if running["visible"]:
+                raise conflict("WORKFLOW_RUNS_ACTIVE", count=running["visible"])
+            if active["total"] or running["total"]:
+                raise conflict("WORKFLOW_IN_USE")
             row = conn.execute(
                 "UPDATE recipes SET deleted_at=clock_timestamp() "
                 "WHERE workspace_id=%s AND id=%s RETURNING deleted_at",

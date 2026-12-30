@@ -1,5 +1,6 @@
 """Console controls for reviewing and deleting workflows."""
 
+import pytest
 from console_page import needs_node, run_page
 
 pytestmark = needs_node
@@ -21,6 +22,28 @@ await dom.press("Show deleted");
 report({ hidden, calls, shown: dom.text().includes("archived"), deleted: dom.text().includes("deleted") });
 """)
     assert result == {"hidden": True, "calls": [False, True], "shown": True, "deleted": True}
+
+
+@pytest.mark.parametrize("stale_failure", [False, True])
+def test_workflow_list_ignores_superseded_responses(tmp_path, stale_failure):
+    result = run_page(tmp_path, """
+const page = await import("./console/page-recipes.js");
+const active = { recipe: "active", head: "r1", revisions: 1, steps: 1, writeSet: [] };
+let resolveShow, rejectShow;
+api.workflows = (include) => include
+  ? new Promise((resolve, reject) => { resolveShow = resolve; rejectShow = reject; })
+  : Promise.resolve([active]);
+dom.mount(page);
+await dom.settle();
+await dom.press("Show deleted");
+await dom.press("Hide deleted");
+if (stale_failure) rejectShow(new ApiError("ACCESS_DENIED"));
+else resolveShow([active, { ...active, recipe: "archived", deletedAt: "2026-12-01T00:00:00Z" }]);
+await dom.settle();
+report({ active: dom.text().includes("active"), archived: dom.text().includes("archived"),
+  error: dom.text().includes("Access denied"), show: dom.buttons("Show deleted").length });
+""", stale_failure=stale_failure)
+    assert result == {"active": True, "archived": False, "error": False, "show": 1}
 
 
 def test_delete_requires_confirmation_and_reports_blockers(tmp_path):

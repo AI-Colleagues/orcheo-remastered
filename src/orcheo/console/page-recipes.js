@@ -5,6 +5,7 @@ import { href, writeSetChips } from "./views.js";
 export function mount(root, ctx) {
   ctx.setTitle("Workflows");
   let includeDeleted = ctx.query.get("deleted") === "1";
+  let loadSequence = 0;
   const body = h("div", null, loading());
   const toggle = button(includeDeleted ? "Hide deleted" : "Show deleted", { onClick: () => {
     includeDeleted = !includeDeleted;
@@ -22,13 +23,14 @@ export function mount(root, ctx) {
   );
 
   async function load() {
+    const sequence = ++loadSequence;
     replace(body, loading());
     try {
       const recipes = await api.workflows(includeDeleted, { signal: ctx.signal });
-      if (!ctx.alive()) return;
+      if (!ctx.alive() || sequence !== loadSequence) return;
       replace(body, render(recipes));
     } catch (error) {
-      if (ctx.alive()) replace(body, errorCallout(error, { retry: load }));
+      if (ctx.alive() && sequence === loadSequence) replace(body, errorCallout(error, { retry: load }));
     }
   }
 

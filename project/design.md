@@ -3001,7 +3001,12 @@ The function derives the platform scope from `session_user`, checks an
 operator-managed category allowlist and publication permission, and accepts
 only the fixed listing fields. It cannot execute caller supplied SQL. The
 adapter validates and bounds requests before dispatch; the database enforces
-scope independently. The returned record is restricted to public listing
+scope independently. A private SQL validator rejects unknown fields, wrong types,
+out-of-range values, duplicate categories, unsafe URLs and excessive nested
+JSON before locking or mutation. URLs use HTTPS with an ASCII host, no
+credentials, and an optional valid port. Nullable fields accept JSON null only
+where declared; omitted and null numeric values remain SQL NULL. The returned
+record is restricted to public listing
 fields and includes the insertion status.
 
 The function serializes writes per platform with a transaction advisory lock.

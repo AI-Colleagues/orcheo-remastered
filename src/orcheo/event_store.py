@@ -6,9 +6,11 @@ token. The database, not the request, determines the allowed platforms.
 from __future__ import annotations
 
 import hmac
+from datetime import datetime
 import json
 import math
 import os
+import re
 from urllib.parse import urlsplit
 
 import psycopg
@@ -102,7 +104,7 @@ def bounded_json(value):
             if abs(item) > 2**53 - 1:
                 return False
         elif type(item) is float:
-            if not math.isfinite(item):
+            if not math.isfinite(item) or (item.is_integer() and abs(item) > 2**53 - 1):
                 return False
         elif item is not None and type(item) is not bool:
             return False
@@ -114,10 +116,30 @@ def valid(arguments):
         return False
     try:
         raw = json.dumps(arguments["record"], ensure_ascii=False, allow_nan=False).encode()
-        url = urlsplit(arguments["record"]["source_url"])
-        return (len(raw) <= MAX_RECORD and b"\x00" not in raw
-                and url.scheme == "https" and bool(url.hostname)
-                and url.username is None and url.password is None)
+        record = arguments["record"]
+        for key in ("starts_at", "ends_at"):
+            value = record.get(key)
+            if value is not None:
+                if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})", value):
+                    return False
+                datetime.fromisoformat(value)
+        if not record["title"].strip(" "):
+            return False
+        for key in ("source_url", "cover_image"):
+            value = record.get(key)
+            if value is None:
+                continue
+            match = re.fullmatch(
+                r"https://([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+                r"(?:[.][A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)"
+                r"(?::([0-9]{1,5}))?(?:[/?#][A-Za-z0-9._~!$&'()*+,;=:@/?#%_-]*)?", value)
+            if (not match or len(match[1]) > 253
+                    or (match[2] and not 1 <= int(match[2]) <= 65535)
+                    or re.search(r"%(?![0-9A-Fa-f]{2})", value)):
+                return False
+            urlsplit(value).port
+        return len(raw) <= MAX_RECORD and b"\x00" not in raw
+
     except (ValueError, UnicodeError, TypeError):
         return False
 

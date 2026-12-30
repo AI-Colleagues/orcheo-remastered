@@ -1100,6 +1100,54 @@ ending one of the browser's processes doesn't stop the worker. The
 [Linux browser verification](../project/evidence/browser-linux-2026-12-27.md)
 records a successful isolated cgroup OOM drill.
 
+## Scoped event listing adapter
+
+The optional adapter writes to an existing `public.external_events` table.
+Before installation, verify its columns and types against
+[`event_store.sql`](sql/event_store.sql), including the unique constraint on
+`(source_platform, source_event_id)`, ID generation and any triggers. Review
+the lifecycle rules and backups with the database owner. All writers that
+reconcile Luma URLs must acquire the same advisory lock as the function.
+Installation is a separate operator change; workflows cannot install it.
+For Luma, supply `replaces_source_event_ids` only when discovery proves the
+IDs are obsolete. Recurring occurrences may share a URL. The function rejects
+protected IDs and IDs belonging to another URL; omit the field when evidence
+is incomplete and investigate separately.
+
+Install the SQL as a trusted owner in a reviewed change. Give the function a
+non-superuser owner with only the required table privileges and appropriate
+row policies. Verify the owner cannot bypass the intended scope. Create a
+dedicated database login for the adapter, grant it only `USAGE` on
+`orcheo_event_store` and `EXECUTE` on
+`orcheo_event_store.upsert_listing(jsonb)`, and add its permitted platforms
+to `writer_scope` and categories to `allowed_category`. Set
+`allow_published` only for a login authorized to update published listings.
+Verify that PUBLIC grants, role memberships and default privileges do not
+permit direct table access or schema changes. The login must be the actual
+PostgreSQL `session_user`; a pooler that replaces the login is unsuitable.
+
+Supply `ORCHEO_EVENT_STORE_DSN` and a random ASCII bearer token of at least
+32 characters in `ORCHEO_EVENT_STORE_TOKEN` through the service manager's
+secret configuration. Start `python -I -m orcheo.event_store` in the installed
+environment. It listens on loopback port 8746. Expose `/mcp` only through a
+TLS reverse proxy with request logging disabled or suitably redacted. Keep
+database parameter logging disabled. Enrol the endpoint as a token
+authenticated remote MCP connection using the console; verify the tool is
+classified as a write and review the revision before execution. Use separate
+logins and endpoints when scopes or publication authority differ.
+
+Verify with a disposable PostgreSQL 17 cluster:
+
+```sh
+ORCHEO_EVENT_STORE_TEST_PG=1 uv run --locked pytest -q tests/test_event_store.py
+```
+
+The test starts and removes its own Unix socket cluster using `initdb` and
+`pg_ctl` on PATH. It checks grants, reconciliation, protected states,
+concurrent writes and the Orcheo HTTP client. If a dispatched write loses its
+reply, inspect the authoritative row and reconcile before any new attempt.
+The adapter does not provide external delivery guarantees.
+
 ## Integrated mailbox tools
 
 Enroll a direct Stalwart connection as described in [Direct Stalwart mail](stalwart.md).

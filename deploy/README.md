@@ -1269,6 +1269,13 @@ A server whose tools take more than 8 MiB, as listed or once their schemas'
 references are filled in, can't be added or refreshed
 (`MCP_TOOL_LIST_LIMIT`).
 
+Cloudflare endpoint mode at `https://mcp.cloudflare.com/mcp?codemode=false`
+allows up to 10 MiB per HTTP MCP envelope. Other remote endpoints retain the
+2 MiB limit. Application payload limits still apply, and the larger envelope
+does not enable R2 uploads. Verify the provider's tool contract, byte source,
+permissions and response before configuring an upload workflow. See the
+[R2 transfer contract](../project/r2-transfer-contract.md).
+
 A tool that the protocol has clients refuse, for an invalid `x-mcp-header`
 annotation in its input schema, isn't listed. The API or worker log names it
 in a `Left out tool` warning; the server's provider has to correct it.

@@ -37,7 +37,7 @@ from jsonschema import (
 )
 
 from . import __version__
-from .core import MAX_BYTES, Diagnostic, canonical, digest, parse_json
+from .core import MAX_BYTES, Diagnostic, canonical, digest, exceeds, parse_json
 from .schemas import (
     CHECK_SECONDS,
     INSTANCE_KEYWORDS,
@@ -63,6 +63,9 @@ PAGES = 100
 # The most one server's tools may take, and so may the package generated from
 # them, which inlining `$ref`s can make far larger than the listing.
 LISTING_BYTES = 4 * MAX_BYTES
+# Endpoint-mode Cloudflare may need to carry a 5 MiB R2 object as base64.
+# Keep the ordinary application payload and other transports at MAX_BYTES.
+R2_WIRE_BYTES = 10 * 1024 * 1024
 # What an inlined copy may grow to, in times its schema's size, however much
 # the rest of its listing has grown.
 GROWTH = 4
@@ -172,6 +175,16 @@ def check_connection_url(url):
                 raise Diagnostic("INVALID_REMOTE_URL")
             options[key] = value
     return parts
+
+
+def wire_limit(parts):
+    """Allow a larger HTTP envelope only for reviewed Cloudflare endpoint mode."""
+    if (parts.scheme == "https"
+            and parts.netloc.lower() in ("mcp.cloudflare.com", "mcp.cloudflare.com:443")
+            and parts.path == "/mcp" and parts.query == "codemode=false"
+            and not parts.fragment):
+        return R2_WIRE_BYTES
+    return MAX_BYTES
 
 
 def canonical_connection_url(url):
@@ -970,15 +983,16 @@ class Exchange:
     def messages(self):
         response = self.response
         kind = (response.getheader("Content-Type") or "").split(";")[0].strip().lower()
-        budget = [MAX_BYTES]
+        limit = wire_limit(self.session.parts)
+        budget = [limit]
         if kind == "application/json":
             try:
-                data = response.read(MAX_BYTES + 1)
+                data = response.read(limit + 1)
             except (socket.timeout, TimeoutError):
                 raise Diagnostic("MCP_CALL_TIMEOUT") from None
             except (OSError, http.client.HTTPException):
                 raise Diagnostic("MCP_TRANSPORT_LOST") from None
-            if len(data) > MAX_BYTES:
+            if len(data) > limit:
                 raise Diagnostic("PAYLOAD_LIMIT")
             try:
                 message = parse_json(data)
@@ -1101,9 +1115,9 @@ class HTTPSession:
     def send(self, conn, method, message, authorization, path=None, *,
              prepared_call=False, version=...):
         """Begin one request, marking a rejected call preflight as unsent."""
-        body = canonical(message) if message is not None else None
-        if body is not None and len(body) > MAX_BYTES:
+        if message is not None and exceeds(message, wire_limit(self.parts)):
             raise Diagnostic("PAYLOAD_LIMIT")
+        body = canonical(message) if message is not None else None
         try:
             self.validate_header(authorization, version)
         except Diagnostic as exc:

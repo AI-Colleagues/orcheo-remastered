@@ -384,7 +384,9 @@ Keep the single-file authoring syntax in [pr_triage.py](examples/pr_triage.py).
    Never retry the function in host Python.
 
    Before serializing a result, the guest checks a lower bound on its JSON
-   size, including UTF-8 bytes and common escapes. A result already known
+   size, including UTF-8 bytes, container overhead and sampled escapes. The
+   check limits full-string scans to preserve fuel; the stream enforces the
+   exact byte limit. A result already known
    to exceed the stream budget returns a private limit envelope; otherwise
    the writer streams JSON to the bounded output. The host reports
    `NODE_OUTPUT_LIMIT` for that envelope or a stream overflow. Computation

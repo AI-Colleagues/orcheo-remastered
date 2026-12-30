@@ -185,9 +185,49 @@ def test_nested_unicode_round_trip_and_output_budget():
     ("return {'nested': ['é🚀' * 20000]}", "dict"),
     ("""return '"' * 40000""", "str"),
     (r"return '\n' * 40000", "str"),
+    (r"return '\r' * 33000", "str"),
+    ("""return '"' * 65520""", "str"),
+    (r"return {'nested': ['\r\n\t\x00\x08\\\"é🚀' * 4000]}", "dict"),
 ])
 def test_custom_node_reports_oversized_results(body, result_type):
     function = spec(f"@node\ndef f() -> {result_type}:\n    {body}")
+    with pytest.raises(Diagnostic) as exc:
+        invoke(function, {})
+    assert exc.value.data == {"code": "NODE_OUTPUT_LIMIT"}
+
+
+@pytest.mark.parametrize("fragment", ["x", "\r", '"', "\\", "\x00", "é🚀", "\r\n\t\x08\\\"é🚀"])
+def test_custom_node_escaped_results_at_budget(fragment):
+    import json
+
+    def encoded_size(value):
+        return len((json.dumps({"result": {"nested": [value]}},
+                               ensure_ascii=False, separators=(", ", ": ")) + "\n").encode())
+    count = (MAX_OUTPUT - encoded_size("")) // (encoded_size(fragment) - encoded_size(""))
+    # Construct the result in the guest rather than spending its fuel on
+    # decoding a large input. Small results also exercise the encoder.
+    for n in (10, count + 1):
+        function = spec(f"@node\ndef f() -> dict:\n    return {{'nested': [{fragment!r} * {n}]}}")
+        if n == 10:
+            assert invoke(function, {}) == {"nested": [fragment * n]}
+        else:
+            with pytest.raises(Diagnostic) as exc:
+                invoke(function, {})
+            assert exc.value.data == {"code": "NODE_OUTPUT_LIMIT"}
+
+
+@pytest.mark.parametrize("fragment", ["x", "\r", '"', "😀"])
+def test_custom_node_valid_result_near_byte_budget(fragment, monkeypatch):
+    from orcheo import nodes
+
+    # Lower the wrapper's budget so valid JSON serialization fits guest fuel.
+    monkeypatch.setattr(nodes, "MAX_OUTPUT", 1024)
+    import json
+    unit_size = len(json.dumps(fragment, ensure_ascii=False).encode()) - 2
+    count = (1024 - 15) // unit_size
+    function = spec(f"@node\ndef f() -> str:\n    return {fragment!r} * {count}")
+    assert invoke(function, {}) == fragment * count
+    function = spec(f"@node\ndef f() -> str:\n    return {fragment!r} * {count + 1}")
     with pytest.raises(Diagnostic) as exc:
         invoke(function, {})
     assert exc.value.data == {"code": "NODE_OUTPUT_LIMIT"}

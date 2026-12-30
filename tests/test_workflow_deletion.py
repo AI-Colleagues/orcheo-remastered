@@ -1,0 +1,104 @@
+"""Workflow deletion preserves history and fences all ways to start work."""
+
+import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+import pytest
+
+from orcheo.api import dispatch
+from orcheo.compiler import approval
+from orcheo.core import Diagnostic
+from orcheo.mcp_server import TOOLS, listing
+from test_service import INPUTS, RECIPE, SOURCE, TOKEN, compatibility, environment, publish, submit
+from test_triggers import schedule
+
+needs_database = pytest.mark.skipif(
+    not os.environ.get("ORCHEO_TEST_DSN"), reason="requires disposable PostgreSQL"
+)
+
+
+def test_delete_tool_is_destructive_and_requires_publish():
+    tool = TOOLS["delete_workflow"]
+    assert tool.permission == "publish"
+    assert tool.hints["destructiveHint"]
+    assert tool not in listing({"read", "execute"})
+    assert tool in listing({"publish"})
+
+    class Server:
+        def api(self, method, path):
+            return method, path
+
+    assert tool.handler(Server(), {"recipe": "notes"}, None) == ("DELETE", "/workflows/notes")
+
+
+@needs_database
+def test_delete_preserves_history_and_blocks_new_work(tmp_path):
+    service, _, _ = environment(tmp_path)
+    first = publish(service)
+    compatibility(service)
+    second = publish(service, SOURCE + "\n# second revision\n", first["revision"], first["lock"])
+    reviewed = approval(service.workspace, RECIPE, first["revision"], first["planDigest"])
+    trigger = schedule(service, first, reviewed)
+    with pytest.raises(Diagnostic, match="WORKFLOW_TRIGGERS_ACTIVE"):
+        service.delete_workflow(TOKEN, RECIPE)
+    service.triggers.update(TOKEN, trigger["id"], {"paused": True})
+    run, _, _ = submit(service, first)
+    with pytest.raises(Diagnostic, match="WORKFLOW_RUNS_ACTIVE"):
+        service.delete_workflow(TOKEN, RECIPE)
+    service.cancel(TOKEN, run["id"])
+    service.change_grant(TOKEN, "reader", ["read"], "reader-token-deletion-test-secret")
+    reader = "reader-token-deletion-test-secret"
+    for path in (f"/workflows/{RECIPE}", f"/recipes/{RECIPE}"):
+        with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+            dispatch(service, "DELETE", path, {}, reader)
+    result = dispatch(service, "DELETE", f"/workflows/{RECIPE}", {}, TOKEN)
+    assert result["recipe"] == RECIPE and result["deletedAt"]
+    assert dispatch(service, "GET", "/workflows", {}, reader) == []
+    listed = dispatch(service, "GET", "/recipes?include_deleted=1", {}, reader)
+    assert listed[0]["deletedAt"] == result["deletedAt"]
+    assert dispatch(service, "GET", f"/workflows/{RECIPE}", {}, reader)["head"] == second["revision"]
+    assert len(service.history(reader, RECIPE)) == 2
+    assert service.get_revision(reader, RECIPE, first["revision"])["revision"] == first["revision"]
+    assert service.get_run(reader, run["id"])["state"] == "cancelled"
+    assert not service.preview_revision(reader, RECIPE, first["revision"], INPUTS)["readiness"]["executable"]
+    with pytest.raises(Diagnostic, match="WORKFLOW_DELETED"):
+        submit(service, first)
+    with pytest.raises(Diagnostic, match="WORKFLOW_DELETED"):
+        service.resolve(TOKEN, RECIPE, SOURCE, "new")
+    with pytest.raises(Diagnostic, match="WORKFLOW_DELETED"):
+        publish(service, SOURCE, first["revision"], first["lock"])
+    with pytest.raises(Diagnostic, match="WORKFLOW_DELETED"):
+        service.triggers.update(TOKEN, trigger["id"], {"paused": False})
+    with pytest.raises(Diagnostic, match="WORKFLOW_DELETED"):
+        schedule(service, first, reviewed)
+    service.triggers.delete(TOKEN, trigger["id"])
+    assert any(row["action"] == "workflow-delete" for row in service.list_audit(TOKEN)["events"])
+
+
+@needs_database
+@pytest.mark.parametrize("operation", ["submit", "trigger"])
+def test_delete_serializes_with_new_work(tmp_path, operation):
+    service, _, _ = environment(tmp_path)
+    first = publish(service)
+    compatibility(service)
+    reviewed = approval(service.workspace, RECIPE, first["revision"], first["planDigest"])
+    barrier = Barrier(2)
+
+    def attempt(action):
+        barrier.wait(timeout=10)
+        try:
+            action()
+            return "ok"
+        except Diagnostic as exc:
+            return exc.data["code"]
+
+    start = (lambda: submit(service, first)) if operation == "submit" else (
+        lambda: schedule(service, first, reviewed)
+    )
+    with ThreadPoolExecutor(2) as pool:
+        deletion = pool.submit(attempt, lambda: service.delete_workflow(TOKEN, RECIPE))
+        creation = pool.submit(attempt, start)
+        results = deletion.result(), creation.result()
+    blocked = "WORKFLOW_RUNS_ACTIVE" if operation == "submit" else "WORKFLOW_TRIGGERS_ACTIVE"
+    assert results in (("ok", "WORKFLOW_DELETED"), (blocked, "ok"))

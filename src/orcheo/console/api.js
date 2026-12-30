@@ -337,6 +337,9 @@ export const api = {
   disconnectRemote: (id, body, options) => request("POST", `/connections/${segment(id)}/disconnect`, { ...options, body }),
   removeConnection: (id, body, options) => request("POST", `/connections/${segment(id)}/remove`, { ...options, body }),
   recipes: (options) => request("GET", "/workflows", options),
+  workflows: (includeDeleted, options) => request("GET", `/workflows${includeDeleted ? "?include_deleted=1" : ""}`, options),
+  workflow: (recipe, options) => request("GET", `/workflows/${segment(recipe)}`, options),
+  deleteWorkflow: (recipe, options) => request("DELETE", `/workflows/${segment(recipe)}`, options),
   history: (recipe, options) =>
     request("GET", `/workflows/${segment(recipe)}/revisions`, options),
   revision: (recipe, revision, options) =>

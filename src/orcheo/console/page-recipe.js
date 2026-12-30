@@ -8,6 +8,7 @@ import {
   card,
   chip,
   codeView,
+  confirmDialog,
   copyButton,
   diagnosticLine,
   downloadButton,
@@ -29,6 +30,7 @@ import {
   table,
   tabs,
   timeAgo,
+  toast,
 } from "./ui.js";
 import { flatSteps, href, policySummary, routeFlow, signInKind, writeSet, writeSetChips } from "./views.js";
 
@@ -59,7 +61,10 @@ export function mount(root, ctx) {
   async function load() {
     replace(root, loading());
     try {
-      const history = await api.history(recipe, { signal: ctx.signal });
+      const [history, workflow] = await Promise.all([
+        api.history(recipe, { signal: ctx.signal }),
+        api.workflow(recipe, { signal: ctx.signal }),
+      ]);
       if (!ctx.alive()) return;
       if (!history.length) {
         replace(
@@ -72,21 +77,33 @@ export function mount(root, ctx) {
       const head = history[0].revision;
       const record = await revision(ctx.params.revision ?? head);
       if (!ctx.alive()) return;
-      render(history, head, record);
+      render(history, head, record, workflow);
     } catch (error) {
       if (!ctx.alive()) return;
       replace(root, pageHeader({ title: recipe, back: { href: "#/workflows", label: "Workflows" } }), errorCallout(error, { retry: load }));
     }
   }
 
-  function render(history, head, record) {
+  function render(history, head, record, workflow) {
     const isHead = record.revision === head;
     ctx.setTitle(`${recipe}@${shortId(record.revision)}`);
     const actions = [button("Runs", { iconName: "runs", href: href.runs({ recipe }) })];
-    if (ctx.can("publish")) {
+    const feedback = h("div", { "aria-live": "polite" });
+    if (!workflow.deletedAt && ctx.can("publish")) {
       actions.push(button(isHead ? "New revision" : "New revision from this one", { iconName: "commit", href: href.publish(recipe, isHead ? null : record.revision) }));
+      actions.push(button("Delete workflow", { kind: "danger", onClick: async () => {
+        const ok = await confirmDialog({ title: `Delete ${recipe}?`, tone: "danger", confirmLabel: "Delete workflow",
+          body: h("p", null, "Pause or delete active triggers and finish or cancel queued and running runs first. Revision and run history will remain readable. This workflow name cannot be reused.") });
+        if (!ok) return;
+        try {
+          await api.deleteWorkflow(recipe, { signal: ctx.signal });
+          if (ctx.alive()) { toast("Workflow deleted", "success"); location.hash = "#/workflows"; }
+        } catch (error) {
+          if (ctx.alive()) replace(feedback, errorCallout(error));
+        }
+      } }));
     }
-    if (ctx.can("execute")) {
+    if (!workflow.deletedAt && ctx.can("execute")) {
       actions.push(button(isHead ? "Run head revision" : "Run this revision", { kind: "primary", iconName: "play", href: href.launch(recipe, record.revision) }));
     }
     let active = TABS.includes(ctx.query.get("tab")) ? ctx.query.get("tab") : "plan";
@@ -152,9 +169,11 @@ export function mount(root, ctx) {
           "Head ",
           h("a", { class: "mono", href: href.revision(recipe, head), title: head }, shortId(head)),
           ` · ${plural(history.length, "revision")}`,
+          workflow.deletedAt ? [" · Deleted ", timeAgo(workflow.deletedAt)] : null,
         ],
         actions,
       }),
+      feedback,
       h(
         "div",
         { class: "split" },

@@ -634,6 +634,16 @@ workflow** resolves it (`POST /workflows/resolve`, which reads the workflow's na
 from the source). For an existing workflow, `POST /workflows/{id}/resolve` takes
 the revision it builds on.
 
+Deleting a workflow requires publish access. The service retains the workflow
+row, revisions and runs for inspection and permanently reserves the name.
+Deleted workflows are omitted from the default list and can be included with
+`include_deleted=1`. Deletion requires all triggers to be paused or deleted
+and all queued and running runs to be finished or cancelled. The workspace
+write lock serializes deletion with publication, submission and trigger changes.
+After deletion, publishing, submitting and activating triggers are refused.
+Paused triggers remain available for inspection and deletion. The API records
+the deletion in the audit log. Revision and run inspection remain available.
+
 Resolve returns a candidate lock, its plan digest and the pins it adds or
 changes. The versioned lock distinguishes candidate and published revision
 locks. It carries the workspace and workflow IDs, base or revision ID, source
@@ -833,6 +843,7 @@ call as it does for any client. It has two transports:
 | `update_remote_connection`, `refresh_remote_connection` | `PATCH /connections/{connection}`, `POST /connections/{connection}/refresh` |
 | `disconnect_remote_connection`, `remove_remote_connection` | `POST /connections/{connection}/disconnect`, `POST /connections/{connection}/remote/remove` |
 | `list_workflows`, `list_revisions`, `get_revision`, `preview_revision` | `GET /workflows`, `GET /workflows/{id}/revisions`, `GET /workflows/{id}/revisions/{revision}`, its `POST .../preview` |
+| `delete_workflow` | `DELETE /workflows/{id}` with publish access |
 | `list_runs`, `get_run`, `cancel_run` | `GET /runs`, `GET /runs/{id}` with an optional wait of up to 60 seconds, `POST /runs/{id}/cancel` |
 | `list_events` | `GET /events` with an optional wait of up to 60 seconds |
 | `list_triggers`, `create_schedule`, `update_trigger`, `delete_trigger` | `GET /triggers`, `POST /triggers`, `PATCH /triggers/{id}` (including pause, resume and pointing at another revision with its approval), `DELETE /triggers/{id}` |
@@ -1041,7 +1052,9 @@ loopback port in `ORCHEO_PORT`, 8745 by default, which `orcheo serve` binds.
 | `POST /workflows/{id}/revisions` | Check base revision and that the source's name matches the workflow, recompile source, compare the resolved plan digest and verify the requested pins against current connection records. Require the accepted digest when pins are added or changed, including every pin of a new workflow. Require at least one successful fixture, with the successful fixtures together reaching every write step. Validate each fixture's inputs, run every fixture, reject the publication if any fails and store each fixture with its inputs. Return revision ID, plan digest and write set. |
 | `GET /workflows/{id}/revisions` | List revision IDs, parents, timestamps and authors, newest first. |
 | `GET /workflows/{id}/revisions/{revision}` | Return source, the stored fixtures with their inputs and the pinned resolution context for offline review, including the IR and safe connection summaries. |
-| `GET /workflows` | List each workflow with its head revision, revision count, head author and time, step count, write set and most recent run. |
+| `GET /workflows` | List each active workflow with its head revision, revision count, head author and time, step count, write set and most recent run. `include_deleted=1` includes deleted workflows with `deletedAt`. |
+| `GET /workflows/{id}` | Return the workflow head and deletion time, including for deleted workflows. |
+| `DELETE /workflows/{id}` | With publish access, mark the workflow deleted after checking for active triggers and unfinished runs. Preserve history and reserve its name. The `/recipes` aliases support the same operations. |
 | `POST /workflows/{id}/revisions/{revision}/preview` | Preview a published revision from its stored source and lock as `orcheo preview` would, with optional inputs. Return the calls with resolved arguments, the write set and the revision's approval, whether it is the workflow head and whether it is currently executable or what blocks it. |
 | `GET /workspace/epoch` | With execute access and verified, unpaused history, return the current restore epoch for creating request keys. |
 | `GET /workspace` | Return the caller's actor and permissions and whether execution is paused and history verified. While history is unverified, only administer access may read it, as a snapshot. |
@@ -3086,6 +3099,10 @@ that introduces it.
 | Code | Meaning |
 | --- | --- |
 | `STALE_BASE` | A newer revision was published since the base given. |
+| `WORKFLOW_NOT_FOUND` | The workspace has no workflow with that name. |
+| `WORKFLOW_DELETED` | The workflow was deleted and cannot be published or run again. |
+| `WORKFLOW_TRIGGERS_ACTIVE` | Pause or delete active triggers before deleting the workflow. |
+| `WORKFLOW_RUNS_ACTIVE` | Finish or cancel queued and running runs before deleting the workflow. |
 | `REVISION_NOT_FOUND` | The workflow has no such revision. |
 | `EXACT_REVISION_REQUIRED` | A revision wasn't named as `recipe@revision`. |
 | `LOCK_REQUIRED` | The command needs a lock and none was given. |

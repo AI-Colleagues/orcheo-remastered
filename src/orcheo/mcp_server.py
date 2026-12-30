@@ -180,6 +180,10 @@ connection that list_connections shows for that alias, never from the lock
 under test."""
 
 HINTS = {
+    "WORKFLOW_NOT_FOUND": "Use list_workflows to find the workflow in this workspace.",
+    "WORKFLOW_DELETED": "The history remains readable. Publish under a new name to run a replacement.",
+    "WORKFLOW_TRIGGERS_ACTIVE": "Pause or delete the workflow's active triggers before deleting it.",
+    "WORKFLOW_RUNS_ACTIVE": "Wait for or cancel queued and running runs before deleting the workflow.",
     "ITEM_LIMIT": "Reduce the number of items or nested collections. Each collection allows at most 100 items and a run allows 10,000 child invocations.",
     "INVALID_CUSTOM_NODE": "Use a typed @node function with supported expressions and no external names.",
     "NODE_RUNTIME_MISMATCH": "Ask the operator to install the pinned runtime and resolve the workflow again.",
@@ -550,10 +554,28 @@ def workspace_status(server, args, cancelled):
     "List workflows",
     "read",
     "List the workspace's workflows with their head revision, revision count, "
-    "step count, write steps and most recent run.",
+    "step count, write steps and most recent run. Deleted workflows are hidden "
+    "unless include_deleted is true.",
+    {"include_deleted": {"type": "boolean"}},
 )
 def list_workflows(server, args, cancelled):
-    return {"recipes": server.api("GET", "/recipes")}
+    path = "/workflows?include_deleted=1" if args.get("include_deleted") else "/workflows"
+    return {"recipes": server.api("GET", path)}
+
+
+@tool(
+    "delete_workflow",
+    "Delete workflow",
+    "publish",
+    "Delete a workflow from the active workspace. Pause or delete its active "
+    "triggers and finish or cancel queued and running runs first. Revision and "
+    "run history remain readable. The name cannot be reused.",
+    {"recipe": RECIPE},
+    ["recipe"],
+    changes(destructive=True, idempotent=False),
+)
+def delete_workflow(server, args, cancelled):
+    return server.api("DELETE", f"/workflows/{segment(args['recipe'])}")
 
 
 @tool(

@@ -834,6 +834,15 @@ To check a published revision offline, download its source, lock and fixtures
 from its console page, keep the lock beside the source, and run `orcheo
 validate`, `preview` or `test` on it.
 
+## Delete a workflow
+
+With publish access, open the workflow in **Workflows** and choose **Delete
+workflow**, or use the `delete_workflow` MCP tool. Pause or delete its active
+triggers first, and finish or cancel any queued or running runs. Deletion
+prevents future runs, revisions and trigger activation. Existing revisions and
+run records remain readable. Choose **Show deleted** on the Workflows page to
+find them. The name remains reserved; use a new name for a replacement.
+
 ## Web console
 
 The API serves an operations console at `/ui/`, at

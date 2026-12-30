@@ -88,7 +88,7 @@ Email sign-in needs a mail server (see the
 [operator guide](deploy/README.md#sign-in-by-email)). The console shows workflows and their revisions
 (plan, source, changes, fixtures and pins), runs and their step outcomes, the
 tool catalog, connections and workspace status. Depending on your grant it
-also publishes workflows, reviews and submits runs, authorizes their write
+also publishes and deletes workflows, reviews and submits runs, authorizes their write
 steps, cancels runs, manages schedules and webhooks, pauses and resumes
 execution and runs the compatibility check. The Workspace page lists and
 disconnects agents connected with OAuth, and lets administrators add and
@@ -145,7 +145,7 @@ checks every call:
 | None | `search_nodes`, `show_node`, `validate_workflow`, `preview_workflow`, `test_workflow` |
 | Any grant | `workspace_status` |
 | read | `list_workflows`, `list_revisions`, `get_revision`, `preview_revision`, `list_runs`, `get_run`, `list_connections`, `list_connection_tools`, `list_reminders`, `get_reminder`, `list_due_reminders`, `list_mail_arrivals` |
-| publish | `resolve_workflow`, `publish_workflow` |
+| publish | `resolve_workflow`, `publish_workflow`, `delete_workflow` |
 | execute | `new_request_key`, `submit_run`, `cancel_run` |
 | read and execute | `create_reminder`, `update_reminder`, `cancel_reminder` |
 | read | Enabled Stalwart mailbox reads, `list_scheduled_emails` |

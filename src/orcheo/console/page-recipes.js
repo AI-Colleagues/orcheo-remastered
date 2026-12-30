@@ -1,15 +1,22 @@
 import { api } from "./api.js";
-import { button, card, emptyState, errorCallout, h, loading, pageHeader, plural, replace, shortId, statePill, table, timeAgo } from "./ui.js";
+import { badge, button, card, emptyState, errorCallout, h, loading, pageHeader, plural, replace, shortId, statePill, table, timeAgo } from "./ui.js";
 import { href, writeSetChips } from "./views.js";
 
 export function mount(root, ctx) {
   ctx.setTitle("Workflows");
+  let includeDeleted = ctx.query.get("deleted") === "1";
   const body = h("div", null, loading());
+  const toggle = button(includeDeleted ? "Hide deleted" : "Show deleted", { onClick: () => {
+    includeDeleted = !includeDeleted;
+    ctx.setQuery({ deleted: includeDeleted ? "1" : null });
+    toggle.textContent = includeDeleted ? "Hide deleted" : "Show deleted";
+    load();
+  } });
   root.append(
     pageHeader({
       title: "Workflows",
       subtitle: "Published workflows, their head revisions and latest runs.",
-      actions: ctx.can("publish") ? button("New workflow", { kind: "primary", href: href.publish() }) : null,
+      actions: [toggle, ctx.can("publish") ? button("New workflow", { kind: "primary", href: href.publish() }) : null],
     }),
     card({ body }),
   );
@@ -17,7 +24,7 @@ export function mount(root, ctx) {
   async function load() {
     replace(body, loading());
     try {
-      const recipes = await api.recipes({ signal: ctx.signal });
+      const recipes = await api.workflows(includeDeleted, { signal: ctx.signal });
       if (!ctx.alive()) return;
       replace(body, render(recipes));
     } catch (error) {
@@ -27,7 +34,7 @@ export function mount(root, ctx) {
 
   function render(recipes) {
     const columns = [
-      { label: "Workflow", render: (item) => h("a", { class: "strong", href: href.recipe(item.recipe) }, item.recipe) },
+      { label: "Workflow", render: (item) => h("span", { class: "cell-stack" }, h("a", { class: "strong", href: href.recipe(item.recipe) }, item.recipe), item.deletedAt ? badge("deleted", "neutral") : null) },
       {
         label: "Head revision",
         render: (item) =>
@@ -53,7 +60,7 @@ export function mount(root, ctx) {
       columns.push({
         label: "Actions",
         className: "actions-cell",
-        render: (item) => button("Run", { size: "sm", iconName: "play", href: href.launch(item.recipe, item.head), title: `Run ${item.recipe}@${item.head}` }),
+        render: (item) => item.deletedAt ? null : button("Run", { size: "sm", iconName: "play", href: href.launch(item.recipe, item.head), title: `Run ${item.recipe}@${item.head}` }),
       });
     }
     return table({

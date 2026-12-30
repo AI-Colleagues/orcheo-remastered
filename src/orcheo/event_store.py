@@ -61,8 +61,6 @@ RECORD_SCHEMA = {
         "location_json": {"type": "object"},
         "cover_image": nullable(string(2048, format="uri")),
         "lifecycle": {"enum": ["hidden", "published"]},
-        "replaces_source_event_ids": {"type": "array", "uniqueItems": True, "maxItems": 100,
-                                      "items": string(256, minLength=1)},
     },
 }
 INPUT_SCHEMA = {
@@ -72,7 +70,7 @@ INPUT_SCHEMA = {
 VALIDATOR = Draft202012Validator(INPUT_SCHEMA, format_checker=FormatChecker())
 TOOL = {
     "name": "upsert_listing",
-    "description": "Upsert one scoped event listing; Luma URL reconciliation is atomic.",
+    "description": "Upsert one scoped event listing by source and event ID.",
     "inputSchema": INPUT_SCHEMA,
     "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
 }
@@ -140,10 +138,6 @@ def valid(arguments):
             return False
         if any(not category.strip(" ") for category in record["categories_json"]):
             return False
-        if "replaces_source_event_ids" in record:
-            if (record["source_platform"] != "luma"
-                    or record["source_event_id"] in record["replaces_source_event_ids"]):
-                return False
         for key in ("starts_at", "ends_at"):
             value = record.get(key)
             if value is not None:
@@ -231,7 +225,7 @@ def create_app(dsn: str, token: str):
             if version not in ("2025-11-25", "2025-06-18", "2025-03-26"):
                 version = "2025-11-25"
             return result({"protocolVersion": version, "capabilities": {"tools": {}},
-                           "serverInfo": {"name": "orcheo-event-store", "version": "1"}})
+                           "serverInfo": {"name": "orcheo-event-store", "version": "2"}})
         if method == "ping":
             return result({})
         if method == "tools/list" and not params.get("cursor"):

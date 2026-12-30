@@ -43,7 +43,7 @@ BEGIN
         'description','organizer','categories_json','topics_json','formats_json',
         'ticket_tiers_json','price_cents','currency','attendee_count','capacity',
         'starts_at','ends_at','timezone','location_type','location_json','cover_image',
-        'lifecycle','replaces_source_event_ids'))
+        'lifecycle'))
     THEN RETURN false; END IF;
     FOREACH k IN ARRAY ARRAY['source_platform','source_event_id','source_url','title']
     LOOP
@@ -94,11 +94,10 @@ BEGIN
       PERFORM (p->>k)::timestamptz;
     END LOOP;
     FOREACH k IN ARRAY ARRAY['categories_json','topics_json','formats_json',
-                              'ticket_tiers_json','replaces_source_event_ids'] LOOP
+                              'ticket_tiers_json'] LOOP
       IF NOT p ? k AND k <> 'categories_json' THEN CONTINUE; END IF;
       IF jsonb_typeof(p->k) IS DISTINCT FROM 'array' THEN RETURN false; END IF;
-      lim := CASE k WHEN 'categories_json' THEN 5 WHEN 'ticket_tiers_json' THEN 100
-                    WHEN 'replaces_source_event_ids' THEN 100 ELSE 50 END;
+      lim := CASE k WHEN 'categories_json' THEN 5 WHEN 'ticket_tiers_json' THEN 100 ELSE 50 END;
       IF jsonb_array_length(p->k) > lim OR
          (k = 'categories_json' AND jsonb_array_length(p->k) = 0)
       THEN RETURN false; END IF;
@@ -106,12 +105,12 @@ BEGIN
         IF EXISTS (SELECT 1 FROM jsonb_array_elements(p->k) AS e
                    WHERE jsonb_typeof(e) <> 'object') THEN RETURN false; END IF;
       ELSE
-        lim := CASE k WHEN 'replaces_source_event_ids' THEN 256 ELSE 128 END;
+        lim := 128;
         IF EXISTS (SELECT 1 FROM jsonb_array_elements(p->k) AS e
           WHERE jsonb_typeof(e) <> 'string' OR length(e #>> '{}') > lim
-            OR (k IN ('categories_json','replaces_source_event_ids') AND length(e #>> '{}') = 0))
+            OR (k = 'categories_json' AND length(e #>> '{}') = 0))
         THEN RETURN false; END IF;
-        IF k IN ('categories_json','replaces_source_event_ids') AND
+        IF k = 'categories_json' AND
            (SELECT count(*) <> count(DISTINCT e) FROM jsonb_array_elements(p->k) AS e)
         THEN RETURN false; END IF;
       END IF;
@@ -161,9 +160,7 @@ DECLARE
     lifecycle_in text;
     saved jsonb;
     inserted boolean;
-    adopted public.external_events.id%TYPE;
     allowed_published boolean;
-    stale_ids text[] := ARRAY[]::text[];
 BEGIN
     IF NOT orcheo_event_store.valid_listing(p) THEN
       RAISE EXCEPTION 'invalid listing' USING ERRCODE = '22023';
@@ -173,8 +170,7 @@ BEGIN
           'source_platform','source_event_id','source_url','title','description',
           'organizer','categories_json','topics_json','formats_json','ticket_tiers_json',
           'price_cents','currency','attendee_count','capacity','starts_at','ends_at',
-          'timezone','location_type','location_json','cover_image','lifecycle',
-          'replaces_source_event_ids'))
+          'timezone','location_type','location_json','cover_image','lifecycle'))
     THEN RAISE EXCEPTION 'invalid listing' USING ERRCODE = '22023'; END IF;
     platform := p->>'source_platform';
     event_id := p->>'source_event_id';
@@ -207,35 +203,18 @@ BEGIN
             AND a.category = c))
     THEN RAISE EXCEPTION 'category denied' USING ERRCODE = '42501'; END IF;
 
-    -- Recurring occurrences may share a URL. Never infer stale IDs from URL
-    -- alone: the caller must explicitly identify obsolete IDs.
-    IF p ? 'replaces_source_event_ids' THEN
-      IF platform <> 'luma'
-         OR jsonb_typeof(p->'replaces_source_event_ids') <> 'array'
-      THEN RAISE EXCEPTION 'invalid replacements' USING ERRCODE = '22023'; END IF;
-      IF jsonb_array_length(p->'replaces_source_event_ids') > 100
-         OR EXISTS (SELECT 1 FROM jsonb_array_elements(p->'replaces_source_event_ids') AS v
-           WHERE jsonb_typeof(v) <> 'string' OR length(v #>> '{}') NOT BETWEEN 1 AND 256
-             OR v #>> '{}' = event_id)
-      THEN RAISE EXCEPTION 'invalid replacements' USING ERRCODE = '22023'; END IF;
-      SELECT coalesce(array_agg(v), ARRAY[]::text[]) INTO stale_ids
-        FROM jsonb_array_elements_text(p->'replaces_source_event_ids') AS v;
-      IF cardinality(stale_ids) <> (SELECT count(DISTINCT v) FROM unnest(stale_ids) AS v)
-      THEN RAISE EXCEPTION 'duplicate replacements' USING ERRCODE = '22023'; END IF;
-    END IF;
-
-    -- Serialize operations for a platform, including URL adoption. Other
-    -- writers must take this lock too for reconciliation to be race free.
+    -- Serialize writes per platform. URLs are not identity keys because
+    -- recurring occurrences may share them.
     PERFORM pg_advisory_xact_lock(hashtextextended('orcheo-event-store:' || platform, 0));
-    -- Authorize existing rows as well as incoming categories. Lock them before
-    -- checking so a concurrent editor cannot change their scope underneath us.
+    -- Authorize the existing target as well as incoming categories. Lock it
+    -- before checking so a concurrent editor cannot change its scope.
     PERFORM e.id FROM public.external_events AS e
       WHERE e.source_platform = platform
-        AND (e.source_event_id = event_id OR e.source_event_id = ANY(stale_ids))
+        AND e.source_event_id = event_id
       ORDER BY e.id FOR UPDATE;
     IF EXISTS (SELECT 1 FROM public.external_events AS e
       WHERE e.source_platform = platform
-        AND (e.source_event_id = event_id OR e.source_event_id = ANY(stale_ids))
+        AND e.source_event_id = event_id
         AND (jsonb_typeof(e.categories_json) IS DISTINCT FROM 'array'
           OR e.categories_json = '[]'::jsonb
           OR EXISTS (
@@ -246,40 +225,9 @@ BEGIN
                OR NOT EXISTS (SELECT 1 FROM orcheo_event_store.allowed_category AS a
               WHERE a.login_name = session_user AND a.source_platform = platform
                 AND a.category = c #>> '{}'))
-          OR (e.source_event_id = event_id AND
-              (e.lifecycle = 'pending_review'
-               OR (e.lifecycle = 'published' AND NOT allowed_published)))))
+          OR e.lifecycle = 'pending_review'
+          OR (e.lifecycle = 'published' AND NOT allowed_published)))
     THEN RAISE EXCEPTION 'existing listing denied' USING ERRCODE = '42501'; END IF;
-    IF cardinality(stale_ids) > 0 THEN
-      IF (SELECT count(*) FROM public.external_events AS e
-          WHERE e.source_platform = platform AND e.source_url = event_url
-            AND e.source_event_id = ANY(stale_ids)) <> cardinality(stale_ids)
-         OR EXISTS (SELECT 1 FROM public.external_events AS e
-          WHERE e.source_platform = platform AND e.source_event_id = ANY(stale_ids)
-            AND e.lifecycle IN ('published','pending_review'))
-      THEN RAISE EXCEPTION 'replacement requires reconciliation'
-           USING ERRCODE = '23505'; END IF;
-      IF NOT EXISTS (SELECT 1 FROM public.external_events
-          WHERE source_platform = platform AND source_event_id = event_id) THEN
-        SELECT e.id INTO adopted FROM public.external_events AS e
-          WHERE e.source_platform = platform AND e.source_url = event_url
-            AND e.source_event_id = ANY(stale_ids)
-          ORDER BY e.created_at, e.id LIMIT 1 FOR UPDATE;
-        IF FOUND THEN
-          IF EXISTS (SELECT 1 FROM public.external_events AS e
-              WHERE e.id = adopted AND e.lifecycle IN ('published','pending_review'))
-          THEN RAISE EXCEPTION 'protected listing requires reconciliation'
-               USING ERRCODE = '23505'; END IF;
-          UPDATE public.external_events SET source_event_id = event_id, updated_at = now()
-            WHERE id = adopted;
-        END IF;
-      END IF;
-      UPDATE public.external_events SET lifecycle = 'hidden', updated_at = now()
-        WHERE source_platform = platform AND source_url = event_url
-          AND source_event_id = ANY(stale_ids)
-          AND lifecycle NOT IN ('hidden','published','pending_review');
-    END IF;
-
     INSERT INTO public.external_events AS target (
       id, source_platform, source_event_id, source_url, title, description,
       organizer, category, categories_json, topics_json, formats_json,

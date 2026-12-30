@@ -3015,21 +3015,20 @@ exponents. Both validators count the surrounding `record` object for the
 depth and node limits.
 
 The function serializes writes per platform with a transaction advisory lock.
-It locks and checks the categories of existing target and replacement rows
-against the caller's allowlist before any mutation. A protected target is
-denied before reconciliation; a conflicting row appearing during insertion
-must pass the same checks.
-The source platform and event ID are the conflict key. For Luma, the caller
-may provide `replaces_source_event_ids` only for IDs proven obsolete. The
-function checks that they share the URL, adopts an unprotected older ID when
-no canonical ID exists and hides other specified duplicates in the same
-transaction. It refuses protected or mismatched rows. A URL alone cannot
-identify stale IDs because recurring occurrences may share it. Pending review
-rows are unchanged; published rows retain their
-lifecycle and can only be updated by a login with publication permission.
-Unknown prices and attendance remain SQL NULL. All writers participating in
-URL reconciliation must use the same lock; the adapter cannot serialize
-independent writers that ignore it.
+It locks and checks the existing target's categories against the caller's
+allowlist before mutation. A conflicting row appearing during insertion must
+pass the same checks. The source platform and event ID are the conflict key.
+Different IDs remain distinct even when their URLs match. Pending review rows
+are unchanged. Published rows retain their lifecycle and can only be updated
+by a login with publication permission. Unknown prices and attendance remain
+SQL NULL where supplied as null.
+
+The version 2 tool rejects cross-ID replacement requests. Provider-specific
+identity changes and reconciliation belong in a separately authorized integration.
+Orcheo's source allowlist controls database access and does not establish
+collection or redistribution rights. Operators must verify those rights before
+enabling a connection. Provider-specific connectors and private workflows stay
+outside this repository.
 
 The SQL installation targets the existing `public.external_events` contract
 and requires its unique platform and ID constraint. Installation, role grants,

@@ -1106,8 +1106,9 @@ The optional adapter writes to an existing `public.external_events` table.
 Before installation, verify its columns and types against
 [`event_store.sql`](sql/event_store.sql), including the unique constraint on
 `(source_platform, source_event_id)`, ID generation and any triggers. Review
-the lifecycle rules and backups with the database owner. All writers that
-reconcile Luma URLs must acquire the same advisory lock as the function.
+the lifecycle rules and backups with the database owner. Verify permission
+to collect, store and redistribute listing content and images before enabling
+a source.
 Installation is a separate operator change; workflows cannot install it. The SQL function
 validates direct calls as well as MCP requests. Supply HTTPS URLs with an
 ASCII host and no credentials, and use the documented field types and bounds.
@@ -1116,10 +1117,15 @@ when upgrading the validator, retaining the restricted grants.
 The 64 KiB limit counts the PostgreSQL JSONB text representation, including
 expanded numbers. Timestamps require offsets no greater than 15:59 and
 seconds from 00 to 59.
-For Luma, supply `replaces_source_event_ids` only when discovery proves the
-IDs are obsolete. Recurring occurrences may share a URL. The function rejects
-protected IDs and IDs belonging to another URL; omit the field when evidence
-is incomplete and investigate separately.
+Version 2 identifies listings by source and event ID. Different IDs remain
+distinct even when URLs match. The adapter rejects cross-ID replacement fields.
+Handle any authorized provider-specific reconciliation in an independently
+maintained integration. The source allowlist does not establish content rights.
+
+For an existing installation, pause affected workflows, review the changed tool
+schema and remove replacement fields from callers before upgrading the adapter
+and reinstalling the reviewed SQL. Refresh the MCP tool contract and review
+affected workflow revisions and write approvals before resuming execution.
 
 Install the SQL as a trusted owner in a reviewed change. Give the function a
 non-superuser owner with only the required table privileges and appropriate

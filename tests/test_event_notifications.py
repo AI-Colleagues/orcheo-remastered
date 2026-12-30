@@ -10,7 +10,7 @@ import time
 import pytest
 from psycopg.types.json import Jsonb
 
-from orcheo.events import needs_notification, record_event
+from orcheo.events import NOTIFICATION_FILTER, needs_notification, record_event
 from orcheo.mcp_server import Server
 from test_events import MODERN, follow, listen, messages, served  # noqa: F401
 from test_service import TOKEN, submit, work
@@ -89,6 +89,15 @@ def run_event(state, run):
 )
 def test_http_and_stdio_suppress_success_but_deliver_mixed_bursts(request, monkeypatch):
     service, published, http = request.getfixturevalue("served")
+    # The predicate must match the partial index even for prepared queries.
+    with service.storage.connect() as conn:
+        conn.execute("SET LOCAL enable_seqscan=off")
+        plan = conn.execute(
+            f"EXPLAIN SELECT max(sequence) FROM events "
+            f"WHERE workspace_id=%s AND epoch=%s AND {NOTIFICATION_FILTER}",
+            (service.workspace, service.epoch(TOKEN)["epoch"]),
+        ).fetchall()
+        assert "events_notification" in "\n".join(row["QUERY PLAN"] for row in plan)
     cursor = service.list_events(TOKEN, after="latest")["cursor"]
     connection, response = listen(http, TOKEN, ["orcheo://events"])
     assert (

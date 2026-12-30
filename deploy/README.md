@@ -1024,6 +1024,9 @@ follow `GET /events/stream`, a server-sent event stream that resumes from
 `EVENT_CURSOR_STALE` and the first cursor of the new history, so a client
 rereads instead of skipping events.
 
+Run the usual `orcheo migrate --json` during upgrade to create the index used
+for notification lookups on existing event history.
+
 ## The browser server
 
 Every workspace has a `browser` connection that reads public web pages. It

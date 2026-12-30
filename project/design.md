@@ -901,7 +901,8 @@ Agents receive events in three ways, all of them reading the same records:
   coalescing bursts to at most one a second. Successful runs remain in the
   event history and do not cause notifications. A burst containing both
   actionable events and successes still produces an update. The client
-  then calls `list_events` with its cursor.
+  then calls `list_events` with its cursor. A partial index on actionable
+  events keeps the per-reader lookup independent of successful-run history.
 - **Claude Code channel.** `orcheo mcp --channel` declares the
   experimental `claude/channel` capability, follows `GET /events/stream`
   and forwards those same actionable events as `notifications/claude/channel` messages, with

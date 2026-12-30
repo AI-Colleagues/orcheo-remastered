@@ -23,6 +23,42 @@ WASM_SHA256 = "1c054a4d21d4a6589bc568821ebf562889988ddaaf8a17a2e2985a56cf228051"
 MAX_SOURCE = 64 * 1024
 MAX_OUTPUT = 64 * 1024
 WALL_SECONDS = 5
+# The guest checks a lower bound before serializing: building a large JSON
+# string can exhaust fuel before the WASI output limit is reached.
+RESULT_WRITER = r"""
+def _result_size(_v):
+    if _b.isinstance(_v, _b.str):
+        if _b.len(_v) > _limit:
+            return _limit + 1
+        _n = _b.len(_v.encode('utf-8')) + 2
+        if _n > 1024:
+            # Each of these characters needs at least one extra JSON byte.
+            for _c in ('"', '\\', '\n', '\r', '\t', '\b', '\f'):
+                _n += _v.count(_c)
+                if _n > _limit:
+                    break
+        return _n
+    if _b.isinstance(_v, (_b.list, _b.tuple)):
+        _n = 2
+        for _item in _v:
+            _n += _result_size(_item) + 1
+            if _n > _limit + 1:
+                break
+        return _n - 1 if _v else _n
+    if _b.isinstance(_v, _b.dict):
+        _n = 2
+        for _key in _v:
+            _n += _result_size(_key) + _result_size(_v[_key]) + 2
+            if _n > _limit + 1:
+                break
+        return _n - 1 if _v else _n
+    return 1
+if _result_size({'result': _value}) + 1 > _limit:
+    _b.print('{"output_limit":true}')
+else:
+    _json.dump({'result': _value}, _sys.stdout)
+    _b.print()
+"""
 BUILTINS = {
     "abs", "all", "any", "bool", "dict", "enumerate", "float", "int", "len",
     "isinstance", "list", "max", "min", "range", "reversed", "round", "sorted", "str", "sum",
@@ -205,12 +241,14 @@ def invoke(spec, args):
     except (ValueError, TypeError, RecursionError):
         raise Diagnostic("NODE_INVALID_RESULT") from None
     code = (
-        spec["source"] + "\nimport json, binascii\n"
-        + f"_value = {spec['name']}(**json.loads(binascii.a2b_base64({payload!r}).decode('utf-8')))\n"
-        + "print(json.dumps({'result': _value}))\n"
+        spec["source"] + "\nimport json as _json, binascii as _bin, sys as _sys, builtins as _b\n"
+        + f"_value = {spec['name']}(**_json.loads(_bin.a2b_base64({payload!r}).decode('utf-8')))\n"
+        + f"_limit = {MAX_OUTPUT}\n" + RESULT_WRITER
     )
     try:
         value = parse_json(guest(code))
+        if value == {"output_limit": True}:
+            raise Diagnostic("NODE_OUTPUT_LIMIT")
         if not isinstance(value, dict) or set(value) != {"result"}:
             raise ValueError
         canonical(value)

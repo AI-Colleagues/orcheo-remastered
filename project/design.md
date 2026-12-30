@@ -383,6 +383,13 @@ Keep the single-file authoring syntax in [pr_triage.py](examples/pr_triage.py).
    Report a safe step error for unsupported code, traps and timeouts.
    Never retry the function in host Python.
 
+   Before serializing a result, the guest checks a lower bound on its JSON
+   size, including UTF-8 bytes and common escapes. A result already known
+   to exceed the stream budget returns a private limit envelope; otherwise
+   the writer streams JSON to the bounded output. The host reports
+   `NODE_OUTPUT_LIMIT` for that envelope or a stream overflow. Computation
+   that exhausts fuel, time or memory first still reports `NODE_LIMIT`.
+
 The [compatibility check](checks/micropython_nodes.py) uses a 16 MiB guest
 memory limit, 20 million units of Wasmtime fuel and a one-second epoch
 timeout. Its standalone runner starts the epoch after compiling the pinned

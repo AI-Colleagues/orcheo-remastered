@@ -180,6 +180,19 @@ def test_nested_unicode_round_trip_and_output_budget():
     assert exc.value.data == {"code": "NODE_INVALID_RESULT"}
 
 
+@pytest.mark.parametrize("body,result_type", [
+    ("return 'x' * 70000", "str"),
+    ("return {'nested': ['é🚀' * 20000]}", "dict"),
+    ("""return '"' * 40000""", "str"),
+    (r"return '\n' * 40000", "str"),
+])
+def test_custom_node_reports_oversized_results(body, result_type):
+    function = spec(f"@node\ndef f() -> {result_type}:\n    {body}")
+    with pytest.raises(Diagnostic) as exc:
+        invoke(function, {})
+    assert exc.value.data == {"code": "NODE_OUTPUT_LIMIT"}
+
+
 def test_stored_node_cannot_bypass_ast_validation():
     from orcheo.core import digest
 

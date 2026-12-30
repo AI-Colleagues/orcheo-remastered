@@ -23,67 +23,61 @@ WASM_SHA256 = "1c054a4d21d4a6589bc568821ebf562889988ddaaf8a17a2e2985a56cf228051"
 MAX_SOURCE = 64 * 1024
 MAX_OUTPUT = 64 * 1024
 WALL_SECONDS = 5
-# Measure serialized size before writing: escaping a large string can exhaust
-# fuel before the WASI output limit is reached.
+# Frame strings as raw UTF-8, escaping only the two framing bytes. Both
+# framing bytes require six bytes in JSON, so the wire never exceeds JSON.
 RESULT_WRITER = r"""
-def _result_size(_v, _budget):
+class _OutputLimit(_b.Exception):
+    pass
+
+def _write_result(_v):
     if _b.isinstance(_v, _b.str):
-        if _b.len(_v) + 2 > _budget:
-            return _budget + 1
-        if _b.len(_v) <= 256:
-            return _b.len(_json.dumps(_v).encode('utf-8'))
         _n = _b.len(_v.encode('utf-8')) + 2
-        if _n > _budget:
-            return _n
-        # Count a likely escape first. Each count adds only bytes that the
-        # encoder must emit; this is a safe lower bound for arbitrary strings.
-        _first = _v[0]
-        # Prefer a six-byte control escape found in a bounded sample.
-        _sample = _first
-        for _c in _v[:32]:
-            if _b.ord(_c) < 32 and _c not in ('\t', '\n', '\r'):
-                _sample = _c
-                break
-        if _b.ord(_sample) < 32 and _sample not in ('\t', '\n', '\r'):
-            _n += 5 * _v.count(_sample)
-            if _n > _budget:
-                return _n
-        if _first in ('"', '\\', '\t', '\n', '\r'):
-            _n += _v.count(_first)
-        if _n > _budget:
-            return _n
-        # More scans are cheap for short strings but can exhaust guest fuel
-        # for long strings. The bounded output stream remains the backstop.
-        for _c in ('"', '\r', '\\', '\n', '\t'):
-            if _c != _first and _b.len(_v) < 30000:
-                _n += _v.count(_c)
-                if _n > _budget:
-                    return _n
-        return _n
+        if _n > _limit:
+            raise _OutputLimit()
+        # Avoid exhausting fuel replacing a string already known to be too
+        # large. Each framing byte needs six bytes in JSON.
+        _markers = _v.count('\x1e') + _v.count('\x1f')
+        _n += 5 * _markers
+        if _n > _limit:
+            raise _OutputLimit()
+        if _markers:
+            _v = _v.replace('\x1f', '\x1f\x1f').replace('\x1e', '\x1f\x1e')
+        _sys.stdout.write('\x1e')
+        _sys.stdout.write(_v)
+        _sys.stdout.write('\x1e')
+        return
     if _b.isinstance(_v, (_b.list, _b.tuple)):
-        _n = 2 * _b.len(_v) if _v else 2
+        _sys.stdout.write('[')
+        _sep = ''
         for _item in _v:
-            if _n > _budget:
-                return _n
-            _n += _result_size(_item, _budget - _n)
-        return _n
+            _sys.stdout.write(_sep)
+            _write_result(_item)
+            _sep = ', '
+        _sys.stdout.write(']')
+        return
     if _b.isinstance(_v, _b.dict):
-        _n = 4 * _b.len(_v) if _v else 2
+        _sys.stdout.write('{')
+        _sep = ''
         for _key in _v:
-            if _n > _budget:
-                return _n
-            _n += _result_size(_key, _budget - _n)
-            if _n > _budget:
-                return _n
-            _n += _result_size(_v[_key], _budget - _n)
-        return _n
-    return _b.len(_json.dumps(_v).encode('utf-8'))
-# The result envelope and trailing newline take 13 bytes.
-if _result_size(_value, _limit - 13) > _limit - 13:
-    _b.print('{"output_limit":true}')
+            _sys.stdout.write(_sep)
+            if _b.isinstance(_key, _b.str):
+                _write_result(_key)
+            else:
+                # Preserve the JSON encoder's conversion of non-string keys.
+                _sys.stdout.write(_json.dumps({_key: None})[1:-7])
+            _sys.stdout.write(': ')
+            _write_result(_v[_key])
+            _sep = ', '
+        _sys.stdout.write('}')
+        return
+    _json.dump(_v, _sys.stdout)
+_sys.stdout.write('{"result": ')
+try:
+    _write_result(_value)
+except _OutputLimit:
+    _sys.stdout.write('\x1d')
 else:
-    _json.dump({'result': _value}, _sys.stdout)
-    _b.print()
+    _sys.stdout.write('}\n')
 """
 
 BUILTINS = {
@@ -255,6 +249,50 @@ def guest(code):
         raise Diagnostic("NODE_INVALID_RESULT") from None
 
 
+def decode_result(wire):
+    """Decode framed strings and enforce the original JSON byte budget."""
+    data = wire.encode("utf-8")
+    decoded = bytearray()
+    extra = 0
+    pos = 0
+    while pos < len(data):
+        start = data.find(b"\x1e", pos)
+        limit = data.find(b"\x1d", pos)
+        if limit >= 0 and (start < 0 or limit < start):
+            if limit != len(data) - 1:
+                raise ValueError("Invalid result frame")
+            raise Diagnostic("NODE_OUTPUT_LIMIT")
+        if start < 0:
+            decoded.extend(data[pos:])
+            break
+        decoded.extend(data[pos:start])
+        pos = start + 1
+        raw = bytearray()
+        while True:
+            end = data.find(b"\x1e", pos)
+            escape = data.find(b"\x1f", pos)
+            if end < 0:
+                raise ValueError("Truncated result frame")
+            if escape < 0 or end < escape:
+                raw.extend(data[pos:end])
+                pos = end + 1
+                break
+            raw.extend(data[pos:escape])
+            if escape + 1 >= len(data) or data[escape + 1] not in (0x1e, 0x1f):
+                raise ValueError("Invalid result escape")
+            raw.append(data[escape + 1])
+            pos = escape + 2
+        value = raw.decode("utf-8", "strict")
+        decoded.extend(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+        # MicroPython uses six byte escapes for backspace and form feed;
+        # CPython's JSON encoder uses two byte escapes for them.
+        extra += 4 * (raw.count(b"\x08") + raw.count(b"\x0c"))
+    value = parse_json(decoded.decode("utf-8", "strict"))
+    if len(decoded) + extra > MAX_OUTPUT:
+        raise Diagnostic("NODE_OUTPUT_LIMIT")
+    return value
+
+
 def invoke(spec, args):
     if spec["runtime"] != provenance() or digest({k: v for k, v in spec.items() if k != "digest"}) != spec["digest"]:
         raise Diagnostic("NODE_RUNTIME_MISMATCH")
@@ -273,9 +311,7 @@ def invoke(spec, args):
         + f"_limit = {MAX_OUTPUT}\n" + RESULT_WRITER
     )
     try:
-        value = parse_json(guest(code))
-        if value == {"output_limit": True}:
-            raise Diagnostic("NODE_OUTPUT_LIMIT")
+        value = decode_result(guest(code))
         if not isinstance(value, dict) or set(value) != {"result"}:
             raise ValueError
         canonical(value)

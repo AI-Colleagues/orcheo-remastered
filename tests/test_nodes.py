@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -161,7 +162,7 @@ def test_malformed_guest_output_is_rejected(monkeypatch):
     for output in ("private traceback", '{"result": 1}\nextra', '{"other": 1}',
                    '{"result": 1, "result": 2}', '{"result": NaN}',
                    r'{"result": "\ud800"}'):
-        monkeypatch.setattr(nodes, "guest", lambda _code: output)
+        monkeypatch.setattr(nodes, "guest", lambda _code, **_kwargs: output)
         with pytest.raises(Diagnostic) as exc:
             nodes.invoke(function, {"x": 1})
         assert exc.value.data == {"code": "NODE_INVALID_RESULT"}
@@ -194,6 +195,73 @@ def test_custom_node_reports_oversized_results(body, result_type):
     with pytest.raises(Diagnostic) as exc:
         invoke(function, {})
     assert exc.value.data == {"code": "NODE_OUTPUT_LIMIT"}
+
+
+@pytest.mark.parametrize("body", [
+    """return 'a' * 32 + '"' * 40000""",
+    r"return 'a' * 32 + '\x00' * 12000",
+    r"return 'a' * 20000 + '\r' * 25000",
+    r"return '\x1e' * 12000",
+    r"return '\x1f' * 12000",
+    # No single escape dominates, and the escaped suffix starts late.
+    f"return {{'nested': ['a' * 4000 + {''.join(chr(i) for i in range(32))!r} * 400]}}",
+    """return ['a' * 30000, 'a' * 32 + '"' * 18000]""",
+])
+def test_custom_node_reports_late_and_mixed_escapes(body):
+    function = spec(f"@node\ndef f() -> dict:\n    {body}")
+    with pytest.raises(Diagnostic) as exc:
+        invoke(function, {})
+    assert exc.value.data == {"code": "NODE_OUTPUT_LIMIT"}
+
+
+@pytest.mark.parametrize("expression,expected", [
+    ("'a' * 65520", "a" * 65520),
+    ("""'"' * 32760""", '"' * 32760),
+    (r"'a' * 32 + '\x00' * 10000", "a" * 32 + "\x00" * 10000),
+    (r"('\x1e' + '\x1f') * 5450", "\x1e\x1f" * 5450),
+])
+def test_large_results_within_budget_are_not_misclassified(expression, expected):
+    function = spec(f"@node\ndef f() -> str:\n    return {expression}")
+    assert invoke(function, {}) == expected
+
+
+@pytest.mark.parametrize("expression", [
+    repr("".join(chr(i) for i in range(32)) + '"\\é😀'),
+    repr({"nested": ["\b\f\x1e", "é😀", None, True, 12, 1.5]}),
+    "{1: 'one', None: 'none', (2, 3): 'tuple'}",
+])
+def test_result_wire_matches_micro_python_json_byte_budget(expression, monkeypatch):
+    from orcheo import nodes
+
+    function = spec(f"@node\ndef f() -> dict:\n    return {{'value': {expression}}}")
+    # Include the outer object in the reference, matching the node result.
+    reference = guest(f"import json\nprint(json.dumps({{'result': {{'value': {expression}}}}}))\n")
+    size = len(reference.encode("utf-8"))
+    monkeypatch.setattr(nodes, "MAX_OUTPUT", size)
+    assert nodes.invoke(function, {}) == json.loads(reference)["result"]
+    monkeypatch.setattr(nodes, "MAX_OUTPUT", size - 1)
+    with pytest.raises(Diagnostic) as exc:
+        nodes.invoke(function, {})
+    assert exc.value.data == {"code": "NODE_OUTPUT_LIMIT"}
+
+
+@pytest.mark.parametrize("wire", [
+    '{"result": \x1ex}',
+    '{"result": \x1ex\x1fX\x1e}',
+    '{"result": \x1ex\x1f\x1e}',
+    '{"result": \x1ex\x1e, "result": 2}',
+    '{"result": NaN}',
+    '{"result": \x1ex\x1e} trailing',
+    '{"result": \x1dtrailing',
+])
+def test_result_wire_rejects_malformed_frames(wire, monkeypatch):
+    from orcheo import nodes
+
+    function = spec("@node\ndef f() -> str:\n    return 'x'")
+    monkeypatch.setattr(nodes, "guest", lambda _code, **_kwargs: wire)
+    with pytest.raises(Diagnostic) as exc:
+        nodes.invoke(function, {})
+    assert exc.value.data == {"code": "NODE_INVALID_RESULT"}
 
 
 @pytest.mark.parametrize("fragment", ["x", "\r", '"', "\\", "\x00", "é🚀", "\r\n\t\x08\\\"é🚀"])

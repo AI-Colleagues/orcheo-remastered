@@ -1241,3 +1241,9 @@ notifications.
 - [x] Clean up on cancellation and report supervisor failures safely.
 - [ ] Record hosted setup timing and required check results on the PR run.
       Deferred until hosted CI completes (2026-12-29).
+
+### Stale schedule pause (ORCH-152, 2026-12-30)
+
+- [x] Recheck the locked schedule before pausing after an evaluation failure.
+- [x] Verify repair, resume, manual pause, recovery and genuinely invalid
+      schedules with synthetic PostgreSQL regression tests.

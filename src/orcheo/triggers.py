@@ -98,6 +98,17 @@ class ScheduleLimit(Diagnostic):
         super().__init__("INVALID_SCHEDULE", reason=reason)
 
 
+class InvalidStoredSchedule(Diagnostic):
+    """An invalid schedule observed while holding the workspace lock."""
+
+    def __init__(self, trigger, diagnostic):
+        super().__init__("INVALID_SCHEDULE", **{
+            key: value for key, value in diagnostic.data.items() if key != "code"
+        })
+        self.schedule = trigger["schedule"].copy()
+        self.updated = trigger.get("updated")
+
+
 def parse_field(text, low, high, names):
     values = set()
     for item in text.split(","):
@@ -1089,20 +1100,38 @@ class Triggers:
                 if code == "SERVICE_BUSY":
                     # Still due, so the next tick tries it again.
                     continue
-                if code != "INVALID_SCHEDULE":
+                if not isinstance(exc, InvalidStoredSchedule):
                     raise
                 # This trigger's own fault, such as a time zone the host no
                 # longer has: pause it, so that the others still fire.
-                self.pause_unschedulable(trigger_id, code)
+                self.pause_unschedulable(trigger_id, code, exc, moment)
                 continue
             if firing is not None:
                 fired.append(firing)
         return fired
 
-    def pause_unschedulable(self, trigger_id, code):
+    def pause_unschedulable(self, trigger_id, code, failure, moment):
         with self.storage.transaction(write=True) as (conn, _, _):
             trigger = load(conn, self.workspace, trigger_id, lock=True)
-            if trigger is not None:
+            if (trigger is None or trigger["kind"] != "schedule"
+                    or trigger["state"] != "active"
+                    or trigger.get("updated") != failure.updated
+                    or trigger["schedule"] != failure.schedule):
+                return
+            schedule = trigger["schedule"]
+            if schedule["next"] is None:
+                return
+            due = datetime.fromisoformat(schedule["next"])
+            if due > moment:
+                return
+            try:
+                self.next_due(schedule, max(due, moment))
+            except ScheduleLimit:
+                # The current firing can still be handled by fire_schedule.
+                return
+            except Diagnostic as exc:
+                if exc.data["code"] != "INVALID_SCHEDULE":
+                    raise
                 pause(conn, self.workspace, trigger, code)
 
     def fire_schedule(self, trigger_id, moment):
@@ -1129,6 +1158,10 @@ class Triggers:
                 # its successor within the bounded calendar evaluation.
                 following = None
                 limited = True
+            except Diagnostic as exc:
+                if exc.data["code"] != "INVALID_SCHEDULE":
+                    raise
+                raise InvalidStoredSchedule(trigger, exc) from None
             schedule["next"] = iso(following) if following else None
             key = "at:" + iso(due)
             details = {"due": iso(due)}

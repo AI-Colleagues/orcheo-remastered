@@ -30,6 +30,7 @@ from .core import Diagnostic, conflict
 CHANNEL = "orcheo_events"
 RETENTION_DAYS = 30
 FINAL_STATES = ("succeeded", "failed", "cancelled", "unknown")
+NOTIFY_STATES = ("failed", "cancelled", "unknown")
 MAX_WAIT = 60
 MAX_PAGE = 200
 CURSOR = re.compile(r"([0-9a-f]{32})-([0-9]{1,18})")
@@ -114,6 +115,30 @@ def trigger_paused(trigger, reason, time_text, run=None):
 
 def cursor_text(epoch, sequence):
     return f"{epoch}-{sequence}"
+
+
+def needs_notification(event):
+    """Whether an event should interrupt an agent following the workspace."""
+    return event.get("type") == "trigger.paused" or (
+        event.get("type") == "run.finished" and event.get("state") in NOTIFY_STATES
+    )
+
+
+def notification_marker(conn, workspace, epoch, actor):
+    """Latest visible actionable event in this epoch, independent of successes.
+
+    Looking up the latest actionable sequence preserves an update when a burst
+    ends with a successful run. Use the same visibility rule as read_events.
+    """
+    row = conn.execute(
+        """SELECT max(sequence) AS last FROM events
+           WHERE workspace_id=%s AND epoch=%s
+             AND (record->>'type' = 'trigger.paused' OR
+                  (record->>'type' = 'run.finished' AND record->>'state' = ANY(%s)))
+             AND """ + visible_reference("events.workspace_id", "events.record->>'trigger'"),
+        (workspace, epoch, list(NOTIFY_STATES), actor),
+    ).fetchone()
+    return (epoch, row["last"]) if row["last"] is not None else None
 
 
 def check_query(after, recipe, limit, wait):

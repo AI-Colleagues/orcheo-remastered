@@ -683,6 +683,9 @@ development and CI use it. M6 verifies a real provider.
       old cursors fail with `EVENT_CURSOR_STALE`, that a caller without
       read access receives nothing, and that events hold no inputs,
       outputs or tokens.
+- [x] ORCH-153 · Keep successful runs in cursor history while suppressing
+      their MCP updates and Claude Code channel messages. Verify actionable
+      events in mixed bursts, visibility and reconnects over HTTP and stdio.
 
 ### Production server
 

@@ -51,6 +51,7 @@ from .events import (
     Waits,
     check_query,
     expired as events_expired,
+    notification_marker,
     prune as prune_events,
     read_events,
     record_event,
@@ -1188,6 +1189,17 @@ class Service:
         ):
             record_event(conn, self.workspace, run_finished(run, run["finished"]))
             pause_for_run(conn, self.workspace, run)
+
+    def event_notification_marker(self, token):
+        """The latest event that may notify this reader, or None."""
+        with self.storage.transaction(snapshot=True) as (conn, _, verified):
+            grant = self.caller(conn, token)
+            if "read" not in grant["permissions"]:
+                raise PermissionDenied
+            if not verified and "administer" not in grant["permissions"]:
+                raise conflict("HISTORY_UNVERIFIED")
+            epoch = self.storage.db_head(conn)["epoch"]
+            return notification_marker(conn, self.workspace, epoch, grant["actor"])
 
     def list_events(self, token, after=None, recipe=None, limit=50, wait=0):
         """Events after a cursor, oldest first, waiting up to `wait` seconds

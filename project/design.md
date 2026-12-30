@@ -897,13 +897,17 @@ Agents receive events in three ways, all of them reading the same records:
 - **MCP subscription.** The server exposes the resource `orcheo://events`.
   A 2026-07-28 client subscribes to it with `subscriptions/listen`, and the
   server sends `notifications/resources/updated` for that URI within five
-  seconds of a commit, coalescing bursts to at most one a second. The
-  client then calls `list_events` with its cursor.
+  seconds of a visible failed, unknown or cancelled run or a paused trigger,
+  coalescing bursts to at most one a second. Successful runs remain in the
+  event history and do not cause notifications. A burst containing both
+  actionable events and successes still produces an update. The client
+  then calls `list_events` with its cursor.
 - **Claude Code channel.** `orcheo mcp --channel` declares the
   experimental `claude/channel` capability, follows `GET /events/stream`
-  and forwards each event as a `notifications/claude/channel` message, with
+  and forwards those same actionable events as `notifications/claude/channel` messages, with
   IDs, state and code as metadata, so that it reaches a running Claude Code
-  session's context. No client capability signals that a client accepts
+  session's context. The follower advances its cursor over successes too.
+  No client capability signals that a client accepts
   them, so channel mode is opt-in. Channels are a Claude Code research
   preview: the session starts with
   `--dangerously-load-development-channels server:orcheo`, and because a
@@ -911,7 +915,9 @@ Agents receive events in three ways, all of them reading the same records:
   `MCP_PROTOCOL_NEGOTIATION=legacy`. Channels work only over stdio.
 - **Catch-up.** Any client calls `list_events` with the cursor it last
   saw, including after reconnecting or from a client of an earlier protocol
-  revision without subscriptions.
+  revision without subscriptions. Explicit history and the HTTP event stream
+  include successful runs as well as actionable events, subject to the same
+  visibility rules.
 
 Notifications are a prompt to look, never a source of truth. An agent reads
 the run with `get_run` before acting, and a missed notification is

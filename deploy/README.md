@@ -1008,9 +1008,11 @@ workflows reacts to them:
 
 - Over HTTP, a client that speaks MCP 2026-07-28 subscribes to the resource
   `orcheo://events` with `subscriptions/listen` and is notified within five
-  seconds. It then calls `list_events` with the cursor it last saw.
-- In Claude Code, `orcheo mcp --channel` also forwards each event into the
-  running session as a channel message. Channels are a research preview, so
+  seconds of a visible failed, unknown or cancelled run or a paused trigger.
+  Successful runs remain in the history and do not send an update. The client
+  then calls `list_events` with the cursor it last saw.
+- In Claude Code, `orcheo mcp --channel` also forwards those actionable events
+  into the running session as channel messages. Channels are a research preview, so
   start the session with
   `MCP_PROTOCOL_NEGOTIATION=legacy claude --dangerously-load-development-channels server:orcheo`.
 - Any client calls `list_events` with its cursor, waiting up to 60 seconds

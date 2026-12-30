@@ -79,6 +79,7 @@ def sub(parent, name, help):
 
 def source_options(parser, *, fixtures=False, inputs=False):
     parser.add_argument("source")
+    parser.add_argument("--defaults", metavar="JSON_FILE", help="Input defaults; otherwise use the source's .defaults.json companion if present")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--lock")
     group.add_argument("--no-lock", action="store_true")
@@ -331,12 +332,16 @@ def workspace_catalog():
 
 def local_compile(args):
     source = source_file(args.source)
+    defaults_path = Path(args.defaults) if args.defaults else Path(args.source).with_suffix(".defaults.json")
+    defaults = read_json(defaults_path) if args.defaults or defaults_path.exists() else None
+    if defaults_path.exists() and not isinstance(defaults, dict):
+        raise Diagnostic("INVALID_INPUT", path="/defaults")
     lock = None
     if not args.no_lock and (args.lock or companion(args.source).exists()):
         lock = read_json(args.lock or companion(args.source))
-        compiled = compile_locked(source, args.source, lock)
+        compiled = compile_locked(source, args.source, lock, defaults)
     else:
-        compiled = compile_source(source, args.source, local_catalog())
+        compiled = compile_source(source, args.source, local_catalog(), defaults=defaults)
     return compiled, lock
 
 

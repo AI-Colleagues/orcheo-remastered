@@ -32,7 +32,7 @@ from .compiler import (
     graph_path,
     invocation_path,
     preview,
-    validate_inputs,
+    effective_inputs,
     write_set,
     write_limits,
 )
@@ -698,7 +698,7 @@ class Service:
             self.remotes.observe(sorted(targets))
 
     def resolve(
-        self, token, recipe, source, base, refresh=None, refresh_policies=False
+        self, token, recipe, source, base, refresh=None, refresh_policies=False, defaults=None
     ):
         self.observe_remotes(
             token, recipe, source, base, refresh or [], refresh_policies
@@ -746,7 +746,7 @@ class Service:
                     raise conflict("PIN_RESOLUTION_REQUIRED", step=step)
                 return self.pin_for(conn, catalog, selector)
 
-            result = compile_source(source, catalog=catalog, resolve_pin=resolve_pin)
+            result = compile_source(source, catalog=catalog, resolve_pin=resolve_pin, defaults=defaults)
             if result.recipe != recipe:
                 raise conflict("LOCK_RECIPE_MISMATCH")
             lock = self.lock_for(conn, result, base)
@@ -825,7 +825,8 @@ class Service:
         with self.storage.transaction() as (conn, _, _):
             self.authorize(conn, token, "publish")
             authoritative = compile_source(
-                source, catalog=self.catalog(conn), resolve_pin=resolve_pin
+                source, catalog=self.catalog(conn), resolve_pin=resolve_pin,
+                defaults=lock["plan"].get("defaults"),
             )
             if authoritative.digest != result.digest or authoritative.recipe != recipe:
                 raise conflict("PLAN_DIGEST_MISMATCH")
@@ -1082,7 +1083,7 @@ class Service:
                 if token is not None:
                     self.authorize(conn, token, "execute")
                 record = self.revision(conn, recipe, revision)
-            validate_inputs(inputs, record["lock"]["plan"]["inputs"])
+            effective_inputs(record["lock"]["plan"], inputs)
         except Diagnostic as exc:
             if exc.data["code"] == "SERVICE_BUSY":
                 raise
@@ -1104,6 +1105,9 @@ class Service:
     ):
         """Accept a run for actor in the caller's write transaction. A
         trigger's firing passes its origin, which the run records."""
+        record = self.revision(conn, recipe, revision)
+        plan = record["lock"]["plan"]
+        inputs = effective_inputs(plan, inputs)
         payload = digest(
             {
                 "recipe": recipe,
@@ -1123,10 +1127,7 @@ class Service:
             return self.safe_run(old["record"], include_outputs=True)
         if key.split(":")[0] != state["committed"]["epoch"]:
             raise conflict("REQUEST_EPOCH_LOST")
-        record = self.revision(conn, recipe, revision)
         builds = self.executable(conn, record)
-        plan = record["lock"]["plan"]
-        validate_inputs(inputs, plan["inputs"])
         limits = write_limits(writes)
         if set(limits) != set(write_limits(write_set(plan))):
             raise conflict("WRITE_SET_NOT_AUTHORIZED", expected=write_set(plan))

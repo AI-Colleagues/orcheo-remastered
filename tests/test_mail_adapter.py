@@ -512,7 +512,7 @@ def test_mailbox_workflow_with_database(mail_grants, tmp_path, monkeypatch):
         def invalid_inputs(*args):
             raise Diagnostic("INVALID_INPUT", path="/inputs/Private synthetic webhook report")
         with monkeypatch.context() as patch:
-            patch.setattr("orcheo.triggers.validate_inputs", invalid_inputs)
+            patch.setattr("orcheo.triggers.effective_inputs", invalid_inputs)
             rejected = service.triggers.map(operator, webhook["id"], {"delivery": {}})
         assert rejected["diagnostics"] == [{"code": "INVALID_INPUT"}]
         assert "Private synthetic webhook report" not in json.dumps(rejected)

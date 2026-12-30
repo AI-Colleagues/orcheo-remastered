@@ -36,7 +36,7 @@ import { href, routeFlow, writePath, writeSet, writeSetChips } from "./views.js"
 const drafts = new Map();
 
 // What a draft holds, to tell whether anyone has changed it.
-const contents = ({ source, pins, fixtures }) => JSON.stringify([source, pins, fixtures.map(({ name, text }) => [name, text])]);
+const contents = ({ source, pins, defaults, fixtures }) => JSON.stringify([source, pins, defaults, fixtures.map(({ name, text }) => [name, text])]);
 
 const EXAMPLE = `from orcheo import END, START, Input, StateGraph, state, tool
 
@@ -84,10 +84,11 @@ export function mount(root, ctx) {
       // Nothing is lost by reading an unchanged draft again once the head moves.
       if (draft && draft.base !== head && contents(draft) === draft.loaded) draft = undefined;
       if (!draft) {
-        draft = { source: "", fixtures: [], pins: "keep", base: head };
+        draft = { source: "", defaults: "", fixtures: [], pins: "keep", base: head };
         if (head !== "new") {
           const record = await api.revisionText(recipe, from ?? head, { signal: ctx.signal });
           draft.source = record.source;
+          draft.defaults = record.defaultsText && record.defaultsText !== "{}" ? record.defaultsText : "";
           draft.fixtures = Object.entries(record.fixtureTexts ?? {}).map(([name, text]) => ({ name, text }));
         }
         draft.loaded = contents(draft);
@@ -109,6 +110,8 @@ export function mount(root, ctx) {
 
     const source = h("textarea", { class: "input mono code-editor", rows: 22, spellcheck: "false", placeholder: EXAMPLE, "aria-label": "Workflow source" });
     source.value = draft.source;
+    const defaults = h("textarea", { class: "input mono", rows: 5, spellcheck: "false", "aria-label": "Input defaults JSON", placeholder: '{ "limit": 300 }' });
+    defaults.value = draft.defaults ?? "";
     const pins = h("select", { class: "select" }, PIN_MODES.map(([value, label]) => h("option", { value }, label)));
     pins.value = draft.pins;
     const review = h("div", { "aria-live": "polite" });
@@ -130,6 +133,7 @@ export function mount(root, ctx) {
     function changed() {
       edits += 1;
       draft.source = source.value;
+      draft.defaults = defaults.value;
       draft.pins = pins.value;
       if (checked || checking) replace(review, callout("info", "The workflow changed", h("p", null, "Check it again before publishing.")));
       checked = null;
@@ -139,6 +143,7 @@ export function mount(root, ctx) {
       ready();
     }
     source.addEventListener("input", changed);
+    defaults.addEventListener("input", changed);
     pins.addEventListener("change", changed);
 
     // Which fields a new recipe or a new revision of one takes.
@@ -196,6 +201,7 @@ export function mount(root, ctx) {
       replace(review, spinner("Checking"));
       const { base } = draft;
       const body = { source: source.value, base };
+      if (defaults.value.trim()) body.defaults = defaults.value;
       if (base !== "new" && pins.value === "policies") body.refreshPolicies = true;
       if (base !== "new" && pins.value === "all") body.refresh = ["*"];
       try {
@@ -294,6 +300,7 @@ export function mount(root, ctx) {
             notes.length ? callout("info", "Compiler notes", h("ul", { class: "plain-list" }, notes.map((note) => h("li", null, diagnosticLine(note), describe(note.code).hint ? h("p", { class: "hint" }, describe(note.code).hint) : null)))) : null,
             h("h3", { class: "section-title" }, "Inputs"),
             schemaTable(plan.inputs, { empty: "This workflow takes no inputs." }),
+            Object.keys(plan.defaults ?? {}).length ? [h("h3", { class: "section-title" }, "Input defaults"), h("pre", { class: "mono" }, draft.defaults)] : null,
             h("h3", { class: "section-title" }, "Route"),
             routeFlow(plan),
           ],
@@ -532,6 +539,7 @@ export function mount(root, ctx) {
           { class: "input-form input-form-wide" },
           notice,
           source,
+          h("div", { class: "field" }, h("label", { class: "label", for: (defaults.id = uid("defaults")) }, "Input defaults (optional JSON)"), defaults, h("p", { class: "hint" }, "Top-level values are validated against the workflow's input declarations and saved with this revision.")),
           catalogHint,
           pinsField,
           h(

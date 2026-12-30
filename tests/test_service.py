@@ -1100,7 +1100,7 @@ def test_a_busy_host_fails_the_check_and_keeps_the_evidence(tmp_path, monkeypatc
         raise Diagnostic("SERVICE_BUSY", exit_code=1)
 
     with monkeypatch.context() as patch:
-        patch.setattr(orcheo.runtime, "validate_inputs", busy)
+        patch.setattr(orcheo.runtime, "effective_inputs", busy)
         with pytest.raises(Diagnostic, match="SERVICE_BUSY"):
             runtime_check(service, TOKEN, synthetic=True)
     service.storage.pause(admin, False)

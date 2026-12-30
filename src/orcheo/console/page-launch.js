@@ -63,6 +63,18 @@ export function mount(root, ctx) {
     const properties = plan.inputs?.properties ?? {};
     const required = new Set(plan.inputs?.required ?? []);
     const fields = Object.entries(properties).map(([name, schema]) => inputField(name, schema, required.has(name)));
+    const defaultTexts = base.defaultTexts ?? {};
+    const resetDefaults = () => {
+      for (const field of fields) {
+        if (Object.hasOwn(defaultTexts, field.name)) field.setValue(defaultTexts[field.name]);
+        else field.clear();
+        field.setError(null);
+      }
+    };
+    resetDefaults();
+    const resetButton = Object.keys(defaultTexts).length
+      ? button("Reset to defaults", { onClick: () => { resetDefaults(); markEdited(); } })
+      : null;
     const previous = from ? recallInputs(from) : null;
     if (previous) {
       for (const field of fields) {
@@ -77,7 +89,7 @@ export function mount(root, ctx) {
       previous && fields.length ? h("p", { class: "hint" }, "Filled in from run ", h("a", { class: "mono", href: href.run(from) }, shortId(from, 12)), ". Review them before running again.") : null,
       fields.length ? fields.map((field) => field.element) : h("p", { class: "muted" }, "This workflow takes no inputs."),
       formFeedback,
-      h("div", { class: "form-actions" }, reviewButton),
+      h("div", { class: "form-actions" }, reviewButton, resetButton),
     );
     const reviewSlot = h("div");
     const submitSlot = h("div");
@@ -96,6 +108,7 @@ export function mount(root, ctx) {
       submitting = value;
       if (value) submissions += 1;
       for (const control of [...fields.map((field) => field.control), reviewButton]) control.disabled = value;
+      if (resetButton) resetButton.disabled = value;
     };
     const inputsChanged = () => {
       review = null;
@@ -112,10 +125,11 @@ export function mount(root, ctx) {
       submitSlot,
     );
 
-    form.addEventListener("input", () => {
+    function markEdited() {
       edits += 1;
       if (review) inputsChanged();
-    });
+    }
+    form.addEventListener("input", markEdited);
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -411,6 +425,10 @@ function inputField(name, schema, required) {
     control,
     element,
     read,
+    clear() {
+      if (type === "boolean") control.checked = false;
+      else control.value = "";
+    },
     // Takes the JSON text an earlier run was given.
     setValue(text) {
       const value = JSON.parse(text);

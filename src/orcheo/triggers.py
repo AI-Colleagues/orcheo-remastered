@@ -21,7 +21,7 @@ from psycopg.types.json import Jsonb
 
 from .calendar import CalendarError, CalendarLimitError, CalendarSchedule
 from .compiler import approval as approval_for
-from .compiler import flat_steps, validate_inputs, write_set
+from .compiler import effective_inputs, flat_steps, write_set
 from .mail_scope import visible as mail_visible
 from .core import (
     Diagnostic,
@@ -569,7 +569,7 @@ class Triggers:
         if not isinstance(inputs, dict):
             raise Diagnostic("INVALID_INPUT", path="/inputs")
         if kind == "schedule":
-            validate_inputs(inputs, plan["inputs"])
+            effective_inputs(plan, inputs)
             return
         properties = plan["inputs"].get("properties", {})
         for name in webhook["inputs"]:
@@ -918,7 +918,7 @@ class Triggers:
         if problem is None:
             try:
                 with caller_checks():
-                    validate_inputs(inputs, record["lock"]["plan"]["inputs"])
+                    inputs = effective_inputs(record["lock"]["plan"], inputs)
             except Diagnostic as exc:
                 if exc.data["code"] == "SERVICE_BUSY":
                     raise
@@ -1030,7 +1030,7 @@ class Triggers:
             pause(conn, self.workspace, trigger, exc.data["code"])
             return self.record(conn, trigger, key, "refused", exc.data["code"], **details)
         try:
-            validate_inputs(inputs, record["lock"]["plan"]["inputs"])
+            effective_inputs(record["lock"]["plan"], inputs)
         except Diagnostic as exc:
             if exc.data["code"] == "SERVICE_BUSY":
                 # Nothing is known about the inputs: leave the firing to be

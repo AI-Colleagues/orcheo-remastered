@@ -269,6 +269,7 @@ export function mount(root, ctx) {
         copyButton(record.source, "Copy source"),
         downloadButton(`${recipe}.py`, async () => record.source, "Download source"),
         downloadButton(`${recipe}.lock.json`, async () => (await asText(record)).lockText, "Download lock"),
+        downloadButton(`${recipe}.defaults.json`, async () => (await asText(record)).defaultsText, "Download defaults"),
       ],
       body: codeView(record.source, { label: `Source of ${record.revision}` }),
     });

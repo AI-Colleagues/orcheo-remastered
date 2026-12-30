@@ -348,6 +348,13 @@ def _recipes(call):
 
 def resolve_recipe(call, recipe):
     body = call.body
+    if isinstance(body.get("defaults"), str):
+        try:
+            body = {**body, "defaults": parse_json(body["defaults"])}
+        except ValueError:
+            raise Diagnostic("INVALID_INPUT", path="/defaults") from None
+    if "defaults" in body and not isinstance(body["defaults"], dict):
+        raise Diagnostic("INVALID_INPUT", path="/defaults")
     result = call.service.resolve(
         call.token,
         recipe,
@@ -355,6 +362,7 @@ def resolve_recipe(call, recipe):
         body["base"],
         body.get("refresh"),
         body.get("refreshPolicies", False),
+        body.get("defaults"),
     )
     # A browser can't write every JSON number back as it read it, which would
     # break the lock's signature, so it can take the lock as text instead.
@@ -427,6 +435,7 @@ def _revision(call):
         # For a browser that edits or saves the lock and fixtures: its own JSON
         # would turn 1.0 into 1, which is a different argument.
         result["lockText"] = canonical(result["lock"]).decode()
+        result["defaultsText"] = editable(result["lock"]["plan"].get("defaults", {}))
         result["fixtureTexts"] = {
             name: editable(value)
             for name, value in result.get("fixtures", {}).items()

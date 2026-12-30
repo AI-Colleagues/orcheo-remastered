@@ -71,7 +71,7 @@ def test_protected_validation_diagnostics_hide_input_paths(protected, monkeypatc
     def invalid(*args):
         raise Diagnostic("INVALID_INPUT", path="/inputs/fixed/PRIVATE_KEY")
 
-    monkeypatch.setattr(triggers, "validate_inputs", invalid)
+    monkeypatch.setattr(triggers, "effective_inputs", invalid)
     result = service.triggers.map("reader", record["id"], {"delivery": {"name": "Synthetic"}})
     assert result["inputs"] is None
     assert result["diagnostics"] == [{"code": "INVALID_INPUT"}]
@@ -104,7 +104,7 @@ def test_protected_firing_hides_validation_paths(protected, monkeypatch):
     def invalid(*args):
         raise Diagnostic("INVALID_INPUT", path="/inputs/fixed/PRIVATE_KEY")
 
-    monkeypatch.setattr(triggers, "validate_inputs", invalid)
+    monkeypatch.setattr(triggers, "effective_inputs", invalid)
     result = service.triggers.start(None, None, record, "delivery:sample", {}, {})
     assert result == {}
 

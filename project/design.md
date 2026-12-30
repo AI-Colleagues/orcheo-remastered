@@ -3011,9 +3011,12 @@ denied before reconciliation; a conflicting row appearing during insertion
 must pass the same checks.
 The source platform and event ID are the conflict key. For Luma, the caller
 may provide `replaces_source_event_ids` only for IDs proven obsolete. The
-function checks that they share the URL, adopts an unprotected older ID when
-no canonical ID exists and hides other specified duplicates in the same
-transaction. It refuses protected or mismatched rows. A URL alone cannot
+function checks that existing IDs and the canonical target share the URL,
+adopts an unprotected older ID when no canonical ID exists and hides other
+specified duplicates in the same transaction. Missing replacement IDs are
+ignored because a previous adoption may have renamed them. Replays still
+check the scope and lifecycle of every existing row and reject URL conflicts.
+A URL alone cannot
 identify stale IDs because recurring occurrences may share it. Pending review
 rows are unchanged; published rows retain their
 lifecycle and can only be updated by a login with publication permission.

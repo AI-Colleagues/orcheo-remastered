@@ -1110,9 +1110,11 @@ the lifecycle rules and backups with the database owner. All writers that
 reconcile Luma URLs must acquire the same advisory lock as the function.
 Installation is a separate operator change; workflows cannot install it.
 For Luma, supply `replaces_source_event_ids` only when discovery proves the
-IDs are obsolete. Recurring occurrences may share a URL. The function rejects
-protected IDs and IDs belonging to another URL; omit the field when evidence
-is incomplete and investigate separately.
+IDs are obsolete. Recurring occurrences may share a URL. A replay may include
+IDs already renamed by adoption. Missing IDs are ignored, while existing
+replacement IDs and the canonical target must share the supplied URL. The
+function rejects protected replacements and unauthorized rows. Omit the field
+when evidence is incomplete and investigate separately.
 
 Install the SQL as a trusted owner in a reviewed change. Give the function a
 non-superuser owner with only the required table privileges and appropriate

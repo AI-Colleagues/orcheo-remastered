@@ -242,6 +242,66 @@ def test_protected_target_cannot_retire_other_rows(store_db):
                             (stale["record"]["id"],)).fetchone()[0] == "cancelled"
 
 
+def test_luma_adoption_replays_with_missing_and_present_ids(store_db):
+    admin, writer = store_db
+    url = "https://example.org/replay"
+    first = event_store.upsert(writer, listing(source_event_id="replay-old-1", source_url=url))
+    second = event_store.upsert(writer, listing(source_event_id="replay-old-2", source_url=url))
+    record = listing(source_event_id="replay-new", source_url=url,
+                     replaces_source_event_ids=["replay-old-1", "replay-old-2", "missing"])
+    adopted = event_store.upsert(writer, record)
+    assert adopted["record"]["id"] == first["record"]["id"]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda _: event_store.upsert(writer, record), range(12)))
+    assert all(not r["inserted"] and r["record"]["id"] == first["record"]["id"]
+               for r in results)
+    with psycopg.connect(admin) as conn:
+        assert conn.execute("SELECT lifecycle FROM public.external_events WHERE id=%s",
+                            (second["record"]["id"],)).fetchone()[0] == "hidden"
+        assert conn.execute("SELECT count(*) FROM public.external_events WHERE source_url=%s",
+                            (url,)).fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("protected", ["published", "pending_review", "category"])
+def test_luma_replay_rejects_protected_or_conflicting_rows(store_db, protected):
+    admin, writer = store_db
+    url = "https://example.org/replay-" + protected
+    old_id = "old-" + protected
+    target_id = "target-" + protected
+    old = event_store.upsert(writer, listing(source_event_id=old_id, source_url=url))
+    target = event_store.upsert(writer, listing(source_event_id=target_id, source_url=url))
+    with psycopg.connect(admin) as conn:
+        if protected == "category":
+            conn.execute("UPDATE public.external_events SET categories_json=%s WHERE id=%s",
+                         (Jsonb(["Private"]), old["record"]["id"]))
+        else:
+            conn.execute("UPDATE public.external_events SET lifecycle=%s WHERE id=%s",
+                         (protected, old["record"]["id"]))
+    with pytest.raises((psycopg.errors.UniqueViolation, psycopg.errors.InsufficientPrivilege)):
+        event_store.upsert(writer, listing(source_event_id=target_id, source_url=url,
+            title="Must not change", replaces_source_event_ids=["absent", old_id]))
+    with psycopg.connect(admin) as conn:
+        assert conn.execute("SELECT title FROM public.external_events WHERE id=%s",
+                            (target["record"]["id"],)).fetchone()[0] == "Synthetic event"
+
+
+def test_luma_replay_rejects_conflicting_urls_atomically(store_db):
+    admin, writer = store_db
+    url = "https://example.org/replay-conflict"
+    old = event_store.upsert(writer, listing(source_event_id="conflict-old", source_url=url))
+    event_store.upsert(writer, listing(source_event_id="conflict-other",
+                                     source_url="https://example.org/other"))
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        event_store.upsert(writer, listing(source_event_id="conflict-new", source_url=url,
+            replaces_source_event_ids=["missing", "conflict-old", "conflict-other"]))
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        event_store.upsert(writer, listing(source_event_id="conflict-other", source_url=url,
+            replaces_source_event_ids=["missing", "conflict-old"]))
+    with psycopg.connect(admin) as conn:
+        assert conn.execute("SELECT source_event_id FROM public.external_events WHERE id=%s",
+                            (old["record"]["id"],)).fetchone()[0] == "conflict-old"
+
+
 def test_orcheo_remote_client(store_db):
     import time
     import uvicorn

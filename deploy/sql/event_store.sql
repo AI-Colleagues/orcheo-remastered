@@ -121,12 +121,16 @@ BEGIN
                OR (e.lifecycle = 'published' AND NOT allowed_published)))))
     THEN RAISE EXCEPTION 'existing listing denied' USING ERRCODE = '42501'; END IF;
     IF cardinality(stale_ids) > 0 THEN
-      IF (SELECT count(*) FROM public.external_events AS e
-          WHERE e.source_platform = platform AND e.source_url = event_url
-            AND e.source_event_id = ANY(stale_ids)) <> cardinality(stale_ids)
+      -- A previous adoption may have renamed a stale ID. Missing IDs are
+      -- already reconciled; every remaining ID and the target must match the
+      -- requested URL before any mutation.
+      IF EXISTS (SELECT 1 FROM public.external_events AS e
+          WHERE e.source_platform = platform AND e.source_event_id = event_id
+            AND e.source_url IS DISTINCT FROM event_url)
          OR EXISTS (SELECT 1 FROM public.external_events AS e
           WHERE e.source_platform = platform AND e.source_event_id = ANY(stale_ids)
-            AND e.lifecycle IN ('published','pending_review'))
+            AND (e.source_url IS DISTINCT FROM event_url
+                 OR e.lifecycle IN ('published','pending_review')))
       THEN RAISE EXCEPTION 'replacement requires reconciliation'
            USING ERRCODE = '23505'; END IF;
       IF NOT EXISTS (SELECT 1 FROM public.external_events
@@ -185,6 +189,7 @@ BEGIN
       observed_at = now(), updated_at = now()
       WHERE target.lifecycle <> 'pending_review'
         AND (target.lifecycle <> 'published' OR allowed_published)
+        AND (cardinality(stale_ids) = 0 OR target.source_url = event_url)
         AND jsonb_typeof(target.categories_json) = 'array'
         AND target.categories_json <> '[]'::jsonb
         AND NOT EXISTS (

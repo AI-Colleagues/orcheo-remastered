@@ -31,9 +31,12 @@ def _result_size(_v):
         if _b.len(_v) > _limit:
             return _limit + 1
         _n = _b.len(_v.encode('utf-8')) + 2
+        # The enclosing result envelope may already push this over the limit.
+        if _n > _limit - 16:
+            return _n
         if _n > 1024:
             # Each of these characters needs at least one extra JSON byte.
-            for _c in ('"', '\\', '\n', '\r', '\t', '\b', '\f'):
+            for _c in ('"', '\\', '\n'):
                 _n += _v.count(_c)
                 if _n > _limit:
                     break

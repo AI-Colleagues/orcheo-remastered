@@ -8,7 +8,7 @@ from fixture_assertions import assert_fixtures_pass, run_fixture
 
 from orcheo.compiler import compile_source
 from orcheo.core import Diagnostic
-from orcheo.nodes import definition, guest, invoke
+from orcheo.nodes import MAX_OUTPUT, definition, guest, invoke
 
 
 def spec(source):
@@ -188,6 +188,40 @@ def test_nested_unicode_round_trip_and_output_budget():
 ])
 def test_custom_node_reports_oversized_results(body, result_type):
     function = spec(f"@node\ndef f() -> {result_type}:\n    {body}")
+    with pytest.raises(Diagnostic) as exc:
+        invoke(function, {})
+    assert exc.value.data == {"code": "NODE_OUTPUT_LIMIT"}
+
+
+@pytest.mark.parametrize("fragment", ["x", r"\n", "😀"])
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_guest_output_byte_boundary(fragment, delta):
+    size = len(fragment.encode("utf-8"))
+    count, remainder = divmod(MAX_OUTPUT + delta, size)
+    code = (f"import sys\nsys.stdout.write({fragment!r} * {count}"
+            f" + 'x' * {remainder})\n")
+    if delta > 0:
+        with pytest.raises(Diagnostic) as exc:
+            guest(code)
+        assert exc.value.data == {"code": "NODE_OUTPUT_LIMIT"}
+    else:
+        assert len(guest(code).encode("utf-8")) == MAX_OUTPUT + delta
+
+
+def test_guest_combined_stream_budget():
+    with pytest.raises(Diagnostic) as exc:
+        guest(f"import sys\nsys.stdout.write('x' * {MAX_OUTPUT - 1})\n"
+              "sys.stderr.write('xx')\n")
+    assert exc.value.data == {"code": "NODE_OUTPUT_LIMIT"}
+
+
+@pytest.mark.parametrize("body", [
+    "return 'x' * 65530",
+    "return '😀' * 16384",
+    r"return '\n' * 32768",
+])
+def test_custom_node_reports_results_over_budget_at_boundary(body):
+    function = spec(f"@node\ndef f() -> str:\n    {body}")
     with pytest.raises(Diagnostic) as exc:
         invoke(function, {})
     assert exc.value.data == {"code": "NODE_OUTPUT_LIMIT"}

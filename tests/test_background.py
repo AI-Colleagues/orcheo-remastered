@@ -79,6 +79,7 @@ def test_migrate_reports_installed_schema_version(storage, monkeypatch, capsys):
     from cryptography.fernet import Fernet
 
     from orcheo import cli
+    from orcheo.storage import SCHEMA_VERSION
 
     monkeypatch.setenv("ORCHEO_DSN", os.environ["ORCHEO_TEST_DSN"])
     monkeypatch.setenv("ORCHEO_WORKSPACE", storage.workspace)
@@ -89,7 +90,7 @@ def test_migrate_reports_installed_schema_version(storage, monkeypatch, capsys):
     response = json.loads(capsys.readouterr().out)
     with storage.connect() as conn:
         installed = conn.execute("SELECT max(version) AS version FROM schema_migrations").fetchone()
-    assert response["data"]["schemaVersion"] == installed["version"] == 9
+    assert response["data"]["schemaVersion"] == installed["version"] == SCHEMA_VERSION
 
 
 def test_transport_accepts_only_ids_and_fails_closed():

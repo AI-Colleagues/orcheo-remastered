@@ -359,8 +359,8 @@ Keep the single-file authoring syntax in [pr_triage.py](examples/pr_triage.py).
 
 1. Extract the function definition without its decorator using the AST.
    Only the function reaches the guest, so validation rejects references
-   to names other than its parameters, locals and MicroPython builtins, and
-   imports and unsupported syntax. Compile it with the pinned MicroPython
+   to names other than its parameters, locals and the allowed MicroPython
+   builtins, and imports and unsupported syntax. Compile it with the pinned MicroPython
    runtime without calling it, so unsupported syntax fails before
    publication. Record its typed signature and source hash in the plan,
    and its runtime versions and WASI artifact digest as provenance.
@@ -396,6 +396,11 @@ responses, so it cannot enforce the guest output budget.
 is not a complete security boundary by itself. Keep it behind an Orcheo
 interface that takes a definition and JSON arguments and returns a JSON
 result, so the runtime can be replaced without changing workflows.
+
+The allowed builtins include `isinstance` for checking JSON values against
+`dict`, `list`, `str` and other available types. Type checks run inside the guest.
+Existing nodes may bind the name `isinstance` as a function, parameter or
+local variable. A call through a shadowed name is rejected.
 
 The runner limits guest memory to 16 MiB and fuel to 20 million units.
 The worker has a three-second CPU limit, a five-second parent deadline,

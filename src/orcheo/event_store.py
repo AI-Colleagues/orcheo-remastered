@@ -6,9 +6,12 @@ token. The database, not the request, determines the allowed platforms.
 from __future__ import annotations
 
 import hmac
+from datetime import datetime
+from decimal import Decimal
 import json
 import math
 import os
+import re
 from urllib.parse import urlsplit
 
 import psycopg
@@ -102,22 +105,72 @@ def bounded_json(value):
             if abs(item) > 2**53 - 1:
                 return False
         elif type(item) is float:
-            if not math.isfinite(item):
+            if not math.isfinite(item) or (item.is_integer() and abs(item) > 2**53 - 1):
                 return False
         elif item is not None and type(item) is not bool:
             return False
     return True
 
 
+def record_bytes(record):
+    """Size of the UTF-8 PostgreSQL jsonb text representation."""
+    raw = json.dumps(record, ensure_ascii=False, allow_nan=False).encode()
+    size = len(raw)
+    pending = [record]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif type(value) is float:
+            expanded = format(Decimal(str(value)), "f")
+            if value == 0:
+                expanded = expanded.lstrip("-")
+            size += len(expanded) - len(json.dumps(value))
+    return size
+
+
 def valid(arguments):
     if not bounded_json(arguments) or not VALIDATOR.is_valid(arguments):
         return False
     try:
-        raw = json.dumps(arguments["record"], ensure_ascii=False, allow_nan=False).encode()
-        url = urlsplit(arguments["record"]["source_url"])
-        return (len(raw) <= MAX_RECORD and b"\x00" not in raw
-                and url.scheme == "https" and bool(url.hostname)
-                and url.username is None and url.password is None)
+        record = arguments["record"]
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,39}", record["source_platform"]):
+            return False
+        if any(not category.strip(" ") for category in record["categories_json"]):
+            return False
+        if "replaces_source_event_ids" in record:
+            if (record["source_platform"] != "luma"
+                    or record["source_event_id"] in record["replaces_source_event_ids"]):
+                return False
+        for key in ("starts_at", "ends_at"):
+            value = record.get(key)
+            if value is not None:
+                if not re.fullmatch(
+                    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):"
+                    r"[0-5][0-9]:[0-5][0-9](?:[.][0-9]+)?"
+                    r"(?:Z|[+-](?:0[0-9]|1[0-5]):[0-5][0-9])", value
+                ):
+                    return False
+                datetime.fromisoformat(value)
+        if not record["title"].strip(" "):
+            return False
+        for key in ("source_url", "cover_image"):
+            value = record.get(key)
+            if value is None:
+                continue
+            match = re.fullmatch(
+                r"https://([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+                r"(?:[.][A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)"
+                r"(?::([0-9]{1,5}))?(?:[/?#][A-Za-z0-9._~!$&'()*+,;=:@/?#%_-]*)?", value)
+            if (not match or len(match[1]) > 253 or value.count("#") > 1
+                    or (match[2] and not 1 <= int(match[2]) <= 65535)
+                    or re.search(r"%(?![0-9A-Fa-f]{2})", value)):
+                return False
+            urlsplit(value).port
+        return record_bytes(record) <= MAX_RECORD
+
     except (ValueError, UnicodeError, TypeError):
         return False
 

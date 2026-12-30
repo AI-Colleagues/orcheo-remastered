@@ -1108,7 +1108,14 @@ Before installation, verify its columns and types against
 `(source_platform, source_event_id)`, ID generation and any triggers. Review
 the lifecycle rules and backups with the database owner. All writers that
 reconcile Luma URLs must acquire the same advisory lock as the function.
-Installation is a separate operator change; workflows cannot install it.
+Installation is a separate operator change; workflows cannot install it. The SQL function
+validates direct calls as well as MCP requests. Supply HTTPS URLs with an
+ASCII host and no credentials, and use the documented field types and bounds.
+Invalid records are rejected before any changes. Reinstall the reviewed SQL
+when upgrading the validator, retaining the restricted grants.
+The 64 KiB limit counts the PostgreSQL JSONB text representation, including
+expanded numbers. Timestamps require offsets no greater than 15:59 and
+seconds from 00 to 59.
 For Luma, supply `replaces_source_event_ids` only when discovery proves the
 IDs are obsolete. Recurring occurrences may share a URL. The function rejects
 protected IDs and IDs belonging to another URL; omit the field when evidence

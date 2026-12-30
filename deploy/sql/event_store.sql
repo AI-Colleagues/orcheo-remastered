@@ -22,6 +22,133 @@ CREATE TABLE IF NOT EXISTS orcheo_event_store.allowed_category (
 );
 REVOKE ALL ON orcheo_event_store.allowed_category FROM PUBLIC;
 
+-- Validate before taking locks or changing any rows. This function is private
+-- to the definer; direct callers must pass the same contract as MCP clients.
+CREATE OR REPLACE FUNCTION orcheo_event_store.valid_listing(p jsonb)
+RETURNS boolean LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $$
+DECLARE
+    k text;
+    v jsonb;
+    t text;
+    lim integer;
+    u text[];
+    n numeric;
+BEGIN
+    IF p IS NULL OR jsonb_typeof(p) IS DISTINCT FROM 'object'
+       OR octet_length(p::text) > 65536 THEN RETURN false; END IF;
+    IF EXISTS (SELECT 1 FROM jsonb_object_keys(p) AS x
+      WHERE x NOT IN ('source_platform','source_event_id','source_url','title',
+        'description','organizer','categories_json','topics_json','formats_json',
+        'ticket_tiers_json','price_cents','currency','attendee_count','capacity',
+        'starts_at','ends_at','timezone','location_type','location_json','cover_image',
+        'lifecycle','replaces_source_event_ids'))
+    THEN RETURN false; END IF;
+    FOREACH k IN ARRAY ARRAY['source_platform','source_event_id','source_url','title']
+    LOOP
+      IF jsonb_typeof(p->k) IS DISTINCT FROM 'string' THEN RETURN false; END IF;
+    END LOOP;
+    IF (p->>'source_platform') !~ '^[a-z][a-z0-9_]{0,39}$'
+       OR length(p->>'source_event_id') NOT BETWEEN 1 AND 256
+       OR length(p->>'title') NOT BETWEEN 1 AND 512
+       OR btrim(p->>'title') = '' THEN RETURN false; END IF;
+
+    -- ASCII DNS names and IPv4 hosts, optional port, and URI path/query/fragment.
+    -- No userinfo, whitespace, backslashes, or malformed percent escapes.
+    FOREACH k IN ARRAY ARRAY['source_url','cover_image'] LOOP
+      IF NOT p ? k OR (k = 'cover_image' AND p->k = 'null'::jsonb) THEN CONTINUE; END IF;
+      IF jsonb_typeof(p->k) IS DISTINCT FROM 'string' THEN RETURN false; END IF;
+      t := p->>k;
+      IF length(t) > 2048 OR length(t) - length(replace(t, '#', '')) > 1
+         OR t ~ '[[:space:][:cntrl:]]' OR strpos(t, chr(92)) > 0 OR t ~ '%([^0-9A-Fa-f]|$)'
+         OR t ~ '%[0-9A-Fa-f]([^0-9A-Fa-f]|$)' THEN RETURN false; END IF;
+      u := regexp_match(t, '^https://([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:[.][A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)(?::([0-9]{1,5}))?(?:[/?#][A-Za-z0-9._~!$&''()*+,;=:@/?#%_-]*)?$');
+      IF u IS NULL OR length(u[1]) > 253 OR
+         (u[2] IS NOT NULL AND u[2]::integer NOT BETWEEN 1 AND 65535)
+      THEN RETURN false; END IF;
+    END LOOP;
+    FOREACH k IN ARRAY ARRAY['description','organizer','timezone','location_type','currency']
+    LOOP
+      IF NOT p ? k THEN CONTINUE; END IF;
+      IF p->k = 'null'::jsonb AND k <> 'description' THEN CONTINUE; END IF;
+      lim := CASE k WHEN 'description' THEN 60000 WHEN 'organizer' THEN 512
+                    WHEN 'timezone' THEN 128 WHEN 'location_type' THEN 64 ELSE 3 END;
+      IF jsonb_typeof(p->k) IS DISTINCT FROM 'string' OR length(p->>k) > lim
+         OR (k = 'currency' AND (p->>k) !~ '^[A-Z]{3}$')
+      THEN RETURN false; END IF;
+    END LOOP;
+    IF p ? 'lifecycle' AND (jsonb_typeof(p->'lifecycle') IS DISTINCT FROM 'string'
+        OR p->>'lifecycle' NOT IN ('hidden','published')) THEN RETURN false; END IF;
+    FOREACH k IN ARRAY ARRAY['price_cents','attendee_count','capacity'] LOOP
+      IF NOT p ? k OR p->k = 'null'::jsonb THEN CONTINUE; END IF;
+      IF jsonb_typeof(p->k) IS DISTINCT FROM 'number' THEN RETURN false; END IF;
+      n := (p->>k)::numeric;
+      IF n <> trunc(n) OR n NOT BETWEEN 0 AND 2147483647 THEN RETURN false; END IF;
+    END LOOP;
+    FOREACH k IN ARRAY ARRAY['starts_at','ends_at'] LOOP
+      IF NOT p ? k OR p->k = 'null'::jsonb THEN CONTINUE; END IF;
+      IF jsonb_typeof(p->k) IS DISTINCT FROM 'string' OR length(p->>k) > 64
+         OR (p->>k) !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]+)?(Z|[+-](0[0-9]|1[0-5]):[0-5][0-9])$'
+      THEN RETURN false; END IF;
+      PERFORM (p->>k)::timestamptz;
+    END LOOP;
+    FOREACH k IN ARRAY ARRAY['categories_json','topics_json','formats_json',
+                              'ticket_tiers_json','replaces_source_event_ids'] LOOP
+      IF NOT p ? k AND k <> 'categories_json' THEN CONTINUE; END IF;
+      IF jsonb_typeof(p->k) IS DISTINCT FROM 'array' THEN RETURN false; END IF;
+      lim := CASE k WHEN 'categories_json' THEN 5 WHEN 'ticket_tiers_json' THEN 100
+                    WHEN 'replaces_source_event_ids' THEN 100 ELSE 50 END;
+      IF jsonb_array_length(p->k) > lim OR
+         (k = 'categories_json' AND jsonb_array_length(p->k) = 0)
+      THEN RETURN false; END IF;
+      IF k = 'ticket_tiers_json' THEN
+        IF EXISTS (SELECT 1 FROM jsonb_array_elements(p->k) AS e
+                   WHERE jsonb_typeof(e) <> 'object') THEN RETURN false; END IF;
+      ELSE
+        lim := CASE k WHEN 'replaces_source_event_ids' THEN 256 ELSE 128 END;
+        IF EXISTS (SELECT 1 FROM jsonb_array_elements(p->k) AS e
+          WHERE jsonb_typeof(e) <> 'string' OR length(e #>> '{}') > lim
+            OR (k IN ('categories_json','replaces_source_event_ids') AND length(e #>> '{}') = 0))
+        THEN RETURN false; END IF;
+        IF k IN ('categories_json','replaces_source_event_ids') AND
+           (SELECT count(*) <> count(DISTINCT e) FROM jsonb_array_elements(p->k) AS e)
+        THEN RETURN false; END IF;
+      END IF;
+    END LOOP;
+    IF p ? 'location_json' AND jsonb_typeof(p->'location_json') IS DISTINCT FROM 'object'
+    THEN RETURN false; END IF;
+    -- Match the adapter's depth, node and numeric bounds, counting object keys.
+    IF EXISTS (
+      WITH RECURSIVE tree(value, depth) AS (
+          SELECT jsonb_build_object('record', p), 0
+        UNION ALL
+        SELECT child.value, tree.depth + 1 FROM tree
+        CROSS JOIN LATERAL (
+          SELECT value FROM jsonb_each(CASE WHEN jsonb_typeof(tree.value) = 'object'
+                                              THEN tree.value ELSE '{}'::jsonb END)
+          UNION ALL
+          SELECT to_jsonb(key) FROM jsonb_each(CASE WHEN jsonb_typeof(tree.value) = 'object'
+                                                   THEN tree.value ELSE '{}'::jsonb END)
+          UNION ALL
+          SELECT value FROM jsonb_array_elements(CASE WHEN jsonb_typeof(tree.value) = 'array'
+                                                       THEN tree.value ELSE '[]'::jsonb END)
+        ) AS child WHERE tree.depth <= 20
+      )
+      SELECT 1 FROM tree HAVING count(*) > 4096 OR max(depth) > 20
+        OR bool_or(CASE WHEN jsonb_typeof(value) = 'number' THEN
+          abs((value #>> '{}')::numeric) > 1e308::numeric OR
+          (trunc((value #>> '{}')::numeric) = (value #>> '{}')::numeric
+           AND abs((value #>> '{}')::numeric) > 9007199254740991)
+          ELSE false END)
+    ) THEN RETURN false; END IF;
+    RETURN true;
+EXCEPTION WHEN data_exception THEN
+    RETURN false;
+END;
+$$;
+REVOKE ALL ON FUNCTION orcheo_event_store.valid_listing(jsonb) FROM PUBLIC;
+
 CREATE OR REPLACE FUNCTION orcheo_event_store.upsert_listing(p jsonb)
 RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER
@@ -38,6 +165,9 @@ DECLARE
     allowed_published boolean;
     stale_ids text[] := ARRAY[]::text[];
 BEGIN
+    IF NOT orcheo_event_store.valid_listing(p) THEN
+      RAISE EXCEPTION 'invalid listing' USING ERRCODE = '22023';
+    END IF;
     IF p IS NULL OR jsonb_typeof(p) <> 'object' OR octet_length(p::text) > 65536
        OR EXISTS (SELECT 1 FROM jsonb_object_keys(p) AS k WHERE k NOT IN (
           'source_platform','source_event_id','source_url','title','description',
@@ -161,9 +291,9 @@ BEGIN
       p->>'title', coalesce(p->>'description',''), p->>'organizer',
       p->'categories_json'->>0, p->'categories_json',
       coalesce(p->'topics_json','[]'::jsonb), coalesce(p->'formats_json','[]'::jsonb),
-      coalesce(p->'ticket_tiers_json','[]'::jsonb), (p->>'price_cents')::integer,
-      coalesce(p->>'currency','EUR'), (p->>'attendee_count')::integer,
-      (p->>'capacity')::integer, (p->>'starts_at')::timestamptz,
+      coalesce(p->'ticket_tiers_json','[]'::jsonb), (p->>'price_cents')::numeric::integer,
+      coalesce(p->>'currency','EUR'), (p->>'attendee_count')::numeric::integer,
+      (p->>'capacity')::numeric::integer, (p->>'starts_at')::timestamptz,
       (p->>'ends_at')::timestamptz, coalesce(p->>'timezone','Europe/Amsterdam'),
       coalesce(p->>'location_type','unspecified'),
       coalesce(p->'location_json','{}'::jsonb), p->>'cover_image',

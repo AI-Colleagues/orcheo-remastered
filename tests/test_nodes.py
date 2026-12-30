@@ -29,10 +29,11 @@ def test_rejects_unsupported_nodes_without_running(body):
 def test_isolated_guest_limits_and_no_shared_state():
     assert guest("marker = 1\nprint(marker)") == "1\n"
     assert guest("print('marker' in globals())") == "False\n"
-    for code in ("while True: pass", "print('x' * 100000)"):
+    for code, expected in (("while True: pass", "NODE_LIMIT"),
+                           ("print('x' * 100000)", "NODE_OUTPUT_LIMIT")):
         with pytest.raises(Diagnostic) as exc:
             guest(code)
-        assert exc.value.data["code"] == "NODE_LIMIT"
+        assert exc.value.data["code"] == expected
     with pytest.raises(Diagnostic) as exc:
         guest("raise Exception('private guest output')")
     assert "private" not in str(exc.value.data)
@@ -157,11 +158,26 @@ def test_malformed_guest_output_is_rejected(monkeypatch):
     from orcheo import nodes
 
     function = spec("@node\ndef f(x: int) -> int:\n    return x")
-    for output in ("private traceback", '{"result": 1}\nextra', '{"other": 1}'):
+    for output in ("private traceback", '{"result": 1}\nextra', '{"other": 1}',
+                   '{"result": 1, "result": 2}', '{"result": NaN}',
+                   r'{"result": "\ud800"}'):
         monkeypatch.setattr(nodes, "guest", lambda _code: output)
         with pytest.raises(Diagnostic) as exc:
             nodes.invoke(function, {"x": 1})
         assert exc.value.data == {"code": "NODE_INVALID_RESULT"}
+
+
+def test_nested_unicode_round_trip_and_output_budget():
+    function = spec("@node\ndef f(value: dict) -> dict:\n    return value")
+    data = {"日本語😀": ["café", {"العربية": "𐐷 👩🏽‍💻\n\\\""}], "é": None}
+    assert invoke(function, {"value": data}) == data
+    assert invoke(function, {"value": {"text": "😀" * 1000}}) == {"text": "😀" * 1000}
+    with pytest.raises(Diagnostic) as exc:
+        invoke(function, {"value": {"text": "x" * (2 * 1024 * 1024)}})
+    assert exc.value.data == {"code": "NODE_LIMIT"}
+    with pytest.raises(Diagnostic) as exc:
+        invoke(function, {"value": {"text": "\ud800"}})
+    assert exc.value.data == {"code": "NODE_INVALID_RESULT"}
 
 
 def test_stored_node_cannot_bypass_ast_validation():

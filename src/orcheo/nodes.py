@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import base64
 import copy
 import hashlib
 import importlib.metadata
@@ -14,7 +15,7 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
-from .core import Diagnostic, canonical, digest, exceeds
+from .core import Diagnostic, canonical, digest, exceeds, parse_json
 
 MICROPYTHON_VERSION = "0.1a2"
 WASMTIME_VERSION = "51.0.0"
@@ -179,7 +180,9 @@ def guest(code):
             raise Diagnostic("NODE_LIMIT") from None
     except OSError:
         raise Diagnostic("NODE_FAILED") from None
-    if proc.returncode in (73, -signal.SIGXCPU) or len(out) > MAX_OUTPUT:
+    if proc.returncode == 75 or len(out) > MAX_OUTPUT:
+        raise Diagnostic("NODE_OUTPUT_LIMIT")
+    if proc.returncode in (73, -signal.SIGXCPU):
         raise Diagnostic("NODE_LIMIT")
     if proc.returncode != 0:
         raise Diagnostic("NODE_FAILED")
@@ -193,16 +196,21 @@ def invoke(spec, args):
     if spec["runtime"] != provenance() or digest({k: v for k, v in spec.items() if k != "digest"}) != spec["digest"]:
         raise Diagnostic("NODE_RUNTIME_MISMATCH")
     validate_spec(canonical(spec))
-    if exceeds(args):
-        raise Diagnostic("NODE_LIMIT")
-    payload = json.dumps(args, ensure_ascii=True, allow_nan=False)
+    try:
+        if exceeds(args):
+            raise Diagnostic("NODE_LIMIT")
+        # MicroPython's JSON decoder does not combine escaped surrogate pairs.
+        # Transport UTF-8 as ASCII so it sees actual Unicode characters.
+        payload = base64.b64encode(canonical(args)).decode("ascii")
+    except (ValueError, TypeError, RecursionError):
+        raise Diagnostic("NODE_INVALID_RESULT") from None
     code = (
-        spec["source"] + "\nimport json\n"
-        + f"_value = {spec['name']}(**json.loads({payload!r}))\n"
+        spec["source"] + "\nimport json, binascii\n"
+        + f"_value = {spec['name']}(**json.loads(binascii.a2b_base64({payload!r}).decode('utf-8')))\n"
         + "print(json.dumps({'result': _value}))\n"
     )
     try:
-        value = json.loads(guest(code))
+        value = parse_json(guest(code))
         if not isinstance(value, dict) or set(value) != {"result"}:
             raise ValueError
         canonical(value)

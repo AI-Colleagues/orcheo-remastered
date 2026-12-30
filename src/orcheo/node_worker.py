@@ -72,7 +72,7 @@ def main():
         def capture(target, data):
             if len(stdout) + len(stderr) + len(data) > MAX_OUTPUT:
                 # Stop the instance at the write boundary, before buffering.
-                os._exit(73)
+                os._exit(75)
             target.extend(data)
 
         wasi = WasiConfig()

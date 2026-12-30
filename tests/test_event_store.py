@@ -17,7 +17,7 @@ from orcheo import event_store
 
 
 def listing(**changes):
-    return {"source_platform": "luma", "source_event_id": "event-1",
+    return {"source_platform": "example_source", "source_event_id": "event-1",
             "source_url": "https://example.org/event", "title": "Synthetic event",
             "categories_json": ["Technology"], **changes}
 
@@ -103,57 +103,51 @@ def store_db():
                 conn.execute("CREATE ROLE event_writer LOGIN")
                 conn.execute("GRANT USAGE ON SCHEMA orcheo_event_store TO event_writer")
                 conn.execute("GRANT EXECUTE ON FUNCTION orcheo_event_store.upsert_listing(jsonb) TO event_writer")
-                conn.execute("INSERT INTO orcheo_event_store.writer_scope VALUES ('event_writer','luma',true)")
-                conn.execute("INSERT INTO orcheo_event_store.allowed_category VALUES ('event_writer','luma','Technology')")
+                conn.execute("INSERT INTO orcheo_event_store.writer_scope VALUES ('event_writer','example_source',true,true)")
+                conn.execute("INSERT INTO orcheo_event_store.allowed_category VALUES ('event_writer','example_source','Technology')")
                 conn.execute("CREATE ROLE limited_writer LOGIN")
                 conn.execute("GRANT USAGE ON SCHEMA orcheo_event_store TO limited_writer")
                 conn.execute("GRANT EXECUTE ON FUNCTION orcheo_event_store.upsert_listing(jsonb) TO limited_writer")
-                conn.execute("INSERT INTO orcheo_event_store.writer_scope VALUES ('limited_writer','luma',false)")
-                conn.execute("INSERT INTO orcheo_event_store.allowed_category VALUES ('limited_writer','luma','Technology')")
+                conn.execute("INSERT INTO orcheo_event_store.writer_scope VALUES ('limited_writer','example_source',false,true)")
+                conn.execute("INSERT INTO orcheo_event_store.allowed_category VALUES ('limited_writer','example_source','Technology')")
             yield admin, make_conninfo(admin, user="event_writer")
         finally:
             run("pg_ctl", "-D", str(data), "-m", "fast", "-w", "stop")
 
 
-def test_scoped_transaction_and_reconciliation(store_db):
+def test_scoped_transaction_and_publication(store_db):
     admin, writer = store_db
-
-    def put(record):
-        return event_store.upsert(writer, record)
-
-    first = put(listing())
+    first = event_store.upsert(writer, listing())
     assert first["inserted"] and "private_column" not in first["record"]
-    adopted = put(listing(source_event_id="new-id", price_cents=None,
-                          replaces_source_event_ids=["event-1"]))
-    assert not adopted["inserted"]
-    assert adopted["record"]["id"] == first["record"]["id"]
-    assert adopted["record"]["price_cents"] is None
+    updated = event_store.upsert(writer, listing(title="Updated", price_cents=None))
+    assert not updated["inserted"] and updated["record"]["id"] == first["record"]["id"]
+    assert updated["record"]["price_cents"] is None
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
-        put(listing(source_platform="other"))
+        event_store.upsert(writer, listing(source_platform="other"))
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
-        put(listing(categories_json=["Unapproved"]))
+        event_store.upsert(writer, listing(categories_json=["Unapproved"]))
     with psycopg.connect(writer) as conn:
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             conn.execute("SELECT * FROM public.external_events")
-    published = put(listing(source_event_id="new-id", lifecycle="published"))
+    published = event_store.upsert(writer, listing(lifecycle="published"))
     assert published["record"]["lifecycle"] == "published"
     with psycopg.connect(admin) as conn:
         conn.execute("UPDATE public.external_events SET lifecycle='pending_review' WHERE id=%s",
                      (published["record"]["id"],))
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
-        put(listing(source_event_id="new-id", title="Changed"))
-    with pytest.raises(psycopg.errors.UniqueViolation):
-        put(listing(source_event_id="another-id", replaces_source_event_ids=["new-id"]))
+        event_store.upsert(writer, listing(title="Changed"))
     with psycopg.connect(admin) as conn:
         assert conn.execute("SELECT count(*) FROM public.external_events").fetchone()[0] == 1
 
 
 def test_sql_rejects_extra_fields(store_db):
     _, writer = store_db
-    with psycopg.connect(writer) as conn:
-        with pytest.raises(psycopg.errors.InvalidParameterValue):
-            conn.execute("SELECT orcheo_event_store.upsert_listing(%s)",
-                         (Jsonb(listing(sql="not accepted")),))
+    with psycopg.connect(writer, autocommit=True) as conn:
+        for extra in ({"sql": "not accepted"}, {"replaces_source_event_ids": ["old"]}):
+            record = listing(**extra)
+            assert not event_store.valid({"record": record})
+            with pytest.raises(psycopg.errors.InvalidParameterValue):
+                conn.execute("SELECT orcheo_event_store.upsert_listing(%s)", (Jsonb(record),))
 
 
 def test_concurrent_upserts(store_db):
@@ -165,157 +159,62 @@ def test_concurrent_upserts(store_db):
     assert len({r["record"]["id"] for r in results}) == 1
 
 
-def test_recurring_events_with_same_url_are_distinct(store_db):
+def test_distinct_ids_with_same_url_are_never_reconciled(store_db):
     _, writer = store_db
-    first = event_store.upsert(writer, listing(source_event_id="occurrence-1",
-                                               source_url="https://example.org/series"))
-    second = event_store.upsert(writer, listing(source_event_id="occurrence-2",
-                                                source_url="https://example.org/series"))
+    first = event_store.upsert(writer, listing(source_event_id="occurrence-1"))
+    second = event_store.upsert(writer, listing(source_event_id="occurrence-2"))
     assert first["inserted"] and second["inserted"]
     assert first["record"]["id"] != second["record"]["id"]
-    with pytest.raises(psycopg.errors.UniqueViolation):
-        event_store.upsert(writer, listing(source_event_id="other",
-            source_url="https://example.org/different", replaces_source_event_ids=["occurrence-1"]))
-
-
-def test_reconciliation_and_publication_permission(store_db):
-    admin, writer = store_db
-    url = "https://example.org/reconcile"
-    old = event_store.upsert(writer, listing(source_event_id="stale", source_url=url))
-    current = event_store.upsert(writer, listing(source_event_id="current", source_url=url,
-                                                lifecycle="published"))
-    with psycopg.connect(admin) as conn:
-        conn.execute("UPDATE public.external_events SET lifecycle='cancelled' WHERE id=%s",
-                     (old["record"]["id"],))
-    result = event_store.upsert(writer, listing(source_event_id="current", source_url=url,
-                                               replaces_source_event_ids=["stale"]))
-    assert result["record"]["id"] == current["record"]["id"]
-    assert result["record"]["lifecycle"] == "published"
-    with psycopg.connect(admin) as conn:
-        assert conn.execute("SELECT lifecycle FROM public.external_events WHERE id=%s",
-                            (old["record"]["id"],)).fetchone()[0] == "hidden"
-    limited = make_conninfo(admin, user="limited_writer")
-    with pytest.raises(psycopg.errors.InsufficientPrivilege):
-        event_store.upsert(limited, listing(source_event_id="current", source_url=url,
-                                           lifecycle="published"))
-    with pytest.raises(psycopg.errors.InsufficientPrivilege):
-        event_store.upsert(limited, listing(source_event_id="current", source_url=url,
-                                            title="Unauthorized change"))
 
 
 def test_existing_categories_are_authorized_before_changes(store_db):
     admin, writer = store_db
-    url = "https://example.org/cross-scope"
-    other = event_store.upsert(writer, listing(source_event_id="other-scope", source_url=url))
+    original = event_store.upsert(writer, listing(source_event_id="other-scope"))
     with psycopg.connect(admin) as conn:
         conn.execute("UPDATE public.external_events SET categories_json=%s WHERE id=%s",
-                     (Jsonb(["Technology", "Private category"]), other["record"]["id"]))
+                     (Jsonb(["Technology", "Private category"]), original["record"]["id"]))
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
-        event_store.upsert(writer, listing(source_event_id="other-scope", source_url=url,
-                                           title="Attempted overwrite"))
-    with pytest.raises(psycopg.errors.InsufficientPrivilege):
-        event_store.upsert(writer, listing(source_event_id="replacement", source_url=url,
-                                           replaces_source_event_ids=["other-scope"]))
-    with psycopg.connect(admin) as conn:
-        row = conn.execute("SELECT title, source_event_id FROM public.external_events WHERE id=%s",
-                           (other["record"]["id"],)).fetchone()
-        assert row == ("Synthetic event", "other-scope")
-        assert conn.execute("SELECT count(*) FROM public.external_events WHERE source_url=%s",
-                            (url,)).fetchone()[0] == 1
-
-
-def test_protected_target_cannot_retire_other_rows(store_db):
-    admin, writer = store_db
-    url = "https://example.org/protected"
-    target = event_store.upsert(writer, listing(source_event_id="protected", source_url=url))
-    stale = event_store.upsert(writer, listing(source_event_id="stale-protected", source_url=url))
-    with psycopg.connect(admin) as conn:
-        conn.execute("UPDATE public.external_events SET lifecycle='pending_review' WHERE id=%s",
-                     (target["record"]["id"],))
-        conn.execute("UPDATE public.external_events SET lifecycle='cancelled' WHERE id=%s",
-                     (stale["record"]["id"],))
-    with pytest.raises(psycopg.errors.InsufficientPrivilege):
-        event_store.upsert(writer, listing(source_event_id="protected", source_url=url,
-                                            replaces_source_event_ids=["stale-protected"]))
-    with psycopg.connect(admin) as conn:
-        assert conn.execute("SELECT lifecycle FROM public.external_events WHERE id=%s",
-                            (stale["record"]["id"],)).fetchone()[0] == "cancelled"
-
-
-def test_luma_adoption_replays_with_missing_and_present_ids(store_db):
-    admin, writer = store_db
-    url = "https://example.org/replay"
-    first = event_store.upsert(writer, listing(source_event_id="replay-old-1", source_url=url))
-    second = event_store.upsert(writer, listing(source_event_id="replay-old-2", source_url=url))
-    record = listing(source_event_id="replay-new", source_url=url,
-                     replaces_source_event_ids=["replay-old-1", "replay-old-2"])
-    adopted = event_store.upsert(writer, record)
-    assert adopted["record"]["id"] == first["record"]["id"]
-    record["replaces_source_event_ids"].append("missing")
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        results = list(pool.map(lambda _: event_store.upsert(writer, record), range(12)))
-    assert all(not r["inserted"] and r["record"]["id"] == first["record"]["id"]
-               for r in results)
-    with psycopg.connect(admin) as conn:
-        assert conn.execute("SELECT lifecycle FROM public.external_events WHERE id=%s",
-                            (second["record"]["id"],)).fetchone()[0] == "hidden"
-        assert conn.execute("SELECT count(*) FROM public.external_events WHERE source_url=%s",
-                            (url,)).fetchone()[0] == 2
-
-
-def test_luma_first_adoption_rejects_missing_replacements(store_db):
-    admin, writer = store_db
-    url = "https://example.org/missing-replacement"
-    old = event_store.upsert(writer, listing(source_event_id="missing-old", source_url=url))
-    for replacements in (["absent"], ["missing-old", "absent"]):
-        with pytest.raises(psycopg.errors.UniqueViolation):
-            event_store.upsert(writer, listing(source_event_id="missing-new", source_url=url,
-                replaces_source_event_ids=replacements))
-    with psycopg.connect(admin) as conn:
-        assert conn.execute("SELECT source_event_id FROM public.external_events WHERE id=%s",
-                            (old["record"]["id"],)).fetchone()[0] == "missing-old"
-        assert conn.execute("SELECT count(*) FROM public.external_events WHERE source_url=%s",
-                            (url,)).fetchone()[0] == 1
-
-
-@pytest.mark.parametrize("protected", ["published", "pending_review", "category"])
-def test_luma_replay_rejects_protected_or_conflicting_rows(store_db, protected):
-    admin, writer = store_db
-    url = "https://example.org/replay-" + protected
-    old_id = "old-" + protected
-    target_id = "target-" + protected
-    old = event_store.upsert(writer, listing(source_event_id=old_id, source_url=url))
-    target = event_store.upsert(writer, listing(source_event_id=target_id, source_url=url))
-    with psycopg.connect(admin) as conn:
-        if protected == "category":
-            conn.execute("UPDATE public.external_events SET categories_json=%s WHERE id=%s",
-                         (Jsonb(["Private"]), old["record"]["id"]))
-        else:
-            conn.execute("UPDATE public.external_events SET lifecycle=%s WHERE id=%s",
-                         (protected, old["record"]["id"]))
-    with pytest.raises((psycopg.errors.UniqueViolation, psycopg.errors.InsufficientPrivilege)):
-        event_store.upsert(writer, listing(source_event_id=target_id, source_url=url,
-            title="Must not change", replaces_source_event_ids=["absent", old_id]))
+        event_store.upsert(writer, listing(source_event_id="other-scope", title="Changed"))
     with psycopg.connect(admin) as conn:
         assert conn.execute("SELECT title FROM public.external_events WHERE id=%s",
-                            (target["record"]["id"],)).fetchone()[0] == "Synthetic event"
+                            (original["record"]["id"],)).fetchone()[0] == "Synthetic event"
 
 
-def test_luma_replay_rejects_conflicting_urls_atomically(store_db):
+def test_publication_and_rights_require_explicit_permission(store_db):
     admin, writer = store_db
-    url = "https://example.org/replay-conflict"
-    old = event_store.upsert(writer, listing(source_event_id="conflict-old", source_url=url))
-    event_store.upsert(writer, listing(source_event_id="conflict-other",
-                                     source_url="https://example.org/other"))
-    with pytest.raises(psycopg.errors.UniqueViolation):
-        event_store.upsert(writer, listing(source_event_id="conflict-new", source_url=url,
-            replaces_source_event_ids=["missing", "conflict-old", "conflict-other"]))
-    with pytest.raises(psycopg.errors.UniqueViolation):
-        event_store.upsert(writer, listing(source_event_id="conflict-other", source_url=url,
-            replaces_source_event_ids=["missing", "conflict-old"]))
+    limited = make_conninfo(admin, user="limited_writer")
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        event_store.upsert(limited, listing(source_event_id="permission", lifecycle="published"))
     with psycopg.connect(admin) as conn:
-        assert conn.execute("SELECT source_event_id FROM public.external_events WHERE id=%s",
-                            (old["record"]["id"],)).fetchone()[0] == "conflict-old"
+        conn.execute("UPDATE orcheo_event_store.writer_scope SET rights_verified=false "
+                     "WHERE login_name='event_writer'")
+    try:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            event_store.upsert(writer, listing(source_event_id="rights-denied"))
+        with psycopg.connect(admin) as conn:
+            assert conn.execute("SELECT count(*) FROM public.external_events "
+                                "WHERE source_event_id='rights-denied'").fetchone()[0] == 0
+    finally:
+        with psycopg.connect(admin) as conn:
+            conn.execute("UPDATE orcheo_event_store.writer_scope SET rights_verified=true "
+                         "WHERE login_name='event_writer'")
+
+
+def test_new_source_scope_defaults_to_no_rights(store_db):
+    admin, writer = store_db
+    with psycopg.connect(admin) as conn:
+        conn.execute("INSERT INTO orcheo_event_store.writer_scope "
+                     "(login_name, source_platform) VALUES ('event_writer', 'unverified')")
+        conn.execute("INSERT INTO orcheo_event_store.allowed_category "
+                     "VALUES ('event_writer', 'unverified', 'Technology')")
+    record = listing(source_platform="unverified", source_event_id="rights-default")
+    with psycopg.connect(writer) as conn:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("SELECT orcheo_event_store.upsert_listing(%s)", (Jsonb(record),))
+    with psycopg.connect(admin) as conn:
+        conn.execute("UPDATE orcheo_event_store.writer_scope SET rights_verified=true "
+                     "WHERE login_name='event_writer' AND source_platform='unverified'")
+    assert event_store.upsert(writer, record)["inserted"]
 
 
 def test_orcheo_remote_client(store_db):
@@ -359,3 +258,83 @@ def test_orcheo_remote_client(store_db):
         server.should_exit = True
         thread.join(timeout=10)
         sock.close()
+
+
+def test_restricted_login_rejects_invalid_contract_without_mutation(store_db):
+    admin, writer = store_db
+    original = event_store.upsert(writer, listing(source_event_id="validation"))
+    bad = [
+        {"description": None}, {"description": "x" * 60001},
+        {"organizer": 42}, {"currency": "eur"}, {"price_cents": -1},
+        {"capacity": 2147483648}, {"attendee_count": "3"},
+        {"categories_json": ["Technology", "Technology"]},
+        {"categories_json": ["   "]}, {"source_platform": "example_source\n"},
+        {"categories_json": [None]}, {"topics_json": [1]},
+        {"formats_json": ["x" * 129]}, {"ticket_tiers_json": ["free"]},
+        {"location_json": None}, {"location_json": {"n": 9007199254740992}},
+        {"starts_at": "yesterday"}, {"starts_at": "2026-02-31T12:00:00Z"},
+        {"starts_at": "2026-12-30T24:00:00Z"},
+        {"starts_at": "2026-12-30T23:59:60Z"},
+        {"ends_at": "2026-12-30T12:00:00+16:00"},
+        {"ends_at": "2026-12-30T12:00:00+00:60"},
+        {"lifecycle": None}, {"cover_image": "http://example.org"},
+        {"source_url": "https://user:pass@example.org"},
+        {"source_url": "https://example.org:99999"},
+        {"source_url": "https://example.org/%zz"},
+        {"source_url": "https://example.org/a b"},
+        {"source_url": "https://example.org/a#b#c"},
+        {"source_url": "https://example.org\\evil"},
+        {"replaces_source_event_ids": [None]},
+        {"replaces_source_event_ids": ["validation"]},
+    ]
+    nested = {}
+    for _ in range(22):
+        nested = {"nested": nested}
+    bad.append({"location_json": nested})
+    with psycopg.connect(writer, autocommit=True) as conn:
+        for changes in bad:
+            record = listing(source_event_id="validation", **changes)
+            assert not event_store.valid({"record": record}), changes
+            with pytest.raises(psycopg.errors.InvalidParameterValue):
+                conn.execute("SELECT orcheo_event_store.upsert_listing(%s)", (Jsonb(record),))
+    with psycopg.connect(admin) as conn:
+        assert conn.execute("SELECT title, source_url FROM public.external_events WHERE id=%s",
+                            (original["record"]["id"],)).fetchone() == (
+                                "Synthetic event", "https://example.org/event")
+
+
+def test_restricted_login_valid_boundaries(store_db):
+    _, writer = store_db
+    record = listing(source_event_id="v" * 256, title="t" * 512, organizer=None,
+                     price_cents=2147483647, capacity=0, attendee_count=None,
+                     currency=None, starts_at="2026-12-30T12:00:00Z",
+                     ends_at="2026-12-30T12:00:00+15:59",
+                     location_json={"nested": [None, True, 1, {"x": "y"}]},
+                     cover_image="https://example.org/image%20one")
+    assert event_store.valid({"record": record})
+    with psycopg.connect(writer) as conn:
+        result = conn.execute("SELECT orcheo_event_store.upsert_listing(%s)",
+                              (Jsonb(record),)).fetchone()[0]
+    assert result["record"]["price_cents"] == 2147483647
+    assert result["record"]["attendee_count"] is None
+
+
+def test_restricted_login_matches_nested_and_numeric_size_limits(store_db):
+    _, writer = store_db
+    cases = []
+    for depth in range(15, 23):
+        nested = {}
+        for _ in range(depth):
+            nested = {"n": nested}
+        cases.append((listing(source_event_id=f"depth-{depth}", location_json=nested), depth <= 18))
+    for count in (180, 220):
+        cases.append((listing(source_event_id=f"size-{count}",
+                              location_json={"xs": [1e-300] * count}), count == 180))
+    with psycopg.connect(writer, autocommit=True) as conn:
+        for record, expected in cases:
+            assert event_store.valid({"record": record}) is expected
+            if expected:
+                conn.execute("SELECT orcheo_event_store.upsert_listing(%s)", (Jsonb(record),))
+            else:
+                with pytest.raises(psycopg.errors.InvalidParameterValue):
+                    conn.execute("SELECT orcheo_event_store.upsert_listing(%s)", (Jsonb(record),))

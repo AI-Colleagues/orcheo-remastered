@@ -1106,16 +1106,30 @@ The optional adapter writes to an existing `public.external_events` table.
 Before installation, verify its columns and types against
 [`event_store.sql`](sql/event_store.sql), including the unique constraint on
 `(source_platform, source_event_id)`, ID generation and any triggers. Review
-the lifecycle rules and backups with the database owner. All writers that
-reconcile Luma URLs must acquire the same advisory lock as the function.
-Installation is a separate operator change; workflows cannot install it.
-For Luma, supply `replaces_source_event_ids` only when discovery proves the
-IDs are obsolete. Recurring occurrences may share a URL. A replay may include
-IDs already renamed by adoption. Missing IDs are ignored only if the canonical
-row exists at the same URL. First adoption requires every replacement to exist.
-Existing replacement IDs must share the supplied URL. The
-function rejects protected replacements and unauthorized rows. Omit the field
-when evidence is incomplete and investigate separately.
+the lifecycle rules and backups with the database owner.
+Installation is a separate operator change; workflows cannot install it. The SQL function
+validates direct calls as well as MCP requests. Supply HTTPS URLs with an
+ASCII host and no credentials, and use the documented field types and bounds.
+Invalid records are rejected before any changes. Reinstall the reviewed SQL
+when upgrading the validator, retaining the restricted grants.
+The 64 KiB limit counts the PostgreSQL JSONB text representation, including
+expanded numbers. Timestamps require offsets no greater than 15:59 and
+seconds from 00 to 59.
+The adapter accepts supplied listings only. It has no discovery, scraping,
+image download or cross-ID reconciliation capability. Different IDs remain
+separate even if their URLs match. Remove any use of
+`replaces_source_event_ids` before upgrading.
+
+Before enabling a source scope, verify that the organization has permission
+to collect, store and publish the intended fields and images, including any
+personal data. Record the evidence and its limits in the operator's approval
+process. Set `rights_verified` to true only for the reviewed login and source
+scope. This is an operator attestation and cannot establish the origin or
+licensing of individual records. Revoke the flag when permission expires.
+
+Upgrading the SQL adds `rights_verified` with a false default to existing
+scopes. Plan for writes to be denied until the operator reviews and enables
+each permitted scope. Do not enable a scope solely because its data is public.
 
 Install the SQL as a trusted owner in a reviewed change. Give the function a
 non-superuser owner with only the required table privileges and appropriate
@@ -1125,6 +1139,11 @@ dedicated database login for the adapter, grant it only `USAGE` on
 `orcheo_event_store.upsert_listing(jsonb)`, and add its permitted platforms
 to `writer_scope` and categories to `allowed_category`. Set
 `allow_published` only for a login authorized to update published listings.
+The function owner needs SELECT and row-lock privileges on `writer_scope`
+(PostgreSQL requires UPDATE on at least one column for `FOR SHARE`), SELECT
+on `allowed_category`, EXECUTE on the private `valid_listing(jsonb)` helper,
+and the required privileges on `external_events`. Keep the function owner
+separate from the adapter login.
 Verify that PUBLIC grants, role memberships and default privileges do not
 permit direct table access or schema changes. The login must be the actual
 PostgreSQL `session_user`; a pooler that replaces the login is unsuitable.

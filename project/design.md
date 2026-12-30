@@ -2998,32 +2998,35 @@ The optional event store adapter exposes a single MCP write,
 `upsert_listing`, over stateless Streamable HTTP. It calls
 `orcheo_event_store.upsert_listing(jsonb)` using a dedicated database login.
 The function derives the platform scope from `session_user`, checks an
-operator-managed category allowlist and publication permission, and accepts
+operator-managed source rights confirmation, category allowlist and publication permission, and accepts
 only the fixed listing fields. It cannot execute caller supplied SQL. The
 adapter validates and bounds requests before dispatch; the database enforces
-scope independently. The returned record is restricted to public listing
+scope independently. A private SQL validator rejects unknown fields, wrong types,
+out-of-range values, duplicate categories, unsafe URLs and excessive nested
+JSON before locking or mutation. URLs use HTTPS with an ASCII host, no
+credentials, and an optional valid port. Nullable fields accept JSON null only
+where declared; omitted and null numeric values remain SQL NULL. The returned
+record is restricted to public listing
 fields and includes the insertion status.
+Timestamps require valid calendar dates, hours 00–23, seconds 00–59 and
+offsets through 15:59 in either direction. The 64 KiB record limit uses
+PostgreSQL's UTF-8 JSONB text representation, including expanded numeric
+exponents. Both validators count the surrounding `record` object for the
+depth and node limits.
+
+The function requires an explicitly verified rights flag on the caller's
+source scope. The flag defaults to false, including for existing scopes after
+an upgrade. The operator must verify the right to collect, store and publish
+the supplied fields and images before enabling it. This is an operator
+attestation, and the adapter cannot verify provenance or licensing itself.
 
 The function serializes writes per platform with a transaction advisory lock.
-It locks and checks the categories of existing target and replacement rows
-against the caller's allowlist before any mutation. A protected target is
-denied before reconciliation; a conflicting row appearing during insertion
-must pass the same checks.
-The source platform and event ID are the conflict key. For Luma, the caller
-may provide `replaces_source_event_ids` only for IDs proven obsolete. The
-function checks that existing IDs and the canonical target share the URL,
-adopts an unprotected older ID when no canonical ID exists and hides other
-specified duplicates in the same transaction. Missing replacement IDs are
-ignored only when the canonical row already exists at the same URL. First
-adoption requires all replacement IDs to exist. Replays still
-check the scope and lifecycle of every existing row and reject URL conflicts.
-A URL alone cannot
-identify stale IDs because recurring occurrences may share it. Pending review
-rows are unchanged; published rows retain their
-lifecycle and can only be updated by a login with publication permission.
-Unknown prices and attendance remain SQL NULL. All writers participating in
-URL reconciliation must use the same lock; the adapter cannot serialize
-independent writers that ignore it.
+It locks and checks the categories of an existing target against the caller's
+allowlist before mutation. A protected target is denied, and a conflicting row
+appearing during insertion must pass the same checks. The source platform and
+event ID are the conflict key. Different IDs remain distinct even when URLs
+match. The adapter does not discover, scrape, download or reconcile records
+across IDs. Unknown prices and attendance remain SQL NULL.
 
 The SQL installation targets the existing `public.external_events` contract
 and requires its unique platform and ID constraint. Installation, role grants,

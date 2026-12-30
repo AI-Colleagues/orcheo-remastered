@@ -248,9 +248,10 @@ def test_luma_adoption_replays_with_missing_and_present_ids(store_db):
     first = event_store.upsert(writer, listing(source_event_id="replay-old-1", source_url=url))
     second = event_store.upsert(writer, listing(source_event_id="replay-old-2", source_url=url))
     record = listing(source_event_id="replay-new", source_url=url,
-                     replaces_source_event_ids=["replay-old-1", "replay-old-2", "missing"])
+                     replaces_source_event_ids=["replay-old-1", "replay-old-2"])
     adopted = event_store.upsert(writer, record)
     assert adopted["record"]["id"] == first["record"]["id"]
+    record["replaces_source_event_ids"].append("missing")
     with ThreadPoolExecutor(max_workers=6) as pool:
         results = list(pool.map(lambda _: event_store.upsert(writer, record), range(12)))
     assert all(not r["inserted"] and r["record"]["id"] == first["record"]["id"]
@@ -260,6 +261,21 @@ def test_luma_adoption_replays_with_missing_and_present_ids(store_db):
                             (second["record"]["id"],)).fetchone()[0] == "hidden"
         assert conn.execute("SELECT count(*) FROM public.external_events WHERE source_url=%s",
                             (url,)).fetchone()[0] == 2
+
+
+def test_luma_first_adoption_rejects_missing_replacements(store_db):
+    admin, writer = store_db
+    url = "https://example.org/missing-replacement"
+    old = event_store.upsert(writer, listing(source_event_id="missing-old", source_url=url))
+    for replacements in (["absent"], ["missing-old", "absent"]):
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            event_store.upsert(writer, listing(source_event_id="missing-new", source_url=url,
+                replaces_source_event_ids=replacements))
+    with psycopg.connect(admin) as conn:
+        assert conn.execute("SELECT source_event_id FROM public.external_events WHERE id=%s",
+                            (old["record"]["id"],)).fetchone()[0] == "missing-old"
+        assert conn.execute("SELECT count(*) FROM public.external_events WHERE source_url=%s",
+                            (url,)).fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("protected", ["published", "pending_review", "category"])

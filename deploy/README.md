@@ -1111,8 +1111,9 @@ reconcile Luma URLs must acquire the same advisory lock as the function.
 Installation is a separate operator change; workflows cannot install it.
 For Luma, supply `replaces_source_event_ids` only when discovery proves the
 IDs are obsolete. Recurring occurrences may share a URL. A replay may include
-IDs already renamed by adoption. Missing IDs are ignored, while existing
-replacement IDs and the canonical target must share the supplied URL. The
+IDs already renamed by adoption. Missing IDs are ignored only if the canonical
+row exists at the same URL. First adoption requires every replacement to exist.
+Existing replacement IDs must share the supplied URL. The
 function rejects protected replacements and unauthorized rows. Omit the field
 when evidence is incomplete and investigate separately.
 

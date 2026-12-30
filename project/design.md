@@ -3014,7 +3014,8 @@ may provide `replaces_source_event_ids` only for IDs proven obsolete. The
 function checks that existing IDs and the canonical target share the URL,
 adopts an unprotected older ID when no canonical ID exists and hides other
 specified duplicates in the same transaction. Missing replacement IDs are
-ignored because a previous adoption may have renamed them. Replays still
+ignored only when the canonical row already exists at the same URL. First
+adoption requires all replacement IDs to exist. Replays still
 check the scope and lifecycle of every existing row and reject URL conflicts.
 A URL alone cannot
 identify stale IDs because recurring occurrences may share it. Pending review

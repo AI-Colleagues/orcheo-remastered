@@ -122,8 +122,8 @@ BEGIN
     THEN RAISE EXCEPTION 'existing listing denied' USING ERRCODE = '42501'; END IF;
     IF cardinality(stale_ids) > 0 THEN
       -- A previous adoption may have renamed a stale ID. Missing IDs are
-      -- already reconciled; every remaining ID and the target must match the
-      -- requested URL before any mutation.
+      -- already reconciled only if the canonical row exists at this URL.
+      -- A first adoption must identify every replacement explicitly.
       IF EXISTS (SELECT 1 FROM public.external_events AS e
           WHERE e.source_platform = platform AND e.source_event_id = event_id
             AND e.source_url IS DISTINCT FROM event_url)
@@ -131,6 +131,12 @@ BEGIN
           WHERE e.source_platform = platform AND e.source_event_id = ANY(stale_ids)
             AND (e.source_url IS DISTINCT FROM event_url
                  OR e.lifecycle IN ('published','pending_review')))
+         OR (NOT EXISTS (SELECT 1 FROM public.external_events AS e
+               WHERE e.source_platform = platform AND e.source_event_id = event_id
+                 AND e.source_url = event_url)
+             AND (SELECT count(*) FROM public.external_events AS e
+               WHERE e.source_platform = platform AND e.source_url = event_url
+                 AND e.source_event_id = ANY(stale_ids)) <> cardinality(stale_ids))
       THEN RAISE EXCEPTION 'replacement requires reconciliation'
            USING ERRCODE = '23505'; END IF;
       IF NOT EXISTS (SELECT 1 FROM public.external_events

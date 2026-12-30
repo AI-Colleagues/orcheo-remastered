@@ -97,6 +97,29 @@ BEGIN
     -- Serialize operations for a platform, including URL adoption. Other
     -- writers must take this lock too for reconciliation to be race free.
     PERFORM pg_advisory_xact_lock(hashtextextended('orcheo-event-store:' || platform, 0));
+    -- Authorize existing rows as well as incoming categories. Lock them before
+    -- checking so a concurrent editor cannot change their scope underneath us.
+    PERFORM e.id FROM public.external_events AS e
+      WHERE e.source_platform = platform
+        AND (e.source_event_id = event_id OR e.source_event_id = ANY(stale_ids))
+      ORDER BY e.id FOR UPDATE;
+    IF EXISTS (SELECT 1 FROM public.external_events AS e
+      WHERE e.source_platform = platform
+        AND (e.source_event_id = event_id OR e.source_event_id = ANY(stale_ids))
+        AND (jsonb_typeof(e.categories_json) IS DISTINCT FROM 'array'
+          OR e.categories_json = '[]'::jsonb
+          OR EXISTS (
+            SELECT 1 FROM jsonb_array_elements(
+              CASE WHEN jsonb_typeof(e.categories_json) = 'array'
+                   THEN e.categories_json ELSE '[]'::jsonb END) AS c
+            WHERE jsonb_typeof(c) <> 'string'
+               OR NOT EXISTS (SELECT 1 FROM orcheo_event_store.allowed_category AS a
+              WHERE a.login_name = session_user AND a.source_platform = platform
+                AND a.category = c #>> '{}'))
+          OR (e.source_event_id = event_id AND
+              (e.lifecycle = 'pending_review'
+               OR (e.lifecycle = 'published' AND NOT allowed_published)))))
+    THEN RAISE EXCEPTION 'existing listing denied' USING ERRCODE = '42501'; END IF;
     IF cardinality(stale_ids) > 0 THEN
       IF (SELECT count(*) FROM public.external_events AS e
           WHERE e.source_platform = platform AND e.source_url = event_url
@@ -162,11 +185,20 @@ BEGIN
       observed_at = now(), updated_at = now()
       WHERE target.lifecycle <> 'pending_review'
         AND (target.lifecycle <> 'published' OR allowed_published)
+        AND jsonb_typeof(target.categories_json) = 'array'
+        AND target.categories_json <> '[]'::jsonb
+        AND NOT EXISTS (
+          SELECT 1 FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof(target.categories_json) = 'array'
+                 THEN target.categories_json ELSE '[]'::jsonb END) AS c
+          WHERE jsonb_typeof(c) <> 'string'
+             OR NOT EXISTS (SELECT 1 FROM orcheo_event_store.allowed_category AS a
+            WHERE a.login_name = session_user AND a.source_platform = platform
+              AND a.category = c #>> '{}'))
     RETURNING to_jsonb(target), (xmax = 0) INTO saved, inserted;
     IF NOT FOUND THEN
-      SELECT to_jsonb(e) INTO saved FROM public.external_events AS e
-       WHERE e.source_platform = platform AND e.source_event_id = event_id;
-      inserted := false;
+      -- A conflicting row may have appeared after the initial lock check.
+      RAISE EXCEPTION 'existing listing denied' USING ERRCODE = '42501';
     END IF;
     -- Return only the public contract, even if the table gains private columns.
     SELECT jsonb_object_agg(key, value) INTO saved FROM jsonb_each(saved)

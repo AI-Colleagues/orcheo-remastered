@@ -57,13 +57,30 @@ jobs:
   # Keep the original required check name for branch protection.
   acceptance:
     if: always()
-    needs: acceptance-shards
+    needs: [acceptance-shards, event-store-tests]
     runs-on: ubuntu-latest
     steps:
       - name: Require every acceptance shard
         env:
           SHARD_RESULT: ${{ needs.acceptance-shards.result }}
-        run: test "$SHARD_RESULT" = success
+          EVENT_STORE_RESULT: ${{ needs.event-store-tests.result }}
+        run: test "$SHARD_RESULT" = success && test "$EVENT_STORE_RESULT" = success
+
+  # The event store tests start a disposable cluster as the runner user.
+  event-store-tests:
+    runs-on: ubuntu-latest
+    env:
+      ORCHEO_EVENT_STORE_TEST_PG: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PostgreSQL 17
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends postgresql-17
+          echo /usr/lib/postgresql/17/bin >> "$GITHUB_PATH"
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked --python 3.12
+      - run: uv run --locked python -I -m pytest -q tests/test_event_store.py
 
   # Physical base-backup and WAL recovery drills. Each drill starts and
   # restores its own PostgreSQL 17 cluster as the runner user, so this job

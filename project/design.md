@@ -2955,6 +2955,10 @@ scope independently. The returned record is restricted to public listing
 fields and includes the insertion status.
 
 The function serializes writes per platform with a transaction advisory lock.
+It locks and checks the categories of existing target and replacement rows
+against the caller's allowlist before any mutation. A protected target is
+denied before reconciliation; a conflicting row appearing during insertion
+must pass the same checks.
 The source platform and event ID are the conflict key. For Luma, the caller
 may provide `replaces_source_event_ids` only for IDs proven obsolete. The
 function checks that they share the URL, adopts an unprotected older ID when

@@ -18,13 +18,18 @@ or connection is enabled by this investigation.
 
 ## Transport and options
 
-Orcheo's remote HTTP transport limits a serialized request or response to
-2 MiB (`MAX_BYTES`). Its remote decoder returns structured content or text;
-non-text content blocks are not decoded as bytes. A 5 MiB part alone expands
-to 6,990,508 base64 bytes before the JSON-RPC envelope. Even the minimum
-non-final multipart part cannot pass through a base64 MCP call. Splitting it
-into smaller R2 parts violates the documented minimum. Increasing the global
-limit would also widen payload exposure and resource consumption.
+Orcheo's remote HTTP transport ordinarily limits a serialized request or
+response to 2 MiB (`MAX_BYTES`). Exact Cloudflare endpoint mode
+(`https://mcp.cloudflare.com/mcp?codemode=false`) permits a 10 MiB wire
+envelope, including SSE framing. Other limits remain unchanged. In
+particular, workflow arguments and results still have a 2 MiB application
+limit and custom-node outputs have a 64 KiB limit. A verified byte source
+and scoped runtime contract are still needed for a 5 MiB transfer.
+The remote decoder returns structured content or text; non-text content
+blocks are not decoded as bytes. A 5 MiB part alone expands to 6,990,508
+base64 bytes before the JSON-RPC envelope. Splitting it into smaller R2
+parts violates the documented minimum. A global increase would widen
+payload exposure and resource consumption.
 
 * Direct default Code Mode is too broad for a reviewed object write. Do not
   approve arbitrary JavaScript or rely on its read-only annotation.

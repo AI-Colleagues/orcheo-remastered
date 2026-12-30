@@ -1884,6 +1884,15 @@ than a surprise after one.
    never advertise those capabilities. A lost reply, a timeout or an error
    after a write is sent leaves its outcome `unknown`.
 
+   The exact Cloudflare endpoint `https://mcp.cloudflare.com/mcp?codemode=false`
+   permits HTTP JSON and SSE envelopes up to 10 MiB in either direction.
+   Other remote endpoints retain the 2 MiB wire limit. SSE counts framing
+   and all events against the same budget. The connection deadline still
+   bounds the exchange. This wire allowance does not change the 2 MiB
+   application argument, result, input and output limits, or the custom-node
+   output limit. It does not establish a working R2 transfer or verify the
+   provider's tool schema, binary encoding or permissions.
+
    A `307` or `308` within the server's origin is followed for the handshake
    and the tool listing, and a `308` moves the session's later ones. A call
    is never sent twice, so it goes where the last of those requests was

@@ -1077,6 +1077,60 @@ def test_one_schedule_never_stops_the_others(tmp_path):
 
 
 @needs_database
+@pytest.mark.parametrize("change", ["repair", "resume", "pause", "recover"])
+def test_invalid_schedule_pause_rechecks_after_rollback(tmp_path, monkeypatch, change):
+    service, published, reviewed = setup(tmp_path)
+    clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
+    broken = schedule(service, published, reviewed, cron="* * * * *")
+    other = schedule(service, published, reviewed, cron="2 8 * * *")
+    triggers = service.triggers
+    original_pause = triggers.pause_unschedulable
+    original_next = triggers.next_due
+    if change != "recover":
+        # Simulate a timezone removed from the host after schedule creation.
+        with service.storage.connect() as conn:
+            conn.execute(
+                "UPDATE triggers SET record=jsonb_set(record, '{schedule,timezone}', "
+                "'\"Mars/Olympus\"') WHERE workspace_id=%s AND id=%s",
+                (service.workspace, broken["id"]),
+            )
+    else:
+        def transient_failure(schedule, after):
+            if not getattr(transient_failure, "failed", False):
+                transient_failure.failed = True
+                raise Diagnostic("INVALID_SCHEDULE")
+            return original_next(schedule, after)
+
+        monkeypatch.setattr(triggers, "next_due", transient_failure)
+
+    def intervene(trigger_id, code, failure, moment):
+        assert trigger_id == broken["id"]
+        if change in ("resume", "pause"):
+            triggers.update(TOKEN, trigger_id, {"paused": True})
+        if change in ("repair", "resume"):
+            triggers.update(TOKEN, trigger_id, {
+                "schedule": {"cron": "* * * * *", "timezone": "UTC"},
+                **({"paused": False} if change == "resume" else {}),
+            })
+        return original_pause(trigger_id, code, failure, moment)
+
+    monkeypatch.setattr(triggers, "pause_unschedulable", intervene)
+    clock.moment = at("2026-12-21T08:02:00+00:00")
+    [firing] = triggers.fire_due()
+    assert firing["outcome"] == "started"
+    assert triggers.get(TOKEN, other["id"])["lastRun"] == firing["run"]
+    current = triggers.get(TOKEN, broken["id"])
+    assert current["state"] == ("paused" if change == "pause" else "active")
+    assert events(service) == []
+    if change == "pause":
+        assert current["pausedReason"] == "PAUSED_BY_CALLER"
+    elif change == "recover":
+        assert len(triggers.fire_due()) == 1
+    else:
+        assert current["schedule"]["timezone"] == "UTC"
+
+
+@needs_database
 def test_a_trigger_pauses_when_its_connection_is_removed(tmp_path):
     service, published, reviewed = setup(tmp_path)
     clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")

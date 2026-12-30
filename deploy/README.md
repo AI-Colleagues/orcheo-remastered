@@ -1451,6 +1451,8 @@ If the firing queued a run, that run may still execute. The trigger shows it
 as `drainRun`. Pause the trigger again to hold the queued run, or cancel it
 before it starts to clear the drain permission. Beat can publish the accepted
 run after a restart. Edit the schedule with a new start before resuming it.
+If a schedule is repaired or paused while the scheduler handles an evaluation
+failure, the scheduler rechecks it before applying an automatic pause.
 
 Existing cron schedules remain available under **Legacy cron**. Select
 **Convert compatible cron** when editing one to preserve its pending due

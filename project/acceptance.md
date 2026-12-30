@@ -600,3 +600,18 @@ acceptance check and restore drills pass on the new attempt. Persistent
 failures need runner or package repository investigation. Hosted timing for
 the new limit must be measured on the resulting PR run; network and apt mirror
 availability remain external dependencies.
+
+## ORCH-152 · Stale schedule pause (2026-12-30)
+
+The synthetic PostgreSQL regression intervenes after the firing transaction
+rolls back and before the pause transaction locks the trigger. It covers
+repair, resume, manual pause and a recovered evaluator. The existing
+single-invalid-schedule test also verifies that other due schedules fire.
+
+Run `pytest -q tests/test_triggers.py -k 'invalid_schedule_pause_rechecks_after_rollback or one_schedule_never_stops_the_others'` with a disposable PostgreSQL 17 UTF-8 database in `ORCHEO_TEST_DSN`. All five cases passed locally. The LangGraph semantics check and `ruff check --select F,E9 src tests` also passed.
+
+The local Python 3.12 suite passed 1,277 tests with 82 skipped against the
+isolated PostgreSQL 17 database. The deploy and operator test modules were
+excluded to avoid reading environment files. Locked environment sync could
+not download dependencies because DNS access was unavailable, so the existing
+Python 3.12 environment was used. Physical restore remains opt-in.

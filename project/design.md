@@ -2238,7 +2238,10 @@ failure.
   finds its revision not executable, when its owner lacks execute access,
   when its next due time can't be worked out, such as for a time zone the
   host no longer has (`INVALID_SCHEDULE`), which leaves other schedules
-  firing, and when a loss is acknowledged. Pausing by hand records no event.
+  firing, and when a loss is acknowledged. After a schedule evaluation fails,
+  the scheduler locks and reloads the trigger before pausing. It leaves changed
+  or inactive triggers alone and checks the current due schedule again. Only a
+  still-invalid schedule is paused and emits the event. Pausing by hand records no event.
   A run that a person cancels doesn't pause it. Pausing stops a broken workflow
   from failing on every firing, and it keeps a write whose outcome is unknown
   from being repeated before someone reconciles it. Resuming, and pointing

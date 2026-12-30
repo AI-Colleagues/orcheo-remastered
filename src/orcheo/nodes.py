@@ -24,7 +24,7 @@ MAX_OUTPUT = 64 * 1024
 WALL_SECONDS = 5
 BUILTINS = {
     "abs", "all", "any", "bool", "dict", "enumerate", "float", "int", "len",
-    "list", "max", "min", "range", "reversed", "round", "sorted", "str", "sum",
+    "isinstance", "list", "max", "min", "range", "reversed", "round", "sorted", "str", "sum",
     "tuple", "zip",
 }
 METHODS = {"get", "items", "keys", "values", "join", "lower", "upper", "strip",

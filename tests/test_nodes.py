@@ -209,3 +209,14 @@ workflow = graph.compile(name="bad-node", output=state.save)
     with pytest.raises(Diagnostic) as exc:
         asyncio.run(execute(compiled.plan, compiled.manifests, {}, NoWrites()))
     assert exc.value.data["code"] == code
+
+
+def test_custom_node_checks_json_types():
+    function = spec("""@node
+def classify(value: dict) -> str:
+    if isinstance(value.get("items"), list):
+        return "list"
+    return "other"
+""")
+    assert invoke(function, {"value": {"items": []}}) == "list"
+    assert invoke(function, {"value": {"items": "text"}}) == "other"

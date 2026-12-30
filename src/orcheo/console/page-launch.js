@@ -349,13 +349,12 @@ function inputField(name, schema, required) {
     read = () => control.checked;
   } else if (type === "integer" || type === "number") {
     control = h("input", {
-      type: "number",
+      // Number controls can sanitize very large published integers to an
+      // empty value. Keep the text and validate it in read() instead.
+      type: "text",
       id,
       name,
       class: "input",
-      step: type === "integer" ? "1" : "any",
-      min: schema.minimum,
-      max: schema.maximum,
       inputMode: type === "integer" ? "numeric" : "decimal",
       "aria-describedby": describedBy,
     });
@@ -363,14 +362,15 @@ function inputField(name, schema, required) {
       const raw = control.value.trim();
       if (!raw) return MISSING;
       const value = Number(raw);
-      if (!Number.isFinite(value) || (type === "integer" && !Number.isInteger(value))) {
+      const jsonNumber = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(raw);
+      if (!jsonNumber || !Number.isFinite(value) || (type === "integer" && !Number.isInteger(value))) {
         throw new Error(type === "integer" ? "Enter a whole number." : "Enter a number.");
       }
       // A number input may hold a decimal that a float rounds, but no whole
       // number that would be.
       if (!Number.isSafeInteger(value) && (type === "integer" || /^-?\d+$/.test(raw))) throw roundedNumber(raw);
       // A decimal such as 1.0 is sent as typed, where it is JSON.
-      return type === "number" && /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(raw) ? new Exact(raw) : value;
+      return type === "number" ? new Exact(raw) : value;
     };
   } else if (type === "string") {
     control = h("input", {

@@ -293,17 +293,24 @@ def test_restricted_login_rejects_invalid_contract_without_mutation(store_db):
         {"organizer": 42}, {"currency": "eur"}, {"price_cents": -1},
         {"capacity": 2147483648}, {"attendee_count": "3"},
         {"categories_json": ["Technology", "Technology"]},
+        {"categories_json": ["   "]}, {"source_platform": "luma\n"},
         {"categories_json": [None]}, {"topics_json": [1]},
         {"formats_json": ["x" * 129]}, {"ticket_tiers_json": ["free"]},
         {"location_json": None}, {"location_json": {"n": 9007199254740992}},
         {"starts_at": "yesterday"}, {"starts_at": "2026-02-31T12:00:00Z"},
+        {"starts_at": "2026-12-30T24:00:00Z"},
+        {"starts_at": "2026-12-30T23:59:60Z"},
+        {"ends_at": "2026-12-30T12:00:00+16:00"},
+        {"ends_at": "2026-12-30T12:00:00+00:60"},
         {"lifecycle": None}, {"cover_image": "http://example.org"},
         {"source_url": "https://user:pass@example.org"},
         {"source_url": "https://example.org:99999"},
         {"source_url": "https://example.org/%zz"},
         {"source_url": "https://example.org/a b"},
+        {"source_url": "https://example.org/a#b#c"},
         {"source_url": "https://example.org\\evil"},
         {"replaces_source_event_ids": [None]},
+        {"replaces_source_event_ids": ["validation"]},
     ]
     nested = {}
     for _ in range(22):
@@ -326,6 +333,7 @@ def test_restricted_login_valid_boundaries(store_db):
     record = listing(source_event_id="v" * 256, title="t" * 512, organizer=None,
                      price_cents=2147483647, capacity=0, attendee_count=None,
                      currency=None, starts_at="2026-12-30T12:00:00Z",
+                     ends_at="2026-12-30T12:00:00+15:59",
                      location_json={"nested": [None, True, 1, {"x": "y"}]},
                      cover_image="https://example.org/image%20one")
     assert event_store.valid({"record": record})
@@ -334,3 +342,24 @@ def test_restricted_login_valid_boundaries(store_db):
                               (Jsonb(record),)).fetchone()[0]
     assert result["record"]["price_cents"] == 2147483647
     assert result["record"]["attendee_count"] is None
+
+
+def test_restricted_login_matches_nested_and_numeric_size_limits(store_db):
+    _, writer = store_db
+    cases = []
+    for depth in range(15, 23):
+        nested = {}
+        for _ in range(depth):
+            nested = {"n": nested}
+        cases.append((listing(source_event_id=f"depth-{depth}", location_json=nested), depth <= 18))
+    for count in (180, 220):
+        cases.append((listing(source_event_id=f"size-{count}",
+                              location_json={"xs": [1e-300] * count}), count == 180))
+    with psycopg.connect(writer, autocommit=True) as conn:
+        for record, expected in cases:
+            assert event_store.valid({"record": record}) is expected
+            if expected:
+                conn.execute("SELECT orcheo_event_store.upsert_listing(%s)", (Jsonb(record),))
+            else:
+                with pytest.raises(psycopg.errors.InvalidParameterValue):
+                    conn.execute("SELECT orcheo_event_store.upsert_listing(%s)", (Jsonb(record),))

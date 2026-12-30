@@ -3008,6 +3008,11 @@ credentials, and an optional valid port. Nullable fields accept JSON null only
 where declared; omitted and null numeric values remain SQL NULL. The returned
 record is restricted to public listing
 fields and includes the insertion status.
+Timestamps require valid calendar dates, hours 00–23, seconds 00–59 and
+offsets through 15:59 in either direction. The 64 KiB record limit uses
+PostgreSQL's UTF-8 JSONB text representation, including expanded numeric
+exponents. Both validators count the surrounding `record` object for the
+depth and node limits.
 
 The function serializes writes per platform with a transaction advisory lock.
 It locks and checks the categories of existing target and replacement rows

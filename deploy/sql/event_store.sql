@@ -60,7 +60,8 @@ BEGIN
       IF NOT p ? k OR (k = 'cover_image' AND p->k = 'null'::jsonb) THEN CONTINUE; END IF;
       IF jsonb_typeof(p->k) IS DISTINCT FROM 'string' THEN RETURN false; END IF;
       t := p->>k;
-      IF length(t) > 2048 OR t ~ '[[:space:][:cntrl:]]' OR strpos(t, chr(92)) > 0 OR t ~ '%([^0-9A-Fa-f]|$)'
+      IF length(t) > 2048 OR length(t) - length(replace(t, '#', '')) > 1
+         OR t ~ '[[:space:][:cntrl:]]' OR strpos(t, chr(92)) > 0 OR t ~ '%([^0-9A-Fa-f]|$)'
          OR t ~ '%[0-9A-Fa-f]([^0-9A-Fa-f]|$)' THEN RETURN false; END IF;
       u := regexp_match(t, '^https://([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:[.][A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)(?::([0-9]{1,5}))?(?:[/?#][A-Za-z0-9._~!$&''()*+,;=:@/?#%_-]*)?$');
       IF u IS NULL OR length(u[1]) > 253 OR
@@ -88,7 +89,7 @@ BEGIN
     FOREACH k IN ARRAY ARRAY['starts_at','ends_at'] LOOP
       IF NOT p ? k OR p->k = 'null'::jsonb THEN CONTINUE; END IF;
       IF jsonb_typeof(p->k) IS DISTINCT FROM 'string' OR length(p->>k) > 64
-         OR (p->>k) !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
+         OR (p->>k) !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]+)?(Z|[+-](0[0-9]|1[0-5]):[0-5][0-9])$'
       THEN RETURN false; END IF;
       PERFORM (p->>k)::timestamptz;
     END LOOP;
@@ -120,7 +121,7 @@ BEGIN
     -- Match the adapter's depth, node and numeric bounds, counting object keys.
     IF EXISTS (
       WITH RECURSIVE tree(value, depth) AS (
-        SELECT p, 0
+          SELECT jsonb_build_object('record', p), 0
         UNION ALL
         SELECT child.value, tree.depth + 1 FROM tree
         CROSS JOIN LATERAL (

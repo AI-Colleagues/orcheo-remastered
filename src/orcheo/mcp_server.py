@@ -487,15 +487,16 @@ def show_node(server, args, cancelled):
     "write steps and warnings. An error names a stable code, the step, the "
     "source location and a correction. Pass a lock to compile against pinned "
     "bindings.\n\n" + RECIPE_GUIDE,
-    {"source": SOURCE, "lock": LOCK},
+    {"source": SOURCE, "lock": LOCK, "defaults": INPUTS},
     ["source"],
 )
 def validate_workflow(server, args, cancelled):
-    compiled = server.compile(args["source"], server.lock(args.get("lock")))
+    compiled = server.compile(args["source"], server.lock(args.get("lock")), args.get("defaults"))
     return {
         "recipe": compiled.recipe,
         "planDigest": compiled.digest,
         "inputs": compiled.plan["inputs"],
+        "defaults": compiled.plan.get("defaults", {}),
         "writeSet": write_set(compiled.plan),
         "diagnostics": compiled.diagnostics,
     }
@@ -509,12 +510,12 @@ def validate_workflow(server, args, cancelled):
     "from inputs, its plan, write set and source map. Without inputs, "
     "arguments stay symbolic. With a published lock from get_revision, the "
     "result also carries that revision's write approval.",
-    {"source": SOURCE, "lock": LOCK, "inputs": INPUTS},
+    {"source": SOURCE, "lock": LOCK, "inputs": INPUTS, "defaults": INPUTS},
     ["source"],
 )
 def preview_workflow(server, args, cancelled):
     lock = server.lock(args.get("lock"))
-    compiled = server.compile(args["source"], lock)
+    compiled = server.compile(args["source"], lock, args.get("defaults"))
     return {
         **preview(compiled, args.get("inputs"), lock),
         "diagnostics": compiled.diagnostics,
@@ -529,11 +530,11 @@ def preview_workflow(server, args, cancelled):
     "occur. Publishing requires every fixture to pass, at least one successful "
     "fixture, and successful fixtures that together reach every write step.\n\n"
     + FIXTURE_GUIDE,
-    {"source": SOURCE, "fixtures": FIXTURES, "lock": LOCK},
+    {"source": SOURCE, "fixtures": FIXTURES, "lock": LOCK, "defaults": INPUTS},
     ["source", "fixtures"],
 )
 def test_workflow(server, args, cancelled):
-    compiled = server.compile(args["source"], server.lock(args.get("lock")))
+    compiled = server.compile(args["source"], server.lock(args.get("lock")), args.get("defaults"))
     results = asyncio.run(
         test_fixtures(compiled.plan, compiled.manifests, args["fixtures"])
     )
@@ -598,7 +599,7 @@ def list_revisions(server, args, cancelled):
     "get_revision",
     "Get revision",
     "read",
-    "Fetch a published revision: its source, stored fixtures and a lock handle "
+    "Fetch a published revision: its source, input defaults, stored fixtures and a lock handle "
     "with each step's pins. To change the workflow, edit this source and test "
     "and publish it with this lock and base set to this revision. "
     "Argument-only edits keep their pins.",
@@ -618,6 +619,7 @@ def get_revision(server, args, cancelled):
         },
         "source": record["source"],
         "fixtures": record["fixtures"],
+        "defaults": lock["plan"].get("defaults", {}),
         "lock": server.remember(lock),
         "planDigest": lock["planDigest"],
         "pins": pins(lock),
@@ -1006,6 +1008,7 @@ def remove_remote_connection(server, args, cancelled):
     {
         "source": SOURCE,
         "base": BASE,
+        "defaults": INPUTS,
         "refresh_steps": {
             "type": "array",
             "items": {"type": "string", "minLength": 1},
@@ -1032,6 +1035,7 @@ def resolve_workflow(server, args, cancelled):
             {
                 "source": source,
                 "base": args["base"],
+                **({"defaults": args["defaults"]} if "defaults" in args else {}),
                 "refresh": args.get("refresh_steps"),
                 "refreshPolicies": args.get("refresh_policies", False),
             },
@@ -1047,6 +1051,7 @@ def resolve_workflow(server, args, cancelled):
         "lock": server.remember(lock),
         "planDigest": result["planDigest"],
         "pinChanges": result["pinChanges"],
+        "defaults": lock["plan"].get("defaults", {}),
         "pins": pins(lock),
     }
 
@@ -1672,11 +1677,11 @@ class Server:
             raise Diagnostic("PAYLOAD_LIMIT")
         return source
 
-    def compile(self, source, lock):
+    def compile(self, source, lock, defaults=None):
         source = self.checked(source)
         if lock is not None:
-            return compile_locked(source, "workflow.py", lock)
-        return compile_source(source, "workflow.py", self.catalog())
+            return compile_locked(source, "workflow.py", lock, defaults)
+        return compile_source(source, "workflow.py", self.catalog(), defaults=defaults)
 
     def lock(self, value):
         if not isinstance(value, str):

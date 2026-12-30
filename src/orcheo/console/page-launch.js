@@ -63,6 +63,18 @@ export function mount(root, ctx) {
     const properties = plan.inputs?.properties ?? {};
     const required = new Set(plan.inputs?.required ?? []);
     const fields = Object.entries(properties).map(([name, schema]) => inputField(name, schema, required.has(name)));
+    const defaultTexts = base.defaultTexts ?? {};
+    const resetDefaults = () => {
+      for (const field of fields) {
+        if (Object.hasOwn(defaultTexts, field.name)) field.setDefault(defaultTexts[field.name]);
+        else field.clear();
+        field.setError(null);
+      }
+    };
+    resetDefaults();
+    const resetButton = Object.keys(defaultTexts).length
+      ? button("Reset to defaults", { onClick: () => { resetDefaults(); markEdited(); } })
+      : null;
     const previous = from ? recallInputs(from) : null;
     if (previous) {
       for (const field of fields) {
@@ -77,7 +89,7 @@ export function mount(root, ctx) {
       previous && fields.length ? h("p", { class: "hint" }, "Filled in from run ", h("a", { class: "mono", href: href.run(from) }, shortId(from, 12)), ". Review them before running again.") : null,
       fields.length ? fields.map((field) => field.element) : h("p", { class: "muted" }, "This workflow takes no inputs."),
       formFeedback,
-      h("div", { class: "form-actions" }, reviewButton),
+      h("div", { class: "form-actions" }, reviewButton, resetButton),
     );
     const reviewSlot = h("div");
     const submitSlot = h("div");
@@ -96,6 +108,7 @@ export function mount(root, ctx) {
       submitting = value;
       if (value) submissions += 1;
       for (const control of [...fields.map((field) => field.control), reviewButton]) control.disabled = value;
+      if (resetButton) resetButton.disabled = value;
     };
     const inputsChanged = () => {
       review = null;
@@ -112,10 +125,11 @@ export function mount(root, ctx) {
       submitSlot,
     );
 
-    form.addEventListener("input", () => {
+    function markEdited() {
       edits += 1;
       if (review) inputsChanged();
-    });
+    }
+    form.addEventListener("input", markEdited);
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -327,18 +341,20 @@ function inputField(name, schema, required) {
   const describedBy = `${hintId} ${errorId}`;
   let control;
   let read;
+  let defaultText;
+  let defaultControlValue;
+  const controlValue = () => type === "boolean" ? control.checked : control.value;
   if (type === "boolean") {
     control = h("input", { type: "checkbox", id, name, class: "checkbox", "aria-describedby": describedBy });
     read = () => control.checked;
   } else if (type === "integer" || type === "number") {
     control = h("input", {
-      type: "number",
+      // Number controls can sanitize very large published integers to an
+      // empty value. Keep the text and validate it in read() instead.
+      type: "text",
       id,
       name,
       class: "input",
-      step: type === "integer" ? "1" : "any",
-      min: schema.minimum,
-      max: schema.maximum,
       inputMode: type === "integer" ? "numeric" : "decimal",
       "aria-describedby": describedBy,
     });
@@ -346,14 +362,15 @@ function inputField(name, schema, required) {
       const raw = control.value.trim();
       if (!raw) return MISSING;
       const value = Number(raw);
-      if (!Number.isFinite(value) || (type === "integer" && !Number.isInteger(value))) {
+      const jsonNumber = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(raw);
+      if (!jsonNumber || !Number.isFinite(value) || (type === "integer" && !Number.isInteger(value))) {
         throw new Error(type === "integer" ? "Enter a whole number." : "Enter a number.");
       }
       // A number input may hold a decimal that a float rounds, but no whole
       // number that would be.
       if (!Number.isSafeInteger(value) && (type === "integer" || /^-?\d+$/.test(raw))) throw roundedNumber(raw);
       // A decimal such as 1.0 is sent as typed, where it is JSON.
-      return type === "number" && /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(raw) ? new Exact(raw) : value;
+      return type === "number" ? new Exact(raw) : value;
     };
   } else if (type === "string") {
     control = h("input", {
@@ -410,7 +427,16 @@ function inputField(name, schema, required) {
     name,
     control,
     element,
-    read,
+    read() {
+      // The service already validated this value. Preserve its JSON spelling:
+      // converting it through Number would round large integers or turn 1.0 into 1.
+      if (defaultText !== undefined && controlValue() === defaultControlValue) return new Exact(defaultText);
+      return read();
+    },
+    clear() {
+      if (type === "boolean") control.checked = false;
+      else control.value = "";
+    },
     // Takes the JSON text an earlier run was given.
     setValue(text) {
       const value = JSON.parse(text);
@@ -418,6 +444,11 @@ function inputField(name, schema, required) {
       else if (type === "string") control.value = typeof value === "string" ? value : "";
       else if (type === "integer" || type === "number") control.value = typeof value === "number" ? text : "";
       else control.value = text;
+    },
+    setDefault(text) {
+      this.setValue(text);
+      defaultText = text;
+      defaultControlValue = controlValue();
     },
     setError(message) {
       error.hidden = !message;

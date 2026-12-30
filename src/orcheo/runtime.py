@@ -20,7 +20,7 @@ from .compiler import (
     MAX_INVOCATIONS,
     reference,
     server_validator,
-    validate_inputs,
+    effective_inputs,
     validate_value,
 )
 from .core import Diagnostic, IR_VERSION, canonical, exceeds, pointer
@@ -101,7 +101,7 @@ class Executor:
 async def execute(plan, manifests, inputs, executor, *, tool_concurrency=8, _prefix=(), _tools=None, _count=None):
     if plan["version"] != IR_VERSION:
         raise Diagnostic("UNSUPPORTED_IR")
-    validate_inputs(inputs, plan["inputs"])
+    inputs = effective_inputs(plan, inputs)
     if exceeds(inputs):
         raise Diagnostic("PAYLOAD_LIMIT")
     catalog = Catalog(manifests)
@@ -337,7 +337,7 @@ async def test_fixture(plan, manifests, fixture):
     outputs = None
     outcome = "succeeded"
     try:
-        validate_inputs(fixture["inputs"], plan["inputs"])
+        effective_inputs(plan, fixture["inputs"])
     except Diagnostic as exc:
         if exc.data["code"] == "SERVICE_BUSY":
             raise

@@ -160,6 +160,26 @@ def validate_inputs(inputs, schema):
     )
 
 
+def validate_defaults(defaults, schema):
+    """Validate a partial input object against the declared input types."""
+    if not isinstance(defaults, dict):
+        raise Diagnostic("INVALID_INPUT", path="/defaults")
+    if exceeds(defaults):
+        raise Diagnostic("PAYLOAD_LIMIT", path="/defaults")
+    partial = {**schema, "required": []}
+    validate_value(defaults, partial, "INVALID_INPUT", "/defaults", limited=Draft202012Validator)
+    return defaults
+
+
+def effective_inputs(plan, overrides):
+    """Apply top-level defaults, then validate the complete input object."""
+    if not isinstance(overrides, dict):
+        raise Diagnostic("INVALID_INPUT", path="/inputs")
+    inputs = {**plan.get("defaults", {}), **overrides}
+    validate_inputs(inputs, plan["inputs"])
+    return inputs
+
+
 def schema_types(schema):
     """The JSON types a schema allows, as a set, or None when it doesn't
     say. A remote tool may list several, as in ["string", "null"]."""
@@ -1295,8 +1315,14 @@ def declared_name(source):
     return compiler.root[0]
 
 
-def compile_source(source, filename="workflow.py", catalog=None, resolve_pin=None):
-    return Compiler(source, filename, catalog, resolve_pin).compile()
+def compile_source(source, filename="workflow.py", catalog=None, resolve_pin=None, defaults=None):
+    result = Compiler(source, filename, catalog, resolve_pin).compile()
+    if defaults is not None:
+        validate_defaults(defaults, result.plan["inputs"])
+        if defaults:
+            result.plan["defaults"] = defaults
+            result.plan["inputs"]["required"] = sorted(set(result.plan["inputs"]["required"]) - defaults.keys())
+    return result
 
 
 def check_lock(lock):
@@ -1306,6 +1332,10 @@ def check_lock(lock):
         plan = lock["plan"]
         if plan["version"] != IR_VERSION or plan_digest(plan) != lock["planDigest"]:
             raise ValueError
+        if "defaults" in plan:
+            validate_defaults(plan["defaults"], plan["inputs"])
+            if set(plan["inputs"]["required"]) != set(plan["inputs"]["properties"]) - plan["defaults"].keys():
+                raise ValueError
         catalog = Catalog(lock["manifests"])
         for _, step in leaf_steps(plan):
             pin = step["pin"]
@@ -1349,9 +1379,12 @@ def check_lock(lock):
         raise conflict("INVALID_LOCK") from exc
 
 
-def compile_locked(source, filename, lock):
+def compile_locked(source, filename, lock, defaults=None):
     catalog = check_lock(lock)
-    if source_digest(source) == lock["sourceDigest"]:
+    stored_defaults = lock["plan"].get("defaults")
+    if defaults is None:
+        defaults = stored_defaults
+    if source_digest(source) == lock["sourceDigest"] and canonical(defaults) == canonical(stored_defaults):
         compiler = Compiler(source, filename)
         compiler.parse()
         if compiler.root[0] != lock["recipe"]:
@@ -1371,7 +1404,7 @@ def compile_locked(source, filename, lock):
             raise conflict("PIN_RESOLUTION_REQUIRED", step=step)
         return previous["pin"]
 
-    result = compile_source(source, filename, catalog, resolve)
+    result = compile_source(source, filename, catalog, resolve, defaults)
     if result.recipe != lock["recipe"]:
         raise conflict("LOCK_RECIPE_MISMATCH")
     return result
@@ -1391,7 +1424,10 @@ def preview(compilation, inputs=None, lock=None):
 
     plan = compilation.plan
     if inputs is not None:
-        validate_inputs(inputs, plan["inputs"])
+        inputs = effective_inputs(plan, inputs)
+    elif "defaults" in plan:
+        # A symbolic preview can still show the known values.
+        inputs = plan["defaults"]
     calls = []
     def preview_steps(current, prefix=(), count=1, values=None):
         for name in current["route"]:
@@ -1438,6 +1474,9 @@ def preview(compilation, inputs=None, lock=None):
         "writeSet": write_set(plan),
         "sourceMap": compilation.source_map,
     }
+    if "defaults" in plan:
+        # Preserve numeric spelling when a browser edits the values.
+        data["defaultTexts"] = {name: canonical(value).decode() for name, value in plan["defaults"].items()}
     if (
         lock
         and lock["kind"] == "published"

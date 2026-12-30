@@ -1502,6 +1502,33 @@ Modern clients receive private, immediately stale cache hints for reminder
 and event reads and for resource discovery. Keep cached responses scoped to
 the authorization context.
 
+## Versioned input defaults
+
+Optionally place a JSON object beside the workflow source, using the same
+stem. For example, `review.defaults.json` for `review.py` can contain
+`{"owner":"acme","repo":"widget"}`. Declare both inputs and their constraints
+in the Python workflow. Keep private configuration files outside the repository
+and store credentials in connections. Defaults are visible to people and agents
+with revision read access.
+
+The CLI reads the companion automatically for offline validation, preview and
+tests. Use `--defaults /path/to/inputs.json` to select another file. In the
+console, enter the object under **Input defaults** on the publish page, then
+check the workflow and publish with passing fixtures. Agents supply the
+`defaults` object to `resolve_workflow` before publishing its lock. Include
+the desired defaults when resolving a new revision, even if they are unchanged.
+Download the defaults with the source and lock from the revision page.
+
+The run form starts with the published defaults. Edit any value for that run
+or choose **Reset to defaults**. Unchanged defaults retain their original JSON
+values, including large integers. API and MCP callers can omit inputs that have
+defaults. Supplied top-level values override them, including false, zero and
+empty values when the schema permits. Inputs without defaults are required.
+Schedules use fixed inputs over defaults. Webhook delivery mappings also
+override defaults, and a name cannot be both fixed and mapped. Changing a
+defaults file requires publishing a new revision and updating triggers to use
+it. Existing revisions and runs retain their original values.
+
 ## Schedules and webhooks
 
 A trigger runs one published revision on a calendar or legacy cron schedule or on each verified

@@ -2,6 +2,8 @@
 for: an unpublished recipe, a check in flight, and forms filled from settings
 that someone else has changed since."""
 
+import json
+
 from console_page import needs_node, run_page
 
 pytestmark = needs_node
@@ -445,3 +447,96 @@ def test_a_check_says_why_the_browser_did_not_start(tmp_path):
     )
     assert "The browser isn't installed" in result["shown"]
     assert "BROWSER_NOT_INSTALLED" in result["shown"]
+
+
+def test_run_defaults_can_be_overridden_and_reset(tmp_path):
+    result = run_page(
+        tmp_path,
+        """
+        const { encode } = await import("./console/api.js");
+        const plan = {
+          inputs: { properties: { owner: { type: "string" }, limit: { type: "integer" } }, required: [] },
+          route: [], steps: {}, output: {},
+        };
+        const sent = [];
+        api.preview = async (recipe, revision, inputs) => {
+          if (inputs) sent.push(encode(inputs));
+          return { plan, defaultTexts: { owner: '"acme"', limit: "300" },
+            calls: [], writeSet: [], readiness: { executable: true } };
+        };
+        api.epoch = async () => ({ epoch: "epoch" });
+        const launch = await import("./console/page-launch.js");
+        dom.mount(launch, { params: { recipe: "notes", revision: "rev_1" } });
+        await dom.settle();
+        const initial = [dom.labelled("owner").value, dom.labelled("limit").value];
+        dom.type(dom.labelled("owner"), "other");
+        await dom.press("Review run");
+        await dom.press("Reset to defaults");
+        const reset = [dom.labelled("owner").value, dom.labelled("limit").value];
+        await dom.press("Review again");
+        report({ initial, reset, sent });
+        """,
+    )
+    assert result["initial"] == ["acme", "300"]
+    assert result["reset"] == ["acme", "300"]
+    assert [json.loads(value) for value in result["sent"]] == [
+        {"owner": "other", "limit": 300}, {"owner": "acme", "limit": 300},
+    ]
+
+
+def test_publish_preserves_and_checks_input_defaults(tmp_path):
+    result = publish_page(
+        tmp_path,
+        """
+        api.revisionText = async () => ({
+          source: "# synthetic workflow", defaultsText: '{"limit": 1.0}',
+          fixtureTexts: { "success.json": "{}" },
+        });
+        let defaults;
+        api.resolve = async (body) => {
+          defaults = body.defaults;
+          return { lock: { recipe: "notes", plan }, lockText: "{}", planDigest: "digest", pinChanges: [] };
+        };
+        await open();
+        const field = dom.labelled("Input defaults (optional JSON)");
+        const initial = field.value;
+        dom.type(field, '{"limit": 2.0}');
+        await dom.press("Check workflow");
+        report({ initial, defaults });
+        """,
+    )
+    assert result == {"initial": '{"limit": 1.0}', "defaults": '{"limit": 2.0}'}
+
+
+def test_run_preserves_exact_numeric_defaults(tmp_path):
+    result = run_page(
+        tmp_path,
+        """
+        const { encode } = await import("./console/api.js");
+        const plan = {
+          inputs: { properties: { large: { type: "integer" }, huge: { type: "integer" }, decimal: { type: "integer" },
+            options: { type: "object" } }, required: [] }, route: [], steps: {}, output: {},
+        };
+        const sent = [];
+        api.preview = async (recipe, revision, inputs) => {
+          if (inputs) sent.push(encode(inputs));
+          return { plan, defaultTexts: { large: "9007199254740993", huge: "9".repeat(400), decimal: "1.0",
+            options: '{"nested":9007199254740993}' },
+            calls: [], writeSet: [], readiness: { executable: true } };
+        };
+        api.epoch = async () => ({ epoch: "epoch" });
+        dom.mount(await import("./console/page-launch.js"), { params: { recipe: "notes", revision: "rev_1" } });
+        await dom.settle();
+        const initial = [dom.labelled("large").value, dom.labelled("huge").value, dom.labelled("decimal").value];
+        await dom.press("Review run");
+        dom.type(dom.labelled("decimal"), "2");
+        await dom.press("Review again");
+        await dom.press("Reset to defaults");
+        await dom.press("Review again");
+        report({ initial, sent });
+        """,
+    )
+    original = ('{"large":9007199254740993,"huge":' + "9" * 400
+                + ',"decimal":1.0,"options":{"nested":9007199254740993}}')
+    assert result["initial"] == ["9007199254740993", "9" * 400, "1.0"]
+    assert result["sent"] == [original, original.replace('"decimal":1.0', '"decimal":2'), original]

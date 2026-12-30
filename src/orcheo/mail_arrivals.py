@@ -5,6 +5,8 @@ The lease and connection binding fence late or concurrent pollers.
 """
 from __future__ import annotations
 
+from datetime import timedelta
+
 from . import github_pr, stalwart
 from .core import Diagnostic, canonical, new_id
 from .mail_provider import AuthenticationRejected, UID_WINDOW, ok
@@ -16,6 +18,17 @@ LEASE_SECONDS = 15 * 60
 RETRY_SECONDS = 60
 WINDOWS_PER_POLL = 10
 CHANNEL = "orcheo_mail_arrivals"
+
+
+def next_poll_at(due, now):
+    """Keep the scan on its minute slot, skipping missed periods after downtime.
+
+    Beat scans once per minute. Rounding the original deadline down prevents
+    provider latency from pushing each subsequent scan into the next minute.
+    """
+    slot = due.replace(second=0, microsecond=0)
+    period = timedelta(seconds=POLL_SECONDS)
+    return slot + (max(0, (now - slot) // period) + 1) * period
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS mail_arrival_cursors (
@@ -154,7 +167,7 @@ class MailArrivals:
         enrollment = record["directMailbox"]["enrollment"]
         with self.storage.transaction(write=True) as (conn, _, _):
             row = conn.execute(
-                """SELECT failures FROM mail_arrival_cursors WHERE workspace_id=%s
+                """SELECT failures,next_poll,clock_timestamp() AS now FROM mail_arrival_cursors WHERE workspace_id=%s
                    AND connection_id=%s AND enrollment=%s AND lease_id=%s
                    AND lease_until > clock_timestamp()""",
                 (self.workspace, record["id"], enrollment, lease),
@@ -190,12 +203,14 @@ class MailArrivals:
                        ON CONFLICT DO NOTHING""",
                     (self.workspace, record["id"], enrollment, generation, uids),
                 ).rowcount
+            deadline = (row["now"] + timedelta(seconds=RETRY_SECONDS) if more
+                        else next_poll_at(row["next_poll"], row["now"]))
             conn.execute(
                 """UPDATE mail_arrival_cursors SET uidvalidity=%s,last_uid=%s,failures=0,
                      lease_id=NULL,lease_until=NULL,
-                     next_poll=clock_timestamp() + %s * interval '1 second'
+                     next_poll=%s
                    WHERE workspace_id=%s AND connection_id=%s AND enrollment=%s AND lease_id=%s""",
-                (generation, last, RETRY_SECONDS if more else POLL_SECONDS, *scope),
+                (generation, last, deadline, *scope),
             )
             if inserted:
                 conn.execute("SELECT pg_notify(%s, '')", (CHANNEL,))

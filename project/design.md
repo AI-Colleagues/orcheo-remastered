@@ -1724,6 +1724,8 @@ A lease ID and current connection binding prevent stale workers from publishing
 after disconnect or replacement. Unique connection, enrollment, UIDVALIDITY and
 UID keys deduplicate arrivals. Failures leave the checkpoint unchanged and
 retry with bounded backoff. A backlog resumes in bounded batches.
+Successful scans retain 15-minute slots anchored to the previous deadline,
+skipping missed periods after downtime. Backlog and failure retries use shorter deadlines.
 
 The read-authorized `/mail/arrivals` endpoint and `list_mail_arrivals` MCP
 tool page forward using an encrypted workspace and restore-epoch cursor.

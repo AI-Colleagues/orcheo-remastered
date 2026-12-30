@@ -3,6 +3,7 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from cryptography.fernet import Fernet
@@ -10,7 +11,7 @@ from psycopg.types.json import Jsonb
 
 from orcheo import stalwart
 from orcheo.core import Diagnostic
-from orcheo.mail_arrivals import MailArrivals, scan
+from orcheo.mail_arrivals import MailArrivals, next_poll_at, scan
 from orcheo.mail_provider import MailProvider, UID_WINDOW
 from orcheo.mcp_server import MAIL_ARRIVALS_URI, Server, listing
 from orcheo.service import Service, token_hash
@@ -18,6 +19,16 @@ from orcheo.storage import Storage
 
 TOKEN = "synthetic-arrivals-grant-token"
 PG = pytest.mark.skipif(not os.environ.get("ORCHEO_TEST_DSN"), reason="requires disposable PostgreSQL")
+
+
+def test_poll_deadlines_keep_fifteen_minute_slots_after_slow_scans():
+    start = datetime(2026, 12, 30, 12, 0, 25, tzinfo=timezone.utc)
+    due = start
+    for cycle in range(1, 5):
+        completed = start + timedelta(minutes=15 * (cycle - 1), seconds=45)
+        due = next_poll_at(due, completed)
+        assert due == start.replace(second=0) + timedelta(minutes=15 * cycle)
+    assert next_poll_at(due, due + timedelta(minutes=32)) == due + timedelta(minutes=45)
 
 
 class Inbox:
@@ -254,6 +265,41 @@ def test_poll_retries_without_advancing_and_catches_up(mailbox, monkeypatch):
     due()
     service.mail_arrivals.poll()
     assert [a["uid"] for a in service.mail_arrivals.list(TOKEN)["arrivals"]] == [4, 5]
+
+
+@PG
+def test_poll_refreshes_expiring_token_before_imap(mailbox, monkeypatch):
+    service, record = mailbox
+    remotes = service.remotes
+    remotes.clock = lambda: 1000
+    value = {"kind": "oauth", "access": "synthetic-old", "refresh": "synthetic-refresh",
+             "expiresAt": 1001, "lifetime": 600, "resource": record["url"],
+             "tokenEndpoint": record["url"] + "/token", "client": {"kind": "synthetic", "id": "client"},
+             "_stalwartSubject": record["stalwartSubject"],
+             "_stalwartEnrollment": record["directMailbox"]["enrollment"]}
+    with service.storage.transaction(write=True) as (conn, _, _):
+        conn.execute("UPDATE remote_credentials SET sealed=%s WHERE workspace_id=%s AND connection_id=%s",
+                     (remotes.seal(value), service.workspace, record["id"]))
+    calls = []
+
+    def fetch(method, url, **kwargs):
+        calls.append("refresh")
+        assert kwargs["form"]["refresh_token"] == "synthetic-refresh"
+        return 200, {"access_token": "synthetic-new", "refresh_token": "synthetic-rotated",
+                     "expires_in": 600, "scope": stalwart.SCOPE}
+
+    @contextmanager
+    def imap(self, config, *, search):
+        calls.append("imap")
+        assert search and config["accessToken"] == "synthetic-new"
+        yield Inbox(42, 4, [1, 2, 3])
+
+    monkeypatch.setattr("orcheo.remotes.fetch", fetch)
+    monkeypatch.setattr(MailProvider, "imap", imap)
+    service.mail_arrivals.poll()
+    assert calls == ["refresh", "imap"]
+    assert remotes.load_credentials(record["id"])["refresh"] == "synthetic-rotated"
+    assert service.mail_arrivals.list(TOKEN)["arrivals"] == []
 
 
 @PG

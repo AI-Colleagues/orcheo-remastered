@@ -190,6 +190,8 @@ successful scan records the current INBOX UID boundary without notifying for
 existing messages. A changed UIDVALIDITY establishes a new boundary in the same
 way. A failed scan leaves the boundary unchanged and retries with backoff.
 Large backlogs are processed in bounded batches on subsequent scans.
+Successful scans retain 15-minute slots without accumulating provider latency.
+Beat checks once per minute; worker load can delay a scan. Missed slots are skipped.
 
 Agents with read access can subscribe to `orcheo://mail/arrivals` using MCP
 2026-07-28 over HTTP or stdio. Updates carry the resource URI and subscription

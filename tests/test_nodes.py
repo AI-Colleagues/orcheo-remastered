@@ -220,3 +220,26 @@ def classify(value: dict) -> str:
 """)
     assert invoke(function, {"value": {"items": []}}) == "list"
     assert invoke(function, {"value": {"items": "text"}}) == "other"
+
+
+@pytest.mark.parametrize("source,args,expected", [
+    ('@node\ndef f(isinstance: str) -> str:\n    return isinstance', {"isinstance": "ok"}, "ok"),
+    ('@node\ndef f(value: str) -> str:\n    isinstance = value\n    return isinstance',
+     {"value": "ok"}, "ok"),
+    ('@node\ndef isinstance(value: str) -> str:\n    return value', {"value": "ok"}, "ok"),
+])
+def test_stored_nodes_can_bind_new_builtin_name(monkeypatch, source, args, expected):
+    from orcheo import nodes
+
+    # Create the spec with the allowlist from before isinstance was added.
+    with monkeypatch.context() as old:
+        old.setattr(nodes, "BUILTINS", nodes.BUILTINS - {"isinstance"})
+        old.setattr(nodes, "RESERVED_BUILTINS", nodes.BUILTINS)
+        stored = spec(source)
+    nodes.validate_spec.cache_clear()
+    assert invoke(stored, args) == expected
+
+
+def test_shadowed_builtin_cannot_be_called():
+    with pytest.raises(Diagnostic, match="INVALID_CUSTOM_NODE"):
+        spec('@node\ndef f(isinstance: str) -> bool:\n    return isinstance("x", str)')

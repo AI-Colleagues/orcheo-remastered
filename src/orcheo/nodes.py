@@ -27,6 +27,9 @@ BUILTINS = {
     "isinstance", "list", "max", "min", "range", "reversed", "round", "sorted", "str", "sum",
     "tuple", "zip",
 }
+# Existing stored nodes may bind the newly supported name. Preserve those
+# bindings while allowing calls to the builtin when it is not shadowed.
+RESERVED_BUILTINS = BUILTINS - {"isinstance"}
 METHODS = {"get", "items", "keys", "values", "join", "lower", "upper", "strip",
            "startswith", "endswith", "split", "replace"}
 TYPES = {"str": "string", "int": "integer", "float": "number", "bool": "boolean",
@@ -87,18 +90,18 @@ def definition(fn):
     args = fn.args
     if (args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg
             or args.defaults or args.kw_defaults
-            or fn.name.startswith("_") or fn.name in BUILTINS):
+            or fn.name.startswith("_") or fn.name in RESERVED_BUILTINS):
         invalid()
     params = {}
     for arg in args.args:
-        if arg.arg.startswith("_") or arg.arg in params or arg.arg in BUILTINS:
+        if arg.arg.startswith("_") or arg.arg in params or arg.arg in RESERVED_BUILTINS:
             invalid()
         params[arg.arg] = annotation(arg.annotation)
     result = annotation(fn.returns)
     local = set(params)
 
     def target(node):
-        if isinstance(node, ast.Name) and not node.id.startswith("_") and node.id not in BUILTINS:
+        if isinstance(node, ast.Name) and not node.id.startswith("_") and node.id not in RESERVED_BUILTINS:
             local.add(node.id)
         elif isinstance(node, (ast.Tuple, ast.List)):
             for item in node.elts:
@@ -126,6 +129,7 @@ def definition(fn):
             if isinstance(node, ast.Call):
                 if not (
                     isinstance(node.func, ast.Name) and node.func.id in BUILTINS
+                    and node.func.id not in local and node.func.id != fn.name
                     or isinstance(node.func, ast.Attribute) and node.func.attr in METHODS
                 ) or any(kw.arg is None for kw in node.keywords):
                     invalid()

@@ -399,6 +399,8 @@ result, so the runtime can be replaced without changing workflows.
 
 The allowed builtins include `isinstance` for checking JSON values against
 `dict`, `list`, `str` and other available types. Type checks run inside the guest.
+Existing nodes may bind the name `isinstance` as a function, parameter or
+local variable. A call through a shadowed name is rejected.
 
 The runner limits guest memory to 16 MiB and fuel to 20 million units.
 The worker has a three-second CPU limit, a five-second parent deadline,

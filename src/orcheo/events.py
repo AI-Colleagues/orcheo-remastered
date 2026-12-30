@@ -30,6 +30,12 @@ from .core import Diagnostic, conflict
 CHANNEL = "orcheo_events"
 RETENTION_DAYS = 30
 FINAL_STATES = ("succeeded", "failed", "cancelled", "unknown")
+NOTIFY_STATES = ("failed", "cancelled", "unknown")
+# Only fixed, internal state names are interpolated into this SQL predicate.
+NOTIFICATION_FILTER = """(record->>'type' = 'trigger.paused' OR
+    (record->>'type' = 'run.finished' AND record->>'state' IN ({})))""".format(
+    ", ".join(f"'{state}'" for state in NOTIFY_STATES)
+)
 MAX_WAIT = 60
 MAX_PAGE = 200
 CURSOR = re.compile(r"([0-9a-f]{32})-([0-9]{1,18})")
@@ -37,7 +43,7 @@ CODE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 STEP = re.compile(r"[a-z][a-z0-9_]{0,63}")
 RECIPE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 
-SCHEMA = """
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS events (
     workspace_id text REFERENCES workspaces, sequence bigserial,
     epoch text NOT NULL, recipe text NOT NULL, record jsonb NOT NULL,
@@ -46,6 +52,8 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_epoch ON events(workspace_id, epoch, sequence);
 CREATE INDEX IF NOT EXISTS events_created ON events(workspace_id, created);
+CREATE INDEX IF NOT EXISTS events_notification ON events(workspace_id, epoch, sequence)
+    WHERE {NOTIFICATION_FILTER};
 """
 
 
@@ -114,6 +122,28 @@ def trigger_paused(trigger, reason, time_text, run=None):
 
 def cursor_text(epoch, sequence):
     return f"{epoch}-{sequence}"
+
+
+def needs_notification(event):
+    """Whether an event should interrupt an agent following the workspace."""
+    return event.get("type") == "trigger.paused" or (
+        event.get("type") == "run.finished" and event.get("state") in NOTIFY_STATES
+    )
+
+
+def notification_marker(conn, workspace, epoch, actor):
+    """Latest visible actionable event in this epoch, independent of successes.
+
+    Looking up the latest actionable sequence preserves an update when a burst
+    ends with a successful run. Use the same visibility rule as read_events.
+    """
+    row = conn.execute(
+        f"""SELECT max(sequence) AS last FROM events
+           WHERE workspace_id=%s AND epoch=%s AND {NOTIFICATION_FILTER}
+             AND """ + visible_reference("events.workspace_id", "events.record->>'trigger'"),
+        (workspace, epoch, actor),
+    ).fetchone()
+    return (epoch, row["last"]) if row["last"] is not None else None
 
 
 def check_query(after, recipe, limit, wait):

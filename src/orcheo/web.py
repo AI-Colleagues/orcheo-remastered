@@ -839,9 +839,15 @@ class API:
         except BodyTimeout:
             return json_reply(408, {"error": "request_timeout"}, [("Connection", "close")])
         generation = self.notifier.generation if self.notifier else None
-        marker = self.notifier.latest[:2] if self.notifier and self.notifier.latest else None
         reply = await self.run(self.mcp_reply, request, body)
         if isinstance(reply, tuple):
+            listen, _ = reply
+            marker = None
+            if EVENTS_URI in listen.honored.get("resourceSubscriptions", []):
+                try:
+                    marker = await self.run(self.service.event_notification_marker, listen.token)
+                except Diagnostic as exc:
+                    return json_reply(409, envelope(diagnostics=[exc.data], ok=False))
             return self.subscription(*reply, generation=generation, event_marker=marker)
         if body.problem:
             reply.raw_headers += encode_headers([("Connection", "close")])
@@ -1063,13 +1069,20 @@ class API:
                             break
                         last = loop.time()
                         wanted = listen.honored.get("resourceSubscriptions", [])
-                        current = self.notifier.latest[:2] if self.notifier.latest else None
-                        if EVENTS_URI in wanted and current != event_marker:
-                            event_marker = current
-                            yield message(
-                                "notifications/resources/updated",
-                                {"_meta": meta, "uri": EVENTS_URI},
-                            )
+                        if EVENTS_URI in wanted:
+                            try:
+                                current = await self.run(
+                                    self.service.event_notification_marker, listen.token
+                                )
+                            except Diagnostic:
+                                break
+                            if current != event_marker:
+                                event_marker = current
+                                if current is not None:
+                                    yield message(
+                                        "notifications/resources/updated",
+                                        {"_meta": meta, "uri": EVENTS_URI},
+                                    )
                         if REMINDERS_URI in wanted:
                             try:
                                 marker = await self.run(self.service.reminders.marker, listen.token)

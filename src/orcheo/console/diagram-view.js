@@ -22,6 +22,11 @@ export function diagramView(plan, signal, lockText) {
   function view(part, title) {
     const source = h("details", { class: "details" }, h("summary", null, "Mermaid source"),
       h("pre", { class: "diagram-source" }, part.source));
+    const details = h("details", { class: "details diagram-details" },
+      h("summary", null, "Step and route details"),
+      h("dl", null, part.details.map(({ name, description }) => [
+        h("dt", null, name), h("dd", null, description),
+      ])));
     const children = part.children.map(({ name, diagram: child }) => {
       const details = h("details", { class: "details diagram-child" }, h("summary", null, `Child graph for ${name}`));
       let mounted = false;
@@ -36,7 +41,7 @@ export function diagramView(plan, signal, lockText) {
     if (part.outline !== undefined) {
       return h("div", { class: "plan-diagram" },
         h("p", { class: "muted", role: "status" }, "This graph is too large to draw. Its connections are listed below."),
-        h("pre", { class: "diagram-source" }, part.outline), source, children);
+        h("pre", { class: "diagram-source" }, part.outline), details, source, children);
     }
     const status = h("p", { class: "muted", role: "status" }, "Rendering diagram…");
     const frame = h("iframe", { class: "plan-diagram-frame diagram-loading", title, "aria-hidden": "true", tabindex: "-1" });
@@ -89,7 +94,9 @@ export function diagramView(plan, signal, lockText) {
       port?.close();
       frame.remove();
     });
-    return h("div", { class: "plan-diagram" }, status, frame, source, children);
+    return h("div", { class: "plan-diagram" }, status, frame,
+      h("p", { class: "muted diagram-scroll-hint" }, "Scroll inside the diagram to see wider routes."),
+      details, source, children);
   }
   return { element: view(diagram, "Selected revision workflow diagram"), dispose };
 }

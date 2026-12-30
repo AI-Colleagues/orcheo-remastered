@@ -48,6 +48,25 @@ report({ source: graph.source, children: graph.children });
     assert "child" in result["children"][0]["diagram"]["source"]
 
 
+def test_compact_labels_keep_complete_step_details(tmp_path):
+    result = run_page(tmp_path, PLAN + """
+const name = "very_long_" + "x".repeat(50);
+const tool = "github_oauth.get_latest_release";
+const diagram = planDiagrams({ version: 1, route: [name], steps: { [name]: leaf(tool) } });
+const { diagramView } = await import("./console/diagram-view.js");
+report({ source: diagram.source, details: diagram.details, text: diagramView({
+  version: 1, route: [name], steps: { [name]: leaf(tool) },
+}).element.textContent });
+""")
+    assert ' - read"]' in result["source"]
+    assert "class n0 readStep" in result["source"]
+    assert "flowchart TD" in result["source"]
+    name = "very_long_" + "x" * 50
+    assert f'["{name}' not in result["source"]
+    assert result["details"] == [{"name": name, "description": "github_oauth.get_latest_release · read"}]
+    assert name in result["text"] and "github_oauth.get_latest_release" in result["text"]
+
+
 def test_invalid_and_untrusted_plans(tmp_path):
     result = run_page(tmp_path, PLAN + """
 const bad = [

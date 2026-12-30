@@ -1,8 +1,17 @@
 :root { color-scheme: light; font-family: system-ui, sans-serif; }
 body { margin: 0; background: #fff; color: #172033; }
-main { padding: 12px; width: max-content; min-width: calc(100% - 24px); box-sizing: border-box; }
-svg { display: block; font-family: system-ui, sans-serif; font-size: 15px; }
+/* Keep the SVG at its measured size. Wide routes scroll inside the frame. */
+main { display: flex; justify-content: center; padding: 16px; width: max-content; min-width: 100%; box-sizing: border-box; }
+svg { display: block; flex: none; font-family: system-ui, sans-serif; font-size: 16px; }
+/* Mermaid normally supplies this rule in its stylesheet. The safe SVG copy
+   omits styles, so restore the alignment used when Mermaid measured labels. */
+svg .label text, svg .edgeLabel text { text-anchor: middle; }
 svg .node rect, svg .node polygon, svg .node circle, svg .node path { fill: #eef4ff; stroke: #46638f; stroke-width: 1.5px; }
+svg .node.terminal .label-container > path, svg .node.terminal rect { fill: #e4e9f1; stroke: #52647a; }
+svg .node.writeStep rect { fill: #fff2dc; stroke: #966420; }
+svg .node.eachStep rect { fill: #e6f4f1; stroke: #307268; }
+svg .node.condition polygon, svg .node.condition path { fill: #fff5df; stroke: #946326; }
+svg .node.join polygon, svg .node.join path { fill: #e9edf8; stroke: #52659a; }
 svg .edgePath path, svg .flowchart-link { fill: none; stroke: #53647b; stroke-width: 1.5px; }
 svg marker path { fill: #53647b; stroke: #53647b; }
 svg text, svg tspan { fill: #172033; }

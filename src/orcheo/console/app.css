@@ -2791,3 +2791,7 @@ textarea.input.code-editor {
 .plan-diagram-frame.diagram-loading { opacity: 0; pointer-events: none; }
 .diagram-source { overflow: auto; white-space: pre; font-size: 0.85rem; }
 .diagram-child { margin-left: 1rem; }
+.diagram-scroll-hint { margin: 0.4rem 0; font-size: 0.85rem; }
+.diagram-details dl { overflow-wrap: anywhere; }
+.diagram-details dt { font-weight: 600; }
+.diagram-details dd { margin: 0 0 0.75rem 1rem; }

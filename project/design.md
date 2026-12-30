@@ -1141,8 +1141,12 @@ The Plan tab shows a Mermaid flowchart generated from the selected revision's
 compiled plan. Linear plans use the route's edges. Graph plans use the explicit
 edges and Boolean branches, with a wait-for-all node for each list-source join.
 Forks are labeled on outgoing edges, including arrows into joins. An `each`
-step shows its collection, 100-item bound and concurrency, and expands to its
-own child graph. The source
+step expands to its own child graph. Nodes show a short step name and its effect or iteration kind;
+terminals, writes, iterations, joins and conditions have distinct styling.
+The Step and route details panel retains full step names, tool identifiers,
+effects, iteration bounds, and bounded collection and branch expressions. The Mermaid source includes
+bounded descriptions as comments. Diagrams retain their measured size and
+scroll horizontally inside the frame when wider than the console. The source
 is available alongside each diagram. Missing, unsupported or failed diagrams
 show a fallback while the other revision tabs remain available.
 
@@ -1152,8 +1156,10 @@ origin, no network connections and a separate content security policy for
 Mermaid's measurement styles. Only allowlisted SVG elements and attributes
 are copied into the visible diagram. Generated IDs and escaped labels keep
 plan values out of Mermaid syntax. Decimal entities in SVG text are decoded
-into text nodes after parsing, including entities split across spans. Long
-labels are abbreviated for display. Path abbreviation preserves comparison
+into text nodes after parsing, including entities split across spans. The
+frame restores centered SVG text alignment and uses the same font size and
+family for measurement and display. Long labels are abbreviated for display.
+Path abbreviation preserves comparison
 operators and literal text when space allows, and preserves each step's item
 bound and concurrency. The grouped text fallback includes each step's collection
 and bounds. State paths use brackets for indices and

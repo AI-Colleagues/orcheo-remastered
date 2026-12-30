@@ -112,6 +112,12 @@ function eachLabel(name, each, exact) {
   return prefix + abbreviate(path, MAX_LABEL - length(prefix) - length(suffix), true) + suffix;
 }
 
+// Keep the labels used for layout short. The complete identifiers and routing
+// descriptions are also returned as text for the diagram's detail panel.
+function nodeLabel(name, kind) {
+  return `${abbreviate(name, 26, true).replace("…", "...")} - ${kind}`;
+}
+
 export function planDiagrams(plan, exact = null) {
   let total = 0;
   let connections = 0;
@@ -126,21 +132,27 @@ export function planDiagrams(plan, exact = null) {
     const ids = new Map([[START, "start"], [END, "finish"], ...names.map((name, i) => [name, `n${i}`])]);
     const lines = ["flowchart TD", '  start(["START"])', '  finish(["END"])'];
     const children = [];
+    const details = [];
+    const classes = ["  class start,finish terminal"];
     for (const name of names) {
       const step = current.steps[name];
       requireShape(object(step));
-      let title = name;
+      let kind;
       if ("each" in step) {
         const each = step.each;
         requireShape(object(each) && Number.isInteger(each.concurrency) && each.concurrency >= 1 && each.concurrency <= 100);
         const exactEach = exactCurrent?.steps?.[name]?.each;
-        title = eachLabel(name, each, exactEach);
+        kind = "each";
+        details.push({ name, description: eachLabel(name, each, exactEach) });
         children.push({ name, diagram: build(each.plan, depth + 1, exactEach?.plan) });
       } else {
         requireShape(typeof step.tool === "string" && ["read", "write"].includes(step.effect));
-        title += ` · ${step.tool} · ${step.effect}`;
+        kind = step.effect;
+        details.push({ name, description: `${step.tool} · ${step.effect}` });
       }
-      lines.push(`  ${ids.get(name)}["${label(title)}"]`);
+      lines.push(`  %% ${ids.get(name)}: ${label(details[details.length - 1].description)}`);
+      lines.push(`  ${ids.get(name)}["${label(nodeLabel(name, kind))}"]`);
+      classes.push(`  class ${ids.get(name)} ${kind}Step`);
     }
     const graph = current.graph;
     requireShape(graph === undefined || (object(graph) && Array.isArray(graph.edges) && Array.isArray(graph.branches)));
@@ -206,6 +218,8 @@ export function planDiagrams(plan, exact = null) {
       if (sources.length > 1) {
         const id = `join${join++}`;
         lines.push(`  ${id}{"Wait for all"}`);
+        classes.push(`  class ${id} join`);
+        details.push({ name: "Wait for all", description: `${sources.join(", ")} → ${edge.to}` });
         for (const from of sources) arrow(from, id);
         lines.push(`  ${id} --> ${target}`);
       } else {
@@ -214,11 +228,16 @@ export function planDiagrams(plan, exact = null) {
     }
     branches.forEach((branch, i) => {
       const id = `branch${i}`;
-      lines.push(`  ${id}{"${label(testLabel(branch.test, exactCurrent?.graph?.branches?.[i]?.test))}"}`);
+      const test = testLabel(branch.test, exactCurrent?.graph?.branches?.[i]?.test);
+      lines.push(`  %% ${id}: ${label(test)}`);
+      lines.push(`  ${id}{"Condition"}`);
+      classes.push(`  class ${id} condition`);
+      details.push({ name: `Condition after ${branch.from}`, description: `${test} → true: ${branch.true}, false: ${branch.false}` });
       lines.push(`  ${endpoint(branch.from, true)} --> ${id}`);
       lines.push(`  ${id} -->|true| ${endpoint(branch.true, false)}`);
       lines.push(`  ${id} -->|false| ${endpoint(branch.false, false)}`);
     });
+    lines.push(...classes);
     const source = lines.join("\n");
     // Large layouts can block the browser for a long time. Keep every
     // connection available in a grouped, text-only description instead.
@@ -245,7 +264,7 @@ export function planDiagrams(plan, exact = null) {
       }
       outline = rows.join("\n");
     }
-    return { source, children, outline };
+    return { source, children, outline, details };
   }
   return build(plan, 0, exact);
 }

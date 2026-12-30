@@ -2942,6 +2942,38 @@ Celery worker through `serve_worker` in synthetic mode. Beat caches its
 configured service for the process lifetime, so operators stop and start it
 with the other services during profile updates and restoration.
 
+## Scoped event listing adapter
+
+The optional event store adapter exposes a single MCP write,
+`upsert_listing`, over stateless Streamable HTTP. It calls
+`orcheo_event_store.upsert_listing(jsonb)` using a dedicated database login.
+The function derives the platform scope from `session_user`, checks an
+operator-managed category allowlist and publication permission, and accepts
+only the fixed listing fields. It cannot execute caller supplied SQL. The
+adapter validates and bounds requests before dispatch; the database enforces
+scope independently. The returned record is restricted to public listing
+fields and includes the insertion status.
+
+The function serializes writes per platform with a transaction advisory lock.
+The source platform and event ID are the conflict key. For Luma, the caller
+may provide `replaces_source_event_ids` only for IDs proven obsolete. The
+function checks that they share the URL, adopts an unprotected older ID when
+no canonical ID exists and hides other specified duplicates in the same
+transaction. It refuses protected or mismatched rows. A URL alone cannot
+identify stale IDs because recurring occurrences may share it. Pending review
+rows are unchanged; published rows retain their
+lifecycle and can only be updated by a login with publication permission.
+Unknown prices and attendance remain SQL NULL. All writers participating in
+URL reconciliation must use the same lock; the adapter cannot serialize
+independent writers that ignore it.
+
+The SQL installation targets the existing `public.external_events` contract
+and requires its unique platform and ID constraint. Installation, role grants,
+category configuration and schema compatibility checks are operator actions.
+No live installation or provider certification is implied by the synthetic
+PostgreSQL tests. A dispatched write that loses its reply remains unknown;
+inspect the authoritative listing before retrying.
+
 ## Diagnostic codes
 
 A diagnostic code is the stable name of a failure, a warning or a reason.

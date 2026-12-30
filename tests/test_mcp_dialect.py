@@ -156,12 +156,12 @@ def test_http_guidance_is_static_and_events_still_require_read_access():
     assert "add_conditional_edges" in guide and not calls
     assert request("resources/read", {"uri": EVENTS_URI})["error"]["code"] == -32002
     server.caller.permissions = ["read"]
-    from orcheo.mcp_server import REMINDERS_URI
+    from orcheo.mcp_server import REMINDERS_URI, MAIL_ARRIVALS_URI
 
     listed = request("resources/list")["result"]
     assert (listed["cacheScope"], listed["ttlMs"]) == ("private", 0)
     assert [r["uri"] for r in listed["resources"]] == [
-        DIALECT_URI, EVENTS_URI, REMINDERS_URI
+        DIALECT_URI, EVENTS_URI, REMINDERS_URI, MAIL_ARRIVALS_URI
     ]
     events = request("resources/read", {"uri": EVENTS_URI})["result"]
     reminders = request("resources/read", {"uri": REMINDERS_URI})["result"]

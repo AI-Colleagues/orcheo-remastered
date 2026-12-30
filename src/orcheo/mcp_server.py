@@ -83,6 +83,14 @@ REMINDERS_RESOURCE = {
     "description": "Your recent reminder deliveries. Subscribe for changes or use list_due_reminders to page through history.",
     "mimeType": "application/json",
 }
+MAIL_ARRIVALS_URI = "orcheo://mail/arrivals"
+MAIL_ARRIVALS_RESOURCE = {
+    "uri": MAIL_ARRIVALS_URI,
+    "name": "mail-arrivals",
+    "title": "Stalwart INBOX arrivals",
+    "description": "Metadata for visible INBOX arrivals. Subscribe for changes or use list_mail_arrivals to page history.",
+    "mimeType": "application/json",
+}
 EVENTS_URI = "orcheo://events"
 EVENTS_RESOURCE = {
     "uri": EVENTS_URI,
@@ -728,6 +736,14 @@ def cancel_reminder(server, args, cancelled):
        "before": {"type": "integer", "minimum": 1, "maximum": 999999999999999999}})
 def list_due_reminders(server, args, cancelled):
     return server.api("GET", "/reminders/due?" + urlencode(args))
+
+
+@tool("list_mail_arrivals", "List mail arrivals", "read",
+      "Read metadata-only INBOX arrivals. Pass the returned cursor as after to continue.",
+      {"limit": {"type": "integer", "minimum": 1, "maximum": 200},
+       "after": {"type": "string", "maxLength": 2048}})
+def list_mail_arrivals(server, args, cancelled):
+    return server.api("GET", "/mail/arrivals?" + urlencode(args))
 
 
 @tool(
@@ -1585,6 +1601,7 @@ class Server:
         self.channel = False
         self.subscriptions = {}
         self.reminder_markers = {}
+        self.mail_markers = {}
         self.follower = None
         self.stop_following = threading.Event()
         self.cursor = "latest"
@@ -1822,6 +1839,32 @@ class Server:
                 pass
             self.stop_following.wait(2)
 
+    def follow_mail(self):
+        with self.guard:
+            if getattr(self, "mail_follower", None) is not None:
+                return
+            self.mail_follower = threading.Thread(target=self.poll_mail, daemon=True)
+            self.mail_follower.start()
+
+    def poll_mail(self):
+        while not self.stop_following.is_set():
+            try:
+                with self.guard:
+                    observed = self.mail_markers.copy()
+                current = self.api("GET", "/mail/arrivals/marker", timeout=10)["marker"]
+                with self.guard:
+                    targets = []
+                    for id, marker in observed.items():
+                        if self.mail_markers.get(id) == marker and current != marker:
+                            targets.append(id)
+                            self.mail_markers[id] = current
+                for id in targets:
+                    self.send({"jsonrpc": "2.0", "method": "notifications/resources/updated",
+                               "params": {"_meta": {SUBSCRIPTION_KEY: id}, "uri": MAIL_ARRIVALS_URI}})
+            except Exception:
+                pass
+            self.stop_following.wait(2)
+
     def on_cursor(self, cursor):
         self.cursor = cursor
 
@@ -1873,7 +1916,7 @@ class Server:
         if not isinstance(uris, list) or not all(isinstance(uri, str) for uri in uris):
             raise ProtocolError(INVALID_PARAMS, "resourceSubscriptions must list URIs")
         honored = {}
-        allowed = [uri for uri in (EVENTS_URI, REMINDERS_URI) if uri in uris and self.can_read()]
+        allowed = [uri for uri in (EVENTS_URI, REMINDERS_URI, MAIL_ARRIVALS_URI) if uri in uris and self.can_read()]
         if allowed:
             honored["resourceSubscriptions"] = allowed
         marker = None
@@ -1882,6 +1925,12 @@ class Server:
                 marker = self.api("GET", "/reminders/marker", timeout=10)["marker"]
             except Exception:
                 raise ProtocolError(INTERNAL_ERROR, "Reminder resource unavailable") from None
+        mail_marker = None
+        if MAIL_ARRIVALS_URI in allowed:
+            try:
+                mail_marker = self.api("GET", "/mail/arrivals/marker", timeout=10)["marker"]
+            except Exception:
+                raise ProtocolError(INTERNAL_ERROR, "Mail arrivals resource unavailable") from None
         # Pollers take guard when selecting recipients. Hold it through the
         # acknowledgment and registration so no update can slip between them.
         with self.guard:
@@ -1894,6 +1943,10 @@ class Server:
             )
             if honored:
                 self.subscriptions[id] = honored
+            if MAIL_ARRIVALS_URI in allowed:
+                self.mail_markers[id] = mail_marker
+            else:
+                self.mail_markers.pop(id, None)
             if REMINDERS_URI in allowed:
                 self.reminder_markers[id] = marker
             else:
@@ -1903,6 +1956,8 @@ class Server:
                 self.follow()
             if REMINDERS_URI in allowed:
                 self.follow_reminders()
+            if MAIL_ARRIVALS_URI in allowed:
+                self.follow_mail()
 
     def can_read(self):
         return TOOLS["list_events"] in self.visible()
@@ -1914,6 +1969,10 @@ class Server:
                     {"uri": DIALECT_URI, "mimeType": "text/markdown", "text": DIALECT_GUIDE}
                 ]
             }
+        if params.get("uri") == MAIL_ARRIVALS_URI and self.can_read():
+            page = self.api("GET", "/mail/arrivals")
+            return {"contents": [{"uri": MAIL_ARRIVALS_URI, "mimeType": "application/json",
+                                  "text": json.dumps(page, ensure_ascii=False, separators=(",", ":"))}]}
         if params.get("uri") == REMINDERS_URI and self.can_read():
             page = self.api("GET", "/reminders/due")
             return {"contents": [{"uri": REMINDERS_URI, "mimeType": "application/json",
@@ -1995,7 +2054,7 @@ class Server:
         elif method == "tools/list":
             body = self.list_tools(params, modern)
         elif method == "resources/list":
-            body = {"resources": [DIALECT_RESOURCE] + ([EVENTS_RESOURCE, REMINDERS_RESOURCE] if self.can_read() else [])}
+            body = {"resources": [DIALECT_RESOURCE] + ([EVENTS_RESOURCE, REMINDERS_RESOURCE, MAIL_ARRIVALS_RESOURCE] if self.can_read() else [])}
         elif method == "resources/templates/list":
             body = {"resourceTemplates": []}
         elif method == "resources/read":
@@ -2017,6 +2076,7 @@ class Server:
                 with self.guard:
                     self.subscriptions.pop(target, None)
                     self.reminder_markers.pop(target, None)
+                    self.mail_markers.pop(target, None)
                     event = self.inflight.get(target)
                 if event is not None:
                     event.set()

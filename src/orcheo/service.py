@@ -58,6 +58,7 @@ from .events import (
     run_finished,
 )
 from .reminders import Reminders
+from .mail_arrivals import MailArrivals
 from .remotes import Remotes, is_remote, safe_remote
 from .runtime import test_fixtures
 from .schemas import caller_checks
@@ -170,6 +171,7 @@ class Service:
         self.waits = Waits()
         self.triggers = Triggers(self)
         self.reminders = Reminders(self)
+        self.mail_arrivals = MailArrivals(self)
         self.remotes = Remotes(
             self, credential_key, public_url, clients=oauth_clients
         )

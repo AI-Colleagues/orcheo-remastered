@@ -144,7 +144,7 @@ checks every call:
 | --- | --- |
 | None | `search_nodes`, `show_node`, `validate_workflow`, `preview_workflow`, `test_workflow` |
 | Any grant | `workspace_status` |
-| read | `list_workflows`, `list_revisions`, `get_revision`, `preview_revision`, `list_runs`, `get_run`, `list_connections`, `list_connection_tools`, `list_reminders`, `get_reminder`, `list_due_reminders` |
+| read | `list_workflows`, `list_revisions`, `get_revision`, `preview_revision`, `list_runs`, `get_run`, `list_connections`, `list_connection_tools`, `list_reminders`, `get_reminder`, `list_due_reminders`, `list_mail_arrivals` |
 | publish | `resolve_workflow`, `publish_workflow` |
 | execute | `new_request_key`, `submit_run`, `cancel_run` |
 | read and execute | `create_reminder`, `update_reminder`, `cancel_reminder` |
@@ -175,6 +175,10 @@ the reviewed plan digest. A run that writes needs its write steps and the
 approval from `preview_revision`. `submit_run` is annotated as destructive so
 that a client can confirm it with the user. Agents can't change grants, approve
 server builds, acknowledge a loss or install the service.
+Agents with read access can subscribe to `orcheo://mail/arrivals` for direct
+Stalwart INBOX arrivals and use `list_mail_arrivals` to resume from a cursor.
+See the [mail operator guide](deploy/stalwart.md#inbox-arrival-notifications).
+
 Agents can also subscribe to `orcheo://reminders/due` with MCP 2026-07-28
 or inspect their private reminder history with list_due_reminders.
 The server implements MCP

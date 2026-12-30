@@ -18,6 +18,7 @@ from .catalog import Catalog
 from .mcp_server import (
     EVENTS_URI,
     REMINDERS_URI,
+    MAIL_ARRIVALS_URI,
     INSTRUCTIONS,
     INVALID_PARAMS,
     INVALID_REQUEST,
@@ -61,6 +62,7 @@ class Subscription:
         self.token = token
         self.honored = honored
         self.reminder_marker = None
+        self.mail_marker = None
 
 
 def listen(server, message, caller, token, legacy):
@@ -86,7 +88,7 @@ def listen(server, message, caller, token, legacy):
         return error(id, INVALID_PARAMS, "resourceSubscriptions must list URIs")
     honored = {}
     if "read" in caller["permissions"]:
-        allowed = [uri for uri in (EVENTS_URI, REMINDERS_URI) if uri in uris]
+        allowed = [uri for uri in (EVENTS_URI, REMINDERS_URI, MAIL_ARRIVALS_URI) if uri in uris]
         if allowed:
             honored["resourceSubscriptions"] = allowed
     subscription = Subscription(id, caller["actor"], token, honored)
@@ -95,6 +97,11 @@ def listen(server, message, caller, token, legacy):
             subscription.reminder_marker = server.service.reminders.marker(token)
         except Diagnostic:
             return error(id, INTERNAL_ERROR, "Reminder resource unavailable")
+    if MAIL_ARRIVALS_URI in honored.get("resourceSubscriptions", []):
+        try:
+            subscription.mail_marker = server.service.mail_arrivals.marker(token)
+        except Diagnostic:
+            return error(id, INTERNAL_ERROR, "Mail arrivals resource unavailable")
     return subscription
 
 

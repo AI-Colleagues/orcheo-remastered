@@ -179,3 +179,31 @@ operation as the creating actor.
 A workspace pause waits for admitted direct mailbox writes to settle. New
 direct writes, including workflow writes, return WORKSPACE_PAUSED until
 execution resumes. Reads and previews remain available.
+
+## INBOX arrival notifications
+
+The supervised worker polls each enabled, signed-in direct Stalwart connection
+with `search_emails` permission every 15 minutes. Beat queues the scan and the
+worker uses the connection's OAuth credentials and configured IMAP endpoint.
+Keep both services running and allow the worker to reach IMAP. The first
+successful scan records the current INBOX UID boundary without notifying for
+existing messages. A changed UIDVALIDITY establishes a new boundary in the same
+way. A failed scan leaves the boundary unchanged and retries with backoff.
+Large backlogs are processed in bounded batches on subsequent scans.
+Successful scans retain 15-minute slots without accumulating provider latency.
+Beat checks once per minute; worker load can delay a scan. Missed slots are skipped.
+
+Agents with read access can subscribe to `orcheo://mail/arrivals` using MCP
+2026-07-28 over HTTP or stdio. Updates carry the resource URI and subscription
+ID only. Read the resource or call `list_mail_arrivals` for metadata. Pass the
+returned `cursor` as `after` to continue, and keep it across reconnects. The
+history contains connection ID, UIDVALIDITY, UID and observation time.
+It contains no sender, subject or message content. Use the existing mailbox
+read tools with their own permissions if message content is needed.
+
+Visibility follows the current workspace grant and enabled, signed-in
+connection policy. Disconnecting or revoking a connection stops polling and
+hides its history. Reauthorize the same connection to resume from its last
+checkpoint. A new enrollment starts with a fresh baseline. After a workspace
+restore, discard old cursors and read the history again. Notifications are
+wakeups, so read from the saved cursor after any interruption.

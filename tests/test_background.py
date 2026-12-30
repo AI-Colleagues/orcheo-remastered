@@ -89,7 +89,7 @@ def test_migrate_reports_installed_schema_version(storage, monkeypatch, capsys):
     response = json.loads(capsys.readouterr().out)
     with storage.connect() as conn:
         installed = conn.execute("SELECT max(version) AS version FROM schema_migrations").fetchone()
-    assert response["data"]["schemaVersion"] == installed["version"] == 8
+    assert response["data"]["schemaVersion"] == installed["version"] == 9
 
 
 def test_transport_accepts_only_ids_and_fails_closed():

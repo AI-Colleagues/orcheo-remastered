@@ -315,7 +315,9 @@ class Notifier:
                    (SELECT max(sequence) FROM events e
                     WHERE e.workspace_id=w.workspace_id) AS last,
                    (SELECT max(sequence) FROM reminder_deliveries d
-                    WHERE d.workspace_id=w.workspace_id) AS reminders
+                    WHERE d.workspace_id=w.workspace_id) AS reminders,
+                   (SELECT max(sequence) FROM mail_arrivals a
+                    WHERE a.workspace_id=w.workspace_id) AS mail_arrivals
             FROM workspaces w WHERE w.workspace_id=%s
             """,
             (self.storage.workspace,),
@@ -337,6 +339,7 @@ class Notifier:
                 )
                 async with conn:
                     await conn.execute(f"LISTEN {CHANNEL}")
+                    await conn.execute("LISTEN orcheo_mail_arrivals")
                     self.connected.set()
                     backoff = 1
                     await self.check(conn)

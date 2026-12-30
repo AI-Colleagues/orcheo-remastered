@@ -567,6 +567,18 @@ def _events(call):
     )
 
 
+@API("GET", "/mail/arrivals")
+def _mail_arrivals(call):
+    query = query_params(call.query, {"limit", "after"})
+    return call.service.mail_arrivals.list(call.token, count(query.get("limit"), 50), query.get("after"))
+
+
+@API("GET", "/mail/arrivals/marker")
+def _mail_arrivals_marker(call):
+    query_params(call.query, set())
+    return {"marker": call.service.mail_arrivals.marker(call.token)}
+
+
 @API("GET", "/reminders")
 def _reminders(call):
     query_params(call.query, set())

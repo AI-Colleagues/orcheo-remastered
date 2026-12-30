@@ -27,6 +27,8 @@ MAINTENANCE_TASK = "orcheo.maintenance.expire"
 MAINTENANCE_SECONDS = 3600
 OAUTH_REFRESH_TASK = "orcheo.remote.refresh"
 OAUTH_REFRESH_SECONDS = 15
+MAIL_POLL_TASK = "orcheo.mail.poll"
+MAIL_POLL_SCAN_SECONDS = 60
 QUEUE = "orcheo.runs"
 log = logging.getLogger(__name__)
 
@@ -42,7 +44,7 @@ def route_task(name, args, kwargs, options, **_):
     if name == TASK:
         workspace, _ = task_ids(*args, **kwargs)
         return {"queue": workspace_queue(workspace)}
-    if name in (MAINTENANCE_TASK, RECOVER_TASK, OAUTH_REFRESH_TASK):
+    if name in (MAINTENANCE_TASK, RECOVER_TASK, OAUTH_REFRESH_TASK, MAIL_POLL_TASK):
         workspace, = args
         return {"queue": workspace_queue(workspace)}
     return None
@@ -87,7 +89,8 @@ def configure_service_logging():
 
 def create_app(settings=None, *, run_handler=None, maintenance_handler=None,
                schedule_handler=None, next_due=None, maintenance_interval=None,
-               recovery_handler=None, oauth_refresh_handler=None, oauth_refresh_interval=None):
+               recovery_handler=None, oauth_refresh_handler=None, oauth_refresh_interval=None,
+               mail_poll_handler=None, mail_poll_interval=None):
     """Build the transport. A handler must own supervision and atomic ID claims.
 
     The default handler fails closed. It never invokes a workflow. Duplicate
@@ -131,6 +134,7 @@ def create_app(settings=None, *, run_handler=None, maintenance_handler=None,
         app.orcheo_next_due = next_due
     app.orcheo_maintenance_interval = maintenance_interval
     app.orcheo_oauth_refresh_interval = oauth_refresh_interval
+    app.orcheo_mail_poll_interval = mail_poll_interval
 
     @app.task(name=TASK, ignore_result=True, shared=False, lazy=False)
     def dispatch(workspace, run_id):
@@ -184,6 +188,17 @@ def create_app(settings=None, *, run_handler=None, maintenance_handler=None,
             raise RuntimeError("OAuth refresh failed") from None
         return None
 
+    @app.task(name=MAIL_POLL_TASK, ignore_result=True, shared=False, lazy=False)
+    def poll_mail(workspace):
+        workspace_queue(workspace)
+        if mail_poll_handler is None:
+            raise RuntimeError("Mail polling is not enabled")
+        try:
+            mail_poll_handler(workspace)
+        except Exception:
+            raise RuntimeError("Mail polling failed") from None
+        return None
+
     return app
 
 
@@ -204,6 +219,12 @@ def send_oauth_refresh(app, workspace):
     """Queue a scan using only the workspace ID."""
     app.send_task(OAUTH_REFRESH_TASK, args=[workspace], queue=workspace_queue(workspace),
                   expires=OAUTH_REFRESH_SECONDS, retry=False)
+
+
+def send_mail_poll(app, workspace):
+    """Queue an idempotent scan using only the workspace ID."""
+    app.send_task(MAIL_POLL_TASK, args=[workspace], queue=workspace_queue(workspace),
+                  expires=MAIL_POLL_SCAN_SECONDS, retry=False)
 
 
 def send_recovery(app, workspace, *, countdown=0):
@@ -235,6 +256,7 @@ class OrcheoBeat(Scheduler):
         self.reconcile_at = 0
         self.maintenance_at = 0
         self.oauth_refresh_at = 0
+        self.mail_poll_at = 0
 
     def tick(self, *args, **kwargs):
         try:
@@ -283,11 +305,20 @@ class OrcheoBeat(Scheduler):
                 except Exception:
                     log.warning("Orcheo OAuth refresh publication unavailable")
                 self.oauth_refresh_at = monotonic + refresh_interval
+            mail_interval = getattr(self.app, "orcheo_mail_poll_interval", None)
+            if mail_interval and monotonic >= self.mail_poll_at:
+                try:
+                    send_mail_poll(self.app, self.storage.workspace)
+                except Exception:
+                    log.warning("Orcheo mail polling publication unavailable")
+                self.mail_poll_at = monotonic + mail_interval
             deadlines = [now + timedelta(seconds=max(0, self.reconcile_at - monotonic))]
             if interval:
                 deadlines.append(now + timedelta(seconds=max(0, self.maintenance_at - monotonic)))
             if refresh_interval:
                 deadlines.append(now + timedelta(seconds=max(0, self.oauth_refresh_at - monotonic)))
+            if mail_interval:
+                deadlines.append(now + timedelta(seconds=max(0, self.mail_poll_at - monotonic)))
             if handler is not None and due is not None:
                 # A busy leader or unverified history must not cause a hot loop.
                 deadlines.append(due if due > now else now + timedelta(seconds=2))

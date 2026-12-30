@@ -105,6 +105,7 @@ READ = [
     "list_reminders",
     "get_reminder",
     "list_due_reminders",
+    "list_mail_arrivals",
     "list_events",
     "list_connections",
     "list_connection_tools",

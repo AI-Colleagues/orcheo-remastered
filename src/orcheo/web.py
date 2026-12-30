@@ -54,7 +54,7 @@ from .core import (
     parse_json,
 )
 from .events import Notifier, Waits
-from .mcp_server import REMINDERS_URI
+from .mcp_server import REMINDERS_URI, MAIL_ARRIVALS_URI
 from .mcp_http import Subscription
 from .mcp_server import CONCURRENCY
 from .triggers import HookRefused
@@ -1079,6 +1079,15 @@ class API:
                                 listen.reminder_marker = marker
                                 yield message("notifications/resources/updated",
                                               {"_meta": meta, "uri": REMINDERS_URI})
+                        if MAIL_ARRIVALS_URI in wanted:
+                            try:
+                                marker = await self.run(self.service.mail_arrivals.marker, listen.token)
+                            except Diagnostic:
+                                break
+                            if marker != listen.mail_marker:
+                                listen.mail_marker = marker
+                                yield message("notifications/resources/updated",
+                                              {"_meta": meta, "uri": MAIL_ARRIVALS_URI})
                 if not disconnected.is_set():
                     yield sse(
                         {

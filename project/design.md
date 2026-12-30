@@ -1710,6 +1710,30 @@ Re-pointing a protected trigger requires fresh inputs. Validation diagnostics
 omit protected input paths. Authorized run inspection can show explicitly
 selected workflow outputs.
 
+#### Stalwart INBOX arrivals
+
+Beat queues an idempotent mail scan on the workspace worker's solo queue.
+Each eligible direct connection has a durable lease, retry deadline, UIDVALIDITY
+and last UID in `mail_arrival_cursors`. The worker refreshes credentials and
+holds the existing connection dispatch fence during read-only IMAP access,
+outside the workspace transaction. It selects INBOX and searches bounded UID
+ranges without fetching headers or bodies. The first scan and a UIDVALIDITY
+change establish a baseline at UIDNEXT minus one. Successful scans insert
+metadata-only arrivals and advance the checkpoint in one fenced transaction.
+A lease ID and current connection binding prevent stale workers from publishing
+after disconnect or replacement. Unique connection, enrollment, UIDVALIDITY and
+UID keys deduplicate arrivals. Failures leave the checkpoint unchanged and
+retry with bounded backoff. A backlog resumes in bounded batches.
+
+The read-authorized `/mail/arrivals` endpoint and `list_mail_arrivals` MCP
+tool page forward using an encrypted workspace and restore-epoch cursor.
+Visibility requires the current enabled, signed-in direct connection and its
+`search_emails` policy. A subscription to `orcheo://mail/arrivals` receives
+resource updates over HTTP or stdio. HTTP uses the shared PostgreSQL notifier
+and stdio polls an opaque, visibility-filtered marker. Each subscription keeps
+its own initial marker. Clients read from their saved cursor after reconnecting.
+Events contain only connection ID, UIDVALIDITY, UID and observation time.
+
 #### Direct Stalwart connections
 
 An administrator enters a Stalwart HTTPS issuer in Connections. New

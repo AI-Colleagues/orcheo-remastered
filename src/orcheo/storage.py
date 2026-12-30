@@ -20,11 +20,12 @@ from .core import Diagnostic, canonical, conflict, new_id, parse_json
 from .events import SCHEMA as EVENTS_SCHEMA
 from .events import record_event, run_finished
 from .reminders import SCHEMA as REMINDERS_SCHEMA
+from .mail_arrivals import SCHEMA as MAIL_ARRIVALS_SCHEMA
 from .remotes import SCHEMA as REMOTES_SCHEMA
 from .triggers import SCHEMA as TRIGGERS_SCHEMA
 from .triggers import pause_all as pause_triggers
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -170,6 +171,7 @@ TABLES = (
     "auth_used_refresh_tokens", "oauth_clients", "oauth_requests", "events",
     "triggers", "firings", "remote_snapshots", "remote_credentials",
     "remote_sign_ins", "stalwart_claims", "reminders", "reminder_deliveries", "run_publications",
+    "mail_arrival_cursors", "mail_arrivals",
 )
 # Roles used by hosted PostgreSQL web APIs such as Supabase.
 WEB_API_ROLES = ("anon", "authenticated", "service_role")
@@ -341,6 +343,7 @@ class Storage:
             conn.execute(TRIGGERS_SCHEMA)
             conn.execute(REMOTES_SCHEMA)
             conn.execute(REMINDERS_SCHEMA)
+            conn.execute(MAIL_ARRIVALS_SCHEMA)
             conn.execute(BACKGROUND_SCHEMA)
             protect_tables(conn)
             conn.execute(

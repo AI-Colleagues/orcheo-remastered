@@ -850,7 +850,10 @@ OAuth and webhook URLs need the API at the root of its origin, so serve it
 there. Its pages are served with a content security policy that allows
 only the console's own scripts and styles and forbids framing the console.
 The Plan tab shows the selected revision's Mermaid diagram. Expand a child
-graph or the Mermaid source for details. Large graphs show a grouped list of
+graph or the Mermaid source for details. Step labels show the name and effect;
+expand **Step and route details** for full names, tools, iteration bounds and
+branch expressions. Wide diagrams scroll horizontally inside the frame.
+Large graphs show a grouped list of
 connections to keep the console responsive, including each step's collection and
 bounds. Long paths are abbreviated while keeping comparison operators and each
 step's item bound and concurrency visible. Fork labels also appear on arrows into

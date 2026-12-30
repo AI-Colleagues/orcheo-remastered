@@ -49,7 +49,9 @@ mermaid.initialize({
   startOnLoad: false,
   securityLevel: "strict",
   htmlLabels: false,
-  flowchart: { htmlLabels: false, curve: "linear" },
+  fontFamily: "system-ui, sans-serif",
+  themeVariables: { fontSize: "16px" },
+  flowchart: { htmlLabels: false, curve: "linear", nodeSpacing: 48, rankSpacing: 64, padding: 16 },
   maxTextSize: 50000,
 });
 

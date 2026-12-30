@@ -66,7 +66,7 @@ export function mount(root, ctx) {
     const defaultTexts = base.defaultTexts ?? {};
     const resetDefaults = () => {
       for (const field of fields) {
-        if (Object.hasOwn(defaultTexts, field.name)) field.setValue(defaultTexts[field.name]);
+        if (Object.hasOwn(defaultTexts, field.name)) field.setDefault(defaultTexts[field.name]);
         else field.clear();
         field.setError(null);
       }
@@ -341,6 +341,9 @@ function inputField(name, schema, required) {
   const describedBy = `${hintId} ${errorId}`;
   let control;
   let read;
+  let defaultText;
+  let defaultControlValue;
+  const controlValue = () => type === "boolean" ? control.checked : control.value;
   if (type === "boolean") {
     control = h("input", { type: "checkbox", id, name, class: "checkbox", "aria-describedby": describedBy });
     read = () => control.checked;
@@ -424,7 +427,12 @@ function inputField(name, schema, required) {
     name,
     control,
     element,
-    read,
+    read() {
+      // The service already validated this value. Preserve its JSON spelling:
+      // converting it through Number would round large integers or turn 1.0 into 1.
+      if (defaultText !== undefined && controlValue() === defaultControlValue) return new Exact(defaultText);
+      return read();
+    },
     clear() {
       if (type === "boolean") control.checked = false;
       else control.value = "";
@@ -436,6 +444,11 @@ function inputField(name, schema, required) {
       else if (type === "string") control.value = typeof value === "string" ? value : "";
       else if (type === "integer" || type === "number") control.value = typeof value === "number" ? text : "";
       else control.value = text;
+    },
+    setDefault(text) {
+      this.setValue(text);
+      defaultText = text;
+      defaultControlValue = controlValue();
     },
     setError(message) {
       error.hidden = !message;

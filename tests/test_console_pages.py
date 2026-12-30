@@ -506,3 +506,36 @@ def test_publish_preserves_and_checks_input_defaults(tmp_path):
         """,
     )
     assert result == {"initial": '{"limit": 1.0}', "defaults": '{"limit": 2.0}'}
+
+
+def test_run_preserves_exact_numeric_defaults(tmp_path):
+    result = run_page(
+        tmp_path,
+        """
+        const { encode } = await import("./console/api.js");
+        const plan = {
+          inputs: { properties: { large: { type: "integer" }, decimal: { type: "integer" },
+            options: { type: "object" } }, required: [] }, route: [], steps: {}, output: {},
+        };
+        const sent = [];
+        api.preview = async (recipe, revision, inputs) => {
+          if (inputs) sent.push(encode(inputs));
+          return { plan, defaultTexts: { large: "9007199254740993", decimal: "1.0",
+            options: '{"nested":9007199254740993}' },
+            calls: [], writeSet: [], readiness: { executable: true } };
+        };
+        api.epoch = async () => ({ epoch: "epoch" });
+        dom.mount(await import("./console/page-launch.js"), { params: { recipe: "notes", revision: "rev_1" } });
+        await dom.settle();
+        const initial = [dom.labelled("large").value, dom.labelled("decimal").value];
+        await dom.press("Review run");
+        dom.type(dom.labelled("decimal"), "2");
+        await dom.press("Review again");
+        await dom.press("Reset to defaults");
+        await dom.press("Review again");
+        report({ initial, sent });
+        """,
+    )
+    original = '{"large":9007199254740993,"decimal":1.0,"options":{"nested":9007199254740993}}'
+    assert result["initial"] == ["9007199254740993", "1.0"]
+    assert result["sent"] == [original, original.replace('"decimal":1.0', '"decimal":2'), original]

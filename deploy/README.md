@@ -1509,7 +1509,8 @@ the desired defaults when resolving a new revision, even if they are unchanged.
 Download the defaults with the source and lock from the revision page.
 
 The run form starts with the published defaults. Edit any value for that run
-or choose **Reset to defaults**. API and MCP callers can omit inputs that have
+or choose **Reset to defaults**. Unchanged defaults retain their original JSON
+values, including large integers. API and MCP callers can omit inputs that have
 defaults. Supplied top-level values override them, including false, zero and
 empty values when the schema permits. Inputs without defaults are required.
 Schedules use fixed inputs over defaults. Webhook delivery mappings also

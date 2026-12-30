@@ -719,7 +719,9 @@ Preview, fixture execution, submission and the worker resolve inputs by
 overlaying the caller's top-level values on the revision defaults, then
 validating the complete object. Explicit false, zero, empty strings and null
 are values, subject to the declared schema. Nested objects are replaced
-whole. Runs store the effective inputs encrypted, and retries with the same
+whole. The console sends unchanged defaults using their original JSON text so
+large integers and decimal spellings survive browser number conversion.
+Runs store the effective inputs encrypted, and retries with the same
 request key and effective inputs return the same run. Schedules use their
 fixed inputs over defaults. Webhooks additionally apply mapped delivery
 values over defaults. An input cannot be both fixed and mapped. Defaults

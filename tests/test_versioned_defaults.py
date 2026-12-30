@@ -68,6 +68,20 @@ def test_explicit_falsy_values_replace_top_level_defaults():
         effective_inputs(plan, {"limit": None})
 
 
+def test_numeric_defaults_retain_exact_json_values():
+    source = SOURCE_OFFLINE.replace(
+        '"owner": Input(str, min_length=1),',
+        '"owner": Input(str, min_length=1), "large": int, "decimal": int,',
+    )
+    defaults = json.loads('{"large":9007199254740993,"decimal":1.0}')
+    compiled = compile_source(source, catalog=example_catalog(), defaults=defaults)
+    resolved = effective_inputs(compiled.plan, {"owner": "acme", "repo": "widget"})
+    assert resolved["large"] == 9007199254740993
+    assert type(resolved["decimal"]) is float
+    with pytest.raises(Diagnostic, match="INVALID_INPUT"):
+        effective_inputs(compiled.plan, {"owner": "acme", "repo": "widget", "decimal": 1.5})
+
+
 def test_preview_and_execution_share_effective_inputs():
     compiled = compile_example({"owner": "acme", "repo": "widget"})
     result = preview(compiled, {"repo": "other"})

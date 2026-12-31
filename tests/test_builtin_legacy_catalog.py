@@ -254,3 +254,20 @@ def test_remote_reserved_alias_hides_builtin_until_renamed(name, tool, remote_pa
     assert restored.search(f"{name}.{tool}")[0]["manifestDigest"] == builtin_digest
     if name != "browser":
         assert restored.search(f"{name}.legacy_only")[0]["manifestDigest"] == digest(legacy)
+
+
+def test_snapshot_selector_uses_local_alias_contract():
+    catalog = Catalog()
+    builtin = catalog.resolve("filesystem.write_file")[0]
+    legacy = {**builtin, "tools": {**builtin["tools"],
+              "legacy_only": builtin["tools"]["write_file"]}}
+    catalog.add_variant(legacy)
+    catalog.local_variants = {"filesystem": {"1.0.0": digest(legacy)}}
+    catalog.bindings = {"filesystem": {"kind": "local", "package": "filesystem", "version": "1.0.0"}}
+    assert catalog.resolve_selector({"tool": "filesystem.legacy_only"})[0] == legacy
+    assert not catalog.search("filesystem.write_file") or all(
+        m["manifestDigest"] == digest(legacy) for m in catalog.search("filesystem.write_file"))
+    catalog.bindings = {"filesystem": {"kind": "builtin", "package": "filesystem", "version": "1.0.0"},
+                        "old": {"kind": "local", "package": "filesystem", "version": "1.0.0"}}
+    assert catalog.resolve_selector({"tool": "filesystem.legacy_only", "connection": "old"})[0] == legacy
+    assert catalog.resolve_selector({"tool": "filesystem.write_file"})[0] == builtin

@@ -282,6 +282,7 @@ class Service:
             if manifest["package"] == "github" and manifest["version"] in ("1.0.0", "1.1.0"):
                 continue
             catalog.local_manifests.add(digest(manifest))
+            catalog.local_variants.setdefault(manifest["package"], {})[manifest["version"]] = digest(manifest)
             catalog.local_recommended.setdefault(manifest["package"], manifest["version"])
             # Preserve a legacy manifest even when a shipped version has the
             # same name. Built-ins retain the canonical entry in the catalog.
@@ -299,6 +300,24 @@ class Service:
             catalog.local_recommended[row["package"]] = row["version"]
         if remote:
             self.remotes.catalog(conn, catalog)
+        # Snapshot the aliases as well as the manifests: an old local profile
+        # can own a built-in alias, or use a different alias for the same package.
+        catalog.bindings = {
+            name: {"kind": "builtin", "package": name, "version": bundled.version(name)}
+            for name in bundled.SERVERS
+        }
+        for row in conn.execute(
+            "SELECT a.alias,c.record FROM aliases a JOIN connections c "
+            "ON c.workspace_id=a.workspace_id AND c.id=a.connection_id WHERE a.workspace_id=%s",
+            (self.workspace,),
+        ):
+            record = row["record"]
+            package = record["package"]
+            binding = {"kind": "remote" if is_remote(record) else "local", "package": package,
+                       "version": catalog.local_recommended.get(package) or catalog.recommended.get(package)}
+            if is_remote(record):
+                binding["digest"] = catalog.remote_bindings.get(record["id"])
+            catalog.bindings[row["alias"]] = binding
         return catalog
 
     def sign_lock(self, lock):

@@ -773,6 +773,7 @@ class Remotes:
         ):
             generated = row["manifest"]
             catalog.register(generated)
+            catalog.remote_bindings[row["connection_id"]] = digest(generated)
             # A legacy remote may own a reserved alias even if its package
             # has another name. Its tools take the default alias until it is
             # renamed; do not advertise the shadowed built-in meanwhile.

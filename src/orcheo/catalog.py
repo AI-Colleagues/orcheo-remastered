@@ -24,6 +24,9 @@ class Catalog:
         self.manifests = {}
         self.by_digest = {}
         self.hidden_builtin_packages = set()
+        self.bindings = {}
+        self.local_variants = {}
+        self.remote_bindings = {}
         for manifest in manifests:
             self.add_variant(manifest)
         self.recommended = recommended or {}
@@ -34,7 +37,29 @@ class Catalog:
     def from_snapshot(cls, snapshot):
         catalog = cls(snapshot["manifests"], snapshot["recommended"])
         catalog.hidden_builtin_packages.update(snapshot.get("hiddenBuiltinPackages", ()))
+        catalog.bindings.update(snapshot.get("bindings", {}))
+        catalog.local_variants.update(snapshot.get("localVariants", {}))
         return catalog
+
+    def resolve_selector(self, selector):
+        """Resolve an offline selector using the same alias contract as the service."""
+        tool = selector["tool"]
+        package = tool.partition(".")[0]
+        alias = selector.get("connection", package)
+        binding = self.bindings.get(alias)
+        if binding is None:
+            return self.resolve(tool, selector.get("version"))
+        if binding["package"] != package:
+            raise Diagnostic("TOOL_NOT_PERMITTED")
+        version = selector.get("version")
+        if binding["kind"] == "builtin":
+            version = version or binding["version"]
+            return self.resolve(tool, version)
+        if binding["kind"] == "remote":
+            return self.resolve(tool, manifest_digest=binding.get("digest"))
+        version = version or binding.get("version")
+        selector_digest = self.local_variants.get(package, {}).get(version)
+        return self.resolve(tool, version, selector_digest)
 
     def add_variant(self, manifest):
         """Keep historical manifests addressable by digest when versions collide."""
@@ -94,6 +119,11 @@ class Catalog:
                 seen.add(key)
         for manifest in candidates:
             package, version = manifest["package"], manifest["version"]
+            owner = self.bindings.get(package)
+            if owner and owner["kind"] == "local":
+                selected = self.local_variants.get(owner["package"], {}).get(owner.get("version"))
+                if digest(manifest) != selected:
+                    continue
             for name, tool in sorted(manifest["tools"].items()):
                 qualified = f"{package}.{name}"
                 summary = display_summary(package, version, name, tool["summary"])

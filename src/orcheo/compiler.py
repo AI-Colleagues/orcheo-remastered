@@ -1186,6 +1186,8 @@ class Compiler:
                 pass
             elif pin is None and "version" in selector and recommended.get("kind") == "remote":
                 manifest = recommended
+            elif pin is None:
+                manifest, contract = self.catalog.resolve_selector(selector)
             else:
                 manifest, contract = self.catalog.resolve(
                     tool, pin["version"] if pin else selector.get("version"),

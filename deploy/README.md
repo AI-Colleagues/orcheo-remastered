@@ -5,6 +5,40 @@ The default API port is 5230. Existing workspaces with an explicit
 on the old implicit port 8745, set `ORCHEO_PORT=8745` in its environment
 file if you need to keep its existing listener and proxy configuration.
 
+## Shared workspaces
+
+New installations use `ORCHEO_SHARED_WORKSPACES=1`. One API, worker and
+Beat serve all workspaces in the configured database using one environment
+file, state directory, encryption key and public URL. The root console opens
+the bootstrap workspace. After signing in, use the Workspace page to create
+or switch workspaces. Each workspace has its own grants and history files.
+Email users may need to sign in again after switching.
+
+Any signed-in person can create a workspace and becomes its administrator.
+Set `ORCHEO_ALLOW_WORKSPACE_CREATION=0` to restrict the deployment to
+existing workspaces. Agents using OAuth cannot create workspaces.
+
+Workspace URLs use `https://YOUR-PUBLIC-HOST/w/WORKSPACE/ui/` and
+`https://YOUR-PUBLIC-HOST/w/WORKSPACE/mcp`. CLI clients can select a workspace
+with `ORCHEO_URL=https://YOUR-PUBLIC-HOST/w/WORKSPACE` and a token granted
+in that workspace. For a local API, setting `ORCHEO_SHARED_WORKSPACES=1` and
+`ORCHEO_WORKSPACE=WORKSPACE` also selects the workspace unless `ORCHEO_URL`
+is set. Configure reverse proxies to forward the full path,
+including the OAuth well-known endpoints. Remote providers may require
+registration of each workspace's callback URL.
+
+Existing installations retain their current mode until configured. To switch
+an installation to shared mode, stop the old workspace workers and Beats
+before enabling the setting. The shared deployment must have access to the
+same database, state files and encryption keys used by the workspaces it
+serves. Workspaces in separate databases or using different keys require a
+separate migration. Back up the database and state first, then set
+`ORCHEO_SHARED_WORKSPACES=1` in the environment for the one API, worker and
+Beat instance. Stop the other workspace API units and route clients to
+`/w/WORKSPACE/`. Resume execution only after checking workspace access and
+runtime compatibility. Do not run legacy and shared workers against the
+same workspaces.
+
 ## Local development launcher
 
 The launcher runs the API, worker and Beat from the checkout and watches
@@ -12,27 +46,38 @@ The launcher runs the API, worker and Beat from the checkout and watches
 Other package changes restart all selected services. The browser refresh
 reloads the page, so unsaved form edits can be lost.
 
-Use a disposable development database and Redis instance. Configure a
-workspace using the environment variables in
-[`workspace.env.example`](workspace.env.example). Set `ORCHEO_DSN`,
-`ORCHEO_STATE_DIR`, `ORCHEO_PAYLOAD_KEY` and `ORCHEO_TOKEN`. Set
+Use a disposable development database and Redis instance. Copy the root
+`.env.example` to `.env`, restrict its permissions with `chmod 600 .env`,
+and set `ORCHEO_DSN`, `ORCHEO_STATE_DIR`, `ORCHEO_PAYLOAD_KEY` and
+`ORCHEO_TOKEN`. Generate a Fernet key for the payload key and a random
+token of at least 32 characters. Keep both values for the lifetime of the
+workspace. See [`workspace.env.example`](workspace.env.example) for additional
+settings. Set
 `ORCHEO_BROKER_URL` if Redis is not at the default
 `redis://127.0.0.1:6379/0`. Use a private state directory and keep the
 environment file outside the checkout with restricted permissions.
 
-From the repository root, load your development environment and initialize
-the database once for a new workspace.
+The launcher reads `.env` from the repository root when present. Use
+`--env-file /path/to/dev.env` to select another file. Shell environment
+variables take precedence. The file accepts assignments, comments and quoted
+values without shell expansion. Keep it private and out of Git. Restart the
+launcher after changing the file to apply its new settings.
+
+From the repository root, load the same environment for CLI commands and
+initialize the database once for the bootstrap workspace.
 
 ```sh
 uv sync --locked
 set -a
-. /path/to/private/dev.env
+. ./.env
 set +a
 uv run --locked orcheo migrate
 uv run --locked orcheo init --actor operator
 ```
 
 The launcher selects the local development runtime on macOS and Linux.
+It enables shared workspaces by default. Set `ORCHEO_SHARED_WORKSPACES=0`
+to use the single workspace mode.
 It runs local stdio servers directly on the host and skips cgroup enforcement
 and filesystem sandboxing. Use trusted commands and a disposable workspace.
 Remote calls remain enabled. Run the runtime check with execution paused
@@ -493,7 +538,7 @@ the CLI and `orcheo mcp` call it there unless `ORCHEO_URL` is set. To rotate a
 provider token later, change it at its credential handle, then pause execution,
 confirm the worker has stopped and restart the API, worker and Beat.
 
-To serve several workspaces from one host, give each a name, such as `acme`,
+For legacy single-workspace deployments, to serve several workspaces from one host, give each a name, such as `acme`,
 for its `orcheo-api@acme`, `orcheo-worker@acme` and `orcheo-beat@acme` units and its
 `/etc/orcheo/acme.env`. In that file set:
 

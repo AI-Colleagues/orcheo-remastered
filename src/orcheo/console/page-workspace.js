@@ -1,4 +1,4 @@
-import { api, isSession, setToken } from "./api.js";
+import { api, isSession, openWorkspace, setToken } from "./api.js";
 import { AUDIT_ACTIONS, PERMISSIONS, describe } from "./messages.js";
 import {
   badge,
@@ -32,6 +32,7 @@ export function mount(root, ctx) {
   let checkError = null;
   let actionError = null;
   const agentsSlot = h("div");
+  const directorySlot = h("div");
   // Kept apart from the Access card, which reloads after every change.
   const tokenSlot = h("div", { "aria-live": "polite" });
   let changingToken = false;
@@ -51,6 +52,7 @@ export function mount(root, ctx) {
         subtitle: h("span", null, "Workspace ", h("code", null, status.workspace)),
         actions: button("Refresh", { size: "sm", iconName: "refresh", onClick: refresh }),
       }),
+      directorySlot,
       h("div", { class: "grid-2" }, executionCard(status, admin), accessCard(status)),
       agentsSlot,
       admin ? tokenSlot : null,
@@ -69,11 +71,50 @@ export function mount(root, ctx) {
   }
 
   function loadAdministration() {
+    loadDirectory();
     loadAgents();
     if (ctx.can("administer")) {
       loadGrants();
       loadSecrets();
       loadAudit();
+    }
+  }
+
+  async function loadDirectory() {
+    try {
+      const { workspaces, canCreate } = await api.workspaces({ signal: ctx.signal });
+      if (!ctx.alive()) return;
+      const form = h("div");
+      const create = () => {
+        const name = h("input", { type: "text", required: true, pattern: "[A-Za-z0-9_-]{1,64}",
+          maxLength: 64, placeholder: "Workspace ID", autocomplete: "off" });
+        const submit = h("button", { type: "submit", class: "button primary" }, "Create workspace");
+        const feedback = h("div");
+        replace(form, h("form", { on: { submit: async (event) => {
+          event.preventDefault();
+          submit.disabled = true;
+          try {
+            const result = await api.createWorkspace(name.value, { signal: ctx.signal });
+            if (ctx.alive()) openWorkspace(result.id);
+          } catch (error) {
+            if (ctx.alive()) replace(feedback, errorCallout(error));
+          } finally {
+            submit.disabled = false;
+          }
+        } } }, name, submit, feedback));
+      };
+      replace(directorySlot, card({
+        title: "Workspaces",
+        subtitle: "Open a workspace you have access to.",
+        actions: canCreate ? button("Create workspace", { size: "sm", onClick: create }) : null,
+        body: [
+          ...workspaces.map(({ id }) => button(id, { size: "sm", onClick: () => openWorkspace(id) })),
+          form,
+        ],
+      }));
+    } catch (error) {
+      // Older single workspace deployments do not expose the directory.
+      if (ctx.alive() && error.code !== "ACCESS_DENIED") replace(directorySlot);
     }
   }
 

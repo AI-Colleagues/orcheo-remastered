@@ -530,6 +530,17 @@ class Worker:
         return True
 
     def recover(self):
+        # A shared worker visits many workspaces. Avoid advancing the history
+        # head on every visit when there is nothing to recover.
+        with self.service.storage.transaction(
+            execution=True, session=self.session
+        ) as (conn, _, _):
+            running = conn.execute(
+                "SELECT 1 FROM runs WHERE workspace_id=%s AND record->>'state'='running' LIMIT 1",
+                (self.service.workspace,),
+            ).fetchone()
+        if not running:
+            return
         with self.service.storage.transaction(
             write=True, execution=True, session=self.session
         ) as (conn, _, _):

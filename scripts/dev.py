@@ -3,6 +3,8 @@
 import argparse
 import os
 from pathlib import Path
+import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -14,6 +16,26 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src" / "orcheo"
 SERVICES = ("api", "worker", "beat")
 COMMANDS = {"api": "serve", "worker": "worker", "beat": "beat"}
+
+
+def load_environment(path):
+    """Read simple dotenv assignments without executing shell code."""
+    values = {}
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        name, separator, value = line.partition("=")
+        name = name.strip()
+        if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise ValueError(f"Invalid assignment on line {number}")
+        parts = shlex.split(value, comments=True, posix=True)
+        if len(parts) > 1:
+            raise ValueError(f"Quote values containing spaces on line {number}")
+        values[name] = parts[0] if parts else ""
+    return values
 
 
 def snapshot():
@@ -71,7 +93,15 @@ def main():
                         help="Use the legacy controlled test runtime instead of local development")
     parser.add_argument("--services", nargs="+", choices=SERVICES, default=list(SERVICES),
                         help="Services to launch (default: api worker beat)")
+    parser.add_argument("--env-file", type=Path, help="Read settings from this file (default: .env)")
     args = parser.parse_args()
+    env_file = args.env_file or ROOT / ".env"
+    try:
+        settings = load_environment(env_file) if args.env_file or env_file.exists() else {}
+    except (OSError, ValueError):
+        parser.error("could not read the environment file or parse its assignments")
+    settings.update(os.environ)
+    settings.setdefault("ORCHEO_SHARED_WORKSPACES", "1")
     selected = tuple(name for name in SERVICES if name in args.services)
     stopping = False
 
@@ -84,7 +114,7 @@ def main():
     processes = {}
     with tempfile.TemporaryDirectory(prefix="orcheo-dev-") as cache:
         # Avoid stale bytecode after quick edits within the same timestamp tick.
-        env = dict(os.environ, PYTHONPYCACHEPREFIX=cache, PYTHONDONTWRITEBYTECODE="1")
+        env = dict(settings, PYTHONPYCACHEPREFIX=cache, PYTHONDONTWRITEBYTECODE="1")
         previous = snapshot()
         try:
             for name in selected:

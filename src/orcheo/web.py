@@ -461,6 +461,8 @@ class API:
         self.service = service
         self.auth = auth
         self.synthetic = synthetic
+        self.dev_reload = dev_reload
+        self.workspace_router = None
         self.limits = limits or Limits()
         remotes = getattr(service, "remotes", None)
         if remotes is not None and not remotes.public_url:
@@ -508,6 +510,8 @@ class API:
     def close(self):
         if self.closing is not None:
             self.closing.set()
+        if self.workspace_router is not None:
+            self.workspace_router.close()
 
     def waits(self):
         """Limits on requests that hold a thread while they wait. Half the
@@ -522,7 +526,7 @@ class API:
         return await anyio.to_thread.run_sync(function, *args, limiter=self.limiter)
 
     def application(self):
-        return Starlette(
+        app = Starlette(
             routes=[
                 Route(MCP_PATH, self.mcp, methods=ANY_METHOD),
                 Route("/events/stream", self.event_stream, methods=["GET"]),
@@ -532,6 +536,10 @@ class API:
             middleware=[Middleware(Linger, seconds=self.limits.keepalive_seconds)],
             lifespan=self.lifespan,
         )
+        if self.workspace_router is not None:
+            self.workspace_router.app = app
+            return self.workspace_router
+        return app
 
     # Requests
 
@@ -1202,6 +1210,15 @@ def create_server(
 ):
     auth = auth or Auth.from_env(service, host, port)
     api = API(service, auth, synthetic, limits or Limits.from_env(), dev_reload=dev_reload)
+    if getattr(service, "shared_workspaces", False):
+        from .workspace_router import WorkspaceRouter
+        from .events import NotifierHub, SharedNotifier
+
+        api.port = port
+        hub = NotifierHub(service.storage.dsn)
+        api.notifier = SharedNotifier(service.storage, hub)
+        api.background.append(lambda _: hub.run())
+        api.workspace_router = WorkspaceRouter(None, api, hub)
     return Server(api, host, port)
 
 

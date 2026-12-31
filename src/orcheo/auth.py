@@ -378,19 +378,22 @@ class Auth:
         trust_forwarded=False,
         domains=(),
         console_lifetime=CONSOLE_SESSION_DAYS * 86400,
+        base_path="",
     ):
         self.service = service
         self.domains = frozenset(domains)
         self.console_lifetime = console_lifetime
         self.workspace = service.workspace
         self.origin = public_origin(origin)
-        self.resource = self.origin + MCP_PATH
+        self.issuer = self.origin + base_path
+        self.base_path = base_path
+        self.resource = self.issuer + MCP_PATH
         self.mailer = mailer
         self.trust_forwarded = trust_forwarded
         self.limits = RateLimiter()
 
     @classmethod
-    def from_env(cls, service, host, port, environ=os.environ):
+    def from_env(cls, service, host, port, environ=os.environ, *, base_path=""):
         default = (
             f"http://{'localhost' if host in ('127.0.0.1', '::1') else host}:{port}"
         )
@@ -408,6 +411,7 @@ class Auth:
             console_lifetime=console_session_seconds(
                 environ.get("ORCHEO_CONSOLE_SESSION_DAYS")
             ),
+            base_path=base_path,
         )
 
     def domain_allowed(self, email):
@@ -915,7 +919,7 @@ class Auth:
         return {
             "redirect": with_query(
                 record["redirectUri"],
-                {"code": code, **self.state(record), "iss": self.origin},
+                {"code": code, **self.state(record), "iss": self.issuer},
             )
         }
 
@@ -980,7 +984,7 @@ class Auth:
     def protected_resource(self):
         return {
             "resource": self.resource,
-            "authorization_servers": [self.origin],
+            "authorization_servers": [self.issuer],
             "scopes_supported": list(SCOPES),
             "bearer_methods_supported": ["header"],
             "resource_name": f"Orcheo workspace {self.workspace}",
@@ -988,11 +992,11 @@ class Auth:
 
     def authorization_server(self):
         return {
-            "issuer": self.origin,
-            "authorization_endpoint": self.origin + "/oauth/authorize",
-            "token_endpoint": self.origin + "/oauth/token",
-            "registration_endpoint": self.origin + "/oauth/register",
-            "revocation_endpoint": self.origin + "/oauth/revoke",
+            "issuer": self.issuer,
+            "authorization_endpoint": self.issuer + "/oauth/authorize",
+            "token_endpoint": self.issuer + "/oauth/token",
+            "registration_endpoint": self.issuer + "/oauth/register",
+            "revocation_endpoint": self.issuer + "/oauth/revoke",
             "scopes_supported": list(SCOPES),
             "response_types_supported": ["code"],
             "response_modes_supported": ["query"],
@@ -1004,7 +1008,8 @@ class Auth:
         }
 
     def challenge_header(self, error=None):
-        value = f'Bearer resource_metadata="{self.origin}/.well-known/oauth-protected-resource{MCP_PATH}"'
+        value = (f'Bearer resource_metadata="{self.origin}/.well-known/'
+                 f'oauth-protected-resource{self.base_path}{MCP_PATH}"')
         if error:
             value += f', error="{error}"'
         return value
@@ -1153,7 +1158,7 @@ class Auth:
                 values = {
                     "error": error,
                     "error_description": description,
-                    "iss": self.origin,
+                    "iss": self.issuer,
                 }
                 if params.get("state") is not None:
                     values["state"] = params["state"]
@@ -1218,7 +1223,7 @@ class Auth:
                     REQUEST_SECONDS,
                 ),
             )
-        return f"{self.origin}{CONSENT_PATH}?{urlencode({'request': request_id})}", None
+        return f"{self.issuer}{CONSENT_PATH}?{urlencode({'request': request_id})}", None
 
     def authenticate_client(self, conn, form, authorization):
         client_id, secret = form.get("client_id"), form.get("client_secret")

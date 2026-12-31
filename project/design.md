@@ -18,6 +18,28 @@ checks, while running local stdio commands on the host without cgroups or
 filesystem sandboxing. Custom contract tests require a disposable test
 command. Production startup continues to require the confined runtime.
 
+### Shared workspaces
+
+With `ORCHEO_SHARED_WORKSPACES=1`, one API, worker and Beat serve the
+workspaces in the configured database. The root URL continues to address
+`ORCHEO_WORKSPACE`, which provides the initial sign-in and bootstrap workspace.
+Workspace URLs use `/w/{id}/`, including the console, MCP endpoint, webhooks
+and OAuth issuer. OAuth discovery uses the corresponding well-known paths
+at the public origin. Each workspace retains its own history file, lock,
+grants, sessions and execution state.
+
+The console lists workspaces matching the signed-in email or grant token.
+An authenticated person can create a workspace and receives its administrator
+grant. Set `ORCHEO_ALLOW_WORKSPACE_CREATION=0` to disable creation. OAuth
+agent sessions cannot create or list workspaces. Email sessions remain scoped
+to their workspace, so switching may require another sign-in.
+
+The shared Beat scans workspace hints and publishes IDs to the shared queue.
+The solo worker acquires the selected workspace's execution slot for each
+task. Existing history fences and run claims remain responsible for deciding
+whether work can proceed. Deployments without the shared setting retain the
+single workspace behavior.
+
 **Status** Private MVP in progress: M0–M4 verified; remote servers, schedules and webhooks, agent notifications and public access designed below · [Acceptance report](acceptance.md) · [Product requirements](requirements.md) · [Delivery plan](plan.md)
 
 The [legacy email inventory](legacy-email-inventory.md) records source findings
@@ -3562,6 +3584,7 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | Code | Meaning |
 | --- | --- |
 | `INVALID_INPUT` | The inputs don't fit the workflow's input schema. |
+| `INVALID_WORKSPACE_ID` | A workspace ID must contain 1 to 64 letters, digits, underscores or hyphens. |
 | `INVALID_REQUEST_KEY` | The request key doesn't have the required form. |
 | `REQUEST_KEY_CONFLICT` | The request key was used for a different request. |
 | `REQUEST_EPOCH_LOST` | The request key is from an earlier restore epoch. |

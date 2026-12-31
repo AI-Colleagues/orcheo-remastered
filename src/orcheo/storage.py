@@ -384,8 +384,9 @@ class Storage:
                 (SCHEMA_VERSION,),
             )
 
-    def initialize(self, actor, token_hash, permissions):
-        self.migrate()
+    def initialize(self, actor, token_hash, permissions, *, email=None, migrate=True):
+        if migrate:
+            self.migrate()
         with self.lock(), self.connect() as conn:
             existing = conn.execute(
                 "SELECT 1 FROM workspaces WHERE workspace_id=%s", (self.workspace,)
@@ -403,8 +404,8 @@ class Storage:
                 "INSERT INTO workspaces VALUES (%s,%s)", (self.workspace, Jsonb(head))
             )
             conn.execute(
-                "INSERT INTO grants VALUES (%s,%s,%s,%s)",
-                (self.workspace, actor, token_hash, Jsonb(permissions)),
+                "INSERT INTO grants(workspace_id,actor,token_hash,permissions,email) VALUES (%s,%s,%s,%s,%s)",
+                (self.workspace, actor, token_hash, Jsonb(permissions), email),
             )
             self.save_state(state)
             conn.commit()

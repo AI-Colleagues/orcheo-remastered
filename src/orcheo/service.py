@@ -157,6 +157,7 @@ class Service:
         self.storage = storage
         # Set only by the explicit local development entry points.
         self.development = False
+        self.shared_workspaces = False
         self.workspace = storage.workspace
         self.cipher = Fernet(encryption_key)
         key = (

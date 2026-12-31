@@ -13,6 +13,38 @@ const INPUTS_KEY = "orcheo.console.runInputs";
 const REMEMBERED_RUNS = 20;
 const RENEW_MARGIN = 60_000;
 const API_ROOT = new URL("../", import.meta.url);
+const workspaceId = /^\/w\/([A-Za-z0-9_-]+)(?:\/|$)/.exec(API_ROOT.pathname)?.[1];
+const storagePrefix = workspaceId ? `orcheo.workspace.${workspaceId}.` : "";
+
+function scopedStorage(store) {
+  if (!store) return null;
+  return {
+    getItem: (key) => store.getItem(storagePrefix + key),
+    setItem: (key, value) => store.setItem(storagePrefix + key, value),
+    removeItem: (key) => store.removeItem(storagePrefix + key),
+  };
+}
+
+export function isSessionStorageKey(key) {
+  return key === null || [SESSION_KEY, GRANT_KEY, TOKEN_KEY].some((name) => key === storagePrefix + name);
+}
+
+export function openWorkspace(id) {
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) return;
+  // Grant tokens can be used in every workspace where they have a grant.
+  // Email sessions stay scoped to the workspace that issued them.
+  const grant = readGrant();
+  if (grant) {
+    try {
+      const prefix = `orcheo.workspace.${id}.`;
+      window.localStorage.setItem(prefix + GRANT_KEY, JSON.stringify(grant));
+      window.localStorage.setItem(prefix + MIGRATED_KEY, "2");
+      window.localStorage.removeItem(prefix + SESSION_KEY);
+      window.localStorage.removeItem(prefix + TOKEN_KEY);
+    } catch { /* The destination can ask for sign-in. */ }
+  }
+  window.location.assign(`/w/${encodeURIComponent(id)}/ui/`);
+}
 
 export class ApiError extends Error {
   constructor(code, { status = 0, details = {}, exitCode = null } = {}) {
@@ -50,7 +82,7 @@ export function encode(body) {
 
 function storage() {
   try {
-    return window.localStorage;
+    return scopedStorage(window.localStorage);
   } catch {
     return null;
   }
@@ -58,7 +90,7 @@ function storage() {
 
 function tabStorage() {
   try {
-    return window.sessionStorage;
+    return scopedStorage(window.sessionStorage);
   } catch {
     return null;
   }
@@ -181,7 +213,7 @@ function withSessionLock(action) {
   const locks = globalThis.navigator?.locks;
   // Never send a single-use refresh token without cross-tab coordination.
   if (!locks) return Promise.reject(new ApiError("SERVICE_UNAVAILABLE"));
-  return locks.request(SESSION_KEY, action);
+  return locks.request(storagePrefix + SESSION_KEY, action);
 }
 
 export function clearToken() {
@@ -392,6 +424,8 @@ export const api = {
   decide: (id, decision, options) =>
     request("POST", `/oauth/requests/${segment(id)}/decision`, { ...options, body: decision }),
   workspace: (options) => request("GET", "/workspace", options),
+  workspaces: (options) => request("GET", "/workspaces", options),
+  createWorkspace: (id, options) => request("POST", "/workspaces", { ...options, body: { id } }),
   secrets: (options) => request("GET", "/workspace/secrets", options),
   createSecret: (name, value, options) => request("POST", "/workspace/secrets", { ...options, body: { name, value } }),
   rotateWorkspaceSecret: (id, value, options) => request("PUT", `/workspace/secrets/${segment(id)}`, { ...options, body: { value } }),

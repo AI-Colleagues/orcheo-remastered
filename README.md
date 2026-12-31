@@ -48,7 +48,8 @@ With a configured development workspace, run
 `uv run --locked python scripts/dev.py` to watch the package,
 restart services and refresh open console tabs. See the
 [development launcher guide](deploy/README.md#local-development-launcher)
-for setup and process options.
+for setup and process options. The launcher reads a private `.env` in the
+repository root when present and enables shared workspaces by default.
 
 ## Who uses what
 

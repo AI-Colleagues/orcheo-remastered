@@ -395,8 +395,17 @@ def api_port():
 
 
 def api_url():
-    """ORCHEO_URL, or else this host's API at the workspace's port."""
-    url = os.environ.get("ORCHEO_URL") or f"http://127.0.0.1:{api_port()}"
+    """Resolve an explicit URL or the local API for the selected workspace."""
+    url = os.environ.get("ORCHEO_URL")
+    if not url:
+        url = f"http://127.0.0.1:{api_port()}"
+        workspace = os.environ.get("ORCHEO_WORKSPACE")
+        if os.environ.get("ORCHEO_SHARED_WORKSPACES") == "1" and workspace:
+            from .workspaces import valid_id
+
+            if not valid_id(workspace):
+                raise Diagnostic("INVALID_INPUT", exit_code=2)
+            url += "/w/" + workspace
     return url.rstrip("/")
 
 
@@ -448,7 +457,7 @@ def load_config(path):
         raise Diagnostic("INVALID_CONFIG") from None
 
 
-def local_service():
+def local_service(workspace=None):
     from .remotes import configured_clients
     from .service import Service
     from .storage import Storage
@@ -461,10 +470,10 @@ def local_service():
         )
         storage = Storage(
             os.environ["ORCHEO_DSN"],
-            os.environ.get("ORCHEO_WORKSPACE", "default"),
+            workspace or os.environ.get("ORCHEO_WORKSPACE", "default"),
             os.environ["ORCHEO_STATE_DIR"],
         )
-        return Service(
+        service = Service(
             storage,
             os.environ["ORCHEO_PAYLOAD_KEY"],
             profiles,
@@ -477,6 +486,8 @@ def local_service():
             public_url=os.environ.get("ORCHEO_PUBLIC_URL") or None,
             oauth_clients=configured_clients(os.environ),
         )
+        service.shared_workspaces = os.environ.get("ORCHEO_SHARED_WORKSPACES") == "1"
+        return service
     except (KeyError, ValueError):
         raise Diagnostic("SERVICE_CONFIGURATION_REQUIRED", exit_code=1) from None
 

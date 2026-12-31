@@ -51,6 +51,8 @@ const MESSAGES = {
   INVALID_EMAIL: ["Enter a valid email address"],
   INVALID_FIXTURE: ["A fixture has the wrong shape", "It needs inputs, steps, expectCalls and either expectOutputs or expectFailure."],
   INVALID_INPUT: ["Invalid input", "Check the highlighted input against its constraints."],
+  INVALID_WORKSPACE_ID: ["Invalid workspace ID", "Use 1 to 64 letters, numbers, underscores or hyphens."],
+  WORKSPACE_ALREADY_INITIALIZED: ["Workspace already exists", "Choose another workspace ID."],
   INVALID_NODE_RESULT: ["Unexpected tool result", "The tool returned a value outside its reviewed result contract."],
   INVALID_CUSTOM_NODE: ["Invalid custom node", "Use a typed function with supported expressions and no external names."],
   NODE_RUNTIME_MISMATCH: ["Custom node runtime changed", "Check the pinned MicroPython runtime and artifact."],

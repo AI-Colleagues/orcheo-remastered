@@ -494,6 +494,20 @@ def _workspace(call):
     return call.service.workspace_status(call.token)
 
 
+@API("GET", "/workspaces")
+def _workspaces(call):
+    from .workspaces import list_for
+
+    return list_for(call.service, call.token)
+
+
+@API("POST", "/workspaces")
+def _create_workspace(call):
+    from .workspaces import create
+
+    return create(call.service, call.token, fields(call.body).get("id"))
+
+
 @API("GET", "/workspace/epoch")
 def _epoch(call):
     return call.service.epoch(call.token)

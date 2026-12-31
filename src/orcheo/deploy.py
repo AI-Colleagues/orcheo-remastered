@@ -1111,6 +1111,7 @@ def execute_locked(args):
             "ORCHEO_DSN": url, "PGPASSWORD": password,
             "ORCHEO_STATE_DIR": str(state), "ORCHEO_PUBLIC_URL": args.public_url.rstrip("/"),
             "ORCHEO_PORT": str(DEFAULT_API_PORT),
+            "ORCHEO_SHARED_WORKSPACES": "1",
             "ORCHEO_PAYLOAD_KEY": base64.urlsafe_b64encode(os.urandom(32)).decode(),
             "ORCHEO_CREDENTIAL_KEY": base64.urlsafe_b64encode(os.urandom(32)).decode(),
             "ORCHEO_TOKEN": secrets.token_urlsafe(32),

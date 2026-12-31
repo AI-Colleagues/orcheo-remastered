@@ -58,6 +58,11 @@ def test_multiple_bindings_are_validated_and_applied_together(tmp_path):
     bindings = {"API_KEY": key, "API_TOKEN": token}
     with service.storage.transaction() as (conn, _, _):
         before = service.connection(conn, records[0]["id"])["policyVersion"]
+    def status(token=TOKEN):
+        return next(v for v in api(service, "GET", "/connections", token=token)
+                    if v["id"] == records[0]["id"])
+    assert status()["secretBindingStatus"] == {"required": 2, "bound": 0}
+    assert "secretBindingStatus" not in status(READER)
     for body, code in [
         ({"bindings": {}}, "INVALID_CONNECTION_CONFIG"),
         ({"bindings": {"OTHER": key}}, "INVALID_CONNECTION_CONFIG"),
@@ -77,6 +82,9 @@ def test_multiple_bindings_are_validated_and_applied_together(tmp_path):
         record = service.connection(conn, records[0]["id"])
         assert record["secretBindings"] == bindings and record["policyVersion"] != before
         assert service.workspace_secrets.resolve(conn, record) == {"API_KEY": VALUE, "API_TOKEN": ROTATED}
+    assert status()["secretBindingStatus"] == {"required": 2, "bound": 2}
+    api(service, "DELETE", "/workspace/secrets/" + token)
+    assert status()["secretBindingStatus"] == {"required": 2, "bound": 1}
 
 
 def test_invalid_local_profiles_are_rejected_and_legacy_rows_remain_listable(tmp_path):

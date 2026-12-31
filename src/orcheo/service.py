@@ -455,6 +455,15 @@ class Service:
                 raise PermissionDenied
             admin = "administer" in grant["permissions"]
             statuses = self.remotes.statuses(conn)
+            active_secrets = {
+                row["id"] for row in conn.execute(
+                    "SELECT id FROM workspace_secrets WHERE workspace_id=%s "
+                    "AND NOT revoked AND sealed IS NOT NULL", (self.workspace,)
+                )
+            } if admin else set()
+            def bound_secret(value):
+                return isinstance(value, str) and value in active_secrets
+
             result = []
             for alias, id in sorted(self.aliases(conn).items()):
                 record = self.connection(conn, id)
@@ -465,16 +474,24 @@ class Service:
                     name = record.get("profile")
                     profile = self.profiles.get(name, {}) if isinstance(name, str) else {}
                     if admin and bundled.is_builtin(record) and record["package"] == "inference":
-                        view.update(secretBindable=True, secretId=record.get("secretId"))
+                        view.update(secretBindable=True, secretId=record.get("secretId"),
+                                    secretBindingStatus={"required": 1, "bound": int(
+                                        bound_secret(record.get("secretId")))})
                     elif admin and not bundled.is_builtin(record) and "credentialRequirements" in profile:
                         bindings = record.get("secretBindings", {})
+                        required = [item["env"] for item in profile["credentialRequirements"]
+                                    if item["required"]]
                         view.update(secretBindable=True, secretRequirements=[
                             {**item, "secretId": bindings.get(item["env"])}
                             for item in profile["credentialRequirements"]
-                        ])
+                        ], secretBindingStatus={"required": len(required), "bound": sum(
+                            bound_secret(bindings.get(env)) for env in required)})
                     elif admin and not bundled.is_builtin(record) and profile.get("credentialEnv"):
                         view.update(secretBindable=True, secretId=record.get("secretId"),
-                                    secretMigrationRequired=bool(record.get("credentialRef")))
+                                    secretMigrationRequired=bool(record.get("credentialRef")),
+                                    secretBindingStatus={"required": 1, "bound": int(
+                                        not record.get("credentialRef")
+                                        and bound_secret(record.get("secretId")))})
                     result.append(view)
             return result
 

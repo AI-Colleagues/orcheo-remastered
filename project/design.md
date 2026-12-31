@@ -3858,6 +3858,10 @@ workspace-secret selectors. Applying multiple selections validates their active
 workspace records and updates the connection in one operation, with a single
 policy impact review. Legacy single-credential profiles and the built-in
 inference connection use the same dialog with one selector.
+For administrators, connection cards show the number of active required
+bindings and emphasize **Bind secrets** when any are missing or revoked.
+The count describes bindings only and does not verify the credential with
+its provider.
 The worker holds the workspace lock through subprocess creation, with the
 handshake outside the lock and transaction. It checks the current credential
 again at dispatch and replaces a cached process when the credential changes.

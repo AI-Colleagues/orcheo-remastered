@@ -206,10 +206,13 @@ export function mount(root, ctx) {
     const tools = h("div", { class: "connection-panel" });
     const allowed = connection.allowedTools ?? [];
     const links = allowed.map((tool) => h("a", { class: "plain-link", href: href.tool(tool) }, h("code", null, tool)));
+    const secretStatus = connection.secretBindingStatus;
+    const needsSecrets = secretStatus && secretStatus.bound < secretStatus.required;
     return connectionCard(connection, {
       provider: `${connection.kind === "builtin" ? "Built in" : "Local"} · ${connection.package}`,
       count: allowed.length,
       expanded,
+      secretStatus,
       details: kv([
         ["Connection ID", idValue(connection.id, { full: true })],
         ["Policy version", idValue(connection.policyVersion, { full: true })],
@@ -225,7 +228,7 @@ export function mount(root, ctx) {
         ["Restrictions", policySummary(connection.policy)],
       ]),
       actions: [admin && connection.secretBindable ? button("Bind secrets", {
-        size: "sm", onClick: () => bindSecrets(connection),
+        size: "sm", kind: needsSecrets ? "primary" : "default", onClick: () => bindSecrets(connection),
       }) : null,
         button("Tools", { size: "sm", onClick: () => replace(tools,
         links.length ? h("ul", null, allowed.map((tool) => h("li", null, h("a", { href: href.tool(tool) }, h("code", null, tool)))))
@@ -677,7 +680,7 @@ async function callback(root, ctx) {
 
 // All connection types share the same summary and disclosure. Actions stay
 // outside the details so a collapsed card remains useful.
-function connectionCard(connection, { provider, count, expanded, details, actions, more, after }) {
+function connectionCard(connection, { provider, count, expanded, details, actions, more, after, secretStatus }) {
   const detailsId = uid("connection-details");
   const panel = h("div", { id: detailsId, class: "connection-details", hidden: !expanded.has(connection.id) }, details);
   const disclosure = h("button", {
@@ -734,6 +737,11 @@ function connectionCard(connection, { provider, count, expanded, details, action
         h("p", { class: "card-subtitle" }, provider)),
       h("div", { class: "connection-status" },
         badge(connection.enabled ? "enabled" : "disabled", connection.enabled ? "success" : "danger"),
+        secretStatus?.bound < secretStatus?.required ? badge(
+          "Needs secrets · " + secretStatus.bound + "/" + secretStatus.required,
+          "warning",
+          "Required workspace secrets bound"
+        ) : null,
         connection.signIn === "required" ? badge("sign-in required", "warning") : null,
         mailbox?.pending || connection.mailboxPending ? badge("mailbox pending", "warning") : null)),
     mailbox?.email ? h("p", { class: "connection-mailbox" }, "Mailbox: ", mailbox.email) : null,

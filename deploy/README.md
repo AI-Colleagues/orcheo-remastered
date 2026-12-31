@@ -2215,7 +2215,9 @@ services after configuration changes.
 
 On the Workspace page, administrators can create, rotate and revoke a
 local connection secret. Values are never returned. On Connections, open the
-credentialed local connection's details to inspect its binding. Choose
+credentialed local connection's details to inspect its binding. A
+**Needs secrets** badge shows how many required bindings are active.
+Choose
 **Bind secrets**, select an active workspace secret beside each required
 variable, and review the impact before applying. All changed selections are
 applied together. Administrators can also use `secretId` in the connection configuration.

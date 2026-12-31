@@ -31,7 +31,7 @@ USERNS_SYSCTLS = {
         "sys/kernel/apparmor_restrict_unprivileged_userns"
     ),
 }
-SCHEMA_VERSIONS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+SCHEMA_VERSIONS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
 MIN_POSTGRESQL = 170000
 # Repairs for the worker's own profile diagnostics, raised by launch().
 PROFILE_HINTS = {
@@ -795,13 +795,6 @@ def profile_problem(profile, env, linux):
                 "hint": "testExportDirectory must not contain or sit inside "
                 "exportDirectory.",
             }
-    reference = profile.get("testCredentialRef")
-    if reference and profile.get("package") != "filesystem" and not env.get(reference):
-        return "warn", {
-            "code": "CREDENTIAL_UNAVAILABLE",
-            "hint": f"Set {reference} in the workspace's environment file. orcheo "
-            "runtime check and servers discover use this test credential.",
-        }
     return "pass", {"build": build}
 
 
@@ -845,9 +838,13 @@ def check_credential_key(report, env, conn, workspace):
     from cryptography.fernet import Fernet, InvalidToken
 
     rows = remote_rows(conn, workspace, "connection_id, sealed")
+    exists = conn.execute("SELECT to_regclass('workspace_secrets') AS name").fetchone()["name"]
+    secret_rows = conn.execute(
+        "SELECT id,sealed FROM workspace_secrets WHERE workspace_id=%s AND NOT revoked",
+        (workspace,)).fetchall() if exists else []
     key = env.get("ORCHEO_CREDENTIAL_KEY")
     if not key:
-        if rows:
+        if rows or secret_rows:
             return report.add(
                 "credential key",
                 "fail",
@@ -877,7 +874,7 @@ def check_credential_key(report, env, conn, workspace):
             "Use a credential key of its own, kept apart from the payload key.",
         )
     unreadable = []
-    for row in rows:
+    for row in rows + [{"connection_id": r["id"], "sealed": r["sealed"]} for r in secret_rows]:
         try:
             cipher.decrypt(row["sealed"].encode())
         except InvalidToken:
@@ -892,7 +889,7 @@ def check_credential_key(report, env, conn, workspace):
             "at the provider, disconnect the affected connections, then sign in again.",
             connections=sorted(unreadable),
         )
-    return report.add("credential key", "pass", signIns=len(rows))
+    return report.add("credential key", "pass", signIns=len(rows), workspaceSecrets=len(secret_rows))
 
 
 def check_connections(report, env, profiles, conn, workspace):
@@ -1006,20 +1003,22 @@ def check_connections(report, env, profiles, conn, workspace):
                 installed=installed,
             )
             continue
-        reference = record.get("credentialRef")
-        if (
-            reference
-            and record["package"] != "filesystem"
-            and (not profile.get("credentialEnv") or not env.get(reference))
-        ):
-            report.add(
-                name,
-                "fail",
-                "CREDENTIAL_UNAVAILABLE",
-                f"Set {reference} in the workspace's environment file, and "
-                "credentialEnv in the connection's profile.",
-                credentialRef=reference,
-            )
+        if record.get("credentialRef"):
+            report.add(name, "fail", "WORKSPACE_SECRET_MIGRATION_REQUIRED",
+                       "Create a workspace secret and replace credentialRef with secretId.")
+            continue
+        secret_id = record.get("secretId")
+        if secret_id:
+            found = conn.execute(
+                "SELECT 1 FROM workspace_secrets WHERE workspace_id=%s AND id=%s AND NOT revoked AND sealed IS NOT NULL",
+                (workspace, secret_id)).fetchone()
+            if not found or not profile.get("credentialEnv"):
+                report.add(name, "fail", "WORKSPACE_SECRET_UNAVAILABLE",
+                           "Check the workspace secret and the profile credentialEnv.")
+                continue
+        elif profile.get("credentialEnv"):
+            report.add(name, "fail", "WORKSPACE_SECRET_UNAVAILABLE",
+                       "Bind a workspace secret to this connection.")
             continue
         report.add(name, "pass", build=installed)
     if unset and local:

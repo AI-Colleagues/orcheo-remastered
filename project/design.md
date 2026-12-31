@@ -3629,6 +3629,12 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | `INTERRUPTED` | The command was interrupted. |
 | `ABORTED` | The console cancelled its own request. |
 
+| `INVALID_WORKSPACE_SECRET` | Supply a valid name and nonempty value. |
+| `WORKSPACE_SECRET_NAME_IN_USE` | Choose a different workspace secret name. |
+| `WORKSPACE_SECRET_UNAVAILABLE` | The secret is absent, revoked or unusable in this workspace. |
+| `WORKSPACE_SECRET_MIGRATION_REQUIRED` | Replace the legacy credential reference with a workspace secret ID. |
+| `LOCAL_CREDENTIAL_EXPOSED` | A local server returned credential material. Its response was withheld. |
+
 ## CI acceptance execution
 
 The acceptance workflow runs the core pytest collection on four independent
@@ -3660,3 +3666,21 @@ The step also has a ten minute outer limit. Failure stops
 the shard, and therefore the aggregate check. The locked Playwright installation
 still selects the Chromium build. A synthetic check exercises the retry wrapper
 without installing packages on shard zero.
+
+## Workspace secrets for local servers
+
+Administrators manage encrypted workspace secrets through GET and POST
+`/workspace/secrets`, and PUT or DELETE `/workspace/secrets/{secret}`.
+Responses contain only ID, name, status and timestamps. POST accepts name and
+value, PUT accepts a replacement value, and DELETE revokes the value permanently.
+The operator-managed ORCHEO_CREDENTIAL_KEY encrypts these records using Fernet,
+separately from the payload key. Ciphertext binds the workspace and secret ID.
+
+A local connection names a workspace `secretId`. The worker resolves it in
+the connection's workspace and passes it only as the trusted profile's
+`credentialEnv` in the subprocess environment. Rotation preserves the ID and
+connection policy. Revocation prevents new launches. Changing the binding
+changes the policy version and follows the existing impact review and pin
+refresh process. Legacy `credentialRef` bindings cannot launch and must be
+replaced by an administrator. Offline discovery and compatibility use
+credential-free fixture commands.

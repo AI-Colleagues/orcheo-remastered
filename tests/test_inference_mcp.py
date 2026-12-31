@@ -386,7 +386,7 @@ def test_offline_profile_never_receives_network_or_credentials(tmp_path, monkeyp
                     "offlineTestCommand": [sys.executable, "--fixture"]})
     monkeypatch.setattr("orcheo.mcp.os.uname", lambda: SimpleNamespace(sysname="Linux"))
     monkeypatch.setenv("SYNTHETIC_KEY", "synthetic-key")
-    binding = {"package": "inference", "build": build_digest(profile), "credentialRef": "SYNTHETIC_KEY"}
+    binding = {"package": "inference", "build": build_digest(profile), "_resolvedSecret": "synthetic-key"}
     command, env = launch(profile, binding, testing=True)
     assert "--share-net" not in command and "OPENAI_API_KEY" not in env
     assert command[-2:] == [sys.executable, "--fixture"]

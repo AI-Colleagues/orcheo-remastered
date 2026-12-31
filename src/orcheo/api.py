@@ -527,6 +527,29 @@ def _approve_server(call):
     )
 
 
+@API("GET", "/workspace/secrets")
+def _workspace_secrets(call):
+    return {"secrets": call.service.workspace_secrets.list(call.token)}
+
+
+@API("POST", "/workspace/secrets")
+def _create_workspace_secret(call):
+    body = only(call.body, {"name", "value"})
+    return call.service.workspace_secrets.change(call.token, name=body.get("name"), value=body.get("value"))
+
+
+@API("PUT", "/workspace/secrets/{secret}")
+def _rotate_workspace_secret(call):
+    body = only(call.body, {"value"})
+    return call.service.workspace_secrets.change(call.token, id=call["secret"], value=body.get("value"))
+
+
+@API("DELETE", "/workspace/secrets/{secret}")
+def _revoke_workspace_secret(call):
+    only(call.body, set())
+    return call.service.workspace_secrets.change(call.token, id=call["secret"], revoke=True)
+
+
 @API("GET", "/grants")
 def _grants(call):
     result = call.service.list_grants(call.token)

@@ -64,9 +64,10 @@ Discovery and compatibility also initialize and list the production command
 without network access or credentials and require its tool fingerprints to match
 the fixture command. Keep `--fixture` out of the production command.
 
-Supply the API key as `ORCHEO_INFERENCE_API_KEY` through the worker's secret
-configuration. The connection references that variable by name and the
-profile passes it to the server as `OPENAI_API_KEY`. The server sends data
+Create a workspace secret on the Workspace page and bind its ID to the
+connection. The profile passes it to the server as OPENAI_API_KEY. See
+[workspace-managed secrets](README.md#workspace-managed-local-connection-secrets).
+The server sends data
 to `https://api.openai.com`. Restrict outbound access according to the host's
 network policy. Both tools require write approval in a workflow because
 their arguments leave the host.
@@ -90,7 +91,7 @@ alias = "inference"
 package = "inference"
 profile = "inference"
 build = "REVIEWED_BUILD_DIGEST"
-credentialRef = "ORCHEO_INFERENCE_API_KEY"
+secretId = "WORKSPACE_SECRET_ID"
 enabled = true
 allowedTools = ["inference.classify", "inference.extract_structured_data"]
 contracts = { "inference.classify" = "REVIEWED_FINGERPRINT", "inference.extract_structured_data" = "REVIEWED_FINGERPRINT" }

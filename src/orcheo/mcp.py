@@ -141,29 +141,15 @@ def launch(profile, binding, *, testing=False, synthetic=False, production_inspe
     ):
         raise Diagnostic("INVALID_SERVER_PROFILE", exit_code=3)
     env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "HOME": "/tmp"}
-    if (
-        not testing
-        and not production_inspection
-        and binding.get("credentialRef")
-        and binding["package"] != "filesystem"
-    ):
-        reference = binding["credentialRef"]
+    if not testing and not production_inspection:
+        if binding.get("credentialRef"):
+            raise Diagnostic("WORKSPACE_SECRET_MIGRATION_REQUIRED", exit_code=3)
+        credential = binding.get("_resolvedSecret")
         name = profile.get("credentialEnv")
-        if not name or reference not in os.environ:
-            raise Diagnostic("CREDENTIAL_UNAVAILABLE", exit_code=3)
-        env[name] = os.environ[reference]
-    if (
-        testing
-        and not production_inspection
-        and not offline_test
-        and profile.get("testCredentialRef")
-        and binding["package"] != "filesystem"
-    ):
-        reference = profile["testCredentialRef"]
-        name = profile.get("credentialEnv")
-        if not name or reference not in os.environ:
-            raise Diagnostic("CREDENTIAL_UNAVAILABLE", exit_code=3)
-        env[name] = os.environ[reference]
+        if (credential and not name) or (name and not credential):
+            raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE", exit_code=3)
+        if credential:
+            env[name] = credential
     if synthetic:
         if not profile.get("synthetic"):
             raise Diagnostic("SYNTHETIC_PROFILE_REQUIRED", exit_code=3)

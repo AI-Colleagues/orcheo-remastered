@@ -36,6 +36,7 @@ export function mount(root, ctx) {
   const tokenSlot = h("div", { "aria-live": "polite" });
   let changingToken = false;
   const grantsSlot = h("div");
+  const secretsSlot = h("div");
   const auditSlot = h("div");
   let auditEvents = [];
   let auditNext = null;
@@ -54,6 +55,7 @@ export function mount(root, ctx) {
       agentsSlot,
       admin ? tokenSlot : null,
       admin ? grantsSlot : null,
+      admin ? secretsSlot : null,
       admin ? auditSlot : null,
       admin && status.verified ? compatibilityCard(status) : null,
       status.verified ? null : recoveryCard(),
@@ -70,7 +72,58 @@ export function mount(root, ctx) {
     loadAgents();
     if (ctx.can("administer")) {
       loadGrants();
+      loadSecrets();
       loadAudit();
+    }
+  }
+
+  async function loadSecrets() {
+    try {
+      const { secrets } = await api.secrets({ signal: ctx.signal });
+      if (!ctx.alive()) return;
+      const form = h("div");
+      function open(row) {
+        const name = h("input", { type: "text", required: true, autocomplete: "off" });
+        const value = h("input", { type: "password", required: true, autocomplete: "new-password" });
+        const error = h("div");
+        const submit = h("button", { type: "submit", class: "button primary" }, row ? "Rotate secret" : "Create secret");
+        const element = h("form", { on: { submit: async (event) => {
+          event.preventDefault();
+          submit.disabled = true;
+          try {
+            if (row) await api.rotateSecret(row.id, value.value, { signal: ctx.signal });
+            else await api.createSecret(name.value, value.value, { signal: ctx.signal });
+            value.value = "";
+            await loadSecrets();
+          } catch (problem) {
+            value.value = "";
+            replace(error, errorCallout(problem));
+          } finally { submit.disabled = false; }
+        } } }, row ? h("p", null, "Rotate ", row.name, ". Existing bindings keep their ID.") :
+          h("label", null, "Name", name), h("label", null, "Secret value", value),
+          submit, button("Cancel", { onClick: () => { value.value = ""; replace(form); } }), error);
+        replace(form, element);
+      }
+      async function revoke(row) {
+        if (!window.confirm(`Revoke ${row.name}? New launches using this secret will fail.`)) return;
+        try { await api.revokeSecret(row.id, { signal: ctx.signal }); await loadSecrets(); }
+        catch (problem) { replace(form, errorCallout(problem)); }
+      }
+      replace(secretsSlot, card({
+        title: "Local connection secrets",
+        subtitle: "Secret values are never displayed. Bind a secret ID in the connection configuration.",
+        actions: button("Add secret", { size: "sm", onClick: () => open(null) }),
+        body: [table({ caption: "Workspace secrets", empty: h("p", { class: "muted" }, "No secrets."),
+          columns: [
+            { label: "Name", render: row => h("span", { class: "cell-stack" }, row.name, h("code", null, row.id)) },
+            { label: "Status", render: row => row.revoked ? "Revoked" : "Active" },
+            { label: "Actions", render: row => row.revoked ? null : [
+              button("Rotate", { size: "sm", onClick: () => open(row) }),
+              button("Revoke", { size: "sm", onClick: () => revoke(row) })] }
+          ], rows: secrets }), form]
+      }));
+    } catch (problem) {
+      if (ctx.alive()) replace(secretsSlot, card({ title: "Local connection secrets", body: errorCallout(problem, { retry: loadSecrets }) }));
     }
   }
 

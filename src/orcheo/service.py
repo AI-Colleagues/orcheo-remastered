@@ -59,6 +59,7 @@ from .events import (
 )
 from .reminders import Reminders
 from .mail_arrivals import MailArrivals
+from .workspace_secrets import WorkspaceSecrets
 from .remotes import Remotes, is_remote, safe_remote
 from .runtime import test_fixtures
 from .schemas import caller_checks
@@ -175,6 +176,7 @@ class Service:
         self.remotes = Remotes(
             self, credential_key, public_url, clients=oauth_clients
         )
+        self.workspace_secrets = WorkspaceSecrets(self)
         self.run_timeout = run_timeout
         self.tool_concurrency = tool_concurrency
         if retention_seconds < 0 or not 1 <= run_timeout <= 3600 or not 1 <= tool_concurrency <= 100:
@@ -1743,7 +1745,7 @@ class Service:
                 }
                 if not remote and (
                     not isinstance(item, dict)
-                    or set(item) - (required | {"credentialRef"})
+                    or set(item) - (required | {"secretId"})
                     or not required <= item.keys()
                 ):
                     raise Diagnostic("INVALID_CONNECTION_CONFIG")
@@ -1794,7 +1796,7 @@ class Service:
                     raise Diagnostic("INVALID_CONNECTION_CONFIG")
                 if item["package"] == "filesystem":
                     if (
-                        item.get("credentialRef")
+                        item.get("secretId")
                         or set(item["policy"]) != {"extensions"}
                         or not isinstance(item["policy"]["extensions"], list)
                         or not all(
@@ -1826,9 +1828,10 @@ class Service:
                     "allowedTools",
                     "contracts",
                     "policy",
+                    "secretId",
                 )
                 policy_changed = old is None or any(
-                    old[key] != item[key] for key in reviewed_fields
+                    old.get(key) != item.get(key) for key in reviewed_fields
                 )
                 if old and is_remote(old):
                     raise conflict("REMOTE_CONNECTION_IN_CONSOLE", connection=id)

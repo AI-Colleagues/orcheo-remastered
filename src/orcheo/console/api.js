@@ -392,6 +392,10 @@ export const api = {
   decide: (id, decision, options) =>
     request("POST", `/oauth/requests/${segment(id)}/decision`, { ...options, body: decision }),
   workspace: (options) => request("GET", "/workspace", options),
+  secrets: (options) => request("GET", "/workspace/secrets", options),
+  createSecret: (name, value, options) => request("POST", "/workspace/secrets", { ...options, body: { name, value } }),
+  rotateSecret: (id, value, options) => request("PUT", `/workspace/secrets/${segment(id)}`, { ...options, body: { value } }),
+  revokeSecret: (id, options) => request("DELETE", `/workspace/secrets/${segment(id)}`, { ...options, body: {} }),
   epoch: (options) => request("GET", "/workspace/epoch", options),
   pause: (options) => request("POST", "/workspace/pause", { ...options, body: {} }),
   resume: (options) => request("POST", "/workspace/resume", { ...options, body: {} }),

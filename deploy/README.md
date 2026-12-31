@@ -1888,3 +1888,26 @@ send. Generic run cancellation cannot cancel managed sends. A workspace pause
 waits for admitted direct mailbox writes to settle. See the
 [direct mail guide](stalwart.md#schedule-a-send) for cancellation and
 reconciliation.
+
+## Workspace-managed local connection secrets
+
+Configure a dedicated operator-managed ORCHEO_CREDENTIAL_KEY on the API and
+worker, using the same key as remote sign-ins when those are enabled. Keep
+the key separate from the payload key and back it up securely. Restart the
+services after configuration changes.
+
+On the Workspace page, administrators can create, rotate and revoke a
+local connection secret. Values are never returned. Use the displayed ID as
+`secretId` in the connection configuration. The reviewed server profile's
+`credentialEnv` names the environment variable supplied to the subprocess.
+Do not place values in connection files or profiles.
+
+For existing connections with `credentialRef`, pause execution, create the
+secret by entering the credential in the console, and replace
+`credentialRef` with its `secretId` in the connection configuration.
+Do not copy environment files into the database. Review the connection dry
+run and accept its impact, refresh affected workflow policy pins, review and
+publish revisions, then run the runtime check before resuming execution.
+Repeat for each credentialed local connection, including inference.
+Rotation in the console preserves the binding and policy version. Revocation
+blocks new launches; replace the binding with a new secret to recover.

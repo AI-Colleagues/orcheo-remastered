@@ -134,6 +134,18 @@ def execution_slot(storage, *, synthetic=False):
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
+
+def contains_credential(value, credential):
+    if isinstance(value, str):
+        return credential in value
+    if isinstance(value, dict):
+        return any(contains_credential(k, credential) or contains_credential(v, credential)
+                   for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(contains_credential(v, credential) for v in value)
+    return False
+
+
 class LiveExecutor(Executor):
     def __init__(self, worker, run, record):
         self.worker = worker
@@ -168,6 +180,8 @@ class LiveExecutor(Executor):
             run = self.service.run_record(conn, self.run_id)
             self.gate(conn, run)
             binding = self.service.check_pin(conn, definition)
+            local_secret = (self.service.workspace_secrets.resolve(conn, binding)
+                            if binding.get("kind") != "remote" else None)
         if binding.get("kind") == "remote":
             return self.prepare_remote(definition, binding, args)
         expected = {
@@ -185,7 +199,7 @@ class LiveExecutor(Executor):
                 profile = self.service.profiles.get(binding["profile"])
                 if not profile:
                     raise conflict("SERVER_PROFILE_UNAVAILABLE")
-                command, env = launch(profile, binding, synthetic=self.worker.synthetic)
+                command, env = launch(profile, {**binding, "_resolvedSecret": local_secret}, synthetic=self.worker.synthetic)
                 timeout = profile.get("timeout", 30)
             session = StdioSession(
                 command,
@@ -193,6 +207,7 @@ class LiveExecutor(Executor):
                 timeout,
                 lifetime=max(1, self.deadline - time.monotonic()),
             )
+            session.local_credential = local_secret
             self.sessions[session_key] = session
         session.prepare(expected)
         return session
@@ -351,6 +366,9 @@ class LiveExecutor(Executor):
                                              approved_recipients=recipients)
             else:
                 result = session.call_result(request_id, definition["tool"], contract)
+            credential = getattr(session, "local_credential", None)
+            if credential and contains_credential(result, credential):
+                raise Diagnostic("LOCAL_CREDENTIAL_EXPOSED")
             if getattr(session, "remote", False):
                 # A remote reply that isn't an error settles the call, so a
                 # write that succeeded is never unknown because of its shape.

@@ -34,7 +34,8 @@ def binding_contracts(catalog, tool, fingerprint):
     """Test every compatible version, including non-recommended versions."""
     package, _, name = tool.partition(".")
     matches = []
-    for (candidate, version), manifest in sorted(catalog.manifests.items()):
+    for manifest in catalog.by_digest.values():
+        candidate = manifest["package"]
         contract = manifest["tools"].get(name)
         if (
             candidate == package
@@ -160,27 +161,17 @@ def runtime_check(
         }
         for name in bundled.SERVERS:
             selected.setdefault(bundled.connection_id(name), bundled.connection_for(name))
-        # Connections to a package that an earlier release let take the
-        # bundled server's name. Its tools resolve only by version, so each
-        # is tested for the revisions that pin it.
-        hidden = {
-            id
-            for id, binding in bindings.items()
-            if binding["package"] == bundled.NAME
-            and binding.get("kind") not in ("remote", "builtin")
-        }
-
         def ignored(step):
-            """Whether a step pinned what the catalog now ignores: such a
-            package at the bundled server's version."""
+            """Whether the pinned manifest is unavailable after the upgrade."""
             pin = step["pin"]
-            if pin["connectionId"] not in hidden:
+            binding = selected.get(pin["connectionId"], {})
+            if binding.get("kind") in ("remote", "builtin") or "custom" in step:
                 return False
             try:
-                manifest, _ = catalog.resolve(step["tool"], pin["version"])
+                catalog.resolve(step["tool"], pin["version"], pin["manifestDigest"])
             except Diagnostic:
                 return True
-            return digest(manifest) != pin["manifestDigest"]
+            return False
 
         contract_results = {}
         fixture_results = {}
@@ -193,8 +184,6 @@ def runtime_check(
             if binding.get("kind") in ("remote", "builtin") or binding.get("removed"):
                 # A provider runs it, the runtime holds it, or nothing runs
                 # it: no build to test.
-                continue
-            if id in hidden:
                 continue
             if profile_name and binding["profile"] != profile_name:
                 continue
@@ -286,7 +275,7 @@ def runtime_check(
                 key = service.contract_key(binding, step)
                 keys.append(key)
                 if key not in contract_results:
-                    _, contract = catalog.resolve(step["tool"], pin["version"])
+                    _, contract = catalog.resolve(step["tool"], pin["version"], pin.get("manifestDigest"))
                     contract_results[key] = check_contract(
                         service, binding, step, contract, synthetic=synthetic
                     )

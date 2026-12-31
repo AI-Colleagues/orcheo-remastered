@@ -279,20 +279,18 @@ class Service:
             # Historical locks carry their own manifests for offline inspection.
             if manifest["package"] == "github" and manifest["version"] in ("1.0.0", "1.1.0"):
                 continue
-            # The bundled server's own manifest stands, whatever an earlier
-            # release let a package register as; `doctor` reports that.
-            if (
-                bundled.reserved(manifest["package"], manifest["version"])
-            ):
-                continue
-            catalog.register(manifest)
-            catalog.recommended.setdefault(manifest["package"], manifest["version"])
+            # Preserve a legacy manifest even when a shipped version has the
+            # same name. Built-ins retain the canonical entry in the catalog.
+            if bundled.reserved(manifest["package"], manifest["version"]):
+                catalog.add_variant(manifest)
+            else:
+                catalog.register(manifest)
+                catalog.recommended.setdefault(manifest["package"], manifest["version"])
         for row in conn.execute(
             "SELECT package,version FROM recommendations WHERE workspace_id=%s",
             (self.workspace,),
         ):
-            if not bundled.reserved(row["package"]):
-                catalog.recommended[row["package"]] = row["version"]
+            catalog.recommended[row["package"]] = row["version"]
         if remote:
             self.remotes.catalog(conn, catalog)
         return catalog
@@ -662,7 +660,18 @@ class Service:
             raise conflict("PIN_CONFLICT", connectionId=binding["id"])
         if not bundled.is_builtin(binding) and not isinstance(binding.get("profile"), str):
             raise conflict("SERVER_PROFILE_MISSING", connectionId=binding["id"])
-        manifest, contract = catalog.resolve(selector["tool"], selector.get("version"))
+        if bundled.is_builtin(binding):
+            manifest, contract = catalog.resolve(selector["tool"], selector.get("version") or bundled.version(package))
+        else:
+            # Local connections use their workspace's historical recommendation
+            # and stored manifest, including collisions with shipped versions.
+            version = selector.get("version") or catalog.recommended.get(package)
+            row = conn.execute(
+                "SELECT manifest FROM packages WHERE package=%s AND version=%s AND manifest->>'kind' IS DISTINCT FROM 'remote'",
+                (package, version),
+            ).fetchone()
+            manifest_digest = digest(row["manifest"]) if row else None
+            manifest, contract = catalog.resolve(selector["tool"], version, manifest_digest)
         if bundled.is_builtin(binding) and (
             manifest["version"] != bundled.version(binding["package"]) or contract["effect"] != "write"
         ):

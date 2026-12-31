@@ -22,11 +22,18 @@ class Catalog:
                 if p.name.endswith(".json") and not p.name.startswith(".")
             ]
         self.manifests = {}
+        self.by_digest = {}
         for manifest in manifests:
-            self.register(manifest)
+            self.add_variant(manifest)
         self.recommended = recommended or {}
         for package, version in self.manifests:
             self.recommended.setdefault(package, version)
+
+    def add_variant(self, manifest):
+        """Keep historical manifests addressable by digest when versions collide."""
+        key = (manifest["package"], manifest["version"])
+        self.manifests.setdefault(key, manifest)
+        self.by_digest[digest(manifest)] = manifest
 
     def register(self, manifest):
         key = (manifest["package"], manifest["version"])
@@ -34,11 +41,15 @@ class Catalog:
         if old is not None and old != manifest:
             raise conflict("IMMUTABLE_PACKAGE")
         self.manifests[key] = manifest
+        self.by_digest[digest(manifest)] = manifest
 
-    def resolve(self, qualified, version=None):
+    def resolve(self, qualified, version=None, manifest_digest=None):
         package, _, name = qualified.partition(".")
         version = version or self.recommended.get(package)
-        manifest = self.manifests.get((package, version))
+        manifest = (self.by_digest.get(manifest_digest) if manifest_digest
+                    else self.manifests.get((package, version)))
+        if manifest and (manifest["package"], manifest["version"]) != (package, version):
+            manifest = None
         if not manifest or name not in manifest["tools"]:
             raise Diagnostic("UNKNOWN_TOOL", tool=qualified, packageVersion=version)
         return manifest, manifest["tools"][name]

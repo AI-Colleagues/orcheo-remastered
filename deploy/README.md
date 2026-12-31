@@ -1186,6 +1186,10 @@ the built-in alias. Refresh and review policy pins when switching workflows to
 the built-in connection, publish replacement revisions, and re-point affected
 triggers. Existing revisions keep their original connection IDs.
 
+Legacy local connections retain their package recommendations and pinned
+manifests, including versions that share a number with a built-in package.
+The built-in connection always uses its shipped contract.
+
 ## Scoped event listing adapter
 
 The optional adapter writes to an existing `public.external_events` table.

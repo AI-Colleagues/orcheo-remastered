@@ -1188,7 +1188,8 @@ class Compiler:
                 manifest = recommended
             else:
                 manifest, contract = self.catalog.resolve(
-                    tool, pin["version"] if pin else selector.get("version")
+                    tool, pin["version"] if pin else selector.get("version"),
+                    pin.get("manifestDigest") if pin else None,
                 )
             if step in self.parallel and contract["effect"] == "write":
                 self.fail(
@@ -1339,7 +1340,7 @@ def check_lock(lock):
         catalog = Catalog(lock["manifests"])
         for _, step in leaf_steps(plan):
             pin = step["pin"]
-            manifest, contract = catalog.resolve(step["tool"], pin["version"])
+            manifest, contract = catalog.resolve(step["tool"], pin["version"], pin.get("manifestDigest"))
             if "custom" in step:
                 spec = step["custom"]
                 from .nodes import provenance

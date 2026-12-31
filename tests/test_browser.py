@@ -27,6 +27,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from psycopg.types.json import Jsonb
+from orcheo.core import digest
 
 from orcheo import browser, bundled, doctor, remote, worker
 from orcheo import compatibility as compatibility_module
@@ -2999,7 +3000,6 @@ workflow = graph.compile(name="release-notes", output={"saved": state.save})
     assert result["browser"] == "BROWSER_NOT_INSTALLED"
 
 
-@chromium
 @database
 @pytest.mark.parametrize(
     "version,name",
@@ -3080,6 +3080,7 @@ workflow = graph.compile(name="release-notes", output={{"saved": state.save}})
     try:
         # As the earlier release, which had no such server or reserved name.
         with monkeypatch.context() as earlier:
+            earlier.setattr(bundled, "SERVERS", {k: v for k, v in bundled.SERVERS.items() if k != "browser"})
             earlier.setattr(bundled, "NAME", "not-yet-reserved")
             earlier.setattr(service_module, "Catalog", Earlier)
             service.register_package(TOKEN, manifest, recommend=True)
@@ -3105,16 +3106,17 @@ workflow = graph.compile(name="release-notes", output={{"saved": state.save}})
             published = publish(
                 service, source, lock=lock, data={"saved.json": fixture}
             )
+        # An unversioned selector must retain the legacy recommendation.
+        unversioned = source.replace(f', version="{version}"', '')
+        resolved = service.resolve(TOKEN, "release-notes", unversioned, published["revision"])
+        assert resolved["lock"]["plan"]["steps"]["save"]["pin"]["version"] == version
+        assert resolved["lock"]["plan"]["steps"]["save"]["pin"]["manifestDigest"] == digest(manifest)
         # The upgrade. What that release froze about its package doesn't keep
         # the bundled server's tools from being published.
         service.runtime = "upgraded-runtime"
+        monkeypatch.setattr(bundled, "probe", lambda **kwargs: None)
         publish_reading(service, published["revision"])
         result = check_runtime(service)
-        if version in bundled.RESERVED_VERSIONS:
-            # Blocked without a server of the workspace's being tried.
-            assert result["blocked"] == [published["revision"]], result
-            assert result["contractTestsPassed"], result
-            return
         assert result["blocked"] == [] and result["contractTestsPassed"], result
         run, _, _ = submit(service, published, inputs={"text": "notes"})
         work(service)

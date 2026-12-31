@@ -1231,6 +1231,13 @@ records a successful isolated cgroup OOM drill.
 
 ## Built-in filesystem and inference servers
 
+The built-in browser, filesystem and inference processes use the pinned
+official Python MCP SDK. Install the runtime with its committed lock file.
+After upgrading, run the usual runtime check before resuming execution.
+The advertised tool schemas and fingerprints are unchanged, so this migration
+alone does not require workflow pin refreshes. Successful replies may include
+the standard `isError: false` field.
+
 Every workspace includes `filesystem` and `inference` under **Built into
 Orcheo**. They need no server profile, package registration or connection file.
 The worker starts a server only when a run calls it. Both expose write tools

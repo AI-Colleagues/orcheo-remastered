@@ -1272,3 +1272,11 @@ notifications.
       failures. Reject expired, revoked and agent sessions at console refresh.
 - [x] Verify the session behavior with synthetic API, PostgreSQL and browser
       tests. See [acceptance](acceptance.md#orch-164--persistent-console-sign-in).
+
+## ORCH-167 · Official SDK for built-in MCP servers
+
+- [x] Pin the Python MCP SDK and migrate the three stdio servers.
+- [x] Compare advertised tools and fingerprints and verify sanitized failures
+      with the existing stdio client.
+- [x] Verify confinement, credential handling and offline runtime probes.
+      See [acceptance](acceptance.md#orch-167--built-in-mcp-sdk).

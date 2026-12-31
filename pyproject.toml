@@ -23,6 +23,7 @@ dependencies = [
   "wasmtime==51.0.0",
   "python-dateutil>=2.9,<3",
   "pypdf>=6,<7",
+  "mcp==1.26.0",
 ]
 
 [project.scripts]

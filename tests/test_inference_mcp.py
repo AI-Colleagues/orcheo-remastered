@@ -420,7 +420,8 @@ def test_discovery_and_contract_check_verify_production_server(tmp_path, monkeyp
     service = SimpleNamespace(profiles={"inference": profile})
     passed = compatibility.check_contract(service, binding, step, contract, synthetic=True)
     assert passed == (production == "matching")
-    args = SimpleNamespace(command="servers", operation="discover", profile="inference", synthetic=True)
+    args = SimpleNamespace(command="servers", operation="discover", profile="inference",
+                           synthetic=True, development=False)
     if production == "matching":
         result, _, code = cli.command(args)
         assert code == 0 and {tool["name"] for tool in result["tools"]} == set(inf.BY_NAME)
@@ -443,8 +444,9 @@ def test_mcp_never_echoes_unexpected_exceptions():
         def call(self, name, args):
             raise RuntimeError("PRIVATE_SOURCE")
 
-    reply = inf.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                        "params": {"name": "classify", "arguments": {"text": "PRIVATE_SOURCE"}}}, Broken())
-    assert reply["result"]["isError"]
-    assert reply["result"]["content"][0]["text"] == "INFERENCE_INTERNAL_ERROR"
+    import asyncio
+
+    reply = asyncio.run(inf.call_tool(Broken(), "classify", {"text": "PRIVATE_SOURCE"}))
+    assert reply["isError"]
+    assert reply["content"][0]["text"] == "INFERENCE_INTERNAL_ERROR"
     assert "PRIVATE_SOURCE" not in json.dumps(reply)

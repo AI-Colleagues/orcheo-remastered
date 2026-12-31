@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import os
 import re
-import sys
 
-from .core import MAX_BYTES, canonical, new_id, parse_json
-from .mcp import PROTOCOL
+from .builtin_mcp import serve_stdio
+from .core import MAX_BYTES, new_id
 
 TOOL = {
     "name": "write_file",
@@ -58,48 +58,23 @@ def write_file(root, args):
     return f"Successfully wrote to {path}"
 
 
-def handle(message, root):
-    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}
-    if "id" not in message:
-        return None
-
-    def result(value):
-        return {"jsonrpc": "2.0", "id": message["id"], "result": value}
-
-    method, params = message.get("method"), message.get("params", {})
-    if method == "initialize":
-        return result({"protocolVersion": PROTOCOL, "capabilities": {"tools": {}},
-                       "serverInfo": {"name": "orcheo-filesystem", "version": "1.0.0"}})
-    if method == "ping":
-        return result({})
-    if method == "tools/list" and isinstance(params, dict) and not params.get("cursor"):
-        return result({"tools": [TOOL]})
-    if method == "tools/call" and isinstance(params, dict) and params.get("name") == "write_file":
-        try:
-            value = write_file(root, params.get("arguments"))
-            return result({"content": [{"type": "text", "text": value}]})
-        except (OSError, ValueError, UnicodeError):
-            return result({"isError": True, "content": [{"type": "text", "text": "Write failed"}]})
-    return {"jsonrpc": "2.0", "id": message["id"],
-            "error": {"code": -32601, "message": "Method not found"}}
+async def call_tool(root, name, arguments):
+    try:
+        if name != "write_file":
+            raise ValueError
+        value = await asyncio.to_thread(write_file, root, arguments)
+        return {"content": [{"type": "text", "text": value}]}
+    except (OSError, ValueError, UnicodeError):
+        return {"isError": True, "content": [{"type": "text", "text": "Write failed"}]}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default="/exports")
     root = parser.parse_args().root
-    while True:
-        line = sys.stdin.buffer.readline(MAX_BYTES + 1)
-        if not line or len(line) > MAX_BYTES:
-            return
-        try:
-            reply = handle(parse_json(line), root)
-        except (ValueError, TypeError, RecursionError):
-            reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid request"}}
-        if reply is not None:
-            sys.stdout.buffer.write(canonical(reply) + b"\n")
-            sys.stdout.buffer.flush()
+    asyncio.run(serve_stdio("orcheo-filesystem", "1.0.0", [TOOL],
+                            lambda name, args: call_tool(root, name, args),
+                            unknown_tool_is_method_error=True))
 
 
 if __name__ == "__main__":

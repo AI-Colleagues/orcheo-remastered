@@ -1120,7 +1120,9 @@ above with the grant token or the session's access token and shows only the
 controls the grant allows. A Web Lock serializes refresh and sign-out across
 tabs. Storage events propagate sign-out and identity changes. On first use
 after an upgrade, a tab migrates its old session storage if no shared
-credential exists. An existing shared sign-in wins. Run inputs remain tab-local.
+credential exists. An existing shared sign-in wins. An origin-local marker
+records migration or an explicit sign-in or sign-out, so a later tab cannot
+restore stale credentials after sign-out. Run inputs remain tab-local.
 It hosts the
 consent page for agents and lists and disconnects connected agents. It inspects workflows, revisions,
 runs, the catalog and connections. It submits runs after their write steps

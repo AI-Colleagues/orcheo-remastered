@@ -6,6 +6,7 @@
 
 const TOKEN_KEY = "orcheo.console.token";
 const SESSION_KEY = "orcheo.console.session";
+const MIGRATED_KEY = "orcheo.console.sessionMigrated";
 const INPUTS_KEY = "orcheo.console.runInputTexts";
 const REMEMBERED_RUNS = 20;
 const RENEW_MARGIN = 60_000;
@@ -97,6 +98,7 @@ export function sessionIdentity() {
 }
 
 export function setToken(token) {
+  write(MIGRATED_KEY, "1");
   write(TOKEN_KEY, token);
   storage().removeItem(SESSION_KEY);
 }
@@ -109,6 +111,7 @@ function sessionValue(tokens, id) {
 }
 
 export function setSession(tokens, id = randomHex(16)) {
+  write(MIGRATED_KEY, "1");
   write(SESSION_KEY, JSON.stringify(sessionValue(tokens, id)));
   storage().removeItem(TOKEN_KEY);
 }
@@ -122,19 +125,26 @@ function randomToken() {
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-// Migrate the current tab's old credentials once. An already shared session
-// wins if two tabs previously had separate sign-ins.
+// Migrate at most once per origin. Keep the marker after sign-out so an old
+// tab cannot restore credentials after the shared sign-in has been cleared.
 export async function initializeSession() {
   const old = tabStorage();
-  if (!old || (!old.getItem(SESSION_KEY) && !old.getItem(TOKEN_KEY))) return;
+  if (!old?.getItem(SESSION_KEY) && !old?.getItem(TOKEN_KEY) &&
+      (!getToken() || storage()?.getItem(MIGRATED_KEY))) return;
   const migrate = () => {
-    if (!getToken()) {
-      const session = parseSession(old.getItem(SESSION_KEY));
-      if (session) write(SESSION_KEY, JSON.stringify(session));
-      else if (old.getItem(TOKEN_KEY)) write(TOKEN_KEY, old.getItem(TOKEN_KEY));
+    const hasOld = old && (old.getItem(SESSION_KEY) || old.getItem(TOKEN_KEY));
+    if (!hasOld && !getToken()) return;
+    if (!storage()?.getItem(MIGRATED_KEY)) {
+      const alreadyShared = Boolean(getToken());
+      write(MIGRATED_KEY, "1");
+      const session = parseSession(old?.getItem(SESSION_KEY));
+      if (!alreadyShared && session) write(SESSION_KEY, JSON.stringify(session));
+      else if (!alreadyShared && old?.getItem(TOKEN_KEY)) write(TOKEN_KEY, old.getItem(TOKEN_KEY));
     }
-    old.removeItem(SESSION_KEY);
-    old.removeItem(TOKEN_KEY);
+    if (old) {
+      old.removeItem(SESSION_KEY);
+      old.removeItem(TOKEN_KEY);
+    }
   };
   if (globalThis.navigator?.locks) await withSessionLock(migrate);
   else migrate();
@@ -148,6 +158,7 @@ function withSessionLock(action) {
 }
 
 export function clearToken() {
+  write(MIGRATED_KEY, "1");
   storage()?.removeItem(TOKEN_KEY);
   storage()?.removeItem(SESSION_KEY);
   clearRememberedInputs();
@@ -173,7 +184,7 @@ export async function signOutSession() {
     }
     await logout(session.refresh);
   };
-  if (!isSession() || !globalThis.navigator?.locks) return finish();
+  if (!globalThis.navigator?.locks) return finish();
   return withSessionLock(finish);
 }
 

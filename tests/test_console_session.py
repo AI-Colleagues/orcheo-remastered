@@ -116,6 +116,7 @@ def test_revoked_or_expired_session_is_cleared(tmp_path):
 def test_legacy_tab_storage_migrates_and_grant_token_persists(tmp_path):
     result = run_page(tmp_path, SETUP + """
     first.clearToken();
+    localStorage.removeItem("orcheo.console.sessionMigrated"); // Before the upgrade.
     sessionStorage.setItem("orcheo.console.session", JSON.stringify({ id: "old", access: "old-a", refresh: "old-r" }));
     await first.initializeSession();
     const migrated = second.getToken();
@@ -126,6 +127,70 @@ def test_legacy_tab_storage_migrates_and_grant_token_persists(tmp_path):
     report({ migrated, removed, shared, after: first.getToken(), logout: calls.length });
     """)
     assert result == {"migrated": "old-a", "removed": None, "shared": "grant", "after": "", "logout": 0}
+
+
+def test_stale_legacy_tabs_cannot_restore_a_signed_out_session(tmp_path):
+    result = run_page(tmp_path, SETUP + """
+    localStorage.removeItem("orcheo.console.session");
+    localStorage.removeItem("orcheo.console.sessionMigrated");
+    sessionStorage.setItem("orcheo.console.session", JSON.stringify({ id: "first", access: "a", refresh: "r" }));
+    await first.initializeSession();
+    await second.signOutSession();
+    // Simulate a different legacy tab, which was not present during migration.
+    sessionStorage.setItem("orcheo.console.session", JSON.stringify({ id: "other", access: "other-a", refresh: "other-r" }));
+    sessionStorage.setItem("orcheo.console.token", "old-grant");
+    await second.initializeSession();
+    report({ token: first.getToken(), session: sessionStorage.getItem("orcheo.console.session"),
+      grant: sessionStorage.getItem("orcheo.console.token"), revoked });
+    """)
+    assert result == {"token": "", "session": None, "grant": None, "revoked": True}
+
+
+def test_legacy_grant_cannot_reappear_after_explicit_signout(tmp_path):
+    result = run_page(tmp_path, SETUP + """
+    first.setToken("new-grant");
+    await second.signOutSession();
+    sessionStorage.setItem("orcheo.console.token", "old-grant");
+    await first.initializeSession();
+    report({ token: second.getToken(), old: sessionStorage.getItem("orcheo.console.token") });
+    """)
+    assert result == {"token": "", "old": None}
+
+
+def test_first_legacy_grant_migrates(tmp_path):
+    result = run_page(tmp_path, SETUP + """
+    localStorage.removeItem("orcheo.console.session");
+    localStorage.removeItem("orcheo.console.sessionMigrated");
+    sessionStorage.setItem("orcheo.console.token", "legacy-grant");
+    await first.initializeSession();
+    report({ token: second.getToken(), old: sessionStorage.getItem("orcheo.console.token") });
+    """)
+    assert result == {"token": "legacy-grant", "old": None}
+
+
+def test_existing_shared_signin_wins_over_legacy_tab(tmp_path):
+    result = run_page(tmp_path, SETUP + """
+    localStorage.removeItem("orcheo.console.sessionMigrated");
+    sessionStorage.setItem("orcheo.console.token", "old-grant");
+    await second.initializeSession();
+    const shared = first.getToken();
+    await first.signOutSession();
+    sessionStorage.setItem("orcheo.console.token", "old-grant");
+    await second.initializeSession();
+    report({ shared, after: first.getToken(), old: sessionStorage.getItem("orcheo.console.token") });
+    """)
+    assert result == {"shared": "a", "after": "", "old": None}
+
+
+def test_legacy_migration_waiting_for_signout_cannot_restore_credentials(tmp_path):
+    result = run_page(tmp_path, SETUP + """
+    sessionStorage.setItem("orcheo.console.token", "old-grant");
+    const signout = first.signOutSession();
+    const migration = second.initializeSession();
+    await Promise.all([signout, migration]);
+    report({ token: second.getToken(), old: sessionStorage.getItem("orcheo.console.token"), revoked });
+    """)
+    assert result == {"token": "", "old": None, "revoked": True}
 
 
 def test_short_tokens_do_not_rotate_on_every_request(tmp_path):

@@ -273,29 +273,51 @@ class Service:
             "SELECT manifest FROM packages WHERE manifest->>'kind' IS DISTINCT FROM 'remote'"
         ).fetchall()
         catalog = Catalog()
+        catalog.local_manifests = set()
+        catalog.local_recommended = {}
         for row in stored:
             manifest = row["manifest"]
             # Older releases stored the retired local GitHub manifests here.
             # Historical locks carry their own manifests for offline inspection.
             if manifest["package"] == "github" and manifest["version"] in ("1.0.0", "1.1.0"):
                 continue
-            # The bundled server's own manifest stands, whatever an earlier
-            # release let a package register as; `doctor` reports that.
-            if (
-                manifest["package"] == bundled.NAME
-                and manifest["version"] in bundled.RESERVED_VERSIONS
-            ):
-                continue
-            catalog.register(manifest)
-            catalog.recommended.setdefault(manifest["package"], manifest["version"])
+            catalog.local_manifests.add(digest(manifest))
+            catalog.local_variants.setdefault(manifest["package"], {})[manifest["version"]] = digest(manifest)
+            catalog.local_recommended.setdefault(manifest["package"], manifest["version"])
+            # Preserve a legacy manifest even when a shipped version has the
+            # same name. Built-ins retain the canonical entry in the catalog.
+            if bundled.reserved(manifest["package"], manifest["version"]):
+                catalog.add_variant(manifest)
+            else:
+                catalog.register(manifest)
+                catalog.recommended.setdefault(manifest["package"], manifest["version"])
         for row in conn.execute(
             "SELECT package,version FROM recommendations WHERE workspace_id=%s",
             (self.workspace,),
         ):
-            if row["package"] != bundled.NAME:
+            if not bundled.reserved(row["package"]):
                 catalog.recommended[row["package"]] = row["version"]
+            catalog.local_recommended[row["package"]] = row["version"]
         if remote:
             self.remotes.catalog(conn, catalog)
+        # Snapshot the aliases as well as the manifests: an old local profile
+        # can own a built-in alias, or use a different alias for the same package.
+        catalog.bindings = {
+            name: {"kind": "builtin", "package": name, "version": bundled.version(name)}
+            for name in bundled.SERVERS
+        }
+        for row in conn.execute(
+            "SELECT a.alias,c.record FROM aliases a JOIN connections c "
+            "ON c.workspace_id=a.workspace_id AND c.id=a.connection_id WHERE a.workspace_id=%s",
+            (self.workspace,),
+        ):
+            record = row["record"]
+            package = record["package"]
+            binding = {"kind": "remote" if is_remote(record) else "local", "package": package,
+                       "version": catalog.local_recommended.get(package) or catalog.recommended.get(package)}
+            if is_remote(record):
+                binding["digest"] = catalog.remote_bindings.get(record["id"])
+            catalog.bindings[row["alias"]] = binding
         return catalog
 
     def sign_lock(self, lock):
@@ -357,7 +379,7 @@ class Service:
                     raise ValueError
         except Exception:
             raise Diagnostic("INVALID_PACKAGE_MANIFEST") from None
-        if package == bundled.NAME:
+        if bundled.reserved(package):
             raise conflict("PACKAGE_NAME_IN_USE", package=package)
         with self.storage.transaction(write=True) as (conn, _, _):
             actor = self.authorize(conn, token, "administer")
@@ -398,15 +420,17 @@ class Service:
             }
 
     def connection(self, conn, connection_id):
-        if connection_id == bundled.CONNECTION_ID:
-            return bundled.connection()
         row = conn.execute(
             "SELECT record FROM connections WHERE workspace_id=%s AND id=%s",
             (self.workspace, connection_id),
         ).fetchone()
+        if row:
+            return row["record"]
+        name = bundled.name_for_id(connection_id)
+        if name:
+            return bundled.connection_for(name)
         if not row:
             raise conflict("CONNECTION_UNAVAILABLE")
-        return row["record"]
 
     def aliases(self, conn):
         aliases = {
@@ -416,8 +440,9 @@ class Service:
                 (self.workspace,),
             )
         }
-        # The bundled browser server, unless a connection already had its name.
-        aliases.setdefault(bundled.NAME, bundled.CONNECTION_ID)
+        # Preserve existing aliases when upgrading an installation.
+        for name in bundled.SERVERS:
+            aliases.setdefault(name, bundled.connection_id(name))
         return aliases
 
     def connections(self, token):
@@ -436,7 +461,9 @@ class Service:
                     view = {"alias": alias, **safe_connection(record)}
                     name = record.get("profile")
                     profile = self.profiles.get(name, {}) if isinstance(name, str) else {}
-                    if admin and not bundled.is_builtin(record) and profile.get("credentialEnv"):
+                    if admin and bundled.is_builtin(record) and record["package"] == "inference":
+                        view.update(secretBindable=True, secretId=record.get("secretId"))
+                    elif admin and not bundled.is_builtin(record) and profile.get("credentialEnv"):
                         view.update(secretBindable=True, secretId=record.get("secretId"),
                                     secretMigrationRequired=bool(record.get("credentialRef")))
                     result.append(view)
@@ -656,17 +683,28 @@ class Service:
             return self.remote_pin(conn, catalog, selector, alias, binding)
         if binding.get("package") == "github":
             raise conflict("PIN_CONFLICT", connectionId=binding["id"])
+        if binding["package"] != package:
+            raise conflict("TOOL_NOT_PERMITTED")
         if not bundled.is_builtin(binding) and not isinstance(binding.get("profile"), str):
             raise conflict("SERVER_PROFILE_MISSING", connectionId=binding["id"])
-        manifest, contract = catalog.resolve(selector["tool"], selector.get("version"))
+        if bundled.is_builtin(binding):
+            manifest, contract = catalog.resolve(selector["tool"], selector.get("version") or bundled.version(package))
+        else:
+            # Local connections use their workspace's historical recommendation
+            # and stored manifest, including collisions with shipped versions.
+            version = (selector.get("version") or catalog.local_recommended.get(package)
+                       or catalog.recommended.get(package))
+            row = conn.execute(
+                "SELECT manifest FROM packages WHERE package=%s AND version=%s AND manifest->>'kind' IS DISTINCT FROM 'remote'",
+                (package, version),
+            ).fetchone()
+            manifest_digest = digest(row["manifest"]) if row else None
+            manifest, contract = catalog.resolve(selector["tool"], version, manifest_digest)
         if bundled.is_builtin(binding) and (
-            manifest["version"] != bundled.VERSION or contract["effect"] != "write"
+            manifest["version"] != bundled.version(binding["package"]) or contract["effect"] != "write"
         ):
             raise conflict("PIN_CONFLICT", connectionId=binding["id"])
-        if (
-            binding["package"] != package
-            or selector["tool"] not in binding["allowedTools"]
-        ):
+        if selector["tool"] not in binding["allowedTools"]:
             raise conflict("TOOL_NOT_PERMITTED")
         fingerprint = binding["contracts"].get(selector["tool"])
         if not fingerprint:
@@ -729,7 +767,7 @@ class Service:
         # A legacy browser plan called these tools reads. Never dispatch it
         # under the new policy, even if a policy refresh changed its pin.
         if bundled.is_builtin(binding) and (
-            pin["version"] != bundled.VERSION or step["effect"] != "write"
+            pin["version"] != bundled.version(binding["package"]) or step["effect"] != "write"
         ):
             raise conflict("PIN_CONFLICT", connectionId=binding["id"])
         if binding.get("removed"):
@@ -1024,8 +1062,7 @@ class Service:
                     # Already kept in this workspace's remote snapshots.
                     continue
                 if (
-                    manifest["package"] == bundled.NAME
-                    and manifest["version"] in bundled.RESERVED_VERSIONS
+                    bundled.reserved(manifest["package"], manifest["version"])
                 ):
                     # The runtime ships this manifest. Persisting it as a
                     # registered package makes an upgrade look like a collision.
@@ -1121,11 +1158,12 @@ class Service:
                 # A remote tool is checked live before every call.
                 continue
             if bundled.is_builtin(binding):
-                # It is part of the runtime and needs no check to run. A check
-                # that found it couldn't start stops its revisions.
-                if self.recorded(conn, "contract", self.browser_key()) is False:
+                if binding["package"] == "inference":
+                    self.workspace_secrets.validate(conn, binding.get("secretId"))
+                # Built-ins are part of the runtime. A failed check blocks them.
+                if self.recorded(conn, "contract", bundled.server_key(self.runtime, binding["package"])) is False:
                     raise conflict(
-                        "CONTRACT_EVIDENCE_REQUIRED", connection=bundled.NAME
+                        "CONTRACT_EVIDENCE_REQUIRED", connection=binding["package"]
                     )
                 continue
             if not self.evidence(conn, "contract", self.contract_key(binding, step)):
@@ -1728,6 +1766,8 @@ class Service:
 
     def bind_connection_secret(self, token, id, secret_id, dry_run, impact=None):
         """Change only the credential binding of an already reviewed local connection."""
+        if id == bundled.connection_id("inference"):
+            return self.bind_builtin_secret(token, id, secret_id, dry_run, impact)
         with self.storage.transaction(snapshot=True) as (conn, _, _):
             self.authorize(conn, token, "administer")
             record = self.connection(conn, id)
@@ -1748,6 +1788,36 @@ class Service:
         # change cannot be overwritten by this binding-only operation.
         return self.connections_apply(token, [item], dry_run, impact,
                                       expected=(id, record, alias))
+
+    def bind_builtin_secret(self, token, id, secret_id, dry_run, impact):
+        from psycopg.types.json import Jsonb
+
+        with self.storage.transaction(write=not dry_run) as (conn, _, _):
+            actor = self.authorize(conn, token, "administer")
+            record = self.connection(conn, id)
+            self.workspace_secrets.validate(conn, secret_id)
+            changed = record.get("secretId") != secret_id
+            blocked = []
+            if changed:
+                for revision in self.revisions(conn):
+                    if any(step["pin"]["connectionId"] == id
+                           for step in flat_steps(revision["lock"]["plan"]).values()):
+                        blocked.append({"recipe": revision["recipe"], "revision": revision["revision"],
+                                        "head": self.head(conn, revision["recipe"]) == revision["revision"]})
+            blocked.sort(key=lambda item: (item["recipe"], item["revision"]))
+            impact_digest = digest({"connection": record, "secretId": secret_id, "blocked": blocked})
+            result = {"changes": [{"id": id, "policyChanged": changed}], "blocked": blocked,
+                      "impactDigest": impact_digest}
+            if dry_run:
+                return result
+            if blocked and impact != impact_digest:
+                raise conflict("IMPACT_ACCEPTANCE_REQUIRED", **result)
+            if changed:
+                updated = {**record, "secretId": secret_id, "policyVersion": new_id()}
+                conn.execute("INSERT INTO connections VALUES (%s,%s,%s) ON CONFLICT(workspace_id,id) "
+                             "DO UPDATE SET record=excluded.record", (self.workspace, id, Jsonb(updated)))
+                self.storage.audit(conn, actor, "connection-secret-bind", connection=id, secretId=secret_id)
+            return result
 
     def connections_apply(self, token, records, dry_run, impact=None, *, expected=None):
         if not isinstance(records, list) or not records:
@@ -1790,6 +1860,8 @@ class Service:
                 ):
                     raise Diagnostic("INVALID_CONNECTION_CONFIG")
                 id, alias = item.get("id"), item.get("alias")
+                if isinstance(id, str) and bundled.name_for_id(id):
+                    raise conflict("BUILTIN_CONNECTION", connection=id)
                 if (
                     not isinstance(id, str)
                     or not isinstance(alias, str)
@@ -1806,7 +1878,7 @@ class Service:
                     raise conflict("CONNECTION_REMOVED", connection=id)
                 # The bundled server's alias: only a connection that already
                 # had it keeps it.
-                if alias == bundled.NAME and aliases.get(alias) != id:
+                if bundled.reserved(alias) and aliases.get(alias) != id:
                     raise conflict("ALIAS_IN_USE", alias=alias)
                 if remote:
                     if id not in current and not re.fullmatch(new_id_form, id):
@@ -1887,7 +1959,8 @@ class Service:
                 )
                 if old and is_remote(old):
                     raise conflict("REMOTE_CONNECTION_IN_CONSOLE", connection=id)
-                # Nor can a new connection take its package's name.
+                # The browser package is exclusive. Existing installations also
+                # use local filesystem/inference profiles under other aliases.
                 if item["package"] == "github":
                     raise conflict("SERVER_PROFILE_UNAVAILABLE")
                 if old is None and item["package"] == bundled.NAME:

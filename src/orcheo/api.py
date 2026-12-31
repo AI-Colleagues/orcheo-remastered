@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from .compatibility import runtime_check
 from .compiler import declared_name
-from .core import Diagnostic, canonical, parse_json
+from .core import Diagnostic, canonical, digest, parse_json
 from .worker import execution_slot
 
 CONSOLE_PATH = "/ui/"
@@ -173,11 +173,15 @@ def _packages(call):
             # pinned them; the catalog offers each connection's latest.
             "manifests": [
                 manifest
-                for (package, version), manifest in catalog.manifests.items()
+                for manifest in catalog.by_digest.values()
                 if manifest.get("kind") != "remote"
-                or catalog.recommended.get(package) == version
+                or catalog.recommended.get(manifest["package"]) == manifest["version"]
+                or digest(manifest) in catalog.remote_bindings.values()
             ],
             "recommended": catalog.recommended,
+            "hiddenBuiltinPackages": sorted(catalog.hidden_builtin_packages),
+            "bindings": catalog.bindings,
+            "localVariants": catalog.local_variants,
         }
 
 

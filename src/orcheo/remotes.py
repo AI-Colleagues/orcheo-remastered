@@ -758,10 +758,9 @@ class Remotes:
         release let a connection take the package `browser`: its listing is
         recommended only while the connection also has that alias, since
         otherwise the alias is the bundled server's."""
-        holder = conn.execute(
-            "SELECT connection_id FROM aliases WHERE workspace_id=%s AND alias=%s",
-            (self.workspace, bundled.NAME),
-        ).fetchone()
+        holders = {row["alias"]: row["connection_id"] for row in conn.execute(
+            "SELECT alias,connection_id FROM aliases WHERE workspace_id=%s", (self.workspace,)
+        )}
         for row in conn.execute(
             """
             SELECT s.connection_id, s.record->'manifest' AS manifest,
@@ -774,9 +773,16 @@ class Remotes:
         ):
             generated = row["manifest"]
             catalog.register(generated)
+            catalog.remote_bindings[row["connection_id"]] = digest(generated)
+            # A legacy remote may own a reserved alias even if its package
+            # has another name. Its tools take the default alias until it is
+            # renamed; do not advertise the shadowed built-in meanwhile.
+            for name in bundled.SERVERS:
+                if holders.get(name) == row["connection_id"] and not row["removed"]:
+                    catalog.hidden_builtin_packages.add(name)
             if row["removed"] or (
-                generated["package"] == bundled.NAME
-                and (not holder or holder["connection_id"] != row["connection_id"])
+                bundled.reserved(generated["package"])
+                and holders.get(generated["package"]) != row["connection_id"]
             ):
                 continue
             catalog.recommended[generated["package"]] = generated["version"]

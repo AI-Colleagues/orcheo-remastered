@@ -73,9 +73,12 @@ Every workspace includes a `browser` server for reading public web pages. Run
 Both browser tools require revision-specific write approval because requests
 can carry run data to public hosts.
 
-The optional [inference MCP server](deploy/inference.md) provides classification
-and structured extraction through OpenAI. Enroll it as a local connection
-before using it in a workflow.
+Every workspace also includes `filesystem` and `inference` under **Built into
+Orcheo**. Filesystem writes approved text files to a private workspace export
+directory. Inference provides classification and structured extraction through
+OpenAI. An administrator must [bind a workspace secret](deploy/inference.md)
+before inference calls can run. Both servers require revision-specific write
+approval.
 
 ## Web console
 
@@ -159,7 +162,9 @@ checks every call:
 Use `list_connections` to find connection IDs and `list_connection_tools` with
 `connection_id` to inspect a remote server's recorded tools. Use `show_node`
 for a tool's schemas. `search_nodes` searches the combined catalog and returns
-up to 20 matches. Administrators can add and manage remote connections through
+up to 20 matches. For a legacy contract sharing a built-in name, pass the
+match's `manifestDigest` as `manifest_digest` to `show_node`, or use
+`nodes show --manifest-digest` in the CLI. Administrators can add and manage remote connections through
 MCP. Review dry-run impacts before accepting changes. OAuth sign-in and token
 entry still take place in the console. Never pass credentials to MCP tools.
 

@@ -1,9 +1,8 @@
-"""The server that ships with Orcheo.
+"""Servers that ship with Orcheo.
 
-Every workspace has it, with no profile, connections file or build approval:
-its code and dependencies are part of the runtime. Its Chromium and their
-system libraries are installed apart from them, so `orcheo runtime check`
-starts it too. The worker starts it only for a run that calls it.
+Every workspace has built-in connections without a profile or build approval.
+Their code is part of the runtime. The browser's Chromium is installed
+separately. The worker starts a server only for a run that calls it.
 """
 
 from __future__ import annotations
@@ -13,11 +12,12 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from importlib.resources import files
 from pathlib import Path
 
-from .core import Diagnostic
-from .mcp import sandbox
+from .core import Diagnostic, digest
+from .mcp import StdioSession, fingerprint, sandbox
 
 # The package, the connection alias and the reserved name are one word.
 NAME = "browser"
@@ -32,6 +32,145 @@ TIMEOUT = 120
 UNSANDBOXED = 3
 # The longest a probe may take.
 PROBE_SECONDS = 60
+SERVERS = {"browser": VERSION, "filesystem": "1.0.0", "inference": "1.0.0"}
+
+
+def version(name):
+    return VERSION if name == "browser" else SERVERS[name]
+
+
+def connection_id(name):
+    return "builtin_" + name
+
+
+def name_for_id(id):
+    return next((name for name in SERVERS if connection_id(name) == id), None)
+
+
+def reserved(name, version=None):
+    if name not in SERVERS:
+        return False
+    return version is None or version in (RESERVED_VERSIONS if name == NAME else {SERVERS[name]})
+
+
+def connection_for(name):
+    if name == NAME:
+        return connection()
+    if name == "filesystem":
+        from .builtin_filesystem import TOOL
+
+        contracts = {"filesystem.write_file": fingerprint(TOOL)}
+        policy = {"extensions": [".md", ".txt", ".json", ".csv"]}
+    elif name == "inference":
+        from .inference_mcp import manifest
+
+        contracts = {"inference." + tool: contract["upstreamFingerprint"]
+                     for tool, contract in manifest()["tools"].items()}
+        policy = {}
+    else:
+        raise ValueError("Unknown built-in server")
+    return {"id": connection_id(name), "kind": "builtin", "package": name,
+            "enabled": True, "policyVersion": "1", "policy": policy,
+            "allowedTools": list(contracts), "contracts": contracts}
+
+
+def export_directory(storage):
+    """Create a private workspace export directory without following symlinks."""
+    try:
+        parent = os.open(storage.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        raise Diagnostic("EXPORT_VOLUME_REQUIRED", exit_code=3) from None
+    name = storage.workspace + ".exports"
+    try:
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent)
+        except FileExistsError:
+            pass
+        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            info = os.fstat(child)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise Diagnostic("EXPORT_VOLUME_REQUIRED", exit_code=3)
+        finally:
+            os.close(child)
+    except OSError:
+        raise Diagnostic("EXPORT_VOLUME_REQUIRED", exit_code=3) from None
+    finally:
+        os.close(parent)
+    return storage.directory / name
+
+
+def launch_server(binding, storage, *, synthetic=False, testing=False, credential=None,
+                  export=None):
+    name = binding["package"]
+    if name == NAME:
+        return launch(synthetic=synthetic)
+    env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "HOME": "/tmp"}
+    if name == "inference":
+        command = [sys.executable, "-I", "-m", "orcheo.inference_mcp",
+                   "--provider", "decisions", "--fallback", "responses"]
+        if testing:
+            command.append("--fixture")
+        elif not credential:
+            raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE", exit_code=3)
+        else:
+            env["OPENAI_API_KEY"] = credential
+    elif name == "filesystem":
+        export = export or export_directory(storage)
+        command = [sys.executable, "-I", "-m", "orcheo.builtin_filesystem"]
+        if synthetic:
+            command += ["--root", str(export)]
+    else:
+        raise ValueError("Unknown built-in server")
+    if synthetic:
+        return command, env
+    if os.uname().sysname != "Linux":
+        raise Diagnostic("LINUX_SANDBOX_REQUIRED", exit_code=3)
+    confined = sandbox(mounts("0"), network=name == "inference" and not testing)
+    if name == "filesystem":
+        confined += ["--bind", str(export), "/exports"]
+    return confined + ["--"] + command, env
+
+
+def probe_server(binding, storage, *, synthetic=False):
+    """Verify shipped tool schemas using disposable, offline resources."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="orcheo-builtin-check-") as temporary:
+            command, env = launch_server(binding, storage, synthetic=synthetic, testing=True,
+                                        export=Path(temporary))
+            session = StdioSession(command, env)
+            try:
+                session.prepare(binding["contracts"])
+                if binding["package"] == "filesystem":
+                    args = {"path": "/exports/check.md", "content": "Orcheo check"}
+                    request = session.begin_call("filesystem.write_file", args)
+                    result = session.call_result(request, "filesystem.write_file", {"decoder": "text"})
+                    if result != "Successfully wrote to /exports/check.md" or (
+                        Path(temporary) / "check.md"
+                    ).read_text() != args["content"]:
+                        return False
+                else:
+                    args = {"text": "music", "labels": [{"label": "music", "description": "Music"}]}
+                    request = session.begin_call("inference.classify", args)
+                    result = session.call_result(request, "inference.classify", {"decoder": "json"})
+                    if result["selections"] != [{"label": "music", "score": 1.0}]:
+                        return False
+                    args = {"text": "music", "schema": {"type": "object", "properties": {},
+                            "required": [], "additionalProperties": False}}
+                    request = session.begin_call("inference.extract_structured_data", args)
+                    result = session.call_result(request, "inference.extract_structured_data",
+                                                 {"decoder": "json"})
+                    if result != {"data": {}}:
+                        return False
+            finally:
+                session.close()
+        return True
+    except (Diagnostic, OSError, KeyError, TypeError):
+        return False
+
+
+def server_key(runtime, name):
+    return digest({"runtime": runtime, "builtin": name})
 
 
 def is_builtin(record):

@@ -1,7 +1,10 @@
 # Project inference MCP server
 
-Orcheo ships an optional stdio server with two tools. Install it from the
-reviewed Orcheo build and enroll it as a local connection. The server sends
+Every workspace has a built-in `inference` server with two tools. Create an
+OpenAI API key in **Workspace → Secrets**, then choose **Bind secret** on
+the inference connection in **Connections**. No profile, separate installation
+or connection file is required. The server uses Decisions with a Responses
+fallback for unavailable endpoints or models. The server sends
 the supplied text and category descriptions or extraction schema to OpenAI.
 Review that data boundary before enabling a workflow. Private workflow
 definitions and category lists stay with their operators.
@@ -45,7 +48,14 @@ rate limits and other errors are reported without provider response bodies.
 The API references describe [Decisions](https://developers.openai.com/api/reference/resources/decisions/methods/create)
 and [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs).
 
-## Install and enroll
+## Install and enroll a custom local profile
+
+The following steps apply to an explicitly managed local profile, for example
+when a deployment needs different model settings. The built-in connection
+does not require these steps. Existing local connections remain usable under
+their existing aliases. To switch, free the `inference` alias if necessary,
+bind the workspace secret to the built-in connection, refresh and review the
+workflow's policy pins, publish a replacement revision and re-point triggers.
 
 On the Linux service host, install a reviewed checkout into a dedicated
 environment using the lock file. The paths below match the example profile.

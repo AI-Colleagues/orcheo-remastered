@@ -555,6 +555,12 @@ remote connections, and `orcheo packages snapshot` saves it for later offline
 work. Without a token or an answering API, or with `ORCHEO_CATALOG` naming a
 snapshot, they read the local catalog. A lock file carries the generated
 contracts its steps use, so reviewing and editing a revision stays offline.
+Search also includes historical local contracts that share a built-in package
+name. Each match includes `manifestDigest`; `nodes show --manifest-digest` and
+`show_node`'s `manifest_digest` select that exact manifest, with an optional
+version checked for agreement. Without a digest, show retains its canonical
+version selection. Workflows select the historical contract through the local
+connection alias; built-in connections continue to use shipped contracts.
 
 Each MVP fixture declares its workflow `inputs`, the exact ordered
 `expectCalls` and either `expectOutputs` or `expectFailure`. The inputs must
@@ -2076,6 +2082,11 @@ listing the refresh recorded. The
 connection's policy version, not its tool snapshot, records what an
 administrator restricted.
 
+Workspace snapshots also carry alias bindings and the digests of registered
+local manifests. Offline compilation uses the selected alias to choose the
+same contract as service resolution, including when a legacy local manifest
+shares a version with a bundled one. Explicit digest inspection remains available.
+
 The worker runs the remote client in its own process, so no sandbox
 applies to it. The worker needs outbound HTTPS to the servers it calls, and
 the API needs it to list tools and to sign in. Tool results can hold
@@ -2109,12 +2120,13 @@ no other connection can be given it as an alias. A connection that already had
 the alias keeps it until renamed or removed. Renaming a local connection with
 `connections apply` releases its previous alias in the same transaction. The
 built-in one gets the alias back when the legacy connection releases it. The
-built-in connection resolves against
-the bundled manifest. A package `browser` that an earlier release registered is
-never recommended, and one at the bundled server's version is ignored, which
-`orcheo doctor` reports with `PACKAGE_NAME_IN_USE`. Its other versions resolve
-when a workflow names one, so revisions that pinned them keep running after a
-passing `orcheo runtime check`, which blocks those that pinned the ignored one.
+built-in connection resolves against the bundled manifest. A package `browser`
+that an earlier release registered remains available to its local connections,
+including when its version matches the bundled one. Browser discovery follows
+the current alias owner; a retained local variant remains addressable by digest.
+`orcheo doctor` reports a conflicting version with
+`PACKAGE_NAME_IN_USE`. Revisions that pinned local contracts remain subject to
+the normal runtime check and connection requirements.
 A connection to such a package has its contract tests run only for the
 revisions that pin it, so `orcheo servers approve` approves no build for it
 before there is one.
@@ -3147,11 +3159,45 @@ No live installation or provider certification is implied by the synthetic
 PostgreSQL tests. A dispatched write that loses its reply remains unknown;
 inspect the authoritative listing before retrying.
 
-## Optional inference MCP server
+## Built-in filesystem and inference MCP servers
 
-The project ships an optional stdio server, `orcheo-inference-mcp`, with
-`classify` and `extract_structured_data`. It is installed and enrolled as a
-local server profile. It is not started by default. Private workflow definitions,
+Every workspace has `builtin_filesystem` and `builtin_inference` connections
+under the `filesystem` and `inference` aliases, unless an existing connection
+already owns an alias. Existing connections retain their IDs and can release
+the alias by being renamed. Built-in connections cannot be removed or edited
+through the local connection configuration. Their code and contracts ship with
+the runtime. A runtime check starts each server used by a revision with
+synthetic inputs and a disposable export directory. It records the result for
+the runtime without contacting OpenAI or writing to a workspace export.
+
+Legacy local connections use their workspace recommendation or explicitly
+selected version. Colliding stored and shipped manifests remain addressable by
+digest. Built-in connections resolve the shipped manifest, and pinned compilation
+and runtime checks use the digest to distinguish contracts. Search lists the
+shipped filesystem and inference contracts first and includes retained local
+variants for inspection by digest. When a legacy remote owns a reserved alias,
+search suppresses the shadowed built-in and local variants until the alias is
+released. The manifests remain available by digest. The package snapshot carries
+the shadowed names so CLI and MCP discovery follow the same rule.
+
+The filesystem server writes text directly inside `/exports`. The worker
+mounts only `<ORCHEO_STATE_DIR>/<workspace>.exports` writable, with network
+access disabled. The directory is created privately on first use. The built-in
+policy permits `.md`, `.txt`, `.json` and `.csv`. Writes replace the directory
+entry atomically and never follow a destination symlink. Existing local
+filesystem profiles can retain custom export directories and policies.
+
+The inference connection requires a workspace secret bound by an administrator.
+Only the selected secret is passed to the subprocess as `OPENAI_API_KEY`.
+Binding a different secret changes the policy version and requires impact
+review and refreshed workflow pins. Rotating the same secret preserves the
+binding. The built-in server uses Decisions with a Responses fallback for
+unavailable endpoints or models. Its offline checks use deterministic fixtures.
+
+## Inference tool behavior
+
+The stdio server, `orcheo-inference-mcp`, provides `classify` and
+`extract_structured_data`. It starts only when a run uses it. Private workflow definitions,
 category lists and credentials remain operator owned.
 
 Classification asks one Decisions score question per label using the same
@@ -3317,7 +3363,7 @@ that introduces it.
 | `DESTINATION_DENIED` | The connection's policy doesn't allow the file type. |
 | `REMOTE_CONNECTION_IN_CONSOLE` | `connections apply` can't change a remote connection. |
 | `REMOTE_CONNECTION_REQUIRED` | The operation applies only to a remote connection. |
-| `BUILTIN_CONNECTION` | The bundled browser connection can't be removed. |
+| `BUILTIN_CONNECTION` | A built-in connection can't be removed or edited through local connection configuration. |
 
 ### Local servers
 

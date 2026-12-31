@@ -34,7 +34,16 @@ def binding_contracts(catalog, tool, fingerprint):
     """Test every compatible version, including non-recommended versions."""
     package, _, name = tool.partition(".")
     matches = []
-    for (candidate, version), manifest in sorted(catalog.manifests.items()):
+    local_package = any(
+        catalog.by_digest[key]["package"] == package for key in catalog.local_manifests
+    )
+    for manifest in catalog.by_digest.values():
+        candidate = manifest["package"]
+        # A local connection cannot use a shipped manifest that was never
+        # registered locally, even when its package and version coincide.
+        if (bundled.reserved(package) and local_package
+                and digest(manifest) not in catalog.local_manifests):
+            continue
         contract = manifest["tools"].get(name)
         if (
             candidate == package
@@ -158,28 +167,19 @@ def runtime_check(
             else binding
             for id, binding in bindings.items()
         }
-        selected[bundled.CONNECTION_ID] = bundled.connection()
-        # Connections to a package that an earlier release let take the
-        # bundled server's name. Its tools resolve only by version, so each
-        # is tested for the revisions that pin it.
-        hidden = {
-            id
-            for id, binding in bindings.items()
-            if binding["package"] == bundled.NAME
-            and binding.get("kind") not in ("remote", "builtin")
-        }
-
+        for name in bundled.SERVERS:
+            selected.setdefault(bundled.connection_id(name), bundled.connection_for(name))
         def ignored(step):
-            """Whether a step pinned what the catalog now ignores: such a
-            package at the bundled server's version."""
+            """Whether the pinned manifest is unavailable after the upgrade."""
             pin = step["pin"]
-            if pin["connectionId"] not in hidden:
+            binding = selected.get(pin["connectionId"], {})
+            if binding.get("kind") in ("remote", "builtin") or "custom" in step:
                 return False
             try:
-                manifest, _ = catalog.resolve(step["tool"], pin["version"])
+                catalog.resolve(step["tool"], pin["version"], pin["manifestDigest"])
             except Diagnostic:
                 return True
-            return digest(manifest) != pin["manifestDigest"]
+            return False
 
         contract_results = {}
         fixture_results = {}
@@ -193,14 +193,15 @@ def runtime_check(
                 # A provider runs it, the runtime holds it, or nothing runs
                 # it: no build to test.
                 continue
-            if id in hidden:
-                continue
             if profile_name and binding["profile"] != profile_name:
                 continue
             for tool in binding["allowedTools"]:
-                for manifest, contract in binding_contracts(
-                    catalog, tool, binding["contracts"][tool]
-                ):
+                try:
+                    contracts = binding_contracts(catalog, tool, binding["contracts"][tool])
+                except Diagnostic:
+                    # An invalid local binding blocks its revisions below.
+                    continue
+                for manifest, contract in contracts:
                     step = {
                         "tool": tool,
                         "pin": {
@@ -268,20 +269,24 @@ def runtime_check(
                     break
                 builds[binding["id"]] = service.build_identity(binding)
                 if bundled.is_builtin(binding):
-                    # It has no build to test, but its Chromium is installed
-                    # apart from the runtime, so it is started once.
-                    key = service.browser_key()
+                    name = binding["package"]
+                    key = bundled.server_key(service.runtime, name)
                     keys.append(key)
                     if key not in contract_results:
-                        problem = bundled.probe(synthetic=synthetic)
-                        if problem != "BROWSER_SANDBOX_UNAVAILABLE":
-                            browser = problem
-                        contract_results[key] = browser is None
+                        if name == bundled.NAME:
+                            problem = bundled.probe(synthetic=synthetic)
+                            if problem != "BROWSER_SANDBOX_UNAVAILABLE":
+                                browser = problem
+                            contract_results[key] = browser is None
+                        else:
+                            contract_results[key] = bundled.probe_server(
+                                binding, storage, synthetic=synthetic
+                            )
                     continue
                 key = service.contract_key(binding, step)
                 keys.append(key)
                 if key not in contract_results:
-                    _, contract = catalog.resolve(step["tool"], pin["version"])
+                    _, contract = catalog.resolve(step["tool"], pin["version"], pin.get("manifestDigest"))
                     contract_results[key] = check_contract(
                         service, binding, step, contract, synthetic=synthetic
                     )

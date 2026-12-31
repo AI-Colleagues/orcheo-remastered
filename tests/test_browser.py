@@ -27,6 +27,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from psycopg.types.json import Jsonb
+from orcheo.core import digest
 
 from orcheo import browser, bundled, doctor, remote, worker
 from orcheo import compatibility as compatibility_module
@@ -892,10 +893,11 @@ def test_doctor_reports_a_package_that_the_bundled_browser_hides():
             rows = []
             if "FROM packages" in query:
                 rows = [
-                    {"version": shipped, "manifest": {"package": "browser"}},
+                    {"package": "browser", "version": shipped, "manifest": {"package": "browser"}},
                     # The bundled server's own, and a version it doesn't have.
-                    {"version": shipped, "manifest": browser.manifest()},
-                    {"version": "2.0.0", "manifest": {"package": "browser"}},
+                    {"package": "browser", "version": shipped, "manifest": browser.manifest()},
+                    {"package": "browser", "version": "2.0.0", "manifest": {"package": "browser"}},
+                    {"package": "inference", "version": "1.0.0", "manifest": {"package": "inference"}},
                 ]
             # No table of sign-ins, and no connection.
             return SimpleNamespace(
@@ -906,7 +908,8 @@ def test_doctor_reports_a_package_that_the_bundled_browser_hides():
     doctor.check_connections(report, {}, {}, Conn(), "workspace")
     found = [(item["check"], item.get("code")) for item in report.checks]
     assert [item for item in found if item[0].startswith("package ")] == [
-        (f"package browser {shipped}", "PACKAGE_NAME_IN_USE")
+        (f"package browser {shipped}", "PACKAGE_NAME_IN_USE"),
+        ("package inference 1.0.0", "PACKAGE_NAME_IN_USE"),
     ]
 
 
@@ -2676,7 +2679,7 @@ def test_probe_starts_chromium():
 def test_every_workspace_has_it(tmp_path):
     service, connections, _ = environment(tmp_path)
     listed = {item["alias"]: item for item in service.connections(TOKEN)}
-    assert set(listed) == {"browser", "docs", "source"}
+    assert set(listed) == {"browser", "filesystem", "inference", "docs", "source"}
     builtin = listed["browser"]
     assert builtin["kind"] == "builtin"
     assert builtin["id"] == bundled.CONNECTION_ID
@@ -2997,7 +3000,6 @@ workflow = graph.compile(name="release-notes", output={"saved": state.save})
     assert result["browser"] == "BROWSER_NOT_INSTALLED"
 
 
-@chromium
 @database
 @pytest.mark.parametrize(
     "version,name",
@@ -3010,11 +3012,13 @@ def test_a_local_package_that_had_the_name_runs_what_it_pinned(
     """Another version of an earlier release's package `browser` still resolves,
     so its revisions run. The bundled server's version is taken."""
     service, connections, _ = environment(tmp_path)
-    schema = tool_schema("filesystem")
+    schema = {**tool_schema("filesystem"), "name": name}
     tool, upstream = f"browser.{name}", fingerprint(schema)
     profile = service.profiles["filesystem"]
     profile = {
         **profile,
+        "command": [*profile["command"], name],
+        "testCommand": [*profile["testCommand"], name],
         "contractTests": {tool: profile["contractTests"]["filesystem.write_file"]},
     }
     service.profiles["mine"] = profile
@@ -3078,6 +3082,7 @@ workflow = graph.compile(name="release-notes", output={{"saved": state.save}})
     try:
         # As the earlier release, which had no such server or reserved name.
         with monkeypatch.context() as earlier:
+            earlier.setattr(bundled, "SERVERS", {k: v for k, v in bundled.SERVERS.items() if k != "browser"})
             earlier.setattr(bundled, "NAME", "not-yet-reserved")
             earlier.setattr(service_module, "Catalog", Earlier)
             service.register_package(TOKEN, manifest, recommend=True)
@@ -3103,16 +3108,17 @@ workflow = graph.compile(name="release-notes", output={{"saved": state.save}})
             published = publish(
                 service, source, lock=lock, data={"saved.json": fixture}
             )
+        # An unversioned selector must retain the legacy recommendation.
+        unversioned = source.replace(f', version="{version}"', '')
+        resolved = service.resolve(TOKEN, "release-notes", unversioned, published["revision"])
+        assert resolved["lock"]["plan"]["steps"]["save"]["pin"]["version"] == version
+        assert resolved["lock"]["plan"]["steps"]["save"]["pin"]["manifestDigest"] == digest(manifest)
         # The upgrade. What that release froze about its package doesn't keep
         # the bundled server's tools from being published.
         service.runtime = "upgraded-runtime"
+        monkeypatch.setattr(bundled, "probe", lambda **kwargs: None)
         publish_reading(service, published["revision"])
         result = check_runtime(service)
-        if version in bundled.RESERVED_VERSIONS:
-            # Blocked without a server of the workspace's being tried.
-            assert result["blocked"] == [published["revision"]], result
-            assert result["contractTestsPassed"], result
-            return
         assert result["blocked"] == [] and result["contractTestsPassed"], result
         run, _, _ = submit(service, published, inputs={"text": "notes"})
         work(service)
@@ -3351,7 +3357,7 @@ workflow = graph.compile(name="release-notes", output={"pages": state.read.pages
                 previous["version"] = "1.0.0"
                 for contract in previous["tools"].values():
                     contract["effect"] = "read"
-                self.manifests[("browser", "1.0.0")] = previous
+                self.register(previous)
                 self.recommended["browser"] = "1.0.0"
 
     # The earlier local browser connection named its launch profile.

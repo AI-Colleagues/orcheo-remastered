@@ -750,6 +750,9 @@ policies in a workflow, choose **New revision** on its console page and take eac
 connection's current policy. An agent can export reviewed public package metadata
 with `orcheo packages snapshot --out catalog.json` and set `ORCHEO_CATALOG`
 to that snapshot for local search and compilation.
+Snapshots include the workspace's connection aliases and local contract digests.
+Refresh the snapshot after renaming a connection or changing its recommended
+package version so offline compilation uses the current binding.
 
 ### Migrate local GitHub pins
 
@@ -1109,12 +1112,14 @@ one. Workflows then reach a renamed connection by naming its new alias with
 offline validation list Orcheo's tools under that package and not the
 connection's own; remove it and add it again to give it another package name.
 
-Workflows reach a package `browser` of yours only by naming its version, and
-revisions that pinned one keep running after `orcheo runtime check`. Where its
-version is the bundled one's, `1.0.0`, it is ignored: the check blocks the
-revisions that pinned it, and `orcheo doctor` warns with `PACKAGE_NAME_IN_USE`.
-Register it under another name, add a connection to it and publish those
-workflows again.
+Existing local connections retain their registered contracts even when the
+version matches a bundled one. `orcheo doctor` warns with
+`PACKAGE_NAME_IN_USE` for a conflicting version. Search with
+`orcheo nodes search browser --json`, then inspect the desired result with
+`orcheo nodes show browser.read_pages --manifest-digest <digest> --json`
+using its `manifestDigest`. Agents can pass the same digest as
+`manifest_digest` to `show_node`. If migrating a local connection to the
+built-in server, review its workflows and publish new revisions as needed.
 
 Workflows call `browser.read_pages` for a page's title, text, links, meta tags
 and JSON-LD, and `browser.run_script` to run a literal script in each page and
@@ -1158,11 +1163,39 @@ ending one of the browser's processes doesn't stop the worker. The
 [Linux browser verification](../project/evidence/browser-linux-2026-12-27.md)
 records a successful isolated cgroup OOM drill.
 
-## Project inference server
+## Built-in filesystem and inference servers
 
-The optional [inference MCP server](inference.md) runs as a local profile.
-The guide covers model selection, credentials, offline compatibility checks
-and enrollment.
+Every workspace includes `filesystem` and `inference` under **Built into
+Orcheo**. They need no server profile, package registration or connection file.
+The worker starts a server only when a run calls it. Both expose write tools
+that require revision-specific approval.
+
+Filesystem writes directly under `/exports` in the workspace's private
+`<ORCHEO_STATE_DIR>/<workspace>.exports` directory. It is created on first use
+by the worker, with mode 0700. The built-in policy allows `.md`, `.txt`, `.json`
+and `.csv`. The process has no network and only its workspace export directory
+is mounted writable. Existing local filesystem connections remain available
+under their existing aliases for custom export directories or policies.
+
+For inference, create an OpenAI API key under **Workspace → Secrets**, then
+choose **Bind secret** on the built-in inference connection in **Connections**.
+The key is passed only to that workspace's server process. The default uses
+Decisions with a Responses fallback for unavailable models or endpoints. See
+the [inference guide](inference.md) for tool limits and data handling.
+
+After upgrading, pause execution and run `orcheo runtime check --json` before
+resuming. The check uses synthetic inference and a disposable export directory.
+Existing local connections keep their aliases. If a local connection already
+uses `filesystem` or `inference`, rename it with `connections apply` to free
+the built-in alias. Refresh and review policy pins when switching workflows to
+the built-in connection, publish replacement revisions, and re-point affected
+triggers. Existing revisions keep their original connection IDs.
+
+Legacy local connections retain their package recommendations and pinned
+manifests, including versions that share a number with a built-in package.
+The built-in connection always uses its shipped contract.
+An existing remote can also own one of these aliases. Rename it in Connections
+to restore built-in tool discovery; search hides the shadowed tools until then.
 
 ## Scoped event listing adapter
 

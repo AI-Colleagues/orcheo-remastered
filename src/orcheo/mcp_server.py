@@ -209,7 +209,7 @@ HINTS = {
     "INVALID_FIXTURE_NAME": "Name each fixture with letters, digits, dots, hyphens and underscores only, ending in .json, such as success.json.",
     "BROWSER_NOT_INSTALLED": "Ask the operator to run orcheo browser install on the service host, then run again.",
     "BROWSER_START_FAILED": "Chromium can't be started on the service host. Ask the operator to run orcheo doctor there and fix what it says of the browser, then run again.",
-    "BUILTIN_CONNECTION": "The browser connection ships with Orcheo and can't be removed or renamed.",
+    "BUILTIN_CONNECTION": "This connection ships with Orcheo and can't be removed or renamed.",
     "CONNECTION_REMOVED": "A connection this revision uses was removed, for good. Resolve again with refresh_steps against a current connection from list_connections, then review and publish a new revision.",
     "MAIL_APPROVAL_INVALID": "Preview the exact mailbox request and review its recipients again.",
     "MAIL_REQUEST_CONFLICT": "Retry with the original arguments or use a new key for a new request.",
@@ -443,7 +443,8 @@ RUN = {"type": "string", "minLength": 1, "description": "Run ID (run_...)."}
     None,
     "Search the curated MCP tools that workflow steps can call, by keyword or "
     "qualified name (for example release or filesystem.write_file). Returns "
-    "short matches; inspect one with show_node. With a token, searches the "
+    "short matches; inspect one with show_node using its manifestDigest to "
+    "select an exact contract when names or versions collide. With a token, searches the "
     "workspace's catalog, including the tools of its remote servers (marked "
     "remote: select those without a version); otherwise the bundled catalog, "
     "or the snapshot named by ORCHEO_CATALOG.",
@@ -477,11 +478,16 @@ def search_nodes(server, args, cancelled):
             "minLength": 1,
             "description": "Package version. Omit for the recommended version.",
         },
+        "manifest_digest": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Exact manifestDigest from search_nodes. Omit for the canonical contract.",
+        },
     },
     ["tool"],
 )
 def show_node(server, args, cancelled):
-    return server.catalog().show(args["tool"], args.get("version"))
+    return server.catalog().show(args["tool"], args.get("version"), args.get("manifest_digest"))
 
 
 @tool(
@@ -993,7 +999,7 @@ def disconnect_remote_connection(server, args, cancelled):
     "administer",
     "Permanently remove a remote connection. Dry-run first and review "
     "blocked revisions and triggers. Pass the impact digest to accept removal. "
-    "The bundled browser connection cannot be removed.",
+    "Built-in connections cannot be removed.",
     {**CONNECTION_PATH, **IMPACT},
     ["connection_id"],
     changes(destructive=True, idempotent=False, open_world=True),
@@ -1686,7 +1692,7 @@ class Server:
             snapshot = self.api("GET", "/packages", timeout=10)
         except Exception:
             return local_catalog(), False
-        return Catalog(snapshot["manifests"], snapshot["recommended"]), False
+        return Catalog.from_snapshot(snapshot), False
 
     @staticmethod
     def checked(source):

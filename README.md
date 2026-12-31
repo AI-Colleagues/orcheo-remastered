@@ -73,6 +73,10 @@ Every workspace includes a `browser` server for reading public web pages. Run
 Both browser tools require revision-specific write approval because requests
 can carry run data to public hosts.
 
+The optional [inference MCP server](deploy/inference.md) provides classification
+and structured extraction through OpenAI. Enroll it as a local connection
+before using it in a workflow.
+
 ## Web console
 
 The API serves an operations console at <http://127.0.0.1:8745/ui/>. Sign in

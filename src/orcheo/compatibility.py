@@ -7,7 +7,7 @@ import asyncio
 from . import bundled
 from .compiler import flat_steps
 from .core import Diagnostic, canonical, conflict, digest
-from .mcp import StdioSession, build_digest, launch
+from .mcp import StdioSession, build_digest, launch, verify_production_tools
 from .runtime import check_arguments, check_result, test_fixtures
 from .worker import execution_slot
 
@@ -63,6 +63,8 @@ def check_contract(service, binding, step, contract, *, synthetic=False):
         command, env = launch(profile, binding, testing=True, synthetic=synthetic)
         session = StdioSession(command, env, profile.get("timeout", 30))
         expected = {step["tool"]: step["pin"]["contractFingerprint"]}
+        session.prepare(expected)
+        verify_production_tools(profile, binding, session.schemas, synthetic=synthetic)
         for case in cases:
             args = case["args"]
             check_arguments(contract, args, "contract")

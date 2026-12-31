@@ -3136,6 +3136,58 @@ No live installation or provider certification is implied by the synthetic
 PostgreSQL tests. A dispatched write that loses its reply remains unknown;
 inspect the authoritative listing before retrying.
 
+## Optional inference MCP server
+
+The project ships an optional stdio server, `orcheo-inference-mcp`, with
+`classify` and `extract_structured_data`. It is installed and enrolled as a
+local server profile. It is not started by default. Private workflow definitions,
+category lists and credentials remain operator owned.
+
+Classification asks one Decisions score question per label using the same
+ordered rubric from 0 to 4. It batches questions, divides scores by 4 and
+returns scores in descending order. Equal scores retain the caller's label
+order. Selection applies the threshold and the requested minimum and maximum.
+The scores express relevance and are not calibrated membership probabilities.
+The Responses provider uses the same rubric with strict structured output.
+An explicitly enabled fallback uses Responses when the Decisions endpoint or
+model is reported unavailable. Refusals, invalid results, rate limits and
+other failures do not trigger fallback.
+
+Extraction uses Responses with tools disabled and storage disabled in the
+request. It accepts a bounded subset of strict JSON Schema. The root must
+be an object without `anyOf`. Nested `anyOf` is supported. Objects must
+declare all properties as required and disallow additional properties.
+Returned data is validated locally. HTTP and HTTPS URLs anywhere in extracted
+JSON strings, including Markdown and nested fields, must occur in the source.
+The URL scanner retains balanced brackets, internal apostrophes and trailing
+punctuation in standalone URLs and explicitly delimited links. A final
+apostrophe immediately following a URL that starts after a single quote is
+treated as a closing quote. In unquoted prose the scanner ignores trailing
+sentence punctuation, which can be ambiguous when it is part of the URL. It
+compares the resulting URL text exactly, without normalizing
+hosts, paths or query strings. It is a lexical check and does not validate
+other schemes or the contents of linked resources. The server does not fetch
+or rehost images.
+Provider errors and refusals produce fixed tool errors without source text,
+credentials or provider response bodies.
+
+Both tools send caller data to OpenAI and are treated as writes for review
+purposes. A local profile passes the API key only to the server process.
+Compatibility checks can use the profile's explicit `offlineTestCommand` with
+the server's deterministic `--fixture` mode. On Linux an explicitly configured
+test command runs without network access or the production credential.
+Discovery and compatibility checks also initialize and list the production
+command in the same restricted environment, without credentials or network.
+They require its complete tool fingerprints to match the fixture server before
+accepting the fixture results. The production command must support initialization
+and tool listing without credentials.
+The fixture exercises the MCP contract and does not measure model quality.
+Orcheo persists workflow source and encrypted run inputs and final outputs.
+Private bindings must fetch source as an intermediate tool result and project
+only required derived fields into final outputs. Private binding verification
+and representative authorized evaluation remain pending.
+See the [operator guide](../deploy/inference.md) for enrollment and limits.
+
 ## Diagnostic codes
 
 A diagnostic code is the stable name of a failure, a warning or a reason.

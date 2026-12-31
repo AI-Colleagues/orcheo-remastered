@@ -616,6 +616,53 @@ excluded to avoid reading environment files. Locked environment sync could
 not download dependencies because DNS access was unavailable, so the existing
 Python 3.12 environment was used. Physical restore remains opt-in.
 
+
+## ORCH-163 · Optional inference MCP (2026-12-31)
+
+The synthetic tests in `tests/test_inference_mcp.py` cover ordered scoring,
+overlap, thresholds, selection limits, fallback, malformed replies, strict schema
+validation, refusal, incomplete responses, URL preservation, and offline stdio
+contracts. They use mocked HTTP and synthetic text. Run
+`uv run --locked pytest -q tests/test_inference_mcp.py tests/test_diagnostic_codes.py tests/test_mcp.py`.
+The LangGraph semantics check and `ruff check --select F,E9 src tests` also
+passed locally. The deploy and operator test modules were excluded from the
+local suite to avoid reading environment files.
+
+Representative authorized evaluation and verification of the private workflow
+binding remain pending. No live provider request was made. The binding must
+keep raw source out of persisted workflow source, run inputs and final outputs.
+
+Review follow-up: synthetic subprocess tests verify that discovery and contract
+checks reject broken or differing production tool lists while matching fixtures
+pass. Selection limits expressed as integral JSON numbers are normalized before
+the provider call. The focused command above, the LangGraph semantics check and
+the Ruff check passed locally.
+
+The operator guide's synthetic workflow and fixture are compiled and run
+offline by `tests/test_inference_binding.py`. The check verifies the upstream
+mapping, both inference calls and the derived output projection. Run
+`uv run --locked pytest -q tests/test_inference_binding.py`. This verifies the
+example, while the private binding and representative evaluation remain pending.
+
+The schema regression tests reject root `anyOf` before any provider call and
+exercise nested `anyOf` with a synthetic response. The focused inference,
+binding, diagnostic and MCP tests passed (65 tests), as did the 9 LangGraph
+semantics checks and Ruff. The dated plan entries retain the private binding
+and authorized evaluation as open work.
+
+URL regression tests cover nested strings and keys, Markdown links, multiple
+URLs, balanced brackets, sentence punctuation, and invented or changed URLs.
+The extraction test uses a synthetic provider and confirms no URL fetch is
+made. Run `uv run --locked pytest -q tests/test_inference_mcp.py`.
+
+Additional synthetic cases verify apostrophes in URL paths and queries,
+including quoted prose and Markdown, and reject altered suffixes. The focused
+inference, binding, diagnostic and MCP suite passed 95 tests, along with nine
+LangGraph semantics checks and Ruff F/E9.
+
+Further synthetic regression cases preserve trailing punctuation in standalone
+URLs, Markdown links, angle brackets and quotes, and reject changed queries.
+
 ## ORCH-164 · Persistent console sign-in
 
 The console tests cover shared storage, expired access, concurrent renewal,

@@ -27,6 +27,7 @@ dependencies = [
 
 [project.scripts]
 orcheo = "orcheo.cli:main"
+orcheo-inference-mcp = "orcheo.inference_mcp:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/orcheo"]

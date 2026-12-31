@@ -1,0 +1,31 @@
+# Adapt paths to a reviewed, noneditable installation of Orcheo.
+# Merge this table into the workspace's ORCHEO_PROFILES file.
+[profiles.inference]
+package = "inference"
+command = ["/opt/orcheo/servers/inference/venv/bin/python", "-I", "-B", "-m", "orcheo.inference_mcp", "--provider", "decisions", "--fallback", "responses"]
+offlineTestCommand = ["/opt/orcheo/servers/inference/venv/bin/python", "-I", "-B", "-m", "orcheo.inference_mcp", "--provider", "decisions", "--fixture"]
+# Include the actual profile file so model and provider changes change the build.
+artifacts = ["/opt/orcheo/servers/inference/venv", "/etc/orcheo/profiles.toml"]
+readOnlyPaths = [
+  "/usr", "/lib", "/lib64", "/etc/ssl/certs", "/etc/resolv.conf",
+  "/etc/hosts", "/etc/nsswitch.conf", "/opt/orcheo/servers/inference/venv"
+]
+credentialEnv = "OPENAI_API_KEY"
+network = true
+timeout = 120
+
+[[profiles.inference.contractTests."inference.classify"]]
+args = { text = "Music conference", labels = [{ label = "music", description = "Music events" }, { label = "business", description = "Business events" }] }
+expect = { selections = [{ label = "music", score = 1.0 }], scores = [{ label = "music", score = 1.0 }, { label = "business", score = 0.0 }], provider = "decisions" }
+
+[[profiles.inference.contractTests."inference.classify"]]
+args = { text = "Music conference", labels = [{ label = "music", description = "Music events" }, { label = "music", description = "Music again" }] }
+expectError = "MCP_TOOL_ERROR"
+
+[[profiles.inference.contractTests."inference.extract_structured_data"]]
+args = { text = "Music conference", schema = { type = "object", properties = { topic = { type = "string" } }, required = ["topic"], additionalProperties = false } }
+expect = { data = { topic = "" } }
+
+[[profiles.inference.contractTests."inference.extract_structured_data"]]
+args = { text = "Music conference", schema = { type = "object" } }
+expectError = "MCP_TOOL_ERROR"

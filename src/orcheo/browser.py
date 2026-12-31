@@ -33,8 +33,8 @@ from urllib.parse import urldefrag, urlsplit
 
 from jsonschema import Draft202012Validator
 
+from .builtin_mcp import serve_stdio
 from .bundled import UNSANDBOXED
-from .mcp import PROTOCOL
 
 # Orcheo waits 120 seconds for a reply, so a call settles what it has first.
 CALL_SECONDS = 100
@@ -1157,25 +1157,12 @@ def tool_list(package):
     ]
 
 
-async def answer(browser, package, method, params):
-    """The result for one request, or None for an unknown method."""
-    if method == "initialize":
-        return {
-            "protocolVersion": PROTOCOL,
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": "browser", "version": package["version"]},
-        }
-    if method == "ping":
-        return {}
-    if method == "tools/list":
-        return {"tools": tool_list(package)}
-    if method != "tools/call":
-        return None
-    contract = package["tools"].get(params.get("name"))
-    arguments = params.get("arguments")
+async def call_tool(browser, package, name, arguments):
+    """Run a validated browser tool without exposing internal failures."""
+    contract = package["tools"].get(name)
     if contract and Draft202012Validator(contract["arguments"]).is_valid(arguments):
         try:
-            result = await browser.call(params["name"], arguments)
+            result = await browser.call(name, arguments)
             return {"content": [], "structuredContent": result, "isError": False}
         except Exception:
             # Most likely Chromium didn't start. The reply carries no detail.
@@ -1187,24 +1174,9 @@ async def serve():
     package = manifest()
     allow = [item for item in os.environ.get(ALLOW, "").split(",") if item]
     browser = Browser(Gate(allow))
-    loop = asyncio.get_running_loop()
     try:
-        while line := await loop.run_in_executor(None, sys.stdin.buffer.readline):
-            message = json.loads(line)
-            if "id" not in message:
-                continue
-            result = await answer(
-                browser, package, message.get("method"), message.get("params") or {}
-            )
-            reply = {"jsonrpc": "2.0", "id": message["id"]}
-            if result is None:
-                reply["error"] = {"code": -32601, "message": "Method not found"}
-            else:
-                reply["result"] = result
-            sys.stdout.buffer.write(
-                json.dumps(reply, ensure_ascii=False).encode() + b"\n"
-            )
-            sys.stdout.buffer.flush()
+        await serve_stdio("browser", package["version"], tool_list(package),
+                          lambda name, args: call_tool(browser, package, name, args))
     finally:
         await browser.close()
 

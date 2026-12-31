@@ -7,18 +7,19 @@ omit provider responses and input text.
 from __future__ import annotations
 
 import argparse
+import asyncio
 from http.client import HTTPException
 import json
 import os
 import re
-import sys
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from jsonschema import Draft202012Validator
 
-from .core import MAX_BYTES, canonical, parse_json
-from .mcp import PROTOCOL, fingerprint
+from .builtin_mcp import serve_stdio
+from .core import canonical, parse_json
+from .mcp import fingerprint
 
 MAX_TEXT = 100_000
 MAX_SCHEMA = 32_768
@@ -409,37 +410,17 @@ def manifest():
     return {"package": "inference", "version": "1.0.0", "tools": contracts}
 
 
-def handle(message, inference):
-    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}
-    if "id" not in message:
-        return None
-    def result(value):
-        return {"jsonrpc": "2.0", "id": message["id"], "result": value}
-    def error(code, text):
-        return {"jsonrpc": "2.0", "id": message["id"], "error": {"code": code, "message": text}}
-    method, params = message.get("method"), message.get("params", {})
-    if not isinstance(params, dict):
-        return error(-32602, "Invalid parameters")
-    if method == "initialize":
-        return result({"protocolVersion": PROTOCOL, "capabilities": {"tools": {}},
-                       "serverInfo": {"name": "orcheo-inference", "version": "1.0.0"}})
-    if method == "ping":
-        return result({})
-    if method == "tools/list" and not params.get("cursor"):
-        return result({"tools": TOOLS})
-    if method == "tools/call":
-        try:
-            value = inference.call(params.get("name"), params.get("arguments"))
-            return result({"structuredContent": value, "content": [
-                {"type": "text", "text": canonical(value).decode()}]})
-        except InferenceError as exc:
-            return result({"isError": True, "content": [{"type": "text", "text": exc.code}]})
-        except Exception:
-            # Never include input, provider bodies or exception details in a reply.
-            return result({"isError": True, "content": [
-                {"type": "text", "text": "INFERENCE_INTERNAL_ERROR"}]})
-    return error(-32601, "Method not found")
+async def call_tool(inference, name, arguments):
+    try:
+        value = await asyncio.to_thread(inference.call, name, arguments)
+        return {"structuredContent": value, "content": [
+            {"type": "text", "text": canonical(value).decode()}]}
+    except InferenceError as exc:
+        code = exc.code
+    except Exception:
+        # Never include input, provider bodies or exception details in a reply.
+        code = "INFERENCE_INTERNAL_ERROR"
+    return {"isError": True, "content": [{"type": "text", "text": code}]}
 
 
 def main():
@@ -457,17 +438,8 @@ def main():
     inference = Inference(OpenAI("" if args.fixture else os.environ.get("OPENAI_API_KEY", "")),
         provider=args.provider, model=args.model, responses_model=args.responses_model,
         fallback=args.fallback, fixture=args.fixture)
-    while True:
-        line = sys.stdin.buffer.readline(MAX_BYTES + 1)
-        if not line or len(line) > MAX_BYTES:
-            return
-        try:
-            reply = handle(parse_json(line), inference)
-        except (ValueError, TypeError, RecursionError):
-            reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid request"}}
-        if reply is not None:
-            sys.stdout.buffer.write(canonical(reply) + b"\n")
-            sys.stdout.buffer.flush()
+    asyncio.run(serve_stdio("orcheo-inference", "1.0.0", TOOLS,
+                            lambda name, args: call_tool(inference, name, args)))
 
 
 if __name__ == "__main__":

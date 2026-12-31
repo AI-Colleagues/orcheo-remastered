@@ -3210,6 +3210,16 @@ the runtime. A runtime check starts each server used by a revision with
 synthetic inputs and a disposable export directory. It records the result for
 the runtime without contacting OpenAI or writing to a workspace export.
 
+The browser, filesystem and inference stdio servers use the official Python
+MCP SDK 1.26.0 low-level server and stdio transport. Explicit tool definitions
+retain the shipped schemas, annotations and fingerprints. Each server
+validates its own arguments and returns sanitized application errors. The
+SDK supplies initialization, protocol dispatch and ping. Successful results
+may include the standard `isError: false` field. The transport limits input
+lines to the existing message limit and suppresses SDK logs that could contain
+request values. Calls are serialized per server process. Orcheo's stdio client
+and agent-facing MCP endpoint use their existing implementations.
+
 Legacy local connections use their workspace recommendation or explicitly
 selected version. Colliding stored and shipped manifests remain addressable by
 digest. Built-in connections resolve the shipped manifest, and pinned compilation

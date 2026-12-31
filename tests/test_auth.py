@@ -470,7 +470,7 @@ def test_console_session_lifetime_setting():
 def test_serve_names_the_setting_it_cannot_use(monkeypatch, capsys, settings, named):
     from orcheo import cli
 
-    monkeypatch.setattr(cli, "local_service", lambda: None)
+    monkeypatch.setattr(cli, "local_service", lambda: SimpleNamespace())
     monkeypatch.setattr(sys, "argv", ["orcheo", "serve"])
     for name, value in settings.items():
         monkeypatch.setenv(name, value)

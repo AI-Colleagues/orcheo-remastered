@@ -3131,6 +3131,11 @@ purposes. A local profile passes the API key only to the server process.
 Compatibility checks can use the profile's explicit `offlineTestCommand` with
 the server's deterministic `--fixture` mode. On Linux an explicitly configured
 test command runs without network access or the production credential.
+Discovery and compatibility checks also initialize and list the production
+command in the same restricted environment, without credentials or network.
+They require its complete tool fingerprints to match the fixture server before
+accepting the fixture results. The production command must support initialization
+and tool listing without credentials.
 The fixture exercises the MCP contract and does not measure model quality.
 Orcheo persists workflow source and encrypted run inputs and final outputs.
 Private bindings must fetch source as an intermediate tool result and project

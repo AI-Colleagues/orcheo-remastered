@@ -540,7 +540,8 @@ def command(args):
         )
     if name == "servers":
         if args.operation == "discover":
-            from .mcp import StdioSession, build_digest, fingerprint, launch, PROTOCOL
+            from .mcp import (StdioSession, build_digest, fingerprint, launch, PROTOCOL,
+                              verify_production_tools)
 
             profile = load_config(os.environ["ORCHEO_PROFILES"])["profiles"][
                 args.profile
@@ -555,11 +556,16 @@ def command(args):
             session = StdioSession(command, env, profile.get("timeout", 30))
             try:
                 session.verify({})
+                production_notifications = verify_production_tools(
+                    profile, {"package": profile["package"], "build": build},
+                    session.schemas, synthetic=args.synthetic,
+                )
                 return (
                     {
                         "build": build,
                         "protocol": PROTOCOL,
-                        "toolListNotifications": session.notifications,
+                        "toolListNotifications": (session.notifications if production_notifications is None
+                                                  else production_notifications),
                         "tools": [
                             {
                                 "name": name,

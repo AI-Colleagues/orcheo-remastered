@@ -49,8 +49,10 @@ Merge [the example profile](inference-profile.example.toml) into the file
 named by `ORCHEO_PROFILES`. Adjust the paths, model options and artifact
 list for the host. Include the actual profile file and the installed server
 environment in the artifacts. Add loader paths such as `/lib64` where
-required. The profile uses an offline test command for discovery and
-compatibility checks. Keep `--fixture` out of the production command.
+required. The profile uses an offline test command for compatibility checks.
+Discovery and compatibility also initialize and list the production command
+without network access or credentials and require its tool fingerprints to match
+the fixture command. Keep `--fixture` out of the production command.
 
 Supply the API key as `ORCHEO_INFERENCE_API_KEY` through the worker's secret
 configuration. The connection references that variable by name and the

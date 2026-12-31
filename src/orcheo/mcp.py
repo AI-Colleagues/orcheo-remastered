@@ -123,16 +123,16 @@ def sandbox(read_only_paths, *, network=False):
     return command
 
 
-def launch(profile, binding, *, testing=False, synthetic=False):
+def launch(profile, binding, *, testing=False, synthetic=False, production_inspection=False):
     if build_digest(profile) != binding["build"]:
         raise Diagnostic("SERVER_BUILD_MISMATCH", exit_code=3)
     # An offline test command is explicit and runs without network access.
     # Preserve the existing synthetic-only testCommand behavior for other profiles.
     command = profile.get("command")
-    offline_test = testing and bool(profile.get("offlineTestCommand"))
+    offline_test = testing and not production_inspection and bool(profile.get("offlineTestCommand"))
     if offline_test:
         command = profile["offlineTestCommand"]
-    elif testing and synthetic:
+    elif testing and synthetic and not production_inspection:
         command = profile.get("testCommand")
     if (
         not command
@@ -143,6 +143,7 @@ def launch(profile, binding, *, testing=False, synthetic=False):
     env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "HOME": "/tmp"}
     if (
         not testing
+        and not production_inspection
         and binding.get("credentialRef")
         and binding["package"] != "filesystem"
     ):
@@ -153,6 +154,7 @@ def launch(profile, binding, *, testing=False, synthetic=False):
         env[name] = os.environ[reference]
     if (
         testing
+        and not production_inspection
         and not offline_test
         and profile.get("testCredentialRef")
         and binding["package"] != "filesystem"
@@ -171,7 +173,7 @@ def launch(profile, binding, *, testing=False, synthetic=False):
     confined = sandbox(
         profile.get("readOnlyPaths", []),
         network=(profile.get("network") is True and binding["package"] != "filesystem"
-                 and not offline_test),
+                 and not offline_test and not production_inspection),
     )
     if binding["package"] == "filesystem":
         mount = profile.get("testExportDirectory" if testing else "exportDirectory")
@@ -184,6 +186,24 @@ def launch(profile, binding, *, testing=False, synthetic=False):
                 raise Diagnostic("DISPOSABLE_VOLUME_REQUIRED", exit_code=3)
         confined += ["--bind", mount, "/exports"]
     return confined + ["--"] + command, env
+
+
+def verify_production_tools(profile, binding, test_tools, *, synthetic=False):
+    """Check that an offline test command describes the actual server."""
+    if not profile.get("offlineTestCommand"):
+        return
+    command, env = launch(profile, binding, testing=True, synthetic=synthetic,
+                          production_inspection=True)
+    session = StdioSession(command, env, profile.get("timeout", 30))
+    try:
+        session.verify({})
+        actual = {name: fingerprint(tool) for name, tool in session.schemas.items()}
+        expected = {name: fingerprint(tool) for name, tool in test_tools.items()}
+        if actual != expected:
+            raise Diagnostic("MCP_CONTRACT_DRIFT")
+        return session.notifications
+    finally:
+        session.close()
 
 
 class StdioSession:

@@ -317,7 +317,8 @@ class Inference:
             return {"data": data}
         labels = args["labels"]
         names = [item["label"] for item in labels]
-        minimum, maximum = args.get("minSelections", 1), args.get("maxSelections", 5)
+        # JSON Schema integers include integral JSON numbers such as 1.0.
+        minimum, maximum = int(args.get("minSelections", 1)), int(args.get("maxSelections", 5))
         if len(set(names)) != len(names) or minimum > maximum or minimum > len(names):
             raise InferenceError("INVALID_ARGUMENTS")
         provider = self.provider

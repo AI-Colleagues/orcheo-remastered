@@ -631,3 +631,9 @@ local suite to avoid reading environment files.
 Representative authorized evaluation and verification of the private workflow
 binding remain pending. No live provider request was made. The binding must
 keep raw source out of persisted workflow source, run inputs and final outputs.
+
+Review follow-up: synthetic subprocess tests verify that discovery and contract
+checks reject broken or differing production tool lists while matching fixtures
+pass. Selection limits expressed as integral JSON numbers are normalized before
+the provider call. The focused command above, the LangGraph semantics check and
+the Ruff check passed locally.

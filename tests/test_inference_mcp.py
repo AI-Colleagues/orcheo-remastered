@@ -12,7 +12,9 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from orcheo import inference_mcp as inf
+from orcheo import cli, compatibility
 from orcheo.catalog import Catalog
+from orcheo.core import Diagnostic
 from orcheo.mcp import StdioSession, build_digest, launch
 
 SCHEMA = {
@@ -106,6 +108,7 @@ def test_decisions_batch_order_and_default_five():
     {"text": "x", "labels": [{"label": "x"}]},
     {"text": "x", "labels": labels("x"), "minSelections": 2},
     {"text": "x", "labels": labels("x"), "minSelections": 1, "maxSelections": 0},
+    {"text": "x", "labels": labels("x"), "minSelections": 1.5},
     {"text": "x", "labels": labels("x"), "threshold": 1.1},
 ])
 def test_invalid_classification_never_calls_provider(arguments):
@@ -113,6 +116,16 @@ def test_invalid_classification_never_calls_provider(arguments):
     with pytest.raises(inf.InferenceError, match="INVALID_ARGUMENTS"):
         engine(api).call("classify", arguments)
     assert not api.calls
+
+
+def test_integral_float_selection_limits_are_normalized():
+    api = FakeAPI([score_answers([4, 3])])
+    result = engine(api).call("classify", {
+        "text": "sample", "labels": labels("a", "b"),
+        "minSelections": 1.0, "maxSelections": 2.0,
+    })
+    assert len(result["selections"]) == 2
+    assert len(api.calls) == 1
 
 
 def test_explicit_responses_fallback_matches_rubric_and_is_tool_free():
@@ -253,7 +266,8 @@ def test_stdio_fixture_and_manifest_contract():
                     for name, contract in manifest["tools"].items()}
         session.prepare(expected)
         contract = manifest["tools"]["classify"]
-        args = {"text": "Music conference", "labels": labels("music", "business")}
+        args = {"text": "Music conference", "labels": labels("music", "business"),
+                "minSelections": 1.0, "maxSelections": 2.0}
         request = session.begin_call("inference.classify", args)
         result = session.call_result(request, "inference.classify", contract, args=args)
         Draft202012Validator(contract["result"]).validate(result)
@@ -280,6 +294,41 @@ def test_offline_profile_never_receives_network_or_credentials(tmp_path, monkeyp
     assert command[-2:] == [sys.executable, "--fixture"]
     command, env = launch(profile, binding)
     assert "--share-net" in command and env["OPENAI_API_KEY"] == "synthetic-key"
+    command, env = launch(profile, binding, testing=True, production_inspection=True)
+    assert command[-1] == sys.executable
+    assert "--share-net" not in command and "OPENAI_API_KEY" not in env
+
+
+@pytest.mark.parametrize("production", ["matching", "drifted", "broken"])
+def test_discovery_and_contract_check_verify_production_server(tmp_path, monkeypatch, production):
+    profile_file = Path(__file__).parents[1] / "deploy/inference-profile.example.toml"
+    profile = tomllib.loads(profile_file.read_text())["profiles"]["inference"]
+    base = [sys.executable, "-I", "-m", "orcheo.inference_mcp"]
+    command = base
+    if production == "drifted":
+        command = [sys.executable, "-I", "-c",
+                   "from orcheo import inference_mcp as m; "
+                   "m.TOOLS[0]['inputSchema']['title'] = 'different'; m.main()"]
+    elif production == "broken":
+        command = [sys.executable, "-I", "-c", "raise SystemExit(1)"]
+    profile.update({"synthetic": True, "artifacts": [str(profile_file)],
+                    "command": command, "offlineTestCommand": base + ["--fixture"]})
+    config = tmp_path / "profiles.json"
+    config.write_text(json.dumps({"profiles": {"inference": profile}}))
+    monkeypatch.setenv("ORCHEO_PROFILES", str(config))
+    binding = {"package": "inference", "profile": "inference", "build": build_digest(profile)}
+    contract = inf.manifest()["tools"]["classify"]
+    step = {"tool": "inference.classify", "pin": {"contractFingerprint": contract["upstreamFingerprint"]}}
+    service = SimpleNamespace(profiles={"inference": profile})
+    passed = compatibility.check_contract(service, binding, step, contract, synthetic=True)
+    assert passed == (production == "matching")
+    args = SimpleNamespace(command="servers", operation="discover", profile="inference", synthetic=True)
+    if production == "matching":
+        result, _, code = cli.command(args)
+        assert code == 0 and {tool["name"] for tool in result["tools"]} == set(inf.BY_NAME)
+    else:
+        with pytest.raises(Diagnostic):
+            cli.command(args)
 
 
 def test_unexpected_provider_tool_output_is_rejected():

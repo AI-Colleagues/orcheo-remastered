@@ -59,6 +59,21 @@ def check_contract(service, binding, step, contract, *, synthetic=False):
     profile = get_profile(service.profiles, binding.get("profile"))
     if not profile:
         return False
+    if profile.get("schemaOnly"):
+        # Check the advertised contract without invoking a tool or loading secrets.
+        session = None
+        try:
+            binding_build = {**binding, "build": binding["build"]}
+            command, env = launch(profile, binding_build, testing=True,
+                                  synthetic=synthetic, development=getattr(service, "development", False))
+            session = StdioSession(command, env, profile.get("timeout", 30))
+            session.prepare({step["tool"]: step["pin"]["contractFingerprint"]})
+            return True
+        except (Diagnostic, OSError, KeyError, TypeError, ValueError):
+            return False
+        finally:
+            if session:
+                session.close()
     cases = profile.get("contractTests", {}).get(step["tool"], [])
     if (
         not cases

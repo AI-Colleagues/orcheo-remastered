@@ -76,13 +76,36 @@ class WorkspaceSecrets:
             raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE", exit_code=3)
         return row["sealed"]
 
-    def resolve(self, conn, binding):
-        if binding.get("credentialRef"):
-            raise Diagnostic("WORKSPACE_SECRET_MIGRATION_REQUIRED", exit_code=3)
-        id = binding.get("secretId")
-        if not id:
-            return None
+    def validate_bindings(self, conn, binding, profile, *, allow_pending=False):
+        """Validate references without returning secret values."""
+        requirements = profile.get("credentialRequirements")
+        if requirements is not None:
+            bindings = binding.get("secretBindings", {})
+            names = {item["env"] for item in requirements}
+            if not isinstance(bindings, dict) or set(bindings) - names or binding.get("secretId"):
+                raise Diagnostic("INVALID_CONNECTION_CONFIG")
+            for item in requirements:
+                id = bindings.get(item["env"])
+                if id is not None or (item["required"] and not allow_pending):
+                    self.validate(conn, id)
+        elif profile.get("credentialEnv"):
+            if binding.get("secretId") is not None or not allow_pending:
+                self.validate(conn, binding.get("secretId"))
+
+    def unseal_value(self, conn, id):
         value = self.service.remotes.unseal(self.validate(conn, id))
         if value.get("workspace") != self.service.workspace or value.get("id") != id:
             raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE", exit_code=3)
         return value["value"]
+
+    def resolve(self, conn, binding):
+        if binding.get("credentialRef"):
+            raise Diagnostic("WORKSPACE_SECRET_MIGRATION_REQUIRED", exit_code=3)
+        name = binding.get("profile")
+        profile = self.service.profiles.get(name, {}) if isinstance(name, str) else {}
+        if "credentialRequirements" in profile:
+            self.validate_bindings(conn, binding, profile)
+            return {env: self.unseal_value(conn, id)
+                    for env, id in binding.get("secretBindings", {}).items() if id is not None}
+        id = binding.get("secretId")
+        return self.unseal_value(conn, id) if id else None

@@ -1032,6 +1032,25 @@ def check_connections(report, env, profiles, conn, workspace):
             report.add(name, "fail", "WORKSPACE_SECRET_MIGRATION_REQUIRED",
                        "Create a workspace secret and replace credentialRef with secretId.")
             continue
+        if "credentialRequirements" in profile:
+            bindings = record.get("secretBindings", {})
+            missing = []
+            for requirement in profile["credentialRequirements"]:
+                secret_id = bindings.get(requirement["env"])
+                if not secret_id and not requirement["required"]:
+                    continue
+                found = isinstance(secret_id, str) and conn.execute(
+                    "SELECT 1 FROM workspace_secrets WHERE workspace_id=%s AND id=%s "
+                    "AND NOT revoked AND sealed IS NOT NULL", (workspace, secret_id)
+                ).fetchone()
+                if not found:
+                    missing.append(requirement["env"])
+            if missing:
+                report.add(name, "fail", "WORKSPACE_SECRET_UNAVAILABLE",
+                           "Bind active workspace secrets on the Connections page.", missing=missing)
+            else:
+                report.add(name, "pass", build=installed)
+            continue
         secret_id = record.get("secretId")
         if secret_id is not None:
             if not isinstance(secret_id, str) or not re.fullmatch(r"secret_[0-9a-f]{32}", secret_id):

@@ -466,6 +466,12 @@ class Service:
                     profile = self.profiles.get(name, {}) if isinstance(name, str) else {}
                     if admin and bundled.is_builtin(record) and record["package"] == "inference":
                         view.update(secretBindable=True, secretId=record.get("secretId"))
+                    elif admin and not bundled.is_builtin(record) and "credentialRequirements" in profile:
+                        bindings = record.get("secretBindings", {})
+                        view.update(secretBindable=True, secretRequirements=[
+                            {**item, "secretId": bindings.get(item["env"])}
+                            for item in profile["credentialRequirements"]
+                        ])
                     elif admin and not bundled.is_builtin(record) and profile.get("credentialEnv"):
                         view.update(secretBindable=True, secretId=record.get("secretId"),
                                     secretMigrationRequired=bool(record.get("credentialRef")))
@@ -1169,6 +1175,10 @@ class Service:
                         "CONTRACT_EVIDENCE_REQUIRED", connection=binding["package"]
                     )
                 continue
+            profile = get_profile(self.profiles, binding.get("profile"))
+            if not profile:
+                raise conflict("SERVER_PROFILE_UNAVAILABLE")
+            self.workspace_secrets.validate_bindings(conn, binding, profile)
             if not self.evidence(conn, "contract", self.contract_key(binding, step)):
                 raise conflict("CONTRACT_EVIDENCE_REQUIRED")
         return builds
@@ -1772,9 +1782,11 @@ class Service:
             (self.workspace, actor, grant_token, grant_token),
         )
 
-    def bind_connection_secret(self, token, id, secret_id, dry_run, impact=None):
+    def bind_connection_secret(self, token, id, secret_id, dry_run, impact=None, env=None):
         """Change only the credential binding of an already reviewed local connection."""
         if id == bundled.connection_id("inference"):
+            if env is not None:
+                raise Diagnostic("INVALID_CONNECTION_CONFIG")
             return self.bind_builtin_secret(token, id, secret_id, dry_run, impact)
         with self.storage.transaction(snapshot=True) as (conn, _, _):
             self.authorize(conn, token, "administer")
@@ -1783,15 +1795,25 @@ class Service:
             alias = next((name for name, value in aliases.items() if value == id), None)
             name = record.get("profile")
             profile = self.profiles.get(name, {}) if isinstance(name, str) else {}
+            requirements = profile.get("credentialRequirements")
             if (is_remote(record) or bundled.is_builtin(record) or record.get("removed")
-                    or not alias or not profile.get("credentialEnv")):
+                    or not alias or not (profile.get("credentialEnv") or requirements)):
+                raise Diagnostic("INVALID_CONNECTION_CONFIG")
+            if requirements is not None:
+                if env not in {item["env"] for item in requirements}:
+                    raise Diagnostic("INVALID_CONNECTION_CONFIG")
+            elif env is not None:
                 raise Diagnostic("INVALID_CONNECTION_CONFIG")
             self.workspace_secrets.validate(conn, secret_id)
             item = {key: record[key] for key in (
                 "id", "package", "profile", "build", "allowedTools", "contracts",
                 "policy", "enabled"
             )}
-            item.update(alias=alias, secretId=secret_id)
+            item.update(alias=alias)
+            if requirements is not None:
+                item["secretBindings"] = {**record.get("secretBindings", {}), env: secret_id}
+            else:
+                item["secretId"] = secret_id
         # Recheck the snapshot under the write lock so a concurrent configuration
         # change cannot be overwritten by this binding-only operation.
         return self.connections_apply(token, [item], dry_run, impact,
@@ -1863,7 +1885,7 @@ class Service:
                 }
                 if not remote and (
                     not isinstance(item, dict)
-                    or set(item) - (required | {"secretId"})
+                    or set(item) - (required | {"secretId", "secretBindings"})
                     or not required <= item.keys()
                 ):
                     raise Diagnostic("INVALID_CONNECTION_CONFIG")
@@ -1919,12 +1941,15 @@ class Service:
                 if profile and profile.get("package", item["package"]) != item["package"]:
                     raise Diagnostic("INVALID_CONNECTION_CONFIG")
                 secret_id = item.get("secretId")
-                if secret_id is not None:
-                    self.workspace_secrets.validate(conn, secret_id)
-                    if not profile or not profile.get("credentialEnv"):
+                if profile and "credentialRequirements" in profile:
+                    self.workspace_secrets.validate_bindings(conn, item, profile, allow_pending=True)
+                else:
+                    if "secretBindings" in item:
                         raise Diagnostic("INVALID_CONNECTION_CONFIG")
-                elif profile and profile.get("credentialEnv"):
-                    raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE", exit_code=3)
+                    if secret_id is not None:
+                        self.workspace_secrets.validate(conn, secret_id)
+                        if not profile or not profile.get("credentialEnv"):
+                            raise Diagnostic("INVALID_CONNECTION_CONFIG")
                 if item["package"] == "filesystem":
                     if (
                         item.get("secretId")
@@ -1960,6 +1985,7 @@ class Service:
                     "contracts",
                     "policy",
                     "secretId",
+                    "secretBindings",
                     "credentialRef",
                 )
                 policy_changed = old is None or any(

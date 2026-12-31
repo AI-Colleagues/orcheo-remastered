@@ -89,6 +89,26 @@ def stop_services(processes):
         process.wait()
 
 
+def configure_profiles(settings):
+    """Use a private profile store for development unless explicitly configured."""
+    if settings.get("ORCHEO_PROFILES"):
+        return
+    directory = ROOT / ".orcheo-dev"
+    if directory.is_symlink():
+        raise ValueError("The development configuration directory must not be a symbolic link.")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    path = directory / "profiles.json"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except FileExistsError:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("The development profile store must be a regular file.") from None
+    else:
+        with os.fdopen(fd, "w") as file:
+            file.write('{"profiles": {}}\n')
+    settings["ORCHEO_PROFILES"] = str(path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--synthetic", action="store_true",
@@ -105,6 +125,7 @@ def main():
     settings.update(os.environ)
     settings.setdefault("ORCHEO_SHARED_WORKSPACES", "1")
     try:
+        configure_profiles(settings)
         prepare_environment(settings, env_file.absolute(), ROOT)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"[dev] Setup failed: {exc}\n")

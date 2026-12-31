@@ -213,7 +213,10 @@ export function mount(root, ctx) {
       details: kv([
         ["Connection ID", idValue(connection.id, { full: true })],
         ["Policy version", idValue(connection.policyVersion, { full: true })],
-        ...(admin && connection.secretBindable ? [
+        ...(admin && connection.secretRequirements ? connection.secretRequirements.map((item) => [
+          item.env + (item.required ? "" : " (optional)"),
+          item.secretId ? idValue(item.secretId, { full: true }) : "Not bound",
+        ]) : admin && connection.secretBindable ? [
           ["Workspace secret", connection.secretId
             ? idValue(connection.secretId, { full: true })
             : connection.secretMigrationRequired ? "Legacy binding needs replacement" : "Not bound"],
@@ -221,7 +224,11 @@ export function mount(root, ctx) {
         ["Allowed tools", links.length ? links : "None"],
         ["Restrictions", policySummary(connection.policy)],
       ]),
-      actions: [admin && connection.secretBindable ? button("Bind secret", { size: "sm", onClick: () => bindSecret(connection) }) : null,
+      actions: [admin && connection.secretRequirements
+        ? connection.secretRequirements.map((item) => button("Bind " + item.env, {
+          size: "sm", onClick: () => bindSecret(connection, item),
+        }))
+        : admin && connection.secretBindable ? button("Bind secret", { size: "sm", onClick: () => bindSecret(connection) }) : null,
         button("Tools", { size: "sm", onClick: () => replace(tools,
         links.length ? h("ul", null, allowed.map((tool) => h("li", null, h("a", { href: href.tool(tool) }, h("code", null, tool)))))
           : h("p", { class: "hint" }, "No tools listed.")) })],
@@ -230,7 +237,7 @@ export function mount(root, ctx) {
     });
   }
 
-  async function bindSecret(connection) {
+  async function bindSecret(connection, requirement = null) {
     try {
       const { secrets } = await api.secrets({ signal: ctx.signal });
       if (!ctx.alive()) return;
@@ -246,15 +253,18 @@ export function mount(root, ctx) {
       const select = h("select", { class: "input", id: uid("workspace-secret") },
         h("option", { value: "" }, "Select a secret"),
         active.map((secret) => h("option", { value: secret.id }, secret.name + " · " + secret.id)));
-      select.value = active.some((secret) => secret.id === connection.secretId) ? connection.secretId : "";
+      const currentId = requirement ? requirement.secretId : connection.secretId;
+      select.value = active.some((secret) => secret.id === currentId) ? currentId : "";
       const chosen = await confirmDialog({
-        title: `Bind a secret to ${connection.alias}`,
-        body: field("Workspace secret", select, "Only the secret ID is used. Values stay in the workspace secret store."),
+        title: `Bind a secret to ${connection.alias}${requirement ? " · " + requirement.env : ""}`,
+        body: field("Workspace secret", select, (requirement?.description ? requirement.description + ". " : "") +
+          "Only the secret ID is used. Values stay in the workspace secret store."),
         confirmLabel: "Review binding",
       });
-      if (!chosen || !select.value || select.value === connection.secretId && !connection.secretMigrationRequired) return;
+      if (!chosen || !select.value || select.value === currentId && !connection.secretMigrationRequired) return;
       const secretId = select.value;
-      const preview = await api.bindConnectionSecret(connection.id, { secretId, dryRun: true }, { signal: ctx.signal });
+      const binding = { secretId, ...(requirement ? { env: requirement.env } : {}) };
+      const preview = await api.bindConnectionSecret(connection.id, { ...binding, dryRun: true }, { signal: ctx.signal });
       const accepted = await confirmDialog({
         title: `Apply the binding to ${connection.alias}?`,
         body: preview.blocked.length
@@ -264,7 +274,7 @@ export function mount(root, ctx) {
         tone: preview.blocked.length ? "danger" : "primary",
       });
       if (!accepted) return;
-      await api.bindConnectionSecret(connection.id, { secretId, acceptImpact: preview.impactDigest }, { signal: ctx.signal });
+      await api.bindConnectionSecret(connection.id, { ...binding, acceptImpact: preview.impactDigest }, { signal: ctx.signal });
       toast("Secret binding updated", "success");
       load();
     } catch (error) {

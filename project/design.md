@@ -36,7 +36,11 @@ The launcher selects the local development runtime for the API and worker.
 This mode uses the workspace execution lock and normal build and tool
 checks, while running local stdio commands on the host without cgroups or
 filesystem sandboxing. Custom contract tests require a disposable test
-command. Production startup continues to require the confined runtime.
+command. When no profile path is configured, the launcher creates a private
+`.orcheo-dev/profiles.json` and supplies it to the services. Development
+services also resolve that existing file when launched with an older
+environment lacking the setting. Production
+startup continues to require the confined runtime.
 
 ### Shared workspaces
 
@@ -3178,48 +3182,20 @@ with the other services during profile updates and restoration.
 
 ## Scoped event listing adapter
 
-The optional event store adapter exposes a single MCP write,
-`upsert_listing`, over stateless Streamable HTTP. It calls
-`orcheo_event_store.upsert_listing(jsonb)` using a dedicated database login.
-The function derives the platform scope from `session_user`, checks an
-operator-managed category allowlist and publication permission, and accepts
-only the fixed listing fields. It cannot execute caller supplied SQL. The
-adapter validates and bounds requests before dispatch; the database enforces
-scope independently. A private SQL validator rejects unknown fields, wrong types,
-out-of-range values, duplicate categories, unsafe URLs and excessive nested
-JSON before locking or mutation. URLs use HTTPS with an ASCII host, no
-credentials, and an optional valid port. Nullable fields accept JSON null only
-where declared; omitted and null numeric values remain SQL NULL. The returned
-record is restricted to public listing
-fields and includes the insertion status.
-Timestamps require valid calendar dates, hours 00–23, seconds 00–59 and
-offsets through 15:59 in either direction. The 64 KiB record limit uses
-PostgreSQL's UTF-8 JSONB text representation, including expanded numeric
-exponents. Both validators count the surrounding `record` object for the
-depth and node limits.
+The optional `upsert_listing` adapter is maintained independently in
+`orcheo-gathereasy-mcp`. Orcheo launches it as a local stdio MCP server
+and applies the usual write review and unknown-outcome rules. The standalone
+server uses the official MCP SDK and a separate offline contract entry point.
+The worker injects the scoped DSN from a workspace secret as `EVENT_STORE_DSN`.
 
-The function serializes writes per platform with a transaction advisory lock.
-It locks and checks the existing target's categories against the caller's
-allowlist before mutation. A conflicting row appearing during insertion must
-pass the same checks. The source platform and event ID are the conflict key.
-Different IDs remain distinct even when their URLs match. Pending review rows
-are unchanged. Published rows retain their lifecycle and can only be updated
-by a login with publication permission. Unknown prices and attendance remain
-SQL NULL where supplied as null.
-
-The version 2 tool rejects cross-ID replacement requests. Provider-specific
-identity changes and reconciliation belong in a separately authorized integration.
-Orcheo's source allowlist controls database access and does not establish
-collection or redistribution rights. Operators must verify those rights before
-enabling a connection. Provider-specific connectors and private workflows stay
-outside this repository.
-
-The SQL installation targets the existing `public.external_events` contract
-and requires its unique platform and ID constraint. Installation, role grants,
-category configuration and schema compatibility checks are operator actions.
-No live installation or provider certification is implied by the synthetic
-PostgreSQL tests. A dispatched write that loses its reply remains unknown;
-inspect the authoritative listing before retrying.
+The adapter calls `orcheo_event_store.upsert_listing(jsonb)` with a
+dedicated database login. The SQL derives scope from `session_user`, checks
+operator-managed categories and publication permission, and validates the
+fixed listing fields before mutation. Source and event ID identify a listing.
+Provider-specific reconciliation belongs in a separately authorized
+integration. The standalone project owns the SQL, installation guide and
+disposable PostgreSQL checks. Operators must verify content rights before
+enabling a connection.
 
 ## Built-in filesystem and inference MCP servers
 
@@ -3407,6 +3383,20 @@ that introduces it.
 | `FIXTURE_OUTPUT_MISMATCH` | The outputs differ from `expectOutputs`, or the run didn't succeed. |
 
 ### Packages and connections
+
+Host registration looks for `orcheo-server.toml` beside the executable or
+at the project root for `.venv/bin` executables. Version 1 declares secret
+environment names, build artifacts, requested sandbox mounts and network
+access, and optional offline verification paths. The operator reviews the
+definition before registration. Network access requires an explicit grant.
+A source directory may declare its server and installation argument arrays.
+After host authorization and explicit operator approval, a missing executable
+can be installed in that directory with a restricted environment. Installation
+runs with the operator's host permissions. Existing executables are reused.
+The profile registry is generated on the host. Workspace administrators
+bind secret IDs after registration, and execution requires all required
+bindings. Without a reviewed offline fixture, registration verifies schemas
+and classifies tools as writes. It does not invoke tools for verification.
 
 Host administrators can use `orcheo servers add NAME -- COMMAND [ARG ...]` to
 discover a stdio server, review its tools and contract cases, and generate its

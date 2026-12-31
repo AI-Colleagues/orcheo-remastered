@@ -1,5 +1,7 @@
 """Load newly added host profiles without changing profiles already in use."""
 
+import os
+import shlex
 import tomllib
 from pathlib import Path
 
@@ -37,3 +39,40 @@ class ProfileStore(dict):
             if profile is not None:
                 self.setdefault(name, profile)
         return super().get(name, default)
+
+
+
+def development_profile_path():
+    """Return the checkout's existing development registry, when available."""
+    path = Path(__file__).resolve().parents[2] / ".orcheo-dev" / "profiles.json"
+    return str(path) if path.is_file() else None
+
+def configure_registration_environment():
+    """Find the development registry and load only CLI connection settings."""
+    if os.environ.get("ORCHEO_PROFILES"):
+        return
+    candidates = [Path.cwd() / ".orcheo-dev", Path(__file__).resolve().parents[2] / ".orcheo-dev"]
+    directory = next((p for p in candidates if (p / "profiles.json").is_file()), None)
+    if directory:
+        env_file = directory.parent / ".env"
+        if env_file.is_file():
+            allowed = {"ORCHEO_TOKEN", "ORCHEO_URL", "ORCHEO_PORT", "ORCHEO_WORKSPACE",
+                       "ORCHEO_SHARED_WORKSPACES", "ORCHEO_PROFILES"}
+            for line in env_file.read_text().splitlines():
+                line = line.strip()
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                key, sep, value = line.partition("=")
+                key = key.strip()
+                if sep and key in allowed and key not in os.environ:
+                    parts = shlex.split(value, comments=True, posix=True)
+                    if len(parts) > 1:
+                        raise Diagnostic("INVALID_CONFIG")
+                    os.environ[key] = parts[0] if parts else ""
+        if not os.environ.get("ORCHEO_PROFILES"):
+            os.environ["ORCHEO_PROFILES"] = str(directory / "profiles.json")
+        os.environ.setdefault("ORCHEO_SHARED_WORKSPACES", "1")
+    if not os.environ.get("ORCHEO_PROFILES"):
+        production = Path("/etc/orcheo/profiles.toml")
+        if production.is_file():
+            os.environ["ORCHEO_PROFILES"] = str(production)

@@ -198,7 +198,13 @@ AI agents can use the same authoring and operating steps as MCP tools:
     add.add_argument("--secret-id", help="Existing workspace secret ID")
     add.add_argument("--worker-unit", help="Systemd worker unit to stop and start for verification")
     add.add_argument("--development", action="store_true",
-                     help="Discover without Linux confinement; requires a disposable test command")
+                     help="Discover without Linux confinement")
+    add.add_argument("--install", action="store_true",
+                     help="Approve running the source definition's installation command if needed")
+    add.add_argument("--trust-definition", action="store_true",
+                     help="Approve the discovered definition's artifact and mount paths")
+    add.add_argument("--use-definition-verification", action="store_true",
+                     help="Trust and use the server definition's verification command and review")
     add_review = add.add_mutually_exclusive_group()
     add_review.add_argument("--review", help="Read reviewed tool selections and cases from a JSON file")
     add_review.add_argument("--preview", action="store_true", help="Show discovered tools without registering")
@@ -475,15 +481,17 @@ def load_config(path):
         raise Diagnostic("INVALID_CONFIG") from None
 
 
-def local_service(workspace=None):
+def local_service(workspace=None, *, development=False):
     from .remotes import configured_clients
     from .service import Service
     from .storage import Storage
 
     try:
-        from .profile_store import ProfileStore, read_profiles
+        from .profile_store import ProfileStore, development_profile_path, read_profiles
 
         profile_path = os.environ.get("ORCHEO_PROFILES")
+        if not profile_path and development:
+            profile_path = development_profile_path()
         profiles = ProfileStore(profile_path, read_profiles(profile_path)) if profile_path else {}
         storage = Storage(
             os.environ["ORCHEO_DSN"],
@@ -699,7 +707,7 @@ def command(args):
 
         data, diagnostics, code = diagnose()
         return data, diagnostics, code
-    service = local_service()
+    service = local_service(development=getattr(args, "development", False))
     if name in ("serve", "worker"):
         service.development = args.development
     if name == "migrate":
@@ -751,6 +759,9 @@ def main():
     try:
         args = parser().parse_args(argv)
         if args.command == "servers" and args.operation == "add":
+            from .profile_store import configure_registration_environment
+
+            configure_registration_environment()
             args.server_command = server_command
         if args.command == "mcp":
             # The protocol owns stdout, so no result envelope follows.

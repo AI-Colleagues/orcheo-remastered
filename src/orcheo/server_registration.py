@@ -16,9 +16,9 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator
 
-from . import bundled
+from . import bundled, server_definition
 from .core import Diagnostic, parse_json
-from .mcp import PROTOCOL, StdioSession, build_digest, fingerprint, launch, verify_production_tools
+from .mcp import StdioSession, build_digest, fingerprint, launch, verify_production_tools
 from .profile_store import read_profiles
 from .schemas import first_error
 
@@ -46,31 +46,113 @@ def json_option(value, label):
         fail("Invalid JSON", option=label)
 
 
+
+
+def trust_definition(args, definition_path):
+    if not definition_path or args.trust_definition:
+        return
+    definition = server_definition.load(definition_path)
+    sys.stderr.write(f"Server definition: {definition_path}\n"
+                     f"Artifacts: {definition['build']['artifacts']!r}\n"
+                     f"Additional mounts: {definition['sandbox']['read_only_paths']!r}\n")
+    if not sys.stdin.isatty() or ask("Trust this definition and its paths? [y/N]:").lower() != "y":
+        fail("Review the definition and pass --trust-definition for unattended registration")
+    args.trust_definition = True
+
+
+def prepare_source(args):
+    """Resolve a source directory and install its declared executable when absent."""
+    command = args.server_command
+    if not command or not Path(command[0]).is_dir():
+        if args.install:
+            fail("--install requires a source directory after --")
+        return
+    root = Path(command[0]).resolve()
+    definition_path = root / "orcheo-server.toml"
+    if not definition_path.is_file():
+        fail("The source directory needs an orcheo-server.toml")
+    definition = server_definition.load(definition_path)
+    trust_definition(args, definition_path)
+    server = definition["server"].get("command")
+    if not server:
+        fail("The source definition needs a server.command")
+    if not shutil.which(server[0]):
+        install = definition["install"].get("command")
+        if not install:
+            fail("The server is not installed and the definition has no install.command")
+        executable = shutil.which(install[0])
+        if not executable:
+            fail("The installation executable was not found", executable=install[0])
+        sys.stderr.write(
+            f"Install server from {root} using {install!r}?\n"
+            "This runs code on the host with your permissions and may access the network.\n"
+        )
+        if not args.install:
+            if not sys.stdin.isatty() or ask("Run this installation command? [y/N]:").lower() != "y":
+                fail("Installation was not approved; use --install for an approved unattended install")
+        # Do not pass Orcheo tokens or workspace secrets to package build scripts.
+        env = {key: os.environ[key] for key in
+               ("PATH", "HOME", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR", "UV_CACHE_DIR")
+               if key in os.environ}
+        try:
+            result = subprocess.run([os.path.abspath(executable), *install[1:]], cwd=root, env=env,
+                                    stdout=sys.stderr, stderr=sys.stderr, timeout=900)
+        except (OSError, subprocess.TimeoutExpired):
+            fail("Server installation could not complete")
+        if result.returncode or not shutil.which(server[0]):
+            fail("Installation failed or did not produce the declared server executable")
+    args.server_command = [*server, *command[1:]]
+    args.source_definition = definition_path
+
+
 def make_profile(args):
     command = absolute_command(args.server_command)
-    test = None
-    if args.test_command_json:
-        test = absolute_command(json_option(args.test_command_json, "--test-command-json"))
-    if (args.network or args.development or args.credential_env) and not test:
-        fail("Network, credentials and development mode require a disposable offline test command")
-    if bool(args.credential_env) != bool(args.secret_id):
-        fail("Supply both --credential-env and --secret-id")
-    if args.credential_env and not re.fullmatch(r"[A-Z_][A-Z0-9_]*", args.credential_env):
+    definition_path = getattr(args, "source_definition", None) or server_definition.locate(command)
+    definition = server_definition.load(definition_path) if definition_path else {}
+    verification = definition.get("verification", {})
+    if args.use_definition_verification:
+        if not definition_path:
+            fail("No server definition was found")
+        if args.test_command_json or args.review:
+            fail("Choose either definition verification or explicit verification options")
+        if verification.get("command"):
+            args.test_command_json = json.dumps(verification["command"])
+        if verification.get("review"):
+            args.review = verification["review"]
+        if not args.test_command_json or not args.review:
+            fail("Definition verification requires both a command and a review")
+    test = absolute_command(json_option(args.test_command_json, "--test-command-json")) if args.test_command_json else None
+    if args.review and not test:
+        fail("A reviewed contract requires a disposable test command")
+    if args.credential_env and not server_definition.ENV_NAME.fullmatch(args.credential_env):
         fail("Invalid credential environment variable name")
+    requirements = [
+        {"env": item["env"], "description": item.get("description", ""),
+         "required": item.get("required", True)}
+        for item in definition.get("secrets", [])
+    ]
+    if requirements and args.credential_env:
+        fail("The server definition already declares its secrets")
+    if args.secret_id and not args.credential_env and len(requirements) != 1:
+        fail("Supply a credential environment name for this secret")
+    sandbox = definition.get("sandbox", {})
+    if sandbox.get("network") and not args.network:
+        fail("The server requests network access; review it and pass --network to grant it")
     artifacts = list(dict.fromkeys([
         command[0],
         *[os.path.abspath(p) for p in command[1:] if os.path.isabs(p) and Path(p).exists()],
         *([test[0]] if test else []),
-        *([os.path.abspath(p) for p in test[1:] if os.path.isabs(p) and Path(p).exists()]
-          if test else []),
-        *args.artifact,
+        *([os.path.abspath(p) for p in test[1:] if os.path.isabs(p) and Path(p).exists()] if test else []),
+        *args.artifact, *definition.get("build", {}).get("artifacts", []),
+        *([str(definition_path)] if definition_path else []),
     ]))
-    for path in [*artifacts, *args.read_only_path]:
+    extra_mounts = [*args.read_only_path, *sandbox.get("read_only_paths", [])]
+    for path in [*artifacts, *extra_mounts]:
         if not Path(path).is_absolute() or not Path(path).exists():
             fail("Artifact and mount paths must exist and be absolute")
     mounts = list(dict.fromkeys([
         *[p for p in ("/usr", "/lib", "/lib64") if Path(p).exists()],
-        *artifacts, *args.read_only_path,
+        *artifacts, *extra_mounts,
     ]))
     profile = {"package": args.name, "command": command, "artifacts": artifacts,
                "readOnlyPaths": mounts, "timeout": 30}
@@ -78,8 +160,13 @@ def make_profile(args):
         profile["network"] = True
     if test:
         profile["offlineTestCommand"] = test
+    if requirements:
+        profile["credentialRequirements"] = requirements
     if args.credential_env:
         profile["credentialEnv"] = args.credential_env
+    if not test:
+        # Discovery verifies the advertised contract without invoking any tools.
+        profile["schemaOnly"] = True
     return profile
 
 
@@ -232,6 +319,31 @@ def make_manifest(package, tools, review):
     return manifest, cases
 
 
+def make_schema_manifest(package, tools):
+    """Conservative defaults for a server without reviewed executable fixtures."""
+    manifest = {"package": package, "version": "1.0.0", "tools": {}}
+    for name, tool in tools.items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", name):
+            fail("Invalid discovered tool name")
+        arguments = dict(tool["schema"])
+        if arguments.get("type") != "object":
+            fail("Tool arguments must be an object schema", tool=name)
+        arguments.setdefault("properties", {})
+        result = tool["output"] or {}
+        try:
+            Draft202012Validator.check_schema(arguments)
+            Draft202012Validator.check_schema(result)
+        except Exception:
+            fail("Invalid schema", tool=name)
+        manifest["tools"][name] = {
+            "summary": f"Call {package}.{name}.", "effect": "write",
+            "arguments": arguments, "result": result, "decoder": "json", "policy": "none",
+            "example": f'tool("{package}.{name}", version="1.0.0")',
+            "upstreamFingerprint": tool["fingerprint"],
+        }
+    return manifest
+
+
 def toml_value(value):
     if isinstance(value, str):
         return json.dumps(value, ensure_ascii=False)
@@ -296,13 +408,21 @@ def add_server(args, api):
     status = api("GET", "/workspace")
     if "administer" not in status["permissions"] or not status["verified"]:
         raise Diagnostic("ACCESS_DENIED", exit_code=3)
+    # A source directory can supply an installation command. Authorization is
+    # checked above before any host-side installation runs.
+    prepare_source(args)
+    definition_path = getattr(args, "source_definition", None) or server_definition.locate(absolute_command(args.server_command))
+    trust_definition(args, definition_path)
     profile = make_profile(args)
     tools = discover(profile, args.development)
     if not tools:
         fail("Server listed no tools")
     if args.preview:
         return {"profile": args.name, "build": build_digest(profile), "tools": tools}
-    if args.review:
+    schema_only = profile.get("schemaOnly") and not args.review
+    if schema_only:
+        review = None
+    elif args.review:
         try:
             review = parse_json(Path(args.review).read_bytes())
         except (OSError, ValueError, UnicodeError):
@@ -311,8 +431,12 @@ def add_server(args, api):
         if not sys.stdin.isatty():
             fail("Use --review with a reviewed JSON file for noninteractive registration")
         review = interactive_review(tools)
-    manifest, cases = make_manifest(args.name, tools, review)
-    profile["contractTests"] = cases
+    if schema_only:
+        manifest = make_schema_manifest(args.name, tools)
+        review = manifest["tools"]
+    else:
+        manifest, cases = make_manifest(args.name, tools, review)
+        profile["contractTests"] = cases
     build = build_digest(profile)
     connection_id = api("GET", "/connections/new-id")["id"]
     contracts = {args.name + "." + name: tools[name]["fingerprint"] for name in review}
@@ -320,17 +444,25 @@ def add_server(args, api):
                   "profile": args.name, "build": build, "enabled": True,
                   "allowedTools": list(contracts), "contracts": contracts, "policy": {}}
     if args.secret_id:
-        connection["secretId"] = args.secret_id
+        requirements = profile.get("credentialRequirements", [])
+        if requirements:
+            connection["secretBindings"] = {requirements[0]["env"]: args.secret_id}
+        else:
+            connection["secretId"] = args.secret_id
     status = api("GET", "/workspace")
     if "administer" not in status["permissions"] or not status["verified"]:
         raise Diagnostic("ACCESS_DENIED", exit_code=3)
     unit = worker_unit(args, status["workspace"])
-    if not args.review:
+    if not args.review or args.use_definition_verification:
         sys.stderr.write(f"Server: {args.name}\nCommand: {profile['command']!r}\n"
                          f"Network: {bool(args.network)}\n"
                          f"Read-only mounts: {profile['readOnlyPaths']!r}\n")
         for name, selection in review.items():
             sys.stderr.write(f"  {name}: {selection.get('effect', 'write')}\n")
+        if profile.get("credentialRequirements") or profile.get("credentialEnv"):
+            sys.stderr.write("Bind required workspace secrets on the Connections page after registration.\n")
+        if schema_only:
+            sys.stderr.write("Tools are classified as writes. Verification checks schemas only.\n")
         if not status["paused"]:
             sys.stderr.write("Registration will pause workspace dispatch during verification, then resume it.\n")
         if unit:
@@ -388,5 +520,7 @@ def add_server(args, api):
                          connectionId=connection_id, workspaceMayBePaused=bool(status["paused"] or paused_here),
                          workerMayBeStopped=worker_stopped, workerUnit=unit) from None
     return {"profile": args.name, "connectionId": connection_id, "build": build,
-            "tools": list(contracts), "verified": True, "workspaceResumed": paused_here,
+            "tools": list(contracts), "verified": True,
+            "verification": "schema-only" if schema_only else "contract-tests",
+            "workspaceResumed": paused_here,
             "registrationFiles": str(recovery)}

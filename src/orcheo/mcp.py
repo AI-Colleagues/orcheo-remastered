@@ -148,15 +148,26 @@ def launch(profile, binding, *, testing=False, synthetic=False, development=Fals
         or not Path(command[0]).is_absolute()
     ):
         raise Diagnostic("INVALID_SERVER_PROFILE", exit_code=3)
-    env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "HOME": "/tmp"}
+    # Keep approved artifacts stable when Python-based servers are discovered or run.
+    env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "HOME": "/tmp",
+           "PYTHONDONTWRITEBYTECODE": "1"}
     if not testing and not production_inspection and not profile_inspection:
         if binding.get("credentialRef"):
             raise Diagnostic("WORKSPACE_SECRET_MIGRATION_REQUIRED", exit_code=3)
         credential = binding.get("_resolvedSecret")
+        if "credentialRequirements" in profile:
+            if not isinstance(credential, dict):
+                raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE", exit_code=3)
+            for item in profile["credentialRequirements"]:
+                value = credential.get(item["env"])
+                if item["required"] and not value:
+                    raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE", exit_code=3)
+                if value:
+                    env[item["env"]] = value
         name = profile.get("credentialEnv")
-        if (credential and not name) or (name and not credential):
+        if "credentialRequirements" not in profile and ((credential and not name) or (name and not credential)):
             raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE", exit_code=3)
-        if credential:
+        if name and credential:
             env[name] = credential
     if synthetic:
         if not profile.get("synthetic"):

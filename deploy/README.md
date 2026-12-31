@@ -91,6 +91,11 @@ uv run --locked orcheo migrate
 uv run --locked orcheo init --actor operator
 ```
 
+When `ORCHEO_PROFILES` is unset, the launcher creates a private
+`.orcheo-dev/profiles.json` and passes it to the API and worker. Local
+server registration must use the same file. An explicitly configured path
+is retained. Restart the launcher to apply a changed path.
+
 The launcher selects the local development runtime on macOS and Linux.
 It enables shared workspaces by default. Set `ORCHEO_SHARED_WORKSPACES=0`
 to use the single workspace mode.
@@ -796,18 +801,85 @@ dispatch lock.
 
 On the service host, load the workspace environment and use an administrator
 token in `ORCHEO_TOKEN`. The operator needs write access to the existing
-`ORCHEO_PROFILES` file and its directory. Install the pinned server and its
-dependencies first, then run
+`ORCHEO_PROFILES` file and its directory. To register an installed executable, run
 
 ```sh
 orcheo servers add myserver -- /opt/myserver/bin/server
 ```
 
-The command discovers the tools, asks which to enable, and asks for each
-tool's effect, decoder, and success and failure cases. Use synthetic values
-in cases. Review the command and network access before confirming. The command
-adds the profile, registers the manifest and connection, and runs the
-compatibility check. It pauses dispatch if the workspace was running and
+For a source checkout, pass the directory after `--` instead. Its
+`orcheo-server.toml` must declare a server command and may declare an
+installation command. If the executable is missing, Orcheo asks before
+running the installation on the host. For approved unattended installs, use
+`--trust-definition --install`. Installation can download dependencies and
+run package build code with the operator's permissions. It receives a
+restricted environment without Orcheo tokens. Existing executables are reused.
+
+```sh
+orcheo servers add myserver --network -- /absolute/path/to/source
+```
+
+A source definition can include
+
+```toml
+[server]
+command = [".venv/bin/myserver"]
+
+[install]
+command = ["uv", "sync", "--locked", "--python", "3.12"]
+```
+
+These tables go alongside the version and other settings shown below. The
+installation runs in the source directory. Use a trusted checkout and review
+the command before approving it. The `--network` flag controls server
+execution access, and installation may independently need network access.
+
+The command looks for `orcheo-server.toml` beside the executable. For an
+executable in `.venv/bin`, it also checks the project root. If no definition
+exists, registration uses the command and discovered tools directly. The
+development CLI finds the launcher's private profile file and reads the
+checkout's `.env` for API settings when `ORCHEO_PROFILES` is unset.
+Production uses the configured service profile file.
+
+A server can provide a definition such as
+
+```toml
+version = 1
+name = "myserver"
+
+[[secrets]]
+env = "API_TOKEN"
+description = "Service API token"
+required = true
+
+[build]
+artifacts = ["../lib"]
+
+[sandbox]
+network = true
+read_only_paths = []
+
+[verification]
+command = ["offline-server"]
+review = "review.json"
+```
+
+Paths are relative to the definition file. Review the definition and its
+artifact and mount paths when prompted. Use `--trust-definition` only after
+reviewing them for unattended registration. Network access still requires
+`--network`. Secret values are created on the Workspace page and bound to
+each declared variable on the Connections page. Required secrets must be
+bound before execution.
+
+By default, registration discovers schemas, classifies tools as writes and
+checks the advertised contracts without calling tools. This is schema-only
+verification. Use `--use-definition-verification` to opt into the definition's
+offline command and reviewed cases. Explicit `--test-command-json` and
+`--review` remain available. Review the command, tool policies and test cases
+before using them.
+
+The command adds the profile, registers the manifest and connection, and runs
+the compatibility check. It pauses dispatch if the workspace was running and
 resumes it after a successful check. A workspace already paused stays paused.
 On a systemd host, it stops the active `orcheo-worker@WORKSPACE.service`
 after running jobs finish, then starts it after verification. The operator
@@ -817,16 +889,12 @@ the compatibility check can acquire the execution slot.
 The **Add local server** button on the Connections page prepares the host
 command for copying.
 
-Use `--artifact /absolute/path` for dependencies or directories that must be
-included in the build. Repeat `--read-only-path /absolute/path` for additional
-mounts. Executables and absolute paths in their arguments are included
-automatically. Do not put credentials in command arguments. To permit network
-access, pass `--network`. Network access, credentials and `--development`
-require a disposable offline test command supplied as a JSON argument array
-with `--test-command-json`. For credentials, also pass `--credential-env`
-and `--secret-id` for an existing workspace secret. Development mode runs
-without confinement and requires the API and worker to use their development
-mode too.
+Use `--artifact /absolute/path` for additional dependencies or directories
+that must be included in the build. Repeat `--read-only-path /absolute/path`
+for additional mounts. Executables and absolute paths in their arguments are
+included automatically. Do not put credentials in command arguments.
+Development mode runs without confinement and requires the API and worker
+to use their development mode too.
 
 For unattended use, supply a reviewed JSON file with `--review review.json`.
 Use `--preview` before the command separator to inspect the discovered schemas
@@ -1414,64 +1482,17 @@ to restore built-in tool discovery; search hides the shadowed tools until then.
 
 ## Scoped event listing adapter
 
-The optional adapter writes to an existing `public.external_events` table.
-Before installation, verify its columns and types against
-[`event_store.sql`](sql/event_store.sql), including the unique constraint on
-`(source_platform, source_event_id)`, ID generation and any triggers. Review
-the lifecycle rules and backups with the database owner. Verify permission
-to collect, store and redistribute listing content and images before enabling
-a source.
-Installation is a separate operator change; workflows cannot install it. The SQL function
-validates direct calls as well as MCP requests. Supply HTTPS URLs with an
-ASCII host and no credentials, and use the documented field types and bounds.
-Invalid records are rejected before any changes. Reinstall the reviewed SQL
-when upgrading the validator, retaining the restricted grants.
-The 64 KiB limit counts the PostgreSQL JSONB text representation, including
-expanded numbers. Timestamps require offsets no greater than 15:59 and
-seconds from 00 to 59.
-Version 2 identifies listings by source and event ID. Different IDs remain
-distinct even when URLs match. The adapter rejects cross-ID replacement fields.
-Handle any authorized provider-specific reconciliation in an independently
-maintained integration. The source allowlist does not establish content rights.
+The `upsert_listing` server is maintained in the standalone
+`orcheo-gathereasy-mcp` project. It uses local stdio. Follow its README to
+install the SQL and restricted database login, create a local connection
+secret on the Workspace page, and register the server with its saved
+registration script. The secret value is the PostgreSQL DSN; the worker
+receives it as `EVENT_STORE_DSN`.
 
-For an existing installation, pause affected workflows, review the changed tool
-schema and remove replacement fields from callers before upgrading the adapter
-and reinstalling the reviewed SQL. Refresh the MCP tool contract and review
-affected workflow revisions and write approvals before resuming execution.
-
-Install the SQL as a trusted owner in a reviewed change. Give the function a
-non-superuser owner with only the required table privileges and appropriate
-row policies. Verify the owner cannot bypass the intended scope. Create a
-dedicated database login for the adapter, grant it only `USAGE` on
-`orcheo_event_store` and `EXECUTE` on
-`orcheo_event_store.upsert_listing(jsonb)`, and add its permitted platforms
-to `writer_scope` and categories to `allowed_category`. Set
-`allow_published` only for a login authorized to update published listings.
-Verify that PUBLIC grants, role memberships and default privileges do not
-permit direct table access or schema changes. The login must be the actual
-PostgreSQL `session_user`; a pooler that replaces the login is unsuitable.
-
-Supply `ORCHEO_EVENT_STORE_DSN` and a random ASCII bearer token of at least
-32 characters in `ORCHEO_EVENT_STORE_TOKEN` through the service manager's
-secret configuration. Start `python -I -m orcheo.event_store` in the installed
-environment. It listens on loopback port 8746. Expose `/mcp` only through a
-TLS reverse proxy with request logging disabled or suitably redacted. Keep
-database parameter logging disabled. Enrol the endpoint as a token
-authenticated remote MCP connection using the console; verify the tool is
-classified as a write and review the revision before execution. Use separate
-logins and endpoints when scopes or publication authority differ.
-
-Verify with a disposable PostgreSQL 17 cluster:
-
-```sh
-ORCHEO_EVENT_STORE_TEST_PG=1 uv run --locked pytest -q tests/test_event_store.py
-```
-
-The test starts and removes its own Unix socket cluster using `initdb` and
-`pg_ctl` on PATH. It checks grants, reconciliation, protected states,
-concurrent writes and the Orcheo HTTP client. If a dispatched write loses its
-reply, inspect the authoritative row and reconcile before any new attempt.
-The adapter does not provide external delivery guarantees.
+For an existing installation, pause affected workflows, review the new
+contract and refresh the tool listing before resuming. If a dispatched
+write loses its reply, inspect the authoritative row and reconcile before
+retrying. The database allowlist does not establish content rights.
 
 ## Integrated mailbox tools
 

@@ -16,7 +16,7 @@ def service_for(workspace, *, development=False):
         raise Diagnostic("INVALID_INPUT")
     from .cli import local_service
 
-    service = local_service(workspace)
+    service = local_service(workspace, development=development)
     service.development = development
     return service
 

@@ -1241,6 +1241,10 @@ existing database, and follow the same rules.
   exchange for retry. A refused refresh clears the shared sign-in. Browsers
   need Web Locks in a secure context to renew safely. This avoids repeatedly
   rotating tokens near the session deadline.
+  Requests and queued renewals retain the identity that started them. If the
+  sign-in changes, the console aborts the request instead of retrying it with
+  the replacement credentials or displaying its response. Remembered run inputs
+  belong to the sign-in that submitted them and are cleared on identity changes.
 - A session belongs to an actor and acts with the grant's current
   permissions. It ends when it is signed out or disconnected, when the email
   or token it began with stops being the grant's, or when the restore epoch

@@ -978,6 +978,8 @@ the session for retry. A refused refresh clears it. Signing out while offline
 clears browser credentials, but server revocation may be unconfirmed.
 After an upgrade, the first tab to migrate an old tab-local sign-in supplies
 the shared session. Existing shared sign-ins take precedence.
+Changing sign-in in another tab stops requests waiting for renewal and clears
+that tab's remembered run inputs. Submit the action again if it is still needed.
 Near the deadline, the console uses a short lived access token until the API
 refuses it, then attempts one renewal. Once the deadline passes, sign in again.
 

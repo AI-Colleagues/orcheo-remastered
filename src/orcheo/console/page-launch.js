@@ -1,4 +1,4 @@
-import { api, encode, Exact, newRequestKey, recallInputs, rememberInputs } from "./api.js";
+import { api, encode, Exact, newRequestKey, recallInputs, rememberInputs, sessionIdentity } from "./api.js";
 import { describe } from "./messages.js";
 import {
   badge,
@@ -241,6 +241,7 @@ export function mount(root, ctx) {
         replace(feedback);
         freeze(true);
         try {
+          const identity = sessionIdentity();
           const run = await api.submit(
             {
               recipe,
@@ -252,7 +253,7 @@ export function mount(root, ctx) {
             },
             { signal: ctx.signal, timeout: 60_000 },
           );
-          rememberInputs(run.id, current.inputs);
+          rememberInputs(run.id, current.inputs, identity);
           toast(`Run ${shortId(run.id)} submitted`, "success");
           location.hash = href.run(run.id);
         } catch (error) {

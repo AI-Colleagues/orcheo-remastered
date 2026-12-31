@@ -159,7 +159,61 @@ def test_late_refresh_cannot_replace_a_new_signin(tmp_path):
     const code = await pending;
     report({ code, token: second.getToken(), id: second.sessionIdentity() });
     """)
-    assert result == {"code": "ACCESS_DENIED", "token": "new-access", "id": "new-session"}
+    assert result == {"code": "ABORTED", "token": "new-access", "id": "new-session"}
+
+
+def test_denied_write_never_retries_as_a_different_identity(tmp_path):
+    result = run_page(tmp_path, SETUP + """
+    let resume, started;
+    const ready = new Promise(resolve => started = resolve);
+    globalThis.fetch = async (url, options) => {
+      calls.push({ path: url.pathname.split("/").at(-1), auth: options.headers.Authorization });
+      started();
+      await new Promise(resolve => resume = resolve);
+      return denied();
+    };
+    const pending = first.request("POST", "/runs", { body: {} }).catch(e => e.code);
+    await ready;
+    second.setSession(tokens("new-access", "new-refresh"), "new-session");
+    resume();
+    report({ code: await pending, calls, token: second.getToken() });
+    """)
+    assert result == {"code": "ABORTED", "calls": [{"path": "runs", "auth": "Bearer a"}],
+                      "token": "new-access"}
+
+
+def test_queued_proactive_renewal_never_uses_a_different_identity(tmp_path):
+    result = run_page(tmp_path, SETUP + """
+    let release, started;
+    const ready = new Promise(resolve => started = resolve);
+    const lock = navigator.locks.request("orcheo.console.session", () => {
+      started();
+      return new Promise(resolve => release = resolve);
+    });
+    await ready;
+    now += 900_000;
+    const pending = first.request("POST", "/runs", { body: {} }).catch(e => e.code);
+    second.setSession(tokens("new-access", "new-refresh"), "new-session");
+    release();
+    await lock;
+    report({ code: await pending, calls: calls.length, token: second.getToken() });
+    """)
+    assert result == {"code": "ABORTED", "calls": 0, "token": "new-access"}
+
+
+def test_remembered_inputs_are_bound_to_the_signin(tmp_path):
+    result = run_page(tmp_path, SETUP + """
+    const identity = first.sessionIdentity();
+    first.rememberInputs("run", { secret: "private" }, identity);
+    const before = first.recallInputs("run");
+    second.setSession(tokens("new-access", "new-refresh"), "new-session");
+    const after = first.recallInputs("run");
+    first.rememberInputs("late", { secret: "private" }, identity);
+    const late = first.recallInputs("late");
+    first.clearRememberedInputs();
+    report({ before, after, late, stored: sessionStorage.getItem("orcheo.console.runInputTexts") });
+    """)
+    assert result == {"before": {"secret": '"private"'}, "after": None, "late": None, "stored": None}
 
 
 def test_missing_web_locks_does_not_send_or_discard_refresh(tmp_path):

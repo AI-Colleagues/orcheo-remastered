@@ -150,6 +150,10 @@ function withSessionLock(action) {
 export function clearToken() {
   storage()?.removeItem(TOKEN_KEY);
   storage()?.removeItem(SESSION_KEY);
+  clearRememberedInputs();
+}
+
+export function clearRememberedInputs() {
   tabStorage()?.removeItem(INPUTS_KEY);
 }
 
@@ -185,11 +189,12 @@ function rememberedInputs() {
 // The API never returns a run's inputs, so the console keeps the inputs of
 // runs submitted from this tab, alongside its token, until sign-out.
 // Each input is kept as the JSON text it was sent as.
-export function rememberInputs(runId, inputs) {
+export function rememberInputs(runId, inputs, identity = sessionIdentity()) {
   try {
+    if (!identity || identity !== sessionIdentity()) return;
     const entries = rememberedInputs().filter((entry) => entry.run !== runId);
     const texts = Object.fromEntries(Object.entries(inputs).map(([name, value]) => [name, encode(value)]));
-    entries.unshift({ run: runId, inputs: texts });
+    entries.unshift({ run: runId, identity, inputs: texts });
     tabStorage()?.setItem(INPUTS_KEY, JSON.stringify(entries.slice(0, REMEMBERED_RUNS)));
   } catch {
     // Storage may be full or unavailable; the inputs just aren't offered later.
@@ -197,15 +202,16 @@ export function rememberInputs(runId, inputs) {
 }
 
 export function recallInputs(runId) {
-  return rememberedInputs().find((entry) => entry.run === runId)?.inputs ?? null;
+  const identity = sessionIdentity();
+  return identity ? rememberedInputs().find((entry) => entry.run === runId && entry.identity === identity)?.inputs ?? null : null;
 }
 
 // Persist the proposed pair before sending. If the response is lost, the
 // next attempt can recover the same rotation without replaying a token alone.
-async function renewSession(stale) {
+async function renewSession(identity, stale) {
   return withSessionLock(async () => {
     let current = readSession();
-    if (!current) throw new ApiError("ACCESS_DENIED");
+    if (!current || current.id !== identity) throw new ApiError("ABORTED");
     if (current.access !== stale && !current.pending) return current.access;
     for (let attempt = 0; attempt < 2; attempt++) {
       const pending = current.pending || { access: randomToken(), refresh: randomToken() };
@@ -221,12 +227,13 @@ async function renewSession(stale) {
           throw new ApiError("INVALID_RESPONSE");
         // A new sign-in may have replaced this session while fetch was pending.
         if (readSession()?.id !== current.id || readSession()?.refresh !== current.refresh)
-          throw new ApiError("ACCESS_DENIED");
+          throw new ApiError("ABORTED");
         current = sessionValue(tokens, current.id);
         write(SESSION_KEY, JSON.stringify(current));
         if (tokens.expiresIn > 0) return current.access;
         // A recovered response can have an expired access token.
       } catch (error) {
+        if (readSession()?.id !== current.id) throw new ApiError("ABORTED");
         if (error.code === "ACCESS_DENIED" && readSession()?.id === current.id &&
             readSession()?.refresh === current.refresh) clearToken();
         throw error;
@@ -238,19 +245,26 @@ async function renewSession(stale) {
 
 export async function request(method, path, options = {}) {
   if (options.token !== undefined) return send(method, path, options);
-  let session = readSession();
+  const session = readSession();
+  const identity = session?.id ?? storage()?.getItem(TOKEN_KEY) ?? null;
+  let token = session?.access ?? identity ?? "";
   if (session && (session.pending || (Number.isFinite(session.renewAt) && Date.now() >= session.renewAt) ||
       (Number.isFinite(session.expiresAt) && Date.now() >= session.expiresAt))) {
-    await renewSession(session.access);
-    session = readSession();
+    token = await renewSession(identity, token);
   }
-  const token = getToken();
+  if (sessionIdentity() !== identity) throw new ApiError("ABORTED");
+  const sendBound = async (access) => {
+    const data = await send(method, path, { ...options, token: access });
+    if (sessionIdentity() !== identity) throw new ApiError("ABORTED");
+    return data;
+  };
   try {
-    return await send(method, path, { ...options, token });
+    return await sendBound(token);
   } catch (error) {
     if (error.code !== "ACCESS_DENIED" || !session) throw error;
-    const renewed = await renewSession(token);
-    return send(method, path, { ...options, token: renewed });
+    const renewed = await renewSession(identity, token);
+    if (sessionIdentity() !== identity) throw new ApiError("ABORTED");
+    return sendBound(renewed);
   }
 }
 

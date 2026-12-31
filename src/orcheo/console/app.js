@@ -1,6 +1,6 @@
 // Orcheo console: hash router, session and application shell.
 
-import { api, getToken, initializeSession, sessionIdentity, setToken, signOutSession } from "./api.js";
+import { api, clearRememberedInputs, getToken, initializeSession, sessionIdentity, setToken, signOutSession } from "./api.js";
 import { brandMark, button, callout, errorCallout, h, icon, loading, pageHeader, poll, replace, statusPill } from "./ui.js";
 import * as catalog from "./page-catalog.js";
 import * as connections from "./page-connections.js";
@@ -142,6 +142,7 @@ function context(params, query) {
     // an emailed code started.
     signIn: (token, status) => {
       if (token) setToken(token);
+      if (activeIdentity !== sessionIdentity()) clearRememberedInputs();
       activeIdentity = sessionIdentity();
       state.status = status;
       const next = query.get("next");
@@ -250,6 +251,7 @@ async function refreshStatus() {
 }
 
 function signedOut(message, next = null) {
+  clearRememberedInputs();
   state.status = null;
   teardownPage();
   destroyShell();
@@ -371,6 +373,7 @@ window.addEventListener("storage", (event) => {
   if (event.key !== null && !["orcheo.console.session", "orcheo.console.token"].includes(event.key)) return;
   const identity = sessionIdentity();
   if (identity === activeIdentity) return;
+  clearRememberedInputs();
   activeIdentity = identity;
   if (!identity) signedOut("You signed out in another tab.", currentRoute());
   else {
@@ -385,6 +388,7 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("pageshow", (event) => {
   if (event.persisted && sessionIdentity() !== activeIdentity) {
+    clearRememberedInputs();
     activeIdentity = sessionIdentity();
     state.status = null;
     teardownPage();

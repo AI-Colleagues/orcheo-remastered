@@ -155,6 +155,8 @@ class Service:
         oauth_clients=(),
     ):
         self.storage = storage
+        # Set only by the explicit local development entry points.
+        self.development = False
         self.workspace = storage.workspace
         self.cipher = Fernet(encryption_key)
         key = (

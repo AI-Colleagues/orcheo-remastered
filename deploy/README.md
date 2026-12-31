@@ -1,5 +1,71 @@
 # Private MVP operator guide
 
+The default API port is 5230. Existing workspaces with an explicit
+`ORCHEO_PORT` retain that setting. Before upgrading a workspace that relied
+on the old implicit port 8745, set `ORCHEO_PORT=8745` in its environment
+file if you need to keep its existing listener and proxy configuration.
+
+## Local development launcher
+
+The launcher runs the API, worker and Beat from the checkout and watches
+`src/orcheo`. Console edits restart the API and refresh open console tabs.
+Other package changes restart all selected services. The browser refresh
+reloads the page, so unsaved form edits can be lost.
+
+Use a disposable development database and Redis instance. Configure a
+workspace using the environment variables in
+[`workspace.env.example`](workspace.env.example). Set `ORCHEO_DSN`,
+`ORCHEO_STATE_DIR`, `ORCHEO_PAYLOAD_KEY` and `ORCHEO_TOKEN`. Set
+`ORCHEO_BROKER_URL` if Redis is not at the default
+`redis://127.0.0.1:6379/0`. Use a private state directory and keep the
+environment file outside the checkout with restricted permissions.
+
+From the repository root, load your development environment and initialize
+the database once for a new workspace.
+
+```sh
+uv sync --locked
+set -a
+. /path/to/private/dev.env
+set +a
+uv run --locked orcheo migrate
+uv run --locked orcheo init --actor operator
+```
+
+The launcher selects the local development runtime on macOS and Linux.
+It runs local stdio servers directly on the host and skips cgroup enforcement
+and filesystem sandboxing. Use trusted commands and a disposable workspace.
+Remote calls remain enabled. Run the runtime check with execution paused
+and the worker stopped if the workspace needs it.
+
+```sh
+uv run --locked python scripts/dev.py
+```
+
+Open `http://localhost:5230/ui/` or the port configured by `ORCHEO_PORT`.
+Sign in with the workspace token. To launch only selected services, pass
+`--services api`, or for example `--services api worker`. Press Ctrl-C to
+stop the launcher. For a confined worker, run the
+[systemd worker unit](orcheo-worker@.service) separately and exclude the
+worker from the launcher.
+
+Development profiles use the normal `command`, artifact digests and tool
+contracts. They do not need `synthetic = true`. Commands must use paths
+available on the host, since sandbox mounts such as `/exports` are absent.
+For discovery on macOS, use `orcheo servers discover PROFILE --development`.
+Custom profile contract tests require a disposable `offlineTestCommand` or
+`testCommand` in development. These commands run without a sandbox, so point
+them at disposable resources. The launcher retains build checks, tool
+fingerprints, permissions and write approvals. The legacy `--synthetic`
+launcher option remains available for controlled test profiles.
+
+Restarts can interrupt active runs. Review run outcomes using the
+[interrupted run guidance](#interrupted-runs-backups-and-restoration).
+The launcher allows up to 30 seconds for shutdown before killing remaining
+processes in the service groups. If a service exits, the launcher reports
+it and tries again on the next relevant source change. Restart the launcher
+after changing environment variables or dependencies.
+
 ## Quick deployment
 
 The deployment helper manages one default workspace on Ubuntu 24.04 with
@@ -118,7 +184,7 @@ permissions and API access restrictions. The installer does not create a
 Supabase project or configure its permissions.
 
 Use `--public-url https://orcheo.example.com` when a TLS reverse proxy is
-configured. The default is `http://localhost:8745` for an SSH tunnel. The
+configured. The default is `http://localhost:5230` for an SSH tunnel. The
 helper generates the operator token and encryption keys in
 `/etc/orcheo/default.env`. Keep that file and the keys secure. Configure
 email sign-in or the reverse proxy using the sections below when needed.
@@ -127,10 +193,10 @@ The helper does not configure a public proxy.
 After installation, open the console through a tunnel:
 
 ```sh
-ssh -L 8745:127.0.0.1:8745 USER@HOST
+ssh -L 5230:127.0.0.1:5230 USER@HOST
 ```
 
-Open `http://localhost:8745/ui/`, or open `https://YOUR-PUBLIC-HOST/ui/` if
+Open `http://localhost:5230/ui/`, or open `https://YOUR-PUBLIC-HOST/ui/` if
 you configured the public URL and proxy. Retrieve only `ORCHEO_TOKEN` from
 the protected configuration through your privileged secret management process
 and enter it in the console sign-in form. Keep tokens out of shell commands,
@@ -422,7 +488,7 @@ nothing, so it is safe beside running services. A failed check names its
 diagnostic code with a hint, and any failure exits with code `1`. Run it again
 after every upgrade or restore.
 
-The API listens on the loopback port in `ORCHEO_PORT`, 8745 by default, and
+The API listens on the loopback port in `ORCHEO_PORT`, 5230 by default, and
 the CLI and `orcheo mcp` call it there unless `ORCHEO_URL` is set. To rotate a
 provider token later, change it at its credential handle, then pause execution,
 confirm the worker has stopped and restart the API, worker and Beat.
@@ -512,7 +578,7 @@ orcheo.example.com {
 	request_body {
 		max_size 5MB
 	}
-	reverse_proxy 127.0.0.1:8745 {
+	reverse_proxy 127.0.0.1:5230 {
 		# Send event streams to the client as they are written.
 		flush_interval -1
 		transport http {
@@ -541,7 +607,7 @@ server {
     limit_conn orcheo_clients 20;
 
     location / {
-        proxy_pass http://127.0.0.1:8745;
+        proxy_pass http://127.0.0.1:5230;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $host;
@@ -877,10 +943,10 @@ wait for active work to finish or ask the workflow owner for help.
 The API serves an operations console at `/ui/`, at
 `https://orcheo.example.com/ui/` behind the [reverse proxy](#public-access-through-a-reverse-proxy).
 Without a proxy, forward the port over SSH and open
-<http://127.0.0.1:8745/ui/> locally.
+<http://127.0.0.1:5230/ui/> locally.
 
 ```sh
-ssh -N -L 8745:127.0.0.1:8745 orcheo-host
+ssh -N -L 5230:127.0.0.1:5230 orcheo-host
 ```
 
 The console addresses the API with relative URLs, but email sign-in, agent
@@ -1549,7 +1615,7 @@ with an administrator's token:
 
 ```sh
 curl -X POST -d '{}' -H "Authorization: Bearer $ORCHEO_TOKEN" \
-  http://127.0.0.1:8745/connections/<id>/remove
+  http://127.0.0.1:5230/connections/<id>/remove
 ```
 
 Adding, signing in, listing again, changing, disconnecting and removing are

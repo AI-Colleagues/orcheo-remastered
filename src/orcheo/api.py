@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .compatibility import runtime_check
 from .compiler import declared_name
 from .core import Diagnostic, canonical, digest, parse_json
+from .defaults import DEFAULT_API_PORT
 from .worker import execution_slot
 
 CONSOLE_PATH = "/ui/"
@@ -519,7 +520,8 @@ def _acknowledge_loss(call):
     # callers without administer access.
     with service.storage.transaction(snapshot=True) as (conn, _, _):
         service.authorize(conn, call.token, "administer")
-    with execution_slot(service.storage, synthetic=call.synthetic):
+    with execution_slot(service.storage, synthetic=call.synthetic,
+                        development=getattr(service, "development", False)):
         return service.storage.acknowledge_loss(
             lambda conn: service.authorize(conn, call.token, "administer"),
             call.body["reason"],
@@ -836,13 +838,13 @@ def sign_in(auth, method, path, body, token, ip):
     return function(SignInCall(auth, token, body, params, ip))
 
 
-def create_server(service, host="127.0.0.1", port=8745, synthetic=False, auth=None):
+def create_server(service, host="127.0.0.1", port=DEFAULT_API_PORT, synthetic=False, auth=None):
     from .web import create_server
 
     return create_server(service, host, port, synthetic, auth)
 
 
-def serve(service, host="127.0.0.1", port=8745, synthetic=False):
+def serve(service, host="127.0.0.1", port=DEFAULT_API_PORT, synthetic=False, dev_reload=False):
     from .web import serve
 
-    serve(service, host, port, synthetic)
+    serve(service, host, port, synthetic, dev_reload=dev_reload)

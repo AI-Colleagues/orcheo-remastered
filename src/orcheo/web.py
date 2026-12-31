@@ -44,6 +44,7 @@ from .api import (
     dispatch,
     sign_in,
 )
+from .defaults import DEFAULT_API_PORT
 from .auth import MCP_PATH, Auth, OAuthError, form_fields
 from .core import (
     MAX_BYTES,
@@ -454,7 +455,7 @@ class API:
     """The API's request handling. Operations are synchronous and run in a
     thread pool; this class only reads requests and writes replies."""
 
-    def __init__(self, service, auth, synthetic=False, limits=None):
+    def __init__(self, service, auth, synthetic=False, limits=None, dev_reload=False):
         from .mcp_http import Endpoint
 
         self.service = service
@@ -466,6 +467,10 @@ class API:
             # Providers return the administrator's browser to this origin.
             remotes.public_url = auth.origin
         self.assets = console_assets()
+        if dev_reload:
+            from .dev_reload import enable_browser_reload
+
+            enable_browser_reload(self.assets)
         self.mcp_endpoint = Endpoint(service, auth, dispatch, synthetic)
         self.limiter = None
         self.closing = None
@@ -1192,13 +1197,14 @@ class Server:
 
 
 def create_server(
-    service, host="127.0.0.1", port=8745, synthetic=False, auth=None, limits=None
+    service, host="127.0.0.1", port=DEFAULT_API_PORT, synthetic=False, auth=None, limits=None,
+    dev_reload=False,
 ):
     auth = auth or Auth.from_env(service, host, port)
-    api = API(service, auth, synthetic, limits or Limits.from_env())
+    api = API(service, auth, synthetic, limits or Limits.from_env(), dev_reload=dev_reload)
     return Server(api, host, port)
 
 
-def serve(service, host="127.0.0.1", port=8745, synthetic=False):
-    with create_server(service, host, port, synthetic) as server:
+def serve(service, host="127.0.0.1", port=DEFAULT_API_PORT, synthetic=False, dev_reload=False):
+    with create_server(service, host, port, synthetic, dev_reload=dev_reload) as server:
         server.serve_forever()

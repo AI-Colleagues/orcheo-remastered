@@ -42,6 +42,14 @@ Use `orcheo <command> --help` for options. Exit codes are 0 for success, 1
 for an operational failure, 2 for invalid input or a failed fixture assertion
 and 3 for an access or version conflict.
 
+## Local development
+
+With a configured development workspace, run
+`uv run --locked python scripts/dev.py` to watch the package,
+restart services and refresh open console tabs. See the
+[development launcher guide](deploy/README.md#local-development-launcher)
+for setup and process options.
+
 ## Who uses what
 
 People publish workflows, run them and manage triggers and users in the web
@@ -82,7 +90,7 @@ approval.
 
 ## Web console
 
-The API serves an operations console at <http://127.0.0.1:8745/ui/>. Sign in
+The API serves an operations console at <http://127.0.0.1:5230/ui/>. Sign in
 with a 6-digit code emailed to the address on your grant, or with an access
 token. An administrator adds people and creates tokens on the Workspace page.
 The first administrator's address is added on the host:
@@ -109,11 +117,11 @@ tools, so an agent can work without the CLI. Agents connect in one of two
 ways.
 
 **Over HTTP with OAuth.** The API serves MCP at `/mcp`, for example
-<http://127.0.0.1:8745/mcp>. Add that URL to an MCP client that supports
+<http://127.0.0.1:5230/mcp>. Add that URL to an MCP client that supports
 OAuth, such as Claude Code:
 
 ```sh
-claude mcp add --transport http orcheo http://127.0.0.1:8745/mcp
+claude mcp add --transport http orcheo http://127.0.0.1:5230/mcp
 ```
 
 The client registers itself and opens the console in a browser. There you
@@ -132,7 +140,7 @@ that the client starts. Register it, for example in a project's `.mcp.json`:
       "command": "uv",
       "args": ["run", "--directory", "/path/to/orcheo", "orcheo", "mcp"],
       "env": {
-        "ORCHEO_URL": "http://127.0.0.1:8745",
+        "ORCHEO_URL": "http://127.0.0.1:5230",
         "ORCHEO_TOKEN": "${ORCHEO_AGENT_TOKEN}"
       }
     }

@@ -16,6 +16,7 @@ from urllib.request import Request, urlopen
 from . import __version__
 from .catalog import Catalog
 from .compiler import compile_locked, compile_source, preview
+from .defaults import DEFAULT_API_PORT
 from .core import (
     Diagnostic,
     MAX_BYTES,
@@ -178,7 +179,10 @@ AI agents can use the same authoring and operating steps as MCP tools:
         "Inspect upstream tool schemas using a disposable test connection",
     )
     discover.add_argument("profile")
-    discover.add_argument("--synthetic", action="store_true")
+    discover_mode = discover.add_mutually_exclusive_group()
+    discover_mode.add_argument("--synthetic", action="store_true")
+    discover_mode.add_argument("--development", action="store_true",
+                               help="Inspect a local server without Linux confinement")
     approve = sub(servers, "approve", "Test and approve a candidate server build")
     approve.add_argument("profile")
     approve.add_argument("--build", required=True)
@@ -263,16 +267,28 @@ AI agents can use the same authoring and operating steps as MCP tools:
     server.add_argument(
         "--port",
         type=int,
-        help="Loopback port (default ORCHEO_PORT, else 8745). Give each "
+        help=f"Loopback port (default ORCHEO_PORT, else {DEFAULT_API_PORT}). Give each "
         "workspace on a host its own port.",
     )
-    server.add_argument(
+    server_mode = server.add_mutually_exclusive_group()
+    server_mode.add_argument(
         "--synthetic", action="store_true", help="Controlled test processes only"
+    )
+    server_mode.add_argument(
+        "--development", action="store_true", help="Use the unconfined local development runtime"
+    )
+    server.add_argument(
+        "--dev-reload", action="store_true",
+        help="Enable browser refresh when the development launcher restarts the API",
     )
     worker = sub(commands, "worker", "Start the designated host worker")
     worker.add_argument("--once", action="store_true")
-    worker.add_argument(
+    worker_mode = worker.add_mutually_exclusive_group()
+    worker_mode.add_argument(
         "--synthetic", action="store_true", help="Controlled test processes only"
+    )
+    worker_mode.add_argument(
+        "--development", action="store_true", help="Use the unconfined local development runtime"
     )
     sub(commands, "beat", "Publish queued runs and fire due schedules")
     build = sub(commands, "build-digest", "Hash reviewed server build artifacts")
@@ -370,7 +386,7 @@ def secret_from(variable):
 def api_port():
     """The workspace's loopback port, which `serve` binds and clients call."""
     try:
-        port = int(os.environ.get("ORCHEO_PORT", "8745"))
+        port = int(os.environ.get("ORCHEO_PORT", DEFAULT_API_PORT))
     except ValueError:
         raise Diagnostic("SERVICE_CONFIGURATION_REQUIRED", exit_code=1) from None
     if not 0 < port < 65536:
@@ -553,13 +569,14 @@ def command(args):
                 {"package": profile["package"], "build": build},
                 testing=True,
                 synthetic=args.synthetic,
+                development=args.development,
             )
             session = StdioSession(command, env, profile.get("timeout", 30))
             try:
                 session.verify({})
                 production_notifications = verify_production_tools(
                     profile, {"package": profile["package"], "build": build},
-                    session.schemas, synthetic=args.synthetic,
+                    session.schemas, synthetic=args.synthetic, development=args.development,
                 )
                 return (
                     {
@@ -651,6 +668,8 @@ def command(args):
         data, diagnostics, code = diagnose()
         return data, diagnostics, code
     service = local_service()
+    if name in ("serve", "worker"):
+        service.development = args.development
     if name == "migrate":
         from .storage import SCHEMA_VERSION
 
@@ -673,7 +692,7 @@ def command(args):
         port = api_port() if args.port is None else args.port
         if not 0 < port < 65536:
             raise Diagnostic("INVALID_PORT", exit_code=2)
-        serve(service, port=port, synthetic=args.synthetic)
+        serve(service, port=port, synthetic=args.synthetic, dev_reload=args.dev_reload)
     if name == "worker":
         from .workflow_tasks import serve_worker
 

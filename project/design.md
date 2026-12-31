@@ -1,5 +1,23 @@
 # Orcheo technical design
 
+### Local development processes
+
+`scripts/dev.py` supervises the existing API, worker and Beat commands in
+separate process groups. It polls package file metadata and waits for edits
+to settle before restarting services. Console changes restart only the API.
+Other package changes restart every selected service. The launcher gives
+processes time to exit and cleans up remaining processes in their groups.
+
+The API's explicit `serve --dev-reload` option adds a console script and
+version asset. The script polls the version and reloads the page when a new
+API instance starts. Normal service startup does not add these assets.
+
+The launcher selects the local development runtime for the API and worker.
+This mode uses the workspace execution lock and normal build and tool
+checks, while running local stdio commands on the host without cgroups or
+filesystem sandboxing. Custom contract tests require a disposable test
+command. Production startup continues to require the confined runtime.
+
 **Status** Private MVP in progress: M0–M4 verified; remote servers, schedules and webhooks, agent notifications and public access designed below · [Acceptance report](acceptance.md) · [Product requirements](requirements.md) · [Delivery plan](plan.md)
 
 The [legacy email inventory](legacy-email-inventory.md) records source findings
@@ -1096,7 +1114,7 @@ package's schemas. The write flag and the write approval record intent and
 grant no permissions.
 
 The CLI and `orcheo mcp` call the API at `ORCHEO_URL`, or without it at the
-loopback port in `ORCHEO_PORT`, 8745 by default, which `orcheo serve` binds.
+loopback port in `ORCHEO_PORT`, 5230 by default, which `orcheo serve` binds.
 
 | API operation | Responsibility |
 | --- | --- |

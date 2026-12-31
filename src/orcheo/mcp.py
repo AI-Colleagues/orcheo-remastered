@@ -128,8 +128,8 @@ def sandbox(read_only_paths, *, network=False):
     return command
 
 
-def launch(profile, binding, *, testing=False, synthetic=False, production_inspection=False,
-           profile_inspection=False):
+def launch(profile, binding, *, testing=False, synthetic=False, development=False,
+           production_inspection=False, profile_inspection=False):
     if build_digest(profile) != binding["build"]:
         raise Diagnostic("SERVER_BUILD_MISMATCH", exit_code=3)
     # An offline test command is explicit and runs without network access.
@@ -138,6 +138,8 @@ def launch(profile, binding, *, testing=False, synthetic=False, production_inspe
     offline_test = testing and not production_inspection and bool(profile.get("offlineTestCommand"))
     if offline_test:
         command = profile["offlineTestCommand"]
+    elif testing and development and not production_inspection:
+        command = profile.get("testCommand") or command
     elif testing and synthetic and not production_inspection:
         command = profile.get("testCommand")
     if (
@@ -160,6 +162,8 @@ def launch(profile, binding, *, testing=False, synthetic=False, production_inspe
         if not profile.get("synthetic"):
             raise Diagnostic("SYNTHETIC_PROFILE_REQUIRED", exit_code=3)
         return command, env
+    if development:
+        return command, env
     if os.uname().sysname != "Linux" or profile.get("synthetic"):
         raise Diagnostic("LINUX_SANDBOX_REQUIRED", exit_code=3)
     confined = sandbox(
@@ -180,11 +184,12 @@ def launch(profile, binding, *, testing=False, synthetic=False, production_inspe
     return confined + ["--"] + command, env
 
 
-def verify_production_tools(profile, binding, test_tools, *, synthetic=False):
+def verify_production_tools(profile, binding, test_tools, *, synthetic=False, development=False):
     """Check that an offline test command describes the actual server."""
-    if not profile.get("offlineTestCommand"):
+    if not (profile.get("offlineTestCommand") or (development and profile.get("testCommand"))):
         return
     command, env = launch(profile, binding, testing=True, synthetic=synthetic,
+                          development=development,
                           production_inspection=True)
     session = StdioSession(command, env, profile.get("timeout", 30))
     try:

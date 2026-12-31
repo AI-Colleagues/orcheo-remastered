@@ -67,13 +67,20 @@ def check_contract(service, binding, step, contract, *, synthetic=False):
         or not any("expectError" in case for case in cases)
     ):
         return False
+    development = getattr(service, "development", False)
+    if development and not (profile.get("offlineTestCommand") or profile.get("testCommand")):
+        # Contract cases can write. Require a disposable command when there is
+        # no sandbox to constrain the production server.
+        return False
     session = None
     try:
-        command, env = launch(profile, binding, testing=True, synthetic=synthetic)
+        command, env = launch(profile, binding, testing=True, synthetic=synthetic,
+                              development=development)
         session = StdioSession(command, env, profile.get("timeout", 30))
         expected = {step["tool"]: step["pin"]["contractFingerprint"]}
         session.prepare(expected)
-        verify_production_tools(profile, binding, session.schemas, synthetic=synthetic)
+        verify_production_tools(profile, binding, session.schemas, synthetic=synthetic,
+                                development=development)
         for case in cases:
             args = case["args"]
             check_arguments(contract, args, "contract")
@@ -152,7 +159,8 @@ def runtime_check(
         service.authorize(conn, token, "administer")
     if candidate_build is not None:
         check_candidate(service, profile_name, candidate_build)
-    with execution_slot(storage, synthetic=synthetic):
+    development = getattr(service, "development", False)
+    with execution_slot(storage, synthetic=synthetic, development=development):
         with storage.transaction() as (conn, state, _):
             actor = service.authorize(conn, token, "administer")
             if not state["paused"]:
@@ -274,13 +282,13 @@ def runtime_check(
                     keys.append(key)
                     if key not in contract_results:
                         if name == bundled.NAME:
-                            problem = bundled.probe(synthetic=synthetic)
+                            problem = bundled.probe(synthetic=synthetic, development=development)
                             if problem != "BROWSER_SANDBOX_UNAVAILABLE":
                                 browser = problem
                             contract_results[key] = browser is None
                         else:
                             contract_results[key] = bundled.probe_server(
-                                binding, storage, synthetic=synthetic
+                                binding, storage, synthetic=synthetic, development=development
                             )
                     continue
                 key = service.contract_key(binding, step)

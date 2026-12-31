@@ -21,6 +21,7 @@ from urllib.request import ProxyHandler, build_opener
 
 from . import __version__, bundled
 from .core import Diagnostic, parse_json
+from .defaults import DEFAULT_API_PORT
 
 BWRAP = "/usr/bin/bwrap"
 # Kernel settings that decide whether an unprivileged user may create the
@@ -273,7 +274,7 @@ def check_configuration(report, env):
     ]
     invalid = []
     ranges = {
-        "ORCHEO_PORT": ("8745", 1, 65535),
+        "ORCHEO_PORT": (str(DEFAULT_API_PORT), 1, 65535),
         "ORCHEO_RUN_TIMEOUT_SECONDS": ("600", 1, 3600),
         "ORCHEO_PAYLOAD_RETENTION_SECONDS": ("604800", 0, None),
     }
@@ -369,7 +370,7 @@ def check_public_access(report, env):
             f"{exc.data['setting']}: {exc.data['hint']}",
             invalid=[exc.data["setting"]],
         )
-    port = env.get("ORCHEO_PORT", "8745")
+    port = env.get("ORCHEO_PORT", str(DEFAULT_API_PORT))
     raw = env.get("ORCHEO_PUBLIC_URL", f"http://localhost:{port}")
     try:
         origin = public_origin(raw)
@@ -1093,7 +1094,7 @@ def check_recipes(report, service, conn):
 
 def check_port(report, env, timeout=2):
     try:
-        port = int(env.get("ORCHEO_PORT", "8745"))
+        port = int(env.get("ORCHEO_PORT", DEFAULT_API_PORT))
         if not 0 < port < 65536:
             raise ValueError
     except ValueError:

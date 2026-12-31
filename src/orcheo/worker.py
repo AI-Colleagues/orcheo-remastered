@@ -82,7 +82,7 @@ def cgroup_clear(path, *, allow_self=False):
 
 
 @contextmanager
-def execution_slot(storage, *, synthetic=False):
+def execution_slot(storage, *, synthetic=False, development=False):
     import json
     from .core import canonical
 
@@ -94,9 +94,10 @@ def execution_slot(storage, *, synthetic=False):
         except BlockingIOError:
             raise conflict("WORKER_SLOT_HELD") from None
         marker = storage.directory / f"{storage.workspace}.worker-active"
-        group = None if synthetic else current_cgroup()
+        local = synthetic or development
+        group = None if local else current_cgroup()
         try:
-            if not synthetic and (
+            if not local and (
                 group is None or not cgroup_clear(group, allow_self=True)
             ):
                 raise conflict("WORKER_CLEANUP_UNCONFIRMED")
@@ -105,7 +106,7 @@ def execution_slot(storage, *, synthetic=False):
                     old = json.loads(marker.read_text())
                 except (OSError, ValueError):
                     raise conflict("WORKER_CLEANUP_UNCONFIRMED") from None
-                if synthetic or not cgroup_clear(
+                if local or not cgroup_clear(
                     old.get("group"), allow_self=old.get("group") == group
                 ):
                     raise conflict("WORKER_CLEANUP_UNCONFIRMED")
@@ -123,7 +124,7 @@ def execution_slot(storage, *, synthetic=False):
             try:
                 yield
             finally:
-                if synthetic or cgroup_clear(group, allow_self=True):
+                if local or cgroup_clear(group, allow_self=True):
                     marker.unlink(missing_ok=True)
                     directory = os.open(storage.directory, os.O_RDONLY)
                     try:
@@ -206,6 +207,7 @@ class LiveExecutor(Executor):
                 if bundled.is_builtin(binding):
                     command, env = bundled.launch_server(
                         binding, self.service.storage, synthetic=self.worker.synthetic,
+                        development=self.worker.development,
                         credential=local_secret,
                     )
                     timeout = bundled.TIMEOUT if binding["package"] == "browser" else 120
@@ -213,7 +215,9 @@ class LiveExecutor(Executor):
                     profile = get_profile(self.service.profiles, binding.get("profile"))
                     if not profile:
                         raise conflict("SERVER_PROFILE_UNAVAILABLE")
-                    command, env = launch(profile, {**binding, "_resolvedSecret": local_secret}, synthetic=self.worker.synthetic)
+                    command, env = launch(profile, {**binding, "_resolvedSecret": local_secret},
+                                          synthetic=self.worker.synthetic,
+                                          development=self.worker.development)
                     timeout = profile.get("timeout", 30)
                 session = StdioSession(command, env, timeout,
                                        lifetime=max(1, self.deadline - time.monotonic()),
@@ -484,12 +488,14 @@ class Worker:
     def __init__(self, service, *, synthetic=False):
         self.service = service
         self.synthetic = synthetic
+        self.development = getattr(service, "development", False)
         self.session = None
         self.recovered = False
 
     @contextmanager
     def ownership(self):
-        with execution_slot(self.service.storage, synthetic=self.synthetic):
+        with execution_slot(self.service.storage, synthetic=self.synthetic,
+                            development=self.development):
             with self.service.storage.connect() as conn:
                 acquired = conn.execute(
                     "SELECT pg_try_advisory_lock(hashtextextended(%s,0)) AS held",

@@ -20,6 +20,7 @@ import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .core import Diagnostic, envelope
+from .defaults import DEFAULT_API_PORT
 
 
 RELEASES = Path("/opt")
@@ -66,7 +67,7 @@ def add_arguments(commands):
         "--state-dir", default=DEFAULT_STATE,
         help=f"State directory (default {DEFAULT_STATE})",
     )
-    install.add_argument("--public-url", default="http://localhost:8745")
+    install.add_argument("--public-url", default=f"http://localhost:{DEFAULT_API_PORT}")
     upgrade = commands.add_parser("upgrade", help="Deploy the latest main revision")
     upgrade.add_argument("--source", help="Git checkout, needed when adopting an installation")
     upgrade.add_argument("--resume", action="store_true", help="Continue the recorded upgrade after operator recovery")
@@ -1109,6 +1110,7 @@ def execute_locked(args):
         values = {
             "ORCHEO_DSN": url, "PGPASSWORD": password,
             "ORCHEO_STATE_DIR": str(state), "ORCHEO_PUBLIC_URL": args.public_url.rstrip("/"),
+            "ORCHEO_PORT": str(DEFAULT_API_PORT),
             "ORCHEO_PAYLOAD_KEY": base64.urlsafe_b64encode(os.urandom(32)).decode(),
             "ORCHEO_CREDENTIAL_KEY": base64.urlsafe_b64encode(os.urandom(32)).decode(),
             "ORCHEO_TOKEN": secrets.token_urlsafe(32),
@@ -1205,7 +1207,8 @@ def execute_locked(args):
         sync_directory(INSTALL_JOURNAL.parent)
     return {"release": revision, "changed": True, **(
         {"backup": backup_path} if not installing else {"nextSteps": [
-            "For local access: ssh -L 8745:127.0.0.1:8745 USER@HOST, then open http://localhost:8745/ui/",
+            f"For local access: ssh -L {DEFAULT_API_PORT}:127.0.0.1:{DEFAULT_API_PORT} USER@HOST, "
+            f"then open http://localhost:{DEFAULT_API_PORT}/ui/",
             "For public access: open the configured HTTPS public URL followed by /ui/.",
             "Retrieve ORCHEO_TOKEN from the protected configuration using your privileged "
             "secret management process; enter it in the console sign-in form.",

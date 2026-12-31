@@ -475,7 +475,7 @@ def test_public_access_reports_the_address_and_limits_in_force():
     assert (plain["status"], plain["code"]) == ("fail", "SERVICE_CONFIGURATION_REQUIRED")
     assert invalid["detail"] == {"invalid": ["ORCHEO_MAX_STREAMS"]}
     assert local["status"] == "pass"
-    assert local["detail"]["publicUrl"] == "http://localhost:8745"
+    assert local["detail"]["publicUrl"] == "http://localhost:5230"
 
 
 def test_the_bundled_browser_is_started_in_its_sandbox(monkeypatch):

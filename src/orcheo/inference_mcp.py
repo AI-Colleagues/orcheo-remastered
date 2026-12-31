@@ -278,7 +278,7 @@ def fixture_value(schema):
 
 
 URL_START = re.compile(r"https?://", re.IGNORECASE)
-URL_DELIMITERS = frozenset('<>"\'`')
+URL_DELIMITERS = frozenset('<>"`')
 URL_BRACKETS = {"(": ")", "[": "]", "{": "}"}
 
 
@@ -302,6 +302,10 @@ def source_urls(text):
         # Sentence punctuation is ambiguous at the end of a URL. Ignore it
         # consistently in source and output, while keeping internal punctuation.
         url = text[match.start():end].rstrip(".,;:!?")
+        # Apostrophes are valid URI characters. Treat a final apostrophe as
+        # quotation punctuation only when the URL immediately follows one.
+        if match.start() and text[match.start() - 1] == "'" and url.endswith("'"):
+            url = url[:-1]
         if len(url) > match.end() - match.start():
             yield url
         pos = max(end, match.end())

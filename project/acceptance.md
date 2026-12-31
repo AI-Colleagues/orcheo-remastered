@@ -654,3 +654,8 @@ URL regression tests cover nested strings and keys, Markdown links, multiple
 URLs, balanced brackets, sentence punctuation, and invented or changed URLs.
 The extraction test uses a synthetic provider and confirms no URL fetch is
 made. Run `uv run --locked pytest -q tests/test_inference_mcp.py`.
+
+Additional synthetic cases verify apostrophes in URL paths and queries,
+including quoted prose and Markdown, and reject altered suffixes. The focused
+inference, binding, diagnostic and MCP suite passed 95 tests, along with nine
+LangGraph semantics checks and Ruff F/E9.

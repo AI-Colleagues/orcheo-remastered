@@ -218,6 +218,32 @@ def test_extraction_rejects_urls_absent_from_source(value):
         inf.check_source_urls(value, "Original https://example.org/original.")
 
 
+@pytest.mark.parametrize("url", [
+    "https://example.org/image?name=O'Reilly",
+    "https://example.org/O'Reilly/image.png",
+])
+@pytest.mark.parametrize("wrap", ["{}", "'{}'", '"{}"', "[image]({})", "<{}>", "`{}`"])
+def test_extraction_preserves_apostrophes_in_urls(url, wrap):
+    inf.check_source_urls({"image": url}, f"See {wrap.format(url)}.")
+    inf.check_source_urls(wrap.format(url), url)
+
+
+@pytest.mark.parametrize("value", [
+    "https://example.org/image?name=O'Reilly",
+    "![image](https://example.org/image?name=O'Reilly)",
+    "'https://example.org/image?name=O'Reilly'",
+    "https://example.org/image?name=O'",
+])
+def test_extraction_rejects_apostrophe_url_extensions(value):
+    with pytest.raises(inf.InferenceError, match="PROVIDER_RESPONSE_INVALID"):
+        inf.check_source_urls(value, "Original https://example.org/image?name=O.")
+
+
+def test_extraction_rejects_changed_apostrophe_url():
+    with pytest.raises(inf.InferenceError, match="PROVIDER_RESPONSE_INVALID"):
+        inf.check_source_urls("https://example.org/image?name=O", "https://example.org/image?name=O'Reilly")
+
+
 def test_extraction_rejects_invented_markdown_url_without_fetching():
     api = FakeAPI([response({"title": "![image](https://invented.example/a.png)", "image": None})])
     with pytest.raises(inf.InferenceError, match="PROVIDER_RESPONSE_INVALID"):

@@ -46,6 +46,9 @@ def bind(service, records, secret_id):
 
 
 def test_invalid_local_profiles_are_rejected_and_legacy_rows_remain_listable(tmp_path):
+    from orcheo.doctor import Report, check_connections
+    from orcheo.compatibility import check_contract
+
     service, records, _ = setup(tmp_path)
     for profile in (None, 42, False, [], ["sample"], {}, {"name": "sample"}):
         invalid = {**records[1], "profile": profile}
@@ -66,6 +69,14 @@ def test_invalid_local_profiles_are_rejected_and_legacy_rows_remain_listable(tmp
             assert "secretId" not in view and "secretBindable" not in view
         with pytest.raises(Diagnostic, match="INVALID_CONNECTION_CONFIG"):
             service.bind_connection_secret(TOKEN, record["id"], "secret_" + "0" * 32, True)
+        with service.storage.transaction() as (conn, _, _):
+            report = Report()
+            check_connections(report, {"ORCHEO_PROFILES": "synthetic"}, service.profiles,
+                              conn, service.workspace)
+        check = next(c for c in report.checks if c.get("code") == "SERVER_PROFILE_MISSING")
+        assert "profile" not in check.get("detail", {})
+        assert service.build_identity(record)["launchDigest"] is None
+        assert not check_contract(service, record, {"tool": "sample.get_latest_release"}, {})
 
 
 def test_doctor_reports_unreadable_workspace_secrets_separately(tmp_path):

@@ -17,6 +17,11 @@ from .schemas import first_error
 PROTOCOL = "2025-11-25"
 
 
+def get_profile(profiles, name):
+    """Legacy connection records may contain non-string profile names."""
+    return profiles.get(name) if isinstance(name, str) else None
+
+
 def fingerprint(tool):
     return digest(
         {

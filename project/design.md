@@ -3698,6 +3698,8 @@ credential-free fixture commands.
 Local connection configurations require a string profile name. Listings of
 legacy records with malformed profile names omit secret binding controls;
 binding such records requires correcting the connection configuration first.
+Doctor reports these records as missing profiles without echoing their values;
+execution and compatibility checks cannot use them.
 
 The runtime check reports non-head revisions with obsolete connection policy
 versions under `superseded`. These versions are never reused, so those revisions

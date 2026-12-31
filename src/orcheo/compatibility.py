@@ -7,7 +7,7 @@ import asyncio
 from . import bundled
 from .compiler import flat_steps
 from .core import Diagnostic, canonical, conflict, digest
-from .mcp import StdioSession, build_digest, launch, verify_production_tools
+from .mcp import StdioSession, build_digest, get_profile, launch, verify_production_tools
 from .runtime import check_arguments, check_result, test_fixtures
 from .worker import execution_slot
 
@@ -15,7 +15,7 @@ from .worker import execution_slot
 def check_candidate(service, profile_name, candidate_build):
     """Refuse a build that this process's profiles don't make. They are the
     ones it read when it started, so every contract test would fail."""
-    profile = service.profiles.get(profile_name)
+    profile = get_profile(service.profiles, profile_name)
     if not profile:
         code = "SERVER_PROFILE_MISSING"
     elif build_digest(profile) != candidate_build:
@@ -48,7 +48,7 @@ def binding_contracts(catalog, tool, fingerprint):
 
 
 def check_contract(service, binding, step, contract, *, synthetic=False):
-    profile = service.profiles.get(binding["profile"])
+    profile = get_profile(service.profiles, binding.get("profile"))
     if not profile:
         return False
     cases = profile.get("contractTests", {}).get(step["tool"], [])

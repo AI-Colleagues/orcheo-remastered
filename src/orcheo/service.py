@@ -60,6 +60,7 @@ from .events import (
 from .reminders import Reminders
 from .mail_arrivals import MailArrivals
 from .workspace_secrets import WorkspaceSecrets
+from .mcp import get_profile
 from .remotes import Remotes, is_remote, safe_remote
 from .runtime import test_fixtures
 from .schemas import caller_checks
@@ -655,6 +656,8 @@ class Service:
             return self.remote_pin(conn, catalog, selector, alias, binding)
         if binding.get("package") == "github":
             raise conflict("PIN_CONFLICT", connectionId=binding["id"])
+        if not bundled.is_builtin(binding) and not isinstance(binding.get("profile"), str):
+            raise conflict("SERVER_PROFILE_MISSING", connectionId=binding["id"])
         manifest, contract = catalog.resolve(selector["tool"], selector.get("version"))
         if bundled.is_builtin(binding) and (
             manifest["version"] != bundled.VERSION or contract["effect"] != "write"
@@ -1047,10 +1050,11 @@ class Service:
         if bundled.is_builtin(binding):
             # The runtime identifier covers its code and dependencies.
             return {"builtin": binding["package"]}
-        profile = self.profiles.get(binding["profile"])
+        name = binding.get("profile")
+        profile = get_profile(self.profiles, name)
         return {
             "build": binding["build"],
-            "profile": binding["profile"],
+            "profile": name if isinstance(name, str) else None,
             "launchDigest": digest(profile) if profile is not None else None,
         }
 

@@ -906,7 +906,7 @@ def check_connections(report, env, profiles, conn, workspace):
     """Each enabled connection's approved build is the installed one and its
     credential is set: otherwise a run is accepted and then fails."""
     from .catalog import Catalog
-    from .mcp import build_digest
+    from .mcp import build_digest, get_profile
 
     packaged = Catalog().manifests
     for row in conn.execute(
@@ -977,14 +977,15 @@ def check_connections(report, env, profiles, conn, workspace):
             local.append(row["alias"] or record.get("alias") or record["id"])
             report.skip(name, "no profile file" if unset else "profile file unreadable")
             continue
-        profile = profiles.get(record.get("profile"))
+        profile_name = record.get("profile")
+        profile = get_profile(profiles, profile_name)
         if profile is None:
             report.add(
                 name,
                 "fail",
                 "SERVER_PROFILE_MISSING",
                 "Add the connection's profile to ORCHEO_PROFILES.",
-                profile=record.get("profile"),
+                **({"profile": profile_name} if isinstance(profile_name, str) else {}),
             )
             continue
         try:

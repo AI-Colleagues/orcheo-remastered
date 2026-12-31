@@ -14,7 +14,7 @@ from . import bundled, github_pr, mailbox_integration, stalwart
 from .background import TRIGGER_ELIGIBLE
 from .compiler import flat_steps, graph_path, invocation_key, invocation_path, write_limits
 from .core import Diagnostic, conflict
-from .mcp import StdioSession, launch
+from .mcp import StdioSession, get_profile, launch
 from .remote import CallNotSent
 from .runtime import Executor, check_result, execute
 from .service import now
@@ -207,7 +207,7 @@ class LiveExecutor(Executor):
                     command, env = bundled.launch(synthetic=self.worker.synthetic)
                     timeout = bundled.TIMEOUT
                 else:
-                    profile = self.service.profiles.get(binding["profile"])
+                    profile = get_profile(self.service.profiles, binding.get("profile"))
                     if not profile:
                         raise conflict("SERVER_PROFILE_UNAVAILABLE")
                     command, env = launch(profile, {**binding, "_resolvedSecret": local_secret}, synthetic=self.worker.synthetic)

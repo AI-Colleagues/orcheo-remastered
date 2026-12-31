@@ -403,6 +403,7 @@ export const api = {
     request("POST", "/runtime/check", { timeout: 15 * 60_000, ...options, body: {} }),
   packages: (options) => request("GET", "/packages", options),
   connections: (options) => request("GET", "/connections", options),
+  bindConnectionSecret: (id, body, options) => request("POST", `/connections/${segment(id)}/secret`, { ...options, body }),
   probeRemote: (url, options) => request("POST", "/connections/remote/probe", { ...options, body: { url } }),
   addStalwart: (body, options) => request("POST", "/connections/stalwart", { ...options, body }),
   confirmStalwart: (body, options) => request("POST", "/connections/stalwart/confirm", { ...options, body }),

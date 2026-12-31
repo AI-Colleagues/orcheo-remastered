@@ -1094,7 +1094,8 @@ loopback port in `ORCHEO_PORT`, 8745 by default, which `orcheo serve` binds.
 
 | API operation | Responsibility |
 | --- | --- |
-| `GET /connections` | List accessible aliases, connection IDs, package IDs, capabilities and, for a remote connection, its URL and whether it needs sign-in. Omit credential references, sign-in tokens and launch settings. |
+| `GET /connections` | List accessible aliases, connection IDs, package IDs, capabilities and, for a remote connection, its URL and whether it needs sign-in. Administrators with read access also see the workspace secret ID and migration status for credentialed local connections. Omit secret values, legacy references, sign-in tokens and launch settings. |
+| `POST /connections/{connection}/secret` | With administer access, bind or rebind an active workspace secret to an existing reviewed credentialed local connection. Accept `secretId`, `dryRun` and `acceptImpact`. Use the connection apply impact review and policy version rules. Other connection settings cannot be changed here. |
 | `GET /connections/{connection}/tools` | With read access, list a remote connection's recorded tools, their effects and pinned revisions. |
 | `POST /connections/remote/probe`, `POST /connections/remote` | With administer access, check a remote server or add it. Adding with a static token requires a person. |
 | `PATCH /connections/{connection}`, `POST /connections/{connection}/refresh`, `POST /connections/{connection}/disconnect` | With administer access, update a remote connection, refresh its tools or disconnect it. |

@@ -230,3 +230,44 @@ def test_revocation_after_prepare_prevents_dispatch(tmp_path, monkeypatch):
     assert result["state"] == "failed"
     assert not (exports / "attempts").exists()
     assert VALUE not in json.dumps(result)
+
+
+def test_admin_console_binding_migrates_and_rebinds_reviewed_connection(tmp_path):
+    service, records, _ = setup(tmp_path / "one")
+    other, _, _ = setup(tmp_path / "two")
+    first = publish(service)
+    cid = records[0]["id"]
+    with service.storage.transaction(write=True) as (conn, _, _):
+        record = service.connection(conn, cid)
+        record["credentialRef"] = "LEGACY_ENVIRONMENT_REFERENCE"
+        conn.execute("UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
+                     (Jsonb(record), service.workspace, cid))
+    sid = api(service, "POST", "/workspace/secrets", {"name": "sample", "value": VALUE})["id"]
+    foreign = api(other, "POST", "/workspace/secrets", {"name": "other", "value": ROTATED})["id"]
+    path = "/connections/" + cid + "/secret"
+    reader = api(service, "GET", "/connections", token=READER)
+    assert all("secretId" not in item and "secretBindable" not in item for item in reader)
+    view = next(item for item in api(service, "GET", "/connections") if item["id"] == cid)
+    assert view["secretBindable"] and view["secretMigrationRequired"] and view["secretId"] is None
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        api(service, "POST", path, {"secretId": sid, "dryRun": True}, READER)
+    with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNAVAILABLE"):
+        api(service, "POST", path, {"secretId": foreign, "dryRun": True})
+    with pytest.raises(ValueError):
+        api(service, "POST", path, {"secretId": sid, "profile": "other"})
+    preview = api(service, "POST", path, {"secretId": sid, "dryRun": True})
+    assert first["revision"] in [r["revision"] for r in preview["blocked"]]
+    with pytest.raises(Diagnostic, match="IMPACT_ACCEPTANCE_REQUIRED"):
+        api(service, "POST", path, {"secretId": sid})
+    api(service, "POST", path, {"secretId": sid, "acceptImpact": preview["impactDigest"]})
+    view = next(item for item in api(service, "GET", "/connections") if item["id"] == cid)
+    assert view["secretId"] == sid and not view["secretMigrationRequired"]
+    assert view["policyVersion"] != record["policyVersion"]
+    replacement = api(service, "POST", "/workspace/secrets", {"name": "replacement", "value": ROTATED})["id"]
+    api(service, "DELETE", "/workspace/secrets/" + sid)
+    preview = api(service, "POST", path, {"secretId": replacement, "dryRun": True})
+    api(service, "POST", path, {"secretId": replacement, "acceptImpact": preview["impactDigest"]})
+    with service.storage.transaction() as (conn, _, _):
+        updated = service.connection(conn, cid)
+        assert service.workspace_secrets.resolve(conn, updated) == ROTATED
+        assert updated["profile"] == record["profile"] and updated["build"] == record["build"]

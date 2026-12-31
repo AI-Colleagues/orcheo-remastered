@@ -3394,8 +3394,8 @@ def test_publish_and_run(tmp_path, monkeypatch):
     waits = []
 
     class Session(worker.StdioSession):
-        def __init__(self, command, env, timeout=30, lifetime=600):
-            super().__init__(command, env, timeout, lifetime)
+        def __init__(self, command, env, timeout=30, lifetime=600, *, defer_initialize=False):
+            super().__init__(command, env, timeout, lifetime, defer_initialize=defer_initialize)
             waits.append(self.timeout)
 
     monkeypatch.setattr(worker, "StdioSession", Session)

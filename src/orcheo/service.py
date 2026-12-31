@@ -421,7 +421,10 @@ class Service:
 
     def connections(self, token):
         with self.storage.transaction() as (conn, _, _):
-            self.authorize(conn, token, "read")
+            grant = self.caller(conn, token)
+            if "read" not in grant["permissions"]:
+                raise PermissionDenied
+            admin = "administer" in grant["permissions"]
             statuses = self.remotes.statuses(conn)
             result = []
             for alias, id in sorted(self.aliases(conn).items()):
@@ -429,7 +432,12 @@ class Service:
                 if is_remote(record):
                     result.append({**self.remotes.view(conn, record, statuses), "alias": alias})
                 else:
-                    result.append({"alias": alias, **safe_connection(record)})
+                    view = {"alias": alias, **safe_connection(record)}
+                    profile = self.profiles.get(record.get("profile"), {})
+                    if admin and not bundled.is_builtin(record) and profile.get("credentialEnv"):
+                        view.update(secretBindable=True, secretId=record.get("secretId"),
+                                    secretMigrationRequired=bool(record.get("credentialRef")))
+                    result.append(view)
             return result
 
     def head(self, conn, recipe):
@@ -1713,7 +1721,29 @@ class Service:
             (self.workspace, actor, grant_token, grant_token),
         )
 
-    def connections_apply(self, token, records, dry_run, impact=None):
+    def bind_connection_secret(self, token, id, secret_id, dry_run, impact=None):
+        """Change only the credential binding of an already reviewed local connection."""
+        with self.storage.transaction(snapshot=True) as (conn, _, _):
+            self.authorize(conn, token, "administer")
+            record = self.connection(conn, id)
+            aliases = self.aliases(conn)
+            alias = next((name for name, value in aliases.items() if value == id), None)
+            profile = self.profiles.get(record.get("profile"), {})
+            if (is_remote(record) or bundled.is_builtin(record) or record.get("removed")
+                    or not alias or not profile.get("credentialEnv")):
+                raise Diagnostic("INVALID_CONNECTION_CONFIG")
+            self.workspace_secrets.validate(conn, secret_id)
+            item = {key: record[key] for key in (
+                "id", "package", "profile", "build", "allowedTools", "contracts",
+                "policy", "enabled"
+            )}
+            item.update(alias=alias, secretId=secret_id)
+        # Recheck the snapshot under the write lock so a concurrent configuration
+        # change cannot be overwritten by this binding-only operation.
+        return self.connections_apply(token, [item], dry_run, impact,
+                                      expected=(id, record, alias))
+
+    def connections_apply(self, token, records, dry_run, impact=None, *, expected=None):
         if not isinstance(records, list) or not records:
             raise Diagnostic("INVALID_CONNECTION_CONFIG")
         with self.storage.transaction(write=not dry_run) as (conn, state, _):
@@ -1726,6 +1756,10 @@ class Service:
                 )
             }
             aliases = self.aliases(conn)
+            if expected is not None:
+                id, record, alias = expected
+                if current.get(id) != record or aliases.get(alias) != id:
+                    raise conflict("CONNECTION_UNAVAILABLE")
             changes, blocked = [], []
             ids, names = set(), set()
             declared = {}

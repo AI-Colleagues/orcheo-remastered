@@ -64,8 +64,10 @@ Discovery and compatibility also initialize and list the production command
 without network access or credentials and require its tool fingerprints to match
 the fixture command. Keep `--fixture` out of the production command.
 
-Create a workspace secret on the Workspace page and bind its ID to the
-connection. The profile passes it to the server as OPENAI_API_KEY. See
+Create a workspace secret on the Workspace page. For an existing reviewed
+inference connection, open Connections, choose **Bind secret**, select the
+secret and review the impact before applying. The profile passes it to the
+server as OPENAI_API_KEY. See
 [workspace-managed secrets](README.md#workspace-managed-local-connection-secrets).
 The server sends data
 to `https://api.openai.com`. Restrict outbound access according to the host's
@@ -81,7 +83,7 @@ orcheo packages apply inference-manifest.json --recommend --json
 orcheo connections new-id --json
 ```
 
-Use the returned build digest and tool fingerprints in a connection entry.
+For a new connection, use the returned build digest and tool fingerprints in a connection entry.
 Replace the placeholders with the values from discovery and the new ID.
 
 ```toml
@@ -98,7 +100,10 @@ contracts = { "inference.classify" = "REVIEWED_FINGERPRINT", "inference.extract_
 policy = {}
 ```
 
-Review the dry run before applying the connection. Pause execution and run
+Review the dry run before applying the connection. To replace a binding later,
+create a new secret and use **Bind secret** in Connections. Refresh and review
+affected workflow policy pins before publishing new revisions. Rotation of the
+same secret preserves its binding. Pause execution and run
 the runtime check as described in [Curate server builds](README.md#curate-server-builds).
 The profile's contract checks use synthetic data without network access.
 They do not establish model quality. Evaluate representative authorized data

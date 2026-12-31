@@ -320,6 +320,17 @@ def _remove_connection(call):
     )
 
 
+@API("POST", "/connections/{connection}/secret")
+def _bind_connection_secret(call):
+    body = only(call.body, {"secretId", "dryRun", "acceptImpact"})
+    if not isinstance(body.get("dryRun", False), bool):
+        raise ValueError("Invalid dryRun")
+    return call.service.bind_connection_secret(
+        call.token, call["connection"], body.get("secretId"),
+        body.get("dryRun", False), body.get("acceptImpact"),
+    )
+
+
 @API("POST", "/connections/{connection}/remote/remove")
 def _remove_remote_connection(call):
     body = only(call.body, {"dryRun", "acceptImpact"})

@@ -244,6 +244,28 @@ def test_extraction_rejects_changed_apostrophe_url():
         inf.check_source_urls("https://example.org/image?name=O", "https://example.org/image?name=O'Reilly")
 
 
+@pytest.mark.parametrize("punctuation", ["!", "?", ".", ";", ":", ",", "!?"])
+@pytest.mark.parametrize("wrap", ["[image]({})", "[image]( {} )", "<{}>", '"{}"', "'{}'", "`{}`", "{}"])
+def test_extraction_preserves_punctuation_at_explicit_url_boundaries(punctuation, wrap):
+    base = "https://example.org/a.png?key=one"
+    url = base + punctuation
+    source = wrap.format(url)
+    inf.check_source_urls({"image": url}, source)
+    inf.check_source_urls({"image": source}, url)
+    with pytest.raises(inf.InferenceError, match="PROVIDER_RESPONSE_INVALID"):
+        inf.check_source_urls({"image": base}, source)
+    with pytest.raises(inf.InferenceError, match="PROVIDER_RESPONSE_INVALID"):
+        inf.check_source_urls({"image": source}, base)
+
+
+def test_extraction_preserves_markdown_url_punctuation_before_title():
+    url = "https://example.org/a_(b).png?key=one!"
+    source = f'[image]( {url} "title")'
+    inf.check_source_urls(url, source)
+    with pytest.raises(inf.InferenceError, match="PROVIDER_RESPONSE_INVALID"):
+        inf.check_source_urls(url[:-1], source)
+
+
 def test_extraction_rejects_invented_markdown_url_without_fetching():
     api = FakeAPI([response({"title": "![image](https://invented.example/a.png)", "image": None})])
     with pytest.raises(inf.InferenceError, match="PROVIDER_RESPONSE_INVALID"):

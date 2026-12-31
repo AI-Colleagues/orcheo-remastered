@@ -283,7 +283,7 @@ URL_BRACKETS = {"(": ")", "[": "]", "{": "}"}
 
 
 def source_urls(text):
-    """Find HTTP URLs in prose or Markdown, retaining balanced URL brackets."""
+    """Find HTTP URLs, preserving punctuation at explicit boundaries."""
     pos = 0
     while match := URL_START.search(text, pos):
         end = match.end()
@@ -299,13 +299,25 @@ def source_urls(text):
                     break
                 closing.pop()
             end += 1
-        # Sentence punctuation is ambiguous at the end of a URL. Ignore it
-        # consistently in source and output, while keeping internal punctuation.
-        url = text[match.start():end].rstrip(".,;:!?")
-        # Apostrophes are valid URI characters. Treat a final apostrophe as
-        # quotation punctuation only when the URL immediately follows one.
-        if match.start() and text[match.start() - 1] == "'" and url.endswith("'"):
-            url = url[:-1]
+        url = text[match.start():end]
+        before = text[match.start() - 1] if match.start() else ""
+        after = text[end] if end < len(text) else ""
+        left = match.start() - 1
+        while left >= 0 and text[left].isspace():
+            left -= 1
+        explicit = (not before or (left >= 0 and text[left] in '([{<"`')
+                    or after in (")", "]", "}", ">", '"', "`"))
+        # Apostrophes are valid URI characters. Remove a closing quote only
+        # when there is an opening quote immediately before the URL.
+        if before == "'":
+            quoted = url.rstrip(".,;:!?")
+            if quoted.endswith("'"):
+                url = quoted[:-1]
+                explicit = True
+        # Only unquoted prose has ambiguous sentence punctuation. Keep exact
+        # text for standalone URLs and explicitly delimited links.
+        if not explicit:
+            url = url.rstrip(".,;:!?")
         if len(url) > match.end() - match.start():
             yield url
         pos = max(end, match.end())

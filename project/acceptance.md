@@ -659,3 +659,6 @@ Additional synthetic cases verify apostrophes in URL paths and queries,
 including quoted prose and Markdown, and reject altered suffixes. The focused
 inference, binding, diagnostic and MCP suite passed 95 tests, along with nine
 LangGraph semantics checks and Ruff F/E9.
+
+Further synthetic regression cases preserve trailing punctuation in standalone
+URLs, Markdown links, angle brackets and quotes, and reject changed queries.

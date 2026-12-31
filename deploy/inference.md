@@ -22,11 +22,13 @@ supported. Supported schema fields are
 its properties and set `additionalProperties` to false. Use nullable types
 for optional values. References and other schema keywords are rejected.
 HTTP and HTTPS URLs anywhere in the returned JSON, including Markdown and
-nested fields, must occur in the source text. The check ignores trailing
-sentence punctuation and retains balanced brackets and internal apostrophes.
+nested fields, must occur in the source text. The check retains balanced
+brackets, internal apostrophes and trailing punctuation in standalone URLs and
+explicitly delimited links. In unquoted prose it ignores trailing sentence
+punctuation, which may be part of the URL.
 A final apostrophe is treated as a closing quote when the URL immediately
 follows a single quote. This lexical convention can be ambiguous for URLs
-ending in punctuation. It compares URL text
+ending in punctuation or quotes. It compares URL text
 without normalizing hosts, paths or query strings. Other schemes and linked
 resource contents are outside this check. The server does not download or
 rehost images.

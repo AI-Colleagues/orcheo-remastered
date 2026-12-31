@@ -3124,10 +3124,12 @@ be an object without `anyOf`. Nested `anyOf` is supported. Objects must
 declare all properties as required and disallow additional properties.
 Returned data is validated locally. HTTP and HTTPS URLs anywhere in extracted
 JSON strings, including Markdown and nested fields, must occur in the source.
-The URL scanner retains balanced brackets and internal apostrophes and ignores
-trailing sentence punctuation. A final apostrophe immediately following a URL
-that starts after a single quote is treated as a closing quote. Punctuation at
-URL boundaries is therefore ambiguous. It compares the resulting URL text exactly, without normalizing
+The URL scanner retains balanced brackets, internal apostrophes and trailing
+punctuation in standalone URLs and explicitly delimited links. A final
+apostrophe immediately following a URL that starts after a single quote is
+treated as a closing quote. In unquoted prose the scanner ignores trailing
+sentence punctuation, which can be ambiguous when it is part of the URL. It
+compares the resulting URL text exactly, without normalizing
 hosts, paths or query strings. It is a lexical check and does not validate
 other schemes or the contents of linked resources. The server does not fetch
 or rehost images.

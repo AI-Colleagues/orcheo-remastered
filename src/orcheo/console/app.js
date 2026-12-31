@@ -203,21 +203,31 @@ function redirectToSignIn(path, message) {
 }
 
 async function loadStatus() {
+  const identity = sessionIdentity();
   try {
-    state.status = await api.workspace();
+    const status = await api.workspace();
+    if (sessionIdentity() !== identity) return false;
+    state.status = status;
     return true;
   } catch (error) {
-    handleSessionError(error);
+    if (!isCurrentStatusError(identity, error)) return false;
+    handleSessionError(error, identity);
     return false;
   }
 }
 
-function handleSessionError(error) {
+function isCurrentStatusError(identity, error) {
+  const current = sessionIdentity();
+  // A refused refresh clears its own session before reporting ACCESS_DENIED.
+  return current === identity || (current === null && error.code === "ACCESS_DENIED");
+}
+
+function handleSessionError(error, identity) {
   if (error.code === "ACCESS_DENIED") {
     // Signing in again returns to this page. A second refused request finds
     // the sign-in page already there, holding the link.
     const { path, query } = parseHash();
-    signOut("Your token is no longer accepted. Sign in again.", path === "/signin" ? query.get("next") : currentRoute());
+    signOut("Your token is no longer accepted. Sign in again.", path === "/signin" ? query.get("next") : currentRoute(), identity);
     return;
   }
   destroyShell();
@@ -238,13 +248,17 @@ function handleSessionError(error) {
 }
 
 async function refreshStatus() {
+  const identity = sessionIdentity();
   try {
-    state.status = await api.workspace();
+    const status = await api.workspace();
+    if (sessionIdentity() !== identity) return state.status;
+    state.status = status;
     updateShellStatus();
   } catch (error) {
+    if (!isCurrentStatusError(identity, error)) return state.status;
     if (error.code === "ACCESS_DENIED" || error.code === "HISTORY_UNVERIFIED") {
       teardownPage();
-      handleSessionError(error);
+      handleSessionError(error, identity);
     }
   }
   return state.status;
@@ -258,10 +272,9 @@ function signedOut(message, next = null) {
   redirectToSignIn(next, message);
 }
 
-async function signOut(message, next = null) {
-  const identity = sessionIdentity();
+async function signOut(message, next = null, identity = sessionIdentity()) {
   try {
-    await signOutSession();
+    await signOutSession(identity);
   } catch {
     message = "Signed out in this browser. Server sign-out could not be confirmed.";
   }

@@ -247,6 +247,58 @@ def test_denied_write_never_retries_as_a_different_identity(tmp_path):
                       "token": "new-access"}
 
 
+def test_denied_grant_request_cannot_sign_out_replacement(tmp_path):
+    result = run_page(tmp_path, SETUP + """
+    first.setToken("old-grant");
+    let resume, started;
+    const ready = new Promise(resolve => started = resolve);
+    globalThis.fetch = async () => {
+      started();
+      await new Promise(resolve => resume = resolve);
+      return denied();
+    };
+    const pending = first.request("GET", "/workspace").catch(e => e.code);
+    await ready;
+    second.setToken("new-grant");
+    resume();
+    report({ code: await pending, token: second.getToken() });
+    """)
+    assert result == {"code": "ABORTED", "token": "new-grant"}
+
+
+def test_denied_retry_cannot_sign_out_replacement(tmp_path):
+    result = run_page(tmp_path, SETUP + """
+    let resume, started, attempts = 0;
+    const ready = new Promise(resolve => started = resolve);
+    const original = globalThis.fetch;
+    globalThis.fetch = async (url, options) => {
+      if (url.pathname.endsWith("/workspace")) {
+        if (++attempts === 1) return denied();
+        started();
+        await new Promise(resolve => resume = resolve);
+        return denied();
+      }
+      return original(url, options);
+    };
+    const pending = first.request("GET", "/workspace").catch(e => e.code);
+    await ready;
+    second.setSession(tokens("new-access", "new-refresh"), "new-session");
+    resume();
+    report({ code: await pending, token: second.getToken(), attempts, rotations });
+    """)
+    assert result == {"code": "ABORTED", "token": "new-access", "attempts": 2, "rotations": 1}
+
+
+def test_signout_bound_to_old_identity_keeps_replacement(tmp_path):
+    result = run_page(tmp_path, SETUP + """
+    const identity = first.sessionIdentity();
+    second.setSession(tokens("new-access", "new-refresh"), "new-session");
+    await first.signOutSession(identity);
+    report({ token: second.getToken(), calls: calls.length });
+    """)
+    assert result == {"token": "new-access", "calls": 0}
+
+
 def test_queued_proactive_renewal_never_uses_a_different_identity(tmp_path):
     result = run_page(tmp_path, SETUP + """
     let release, started;

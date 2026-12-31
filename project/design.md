@@ -1125,6 +1125,8 @@ records migration or an explicit sign-in or sign-out, so a later tab cannot
 restore stale credentials after sign-out. Run inputs remain tab-local and are
 bound to an opaque sign-in identity, including for grant tokens. Older tab-local
 input records are discarded on startup because they may contain a token.
+Requests and status updates discard both successful and failed responses when
+the sign-in identity changes, so an earlier denial cannot sign out a new user.
 It hosts the
 consent page for agents and lists and disconnects connected agents. It inspects workflows, revisions,
 runs, the catalog and connections. It submits runs after their write steps

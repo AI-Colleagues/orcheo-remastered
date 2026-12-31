@@ -199,8 +199,7 @@ export function clearRememberedInputs() {
 
 // Clear the shared credentials under the same lock as renewal. If a refresh
 // response was lost, either its proposed refresh or its old refresh is current.
-export async function signOutSession() {
-  const identity = sessionIdentity();
+export async function signOutSession(identity = sessionIdentity()) {
   const finish = async () => {
     if (sessionIdentity() !== identity) return;
     const session = readSession();
@@ -295,9 +294,12 @@ export async function request(method, path, options = {}) {
   }
   if (sessionIdentity() !== identity) throw new ApiError("ABORTED");
   const sendBound = async (access) => {
-    const data = await send(method, path, { ...options, token: access });
-    if (sessionIdentity() !== identity) throw new ApiError("ABORTED");
-    return data;
+    try {
+      return await send(method, path, { ...options, token: access });
+    } finally {
+      // Errors from an earlier sign-in must not affect its replacement either.
+      if (sessionIdentity() !== identity) throw new ApiError("ABORTED");
+    }
   };
   try {
     return await sendBound(token);

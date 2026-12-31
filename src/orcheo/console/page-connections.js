@@ -46,13 +46,14 @@ export function mount(root, ctx) {
       actions: [
         button("Refresh", { size: "sm", iconName: "refresh", onClick: () => load() }),
         admin ? button("Connect Stalwart", { size: "sm", onClick: () => openStalwart() }) : null,
+        admin ? button("Add local server", { size: "sm", onClick: () => openLocalAdder() }) : null,
         admin ? button("Add remote server", { size: "sm", kind: "primary", iconName: "connections", onClick: () => openAdder() }) : null,
       ],
     }),
     callout(
       "info",
       null,
-      h("p", null, "Remote servers are added and signed in to here; a tool is a write unless the server marks it read-only. Local servers are set up from a reviewed file with ", h("code", null, "orcheo connections apply"), ". Administrators can bind workspace secrets to credentialed local connections here. A change that blocks published revisions needs its impact accepted."),
+      h("p", null, "Remote servers are added and signed in to here; a tool is a write unless the server marks it read-only. Local servers are registered on the host. Administrators can bind workspace secrets to credentialed local connections here. A change that blocks published revisions needs its impact accepted."),
     ),
     adder,
     body,
@@ -69,12 +70,11 @@ export function mount(root, ctx) {
         body,
         connections.length
           ? [
-              builtin.length ? h("h2", { class: "section-title" }, "Built into Orcheo") : null,
+              builtin.length || local.length ? h("h2", { class: "section-title" }, "Local servers") : null,
               builtin.length ? h("div", { class: "connection-grid" }, builtin.map((c) => localCard(c))) : null,
+              local.length ? h("div", { class: "connection-grid" }, local.map((c) => localCard(c))) : null,
               remote.length ? h("h2", { class: "section-title" }, "Remote servers") : null,
               remote.length ? h("div", { class: "connection-grid" }, remote.map((c) => remoteCard(c))) : null,
-              local.length ? h("h2", { class: "section-title" }, "Local servers") : null,
-              local.length ? h("div", { class: "connection-grid" }, local.map((c) => localCard(c))) : null,
             ]
           : card({ body: emptyState({ icon: "connections", title: "No connections yet", body: admin ? "Add a remote server, or apply reviewed local connections on the host." : "An administrator adds connections." }) }),
       );
@@ -103,6 +103,36 @@ export function mount(root, ctx) {
       actions: button("Cancel", { size: "sm", onClick: () => replace(adder) }),
       body: [field("Stalwart URL", issuer), submit, status],
     }));
+    adder.scrollIntoView({ block: "nearest" });
+  }
+
+  function openLocalAdder() {
+    const name = h("input", { class: "input mono", placeholder: "myserver" });
+    const executable = h("input", { class: "input mono", placeholder: "/opt/myserver/bin/server" });
+    const argumentsInput = h("textarea", { class: "input mono", rows: 3, placeholder: "One argument per line" });
+    const preview = h("div", { "aria-live": "polite" });
+    const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
+    function updatePreview() {
+      const packageName = name.value.trim();
+      const path = executable.value.trim();
+      if (!/^[a-z][a-z0-9_-]*$/.test(packageName) || !path.startsWith("/")) {
+        replace(preview, h("p", { class: "hint" }, "Enter a package name and an absolute executable path."));
+        return;
+      }
+      const argv = argumentsInput.value.split("\n").filter((part) => part.length);
+      const command = ["orcheo servers add", packageName, "--", quote(path), ...argv.map(quote)].join(" ");
+      replace(preview, h("code", null, command), copyButton(command, "Copy host command"));
+    }
+    for (const input of [name, executable, argumentsInput]) input.addEventListener("input", updatePreview);
+    replace(adder, card({
+      title: "Add a local server",
+      subtitle: "Run the command on the Orcheo host to discover and review tools. The host command requires an administrator grant and access to the profile file.",
+      actions: button("Cancel", { size: "sm", onClick: () => replace(adder) }),
+      body: [field("Package name", name), field("Executable path", executable),
+        field("Arguments", argumentsInput), preview,
+        h("p", { class: "hint" }, "Use the host CLI options for network access, credentials or additional artifacts. Refresh this page after registration.")],
+    }));
+    updatePreview();
     adder.scrollIntoView({ block: "nearest" });
   }
 

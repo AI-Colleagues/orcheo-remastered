@@ -1491,6 +1491,8 @@ visible. Rename, disconnect and remove are in the actions disclosure and
 retain their impact previews and confirmations. Both disclosures expose
 their expanded state and support keyboard navigation.
 
+The console groups built-in and configured local connections under **Local servers**.
+
 The connection view projects a direct Stalwart mailbox address only after a
 stored subject confirms enrollment. For legacy profiles it resolves the
 address from the validated workspace profile; a missing or changed profile
@@ -3391,6 +3393,29 @@ that introduces it.
 | `FIXTURE_OUTPUT_MISMATCH` | The outputs differ from `expectOutputs`, or the run didn't succeed. |
 
 ### Packages and connections
+
+Host administrators can use `orcheo servers add NAME -- COMMAND [ARG ...]` to
+discover a stdio server, review its tools and contract cases, and generate its
+profile, manifest and connection. The command uses the existing package and
+connection APIs and the paused runtime check. The console prepares this host
+command for copying. It never launches host commands through the API.
+Running services load new profile names from the trusted host file on first
+use and retain their startup or first use snapshot for existing names until
+restart. Registration preserves recovery files beside the profile file.
+The host command pauses dispatch, waits for running jobs, and stops the
+workspace's systemd worker when active so the runtime check can acquire the
+execution slot. It starts the worker after a successful check and resumes
+dispatch if it paused it. Administrators can read the active run count in
+workspace status.
+
+| Code | Meaning |
+| --- | --- |
+| `SERVER_REGISTRATION_INVALID` | Host registration needs a valid command, profile or review. |
+| `REGISTRATION_CANCELLED` | The operator declined registration. |
+| `SERVER_REGISTRATION_INCOMPLETE` | Registration stopped at the reported stage. Inspect the recovery files and workspace pause state. |
+| `WORKER_CONTROL_FAILED` | The host command could not stop or start the worker unit. |
+| `WORKER_ACTIVE_RUNS` | Running jobs did not finish within the registration wait. |
+| `SERVER_REGISTRATION_CHECK_FAILED` | The runtime check did not pass after registration. |
 
 | Code | Meaning |
 | --- | --- |

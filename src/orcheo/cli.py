@@ -186,6 +186,22 @@ AI agents can use the same authoring and operating steps as MCP tools:
     approve = sub(servers, "approve", "Test and approve a candidate server build")
     approve.add_argument("profile")
     approve.add_argument("--build", required=True)
+    add = sub(servers, "add", "Discover, review and register a host stdio server")
+    add.add_argument("name")
+    add.add_argument("--artifact", action="append", default=[],
+                     help="Absolute file or directory to include in the build (repeatable)")
+    add.add_argument("--read-only-path", action="append", default=[],
+                     help="Additional absolute sandbox mount (repeatable)")
+    add.add_argument("--network", action="store_true", help="Allow the server host network")
+    add.add_argument("--test-command-json", help="JSON argv for a disposable offline test server")
+    add.add_argument("--credential-env", help="Environment variable used by the server for its secret")
+    add.add_argument("--secret-id", help="Existing workspace secret ID")
+    add.add_argument("--worker-unit", help="Systemd worker unit to stop and start for verification")
+    add.add_argument("--development", action="store_true",
+                     help="Discover without Linux confinement; requires a disposable test command")
+    add_review = add.add_mutually_exclusive_group()
+    add_review.add_argument("--review", help="Read reviewed tool selections and cases from a JSON file")
+    add_review.add_argument("--preview", action="store_true", help="Show discovered tools without registering")
     workspace = sub(
         commands, "workspace", "Execution history administration"
     ).add_subparsers(dest="operation", required=True)
@@ -463,11 +479,10 @@ def local_service(workspace=None):
     from .storage import Storage
 
     try:
-        profiles = (
-            load_config(os.environ["ORCHEO_PROFILES"])["profiles"]
-            if "ORCHEO_PROFILES" in os.environ
-            else {}
-        )
+        from .profile_store import ProfileStore, read_profiles
+
+        profile_path = os.environ.get("ORCHEO_PROFILES")
+        profiles = ProfileStore(profile_path, read_profiles(profile_path)) if profile_path else {}
         storage = Storage(
             os.environ["ORCHEO_DSN"],
             workspace or os.environ.get("ORCHEO_WORKSPACE", "default"),
@@ -567,6 +582,10 @@ def command(args):
             0 if result["contractTestsPassed"] and not result["blocked"] else 3,
         )
     if name == "servers":
+        if args.operation == "add":
+            from .server_registration import add_server
+
+            return add_server(args, api), [], 0
         if args.operation == "discover":
             from .mcp import (StdioSession, build_digest, fingerprint, launch, PROTOCOL,
                               verify_production_tools)
@@ -716,9 +735,16 @@ def command(args):
 
 
 def main():
-    argv = [arg for arg in sys.argv[1:] if arg != "--json"]
+    raw = sys.argv[1:]
+    server_command = []
+    if "servers" in raw and "add" in raw and "--" in raw:
+        split = raw.index("--")
+        raw, server_command = raw[:split], raw[split + 1:]
+    argv = [arg for arg in raw if arg != "--json"]
     try:
         args = parser().parse_args(argv)
+        if args.command == "servers" and args.operation == "add":
+            args.server_command = server_command
         if args.command == "mcp":
             # The protocol owns stdout, so no result envelope follows.
             from .mcp_server import serve_stdio

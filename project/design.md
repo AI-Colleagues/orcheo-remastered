@@ -3684,3 +3684,11 @@ changes the policy version and follows the existing impact review and pin
 refresh process. Legacy `credentialRef` bindings cannot launch and must be
 replaced by an administrator. Offline discovery and compatibility use
 credential-free fixture commands.
+
+Applying a local binding checks the secret ID and its active workspace record
+against the profile's `credentialEnv` before changing the policy version.
+The worker holds the workspace lock through subprocess creation, with the
+handshake outside the lock and transaction. It checks the current credential
+again at dispatch and replaces a cached process when the credential changes.
+Revocation and rotation use the same lock as launch and dispatch. Profile-only
+doctor checks validate launch configuration without resolving a secret.

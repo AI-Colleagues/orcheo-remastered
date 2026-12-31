@@ -1910,4 +1910,6 @@ run and accept its impact, refresh affected workflow policy pins, review and
 publish revisions, then run the runtime check before resuming execution.
 Repeat for each credentialed local connection, including inference.
 Rotation in the console preserves the binding and policy version. Revocation
-blocks new launches; replace the binding with a new secret to recover.
+blocks new launches and calls. The worker replaces a cached process before
+its next call after rotation. Replace a revoked binding with a new secret to
+recover. Doctor checks each profile and its connection binding separately.

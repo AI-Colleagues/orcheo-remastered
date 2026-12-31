@@ -546,7 +546,8 @@ class API:
         method, path = request.method, request.scope.get("raw_path", b"").decode(
             "latin-1"
         )
-        if method not in METHODS:
+        secret_rotation = method == "PUT" and re.fullmatch(r"/workspace/secrets/[^/]+", path)
+        if method not in METHODS and not secret_rotation:
             return json_reply(
                 405, {"error": "method_not_allowed"}, [("Allow", ", ".join(METHODS))]
             )

@@ -47,3 +47,17 @@ def test_launch_uses_only_resolved_secret_and_offline_is_credential_free(tmp_pat
     assert "TEST_DEST" not in env
     with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_MIGRATION_REQUIRED"):
         launch(profile, {**binding, "credentialRef": "TEST_DEST"}, synthetic=True)
+
+def test_linux_profile_inspection_does_not_require_a_secret(tmp_path, monkeypatch):
+    import sys
+    import orcheo.mcp as mcp
+    from orcheo.doctor import profile_problem
+
+    artifact = tmp_path / "artifact"
+    artifact.write_text("synthetic artifact")
+    profile = {"package": "inference", "artifacts": [str(artifact)],
+               "command": [sys.executable], "credentialEnv": "SYNTHETIC_DEST"}
+    monkeypatch.setattr(mcp.os, "uname", lambda: SimpleNamespace(sysname="Linux"))
+    assert profile_problem(profile, {}, True)[0] == "pass"
+    with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNAVAILABLE"):
+        launch(profile, {"package": "inference", "build": build_digest(profile)})

@@ -3475,8 +3475,10 @@ def test_the_worker_confines_the_browser_it_starts(monkeypatch, synthetic):
     service = SimpleNamespace(
         run_timeout=60,
         storage=SimpleNamespace(
+            lock=lambda: nullcontext(),
             transaction=lambda **_: nullcontext((None, None, None))
         ),
+        workspace_secrets=SimpleNamespace(resolve=lambda conn, binding: None),
         run_record=lambda conn, run_id: None,
         check_pin=lambda conn, definition: bundled.connection(),
     )

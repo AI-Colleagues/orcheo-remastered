@@ -1794,6 +1794,16 @@ class Service:
                     r"[0-9a-f]{64}", item["build"]
                 ):
                     raise Diagnostic("INVALID_CONNECTION_CONFIG")
+                profile = self.profiles.get(item["profile"]) if isinstance(item["profile"], str) else None
+                if profile and profile.get("package", item["package"]) != item["package"]:
+                    raise Diagnostic("INVALID_CONNECTION_CONFIG")
+                secret_id = item.get("secretId")
+                if secret_id is not None:
+                    self.workspace_secrets.validate(conn, secret_id)
+                    if not profile or not profile.get("credentialEnv"):
+                        raise Diagnostic("INVALID_CONNECTION_CONFIG")
+                elif profile and profile.get("credentialEnv"):
+                    raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE", exit_code=3)
                 if item["package"] == "filesystem":
                     if (
                         item.get("secretId")
@@ -1829,6 +1839,7 @@ class Service:
                     "contracts",
                     "policy",
                     "secretId",
+                    "credentialRef",
                 )
                 policy_changed = old is None or any(
                     old.get(key) != item.get(key) for key in reviewed_fields

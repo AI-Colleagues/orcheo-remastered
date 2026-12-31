@@ -1,0 +1,232 @@
+"""Workspace secret lifecycle using synthetic peers and disposable PostgreSQL."""
+
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from threading import Event
+
+import pytest
+from cryptography.fernet import Fernet
+from psycopg.types.json import Jsonb
+
+from orcheo.api import dispatch
+from orcheo.compatibility import runtime_check
+from orcheo.core import Diagnostic
+from orcheo.mcp import launch
+from orcheo.service import Service
+from orcheo.worker import LiveExecutor, Worker
+from test_service import SOURCE, RECIPE, TOKEN, environment, publish, submit, work
+
+pytestmark = pytest.mark.skipif(
+    not os.environ.get("ORCHEO_TEST_DSN"), reason="requires disposable PostgreSQL"
+)
+
+VALUE = "synthetic-workspace-value-alpha"
+ROTATED = "synthetic-workspace-value-beta"
+READER = "synthetic-reader-token-for-workspace-secrets"
+
+
+def setup(tmp_path):
+    original, records, exports = environment(tmp_path)
+    profile = original.profiles["sample"]
+    profile["credentialEnv"] = "SYNTHETIC_DEST"
+    profile["offlineTestCommand"] = profile["testCommand"]
+    service = Service(original.storage, Fernet.generate_key(), original.profiles,
+                      runtime="test-runtime", credential_key=Fernet.generate_key())
+    service.change_grant(TOKEN, "reader", ["read"], READER)
+    return service, records, exports
+
+
+def api(service, method, path, body=None, token=TOKEN):
+    return dispatch(service, method, path, body or {}, token)
+
+
+def bind(service, records, secret_id):
+    return [{**records[0], "secretId": secret_id}]
+
+
+def test_admin_scoping_encryption_and_binding_validation(tmp_path):
+    service, records, _ = setup(tmp_path / "one")
+    other, other_records, _ = setup(tmp_path / "two")
+    for method, path, body in [
+        ("GET", "/workspace/secrets", {}),
+        ("POST", "/workspace/secrets", {"name": "sample", "value": VALUE}),
+        ("PUT", "/workspace/secrets/secret_" + "a" * 32, {"value": ROTATED}),
+        ("DELETE", "/workspace/secrets/secret_" + "a" * 32, {}),
+    ]:
+        with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+            api(service, method, path, body, READER)
+
+    created = api(service, "POST", "/workspace/secrets", {"name": "sample", "value": VALUE})
+    sid = created["id"]
+    assert set(created) == {"id", "name", "revoked", "created", "updated"}
+    assert api(service, "GET", "/workspace/secrets")["secrets"] == [created]
+    assert api(other, "GET", "/workspace/secrets")["secrets"] == []
+    for method, body in [("PUT", {"value": ROTATED}), ("DELETE", {})]:
+        with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNAVAILABLE"):
+            api(other, method, "/workspace/secrets/" + sid, body)
+
+    for invalid in [123, [], {}, "", "secret_" + "z" * 32, "secret_" + "0" * 32]:
+        with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNAVAILABLE"):
+            service.connections_apply(TOKEN, bind(service, records, invalid), True)
+    with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNAVAILABLE"):
+        other.connections_apply(TOKEN, bind(other, other_records, sid), True)
+    with pytest.raises(Diagnostic, match="INVALID_CONNECTION_CONFIG"):
+        service.connections_apply(TOKEN, [{**records[1], "secretId": sid}], True)
+
+    changes = bind(service, records, sid)
+    dry = service.connections_apply(TOKEN, changes, True)
+    service.connections_apply(TOKEN, changes, False, dry["impactDigest"])
+    with service.storage.transaction() as (conn, _, _):
+        version = service.connection(conn, records[0]["id"])["policyVersion"]
+        assert service.workspace_secrets.resolve(conn, {"secretId": sid}) == VALUE
+        sealed = conn.execute("SELECT sealed FROM workspace_secrets WHERE workspace_id=%s AND id=%s",
+                              (service.workspace, sid)).fetchone()["sealed"]
+        assert VALUE not in sealed
+        audit = conn.execute("SELECT record FROM audit WHERE workspace_id=%s",
+                             (service.workspace,)).fetchall()
+        connections = conn.execute("SELECT record FROM connections WHERE workspace_id=%s",
+                                   (service.workspace,)).fetchall()
+    rotated = api(service, "PUT", "/workspace/secrets/" + sid, {"value": ROTATED})
+    assert rotated["id"] == sid
+    with service.storage.transaction() as (conn, _, _):
+        assert service.workspace_secrets.resolve(conn, {"secretId": sid}) == ROTATED
+        assert service.connection(conn, records[0]["id"])["policyVersion"] == version
+    revoked = api(service, "DELETE", "/workspace/secrets/" + sid)
+    assert revoked["revoked"]
+    with service.storage.transaction() as (conn, _, _):
+        with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNAVAILABLE"):
+            service.workspace_secrets.resolve(conn, {"secretId": sid})
+        row = conn.execute("SELECT sealed FROM workspace_secrets WHERE workspace_id=%s AND id=%s",
+                           (service.workspace, sid)).fetchone()
+        assert row["sealed"] is None
+        audit = conn.execute("SELECT record FROM audit WHERE workspace_id=%s",
+                             (service.workspace,)).fetchall()
+    with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNAVAILABLE"):
+        service.connections_apply(TOKEN, changes, True)
+    with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNAVAILABLE"):
+        api(service, "PUT", "/workspace/secrets/" + sid, {"value": VALUE})
+    visible = json.dumps([created, rotated, revoked, audit, connections,
+                          service.connections(TOKEN), api(service, "GET", "/workspace/secrets")])
+    assert VALUE not in visible and ROTATED not in visible
+    assert {r["record"]["action"] for r in audit} >= {
+        "workspace-secret-create", "workspace-secret-rotate", "workspace-secret-revoke"}
+
+
+def test_migration_pin_refresh_and_offline_compatibility(tmp_path):
+    service, records, exports = setup(tmp_path)
+    first = publish(service)
+    with service.storage.transaction(write=True) as (conn, _, _):
+        record = service.connection(conn, records[0]["id"])
+        record["credentialRef"] = "LEGACY_ENVIRONMENT_REFERENCE"
+        conn.execute("UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
+                     (Jsonb(record), service.workspace, record["id"]))
+    with service.storage.transaction() as (conn, _, _):
+        with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_MIGRATION_REQUIRED"):
+            service.workspace_secrets.resolve(conn, record)
+    sid = api(service, "POST", "/workspace/secrets", {"name": "sample", "value": VALUE})["id"]
+    changes = bind(service, records, sid)
+    dry = service.connections_apply(TOKEN, changes, True)
+    assert first["revision"] in [r["revision"] for r in dry["blocked"]]
+    with pytest.raises(Diagnostic, match="IMPACT_ACCEPTANCE_REQUIRED"):
+        service.connections_apply(TOKEN, changes, False)
+    service.connections_apply(TOKEN, changes, False, dry["impactDigest"])
+    candidate = service.resolve(TOKEN, RECIPE, SOURCE, first["revision"], refresh_policies=True)
+    assert candidate["planDigest"] != first["planDigest"]
+    second = publish(service, base=first["revision"], lock=candidate["lock"])
+    assert second["planDigest"] == candidate["planDigest"]
+    profile = service.profiles["sample"]
+    binding = {**changes[0], "_resolvedSecret": VALUE}
+    _, offline_env = launch(profile, binding, testing=True, synthetic=True)
+    assert "SYNTHETIC_DEST" not in offline_env
+    service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), True)
+    result = runtime_check(service, TOKEN, synthetic=True)
+    assert result["contractTestsPassed"]
+    assert second["revision"] not in result["blocked"]
+    service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), False)
+    run, _, _ = submit(service, second)
+    work(service)
+    result = service.get_run(TOKEN, run["id"])
+    assert result["state"] == "succeeded"
+    assert VALUE not in json.dumps(result)
+    assert (exports / "attempts").read_text().splitlines() == ["write"]
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+def test_launch_fences_changes_and_replaces_rotated_sessions(tmp_path, monkeypatch, revoke):
+    import orcheo.worker as worker_module
+
+    service, records, _ = setup(tmp_path)
+    sid = api(service, "POST", "/workspace/secrets", {"name": "sample", "value": VALUE})["id"]
+    changes = bind(service, records, sid)
+    service.connections_apply(TOKEN, changes, False)
+    published = publish(service)
+    service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), True)
+    assert runtime_check(service, TOKEN, synthetic=True)["contractTestsPassed"]
+    service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), False)
+    run, _, _ = submit(service, published)
+    worker = Worker(service, synthetic=True)
+    with worker.ownership():
+        claimed, record = worker.claim(run["id"])
+        executor = LiveExecutor(worker, claimed, record)
+        definition = record["lock"]["plan"]["steps"]["fetch"]
+        entered, release = Event(), Event()
+        real_session = worker_module.StdioSession
+
+        def spawn(*args, **kwargs):
+            entered.set()
+            assert release.wait(5)
+            return real_session(*args, **kwargs)
+
+        monkeypatch.setattr(worker_module, "StdioSession", spawn)
+        try:
+            with ThreadPoolExecutor(2) as pool:
+                starting = pool.submit(executor.prepare, definition, {})
+                assert entered.wait(5)
+                change = pool.submit(api, service, "DELETE" if revoke else "PUT",
+                                     "/workspace/secrets/" + sid,
+                                     {} if revoke else {"value": ROTATED})
+                try:
+                    with pytest.raises(TimeoutError):
+                        change.result(timeout=0.1)
+                finally:
+                    release.set()
+                old = starting.result(timeout=10)
+                change.result(timeout=10)
+            assert old.local_credential == VALUE
+            if not revoke:
+                fresh = executor.prepare(definition, {})
+                assert fresh is not old and fresh.local_credential == ROTATED
+                assert old.closed
+                api(service, "DELETE", "/workspace/secrets/" + sid)
+            with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNAVAILABLE"):
+                executor.prepare(definition, {})
+        finally:
+            release.set()
+            executor.close()
+
+
+
+def test_revocation_after_prepare_prevents_dispatch(tmp_path, monkeypatch):
+    service, records, exports = setup(tmp_path)
+    sid = api(service, "POST", "/workspace/secrets", {"name": "sample", "value": VALUE})["id"]
+    service.connections_apply(TOKEN, bind(service, records, sid), False)
+    published = publish(service)
+    service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), True)
+    assert runtime_check(service, TOKEN, synthetic=True)["contractTestsPassed"]
+    service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), False)
+    run, _, _ = submit(service, published)
+    original = LiveExecutor.prepare
+
+    def prepare(executor, definition, args):
+        session = original(executor, definition, args)
+        if definition["tool"] == "sample.get_latest_release":
+            api(service, "DELETE", "/workspace/secrets/" + sid)
+        return session
+
+    monkeypatch.setattr(LiveExecutor, "prepare", prepare)
+    work(service)
+    result = service.get_run(TOKEN, run["id"])
+    assert result["state"] == "failed"
+    assert not (exports / "attempts").exists()
+    assert VALUE not in json.dumps(result)

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hmac
 import os
+import re
 import socket
 import subprocess
 from pathlib import Path
@@ -737,7 +738,8 @@ def profile_problem(profile, env, linux):
         build = build_digest(profile)
         if linux:
             # The worker's own launch rules, without starting anything.
-            launch(profile, {"package": profile.get("package"), "build": build})
+            launch(profile, {"package": profile.get("package"), "build": build},
+                   profile_inspection=True)
     except Diagnostic as exc:
         code = exc.data["code"]
         return "fail", {
@@ -1008,7 +1010,11 @@ def check_connections(report, env, profiles, conn, workspace):
                        "Create a workspace secret and replace credentialRef with secretId.")
             continue
         secret_id = record.get("secretId")
-        if secret_id:
+        if secret_id is not None:
+            if not isinstance(secret_id, str) or not re.fullmatch(r"secret_[0-9a-f]{32}", secret_id):
+                report.add(name, "fail", "WORKSPACE_SECRET_UNAVAILABLE",
+                           "Check the workspace secret binding.")
+                continue
             found = conn.execute(
                 "SELECT 1 FROM workspace_secrets WHERE workspace_id=%s AND id=%s AND NOT revoked AND sealed IS NOT NULL",
                 (workspace, secret_id)).fetchone()

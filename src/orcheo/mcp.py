@@ -126,7 +126,14 @@ def sandbox(read_only_paths, *, network=False):
 def launch(profile, binding, *, testing=False, synthetic=False):
     if build_digest(profile) != binding["build"]:
         raise Diagnostic("SERVER_BUILD_MISMATCH", exit_code=3)
-    command = profile.get("testCommand" if testing and synthetic else "command")
+    # An offline test command is explicit and runs without network access.
+    # Preserve the existing synthetic-only testCommand behavior for other profiles.
+    command = profile.get("command")
+    offline_test = testing and bool(profile.get("offlineTestCommand"))
+    if offline_test:
+        command = profile["offlineTestCommand"]
+    elif testing and synthetic:
+        command = profile.get("testCommand")
     if (
         not command
         or not isinstance(command, list)
@@ -146,6 +153,7 @@ def launch(profile, binding, *, testing=False, synthetic=False):
         env[name] = os.environ[reference]
     if (
         testing
+        and not offline_test
         and profile.get("testCredentialRef")
         and binding["package"] != "filesystem"
     ):
@@ -161,7 +169,9 @@ def launch(profile, binding, *, testing=False, synthetic=False):
     if os.uname().sysname != "Linux" or profile.get("synthetic"):
         raise Diagnostic("LINUX_SANDBOX_REQUIRED", exit_code=3)
     confined = sandbox(
-        profile.get("readOnlyPaths", []), network=profile.get("network") is True and binding["package"] != "filesystem"
+        profile.get("readOnlyPaths", []),
+        network=(profile.get("network") is True and binding["package"] != "filesystem"
+                 and not offline_test),
     )
     if binding["package"] == "filesystem":
         mount = profile.get("testExportDirectory" if testing else "exportDirectory")

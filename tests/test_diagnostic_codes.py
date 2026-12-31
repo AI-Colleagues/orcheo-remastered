@@ -15,7 +15,10 @@ NOT_CODES = {
     # HTTP methods
     "DELETE", "HEAD", "OPTIONS", "PATCH", "POST",
     # Environment variables given to local servers
-    "HOME", "LANG", "PATH", "PLAYWRIGHT_BROWSERS_PATH",
+    "HOME", "LANG", "PATH", "PLAYWRIGHT_BROWSERS_PATH", "OPENAI_API_KEY",
+    # Inference MCP tool error text is reduced to MCP_TOOL_ERROR by Orcheo.
+    "INFERENCE_INTERNAL_ERROR", "INVALID_SCHEMA", "PROVIDER_REFUSAL", "PROVIDER_REQUEST_FAILED",
+    "PROVIDER_RESPONSE_INCOMPLETE", "PROVIDER_RESPONSE_INVALID",
     # Deployment environment and operating system fields
     "PGPASSWORD", "SSH_AUTH_SOCK", "SUDO_USER", "VERSION_ID",
     # The file Playwright writes beside a browser it has installed

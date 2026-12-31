@@ -1114,6 +1114,12 @@ ending one of the browser's processes doesn't stop the worker. The
 [Linux browser verification](../project/evidence/browser-linux-2026-12-27.md)
 records a successful isolated cgroup OOM drill.
 
+## Project inference server
+
+The optional [inference MCP server](inference.md) runs as a local profile.
+The guide covers model selection, credentials, offline compatibility checks
+and enrollment.
+
 ## Scoped event listing adapter
 
 The optional adapter writes to an existing `public.external_events` table.

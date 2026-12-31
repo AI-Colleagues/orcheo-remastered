@@ -615,3 +615,19 @@ isolated PostgreSQL 17 database. The deploy and operator test modules were
 excluded to avoid reading environment files. Locked environment sync could
 not download dependencies because DNS access was unavailable, so the existing
 Python 3.12 environment was used. Physical restore remains opt-in.
+
+
+## ORCH-163 · Optional inference MCP (2026-12-31)
+
+The synthetic tests in `tests/test_inference_mcp.py` cover ordered scoring,
+overlap, thresholds, selection limits, fallback, malformed replies, strict schema
+validation, refusal, incomplete responses, URL preservation, and offline stdio
+contracts. They use mocked HTTP and synthetic text. Run
+`uv run --locked pytest -q tests/test_inference_mcp.py tests/test_diagnostic_codes.py tests/test_mcp.py`.
+The LangGraph semantics check and `ruff check --select F,E9 src tests` also
+passed locally. The deploy and operator test modules were excluded from the
+local suite to avoid reading environment files.
+
+Representative authorized evaluation and verification of the private workflow
+binding remain pending. No live provider request was made. The binding must
+keep raw source out of persisted workflow source, run inputs and final outputs.

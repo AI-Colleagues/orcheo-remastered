@@ -70,17 +70,16 @@ class Catalog:
         }
 
     def search(self, query, limit=20):
-        from . import bundled
-
         terms = re.findall(r"[a-z0-9]+", query.casefold())
         matches = []
-        # Keep the recommended contract first. Built-in names may also have
-        # historical local contracts, including two manifests at one version.
+        # Keep the recommended contract first. The filesystem and inference
+        # packages also expose historical local contracts by digest. Browser
+        # discovery follows the current alias owner instead.
         candidates = [m for (p, v), m in sorted(self.manifests.items())
                       if self.recommended.get(p) == v]
         seen = {digest(m) for m in candidates}
         for key, manifest in sorted(self.by_digest.items()):
-            if (key not in seen and bundled.reserved(manifest["package"])
+            if (key not in seen and manifest["package"] in ("filesystem", "inference")
                     and manifest.get("kind") != "remote"):
                 candidates.append(manifest)
                 seen.add(key)

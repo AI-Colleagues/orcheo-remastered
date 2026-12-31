@@ -2117,9 +2117,9 @@ the alias keeps it until renamed or removed. Renaming a local connection with
 built-in one gets the alias back when the legacy connection releases it. The
 built-in connection resolves against the bundled manifest. A package `browser`
 that an earlier release registered remains available to its local connections,
-including when its version matches the bundled one. The bundled contract remains
-canonical for discovery; use the search result's digest to inspect the local
-variant. `orcheo doctor` reports a conflicting version with
+including when its version matches the bundled one. Browser discovery follows
+the current alias owner; a retained local variant remains addressable by digest.
+`orcheo doctor` reports a conflicting version with
 `PACKAGE_NAME_IN_USE`. Revisions that pinned local contracts remain subject to
 the normal runtime check and connection requirements.
 A connection to such a package has its contract tests run only for the
@@ -3168,7 +3168,9 @@ the runtime without contacting OpenAI or writing to a workspace export.
 Legacy local connections use their workspace recommendation or explicitly
 selected version. Colliding stored and shipped manifests remain addressable by
 digest. Built-in connections resolve the shipped manifest, and pinned compilation
-and runtime checks use the digest to distinguish contracts.
+and runtime checks use the digest to distinguish contracts. Search lists the
+shipped filesystem and inference contracts first and includes retained local
+variants for inspection by digest.
 
 The filesystem server writes text directly inside `/exports`. The worker
 mounts only `<ORCHEO_STATE_DIR>/<workspace>.exports` writable, with network

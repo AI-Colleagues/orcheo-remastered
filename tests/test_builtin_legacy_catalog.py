@@ -164,3 +164,36 @@ def test_doctor_reports_preserved_local_collision(monkeypatch):
     assert warning["status"] == "warn"
     assert "retain this registered contract" in warning["hint"]
     assert "If migrating" in warning["hint"]
+
+
+@pytest.mark.parametrize("package,tool", [("filesystem", "write_file"), ("inference", "classify")])
+@pytest.mark.parametrize("version", ["1.0.0", "2.0.0"])
+def test_search_exposes_legacy_filesystem_and_inference(package, tool, version):
+    legacy = {"package": package, "version": version, "tools": {
+        tool: {"summary": "Historical contract", "effect": "write"},
+        "legacy_only": {"summary": "Historical tool", "effect": "write"},
+    }}
+    service = Service.__new__(Service)
+    service.workspace = "synthetic"
+    catalog = service.catalog(LegacyStore(legacy), remote=False)
+    matches = catalog.search(f"{package}.{tool}")
+    assert matches[0]["manifestDigest"] == catalog.show(f"{package}.{tool}")["manifestDigest"]
+    assert digest(legacy) in {match["manifestDigest"] for match in matches}
+    assert catalog.search(f"{package}.legacy_only")[0]["manifestDigest"] == digest(legacy)
+
+
+@pytest.mark.parametrize("version", ["1.0.0", "2.0.0"])
+def test_browser_search_follows_recommended_alias_owner(version):
+    legacy = {"package": "browser", "version": version, "tools": {
+        "legacy_only": {"summary": "Historical tool", "effect": "write"},
+    }}
+    service = Service.__new__(Service)
+    service.workspace = "synthetic"
+    catalog = service.catalog(LegacyStore(legacy), remote=False)
+    remote = {"package": "browser", "version": "remote-1", "kind": "remote", "tools": {
+        "get_issue": {"summary": "Remote issue", "effect": "read"},
+    }}
+    catalog.register(remote)
+    catalog.recommended["browser"] = remote["version"]
+    assert [match["tool"] for match in catalog.search("browser")] == ["browser.get_issue"]
+    assert catalog.resolve("browser.legacy_only", version, digest(legacy))[0] == legacy

@@ -1414,7 +1414,8 @@ def check_runtime(server, args, cancelled):
 # remains available to the creator after a connection is removed.
 from .mail_contracts import TOOLS as MAIL_CONTRACTS
 
-MAIL_NAMES = set(MAIL_CONTRACTS) | {"list_scheduled_emails", "cancel_scheduled_email"}
+SCHEDULED_MAIL_NAMES = {"list_scheduled_emails", "cancel_scheduled_email"}
+MAIL_NAMES = set(MAIL_CONTRACTS) | SCHEDULED_MAIL_NAMES
 MAIL_APPROVAL = {
     "type": "object",
     "properties": {
@@ -1497,11 +1498,16 @@ for legacy_name, canonical_name in LEGACY_TOOLS.items():
 
 
 def listing(granted):
-    """The tools a grant may use. None lists them all."""
+    """List tools for a grant; unknown grants omit all mailbox tools."""
     return [
         entry
         for entry in TOOLS.values()
-        if entry.name not in MAIL_NAMES
+        if (entry.name not in MAIL_NAMES or (
+            granted is not None and "read" in granted and (
+                entry.name == "list_scheduled_emails" or
+                (entry.name == "cancel_scheduled_email" and "execute" in granted)
+            )
+        ))
         and (entry.permission is None or granted is None or entry.permission in granted)
         and (granted is None or "read" in granted or entry.name not in
              ("create_reminder", "update_reminder", "cancel_reminder"))
@@ -1729,18 +1735,17 @@ class Server:
         return self.listing
 
     def mail_visible(self, base):
-        if not any(entry.name == "list_workflows" for entry in base):
+        # A schedule listing is present only for a verified read grant. An
+        # unknown grant still lists ordinary tools for retry, but no mail.
+        if not any(entry.name == "list_scheduled_emails" for entry in base):
             return base
-        # These tools operate on local, creator-scoped records. An active
-        # mailbox connection is unnecessary for listing or cancellation.
-        names = {"list_scheduled_emails"}
-        if any(entry.name == "submit_run" for entry in base):
-            names.add("cancel_scheduled_email")
         try:
             snapshot = self.api("GET", "/mailboxes/tools", timeout=5)
         except Exception:
-            return [*base, *(TOOLS[name] for name in sorted(names))]
-        names.update(op for box in snapshot["mailboxes"] for op in box["operations"])
+            return base
+        can_write = any(entry.name == "cancel_scheduled_email" for entry in base)
+        names = {op for box in snapshot["mailboxes"] for op in box["operations"]
+                 if op in MAIL_CONTRACTS and (MAIL_CONTRACTS[op][1] or can_write)}
         return [*base, *(TOOLS[name] for name in sorted(names))]
 
     def api(self, method, path, body=None, *, timeout=120):

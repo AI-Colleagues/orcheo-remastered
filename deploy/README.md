@@ -981,7 +981,9 @@ the shared session. Existing shared sign-ins take precedence.
 Once migration or an explicit sign-in or sign-out has occurred, old tabs
 cannot restore their previous credentials. Sign in again if needed.
 Changing sign-in in another tab stops requests waiting for renewal and clears
-that tab's remembered run inputs. Submit the action again if it is still needed.
+that tab's remembered run inputs. Run inputs are bound to an opaque sign-in
+identity; older remembered inputs are discarded on upgrade. Submit the action
+again if it is still needed.
 Near the deadline, the console uses a short lived access token until the API
 refuses it, then attempts one renewal. Once the deadline passes, sign in again.
 

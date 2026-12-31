@@ -5,9 +5,11 @@
 // across tabs. Run inputs remain in the tab's session storage.
 
 const TOKEN_KEY = "orcheo.console.token";
+const GRANT_KEY = "orcheo.console.grant";
 const SESSION_KEY = "orcheo.console.session";
 const MIGRATED_KEY = "orcheo.console.sessionMigrated";
-const INPUTS_KEY = "orcheo.console.runInputTexts";
+const LEGACY_INPUTS_KEY = "orcheo.console.runInputTexts";
+const INPUTS_KEY = "orcheo.console.runInputs";
 const REMEMBERED_RUNS = 20;
 const RENEW_MARGIN = 60_000;
 const API_ROOT = new URL("../", import.meta.url);
@@ -76,6 +78,23 @@ function readSession() {
   return parseSession(storage()?.getItem(SESSION_KEY));
 }
 
+function readGrant() {
+  try {
+    const grant = JSON.parse(storage()?.getItem(GRANT_KEY) || "null");
+    return grant && typeof grant.id === "string" && typeof grant.token === "string" ? grant : null;
+  } catch {
+    return null;
+  }
+}
+
+function grantIdentity(grant) {
+  return grant ? `grant:${grant.id}` : null;
+}
+
+function writeGrant(token) {
+  write(GRANT_KEY, JSON.stringify({ id: randomHex(16), token }));
+}
+
 function write(key, value) {
   try {
     if (!storage()) throw new Error();
@@ -86,7 +105,7 @@ function write(key, value) {
 }
 
 export function getToken() {
-  return readSession()?.access || storage()?.getItem(TOKEN_KEY) || "";
+  return readSession()?.access || readGrant()?.token || "";
 }
 
 export function isSession() {
@@ -94,13 +113,14 @@ export function isSession() {
 }
 
 export function sessionIdentity() {
-  return readSession()?.id || storage()?.getItem(TOKEN_KEY) || null;
+  return readSession()?.id || grantIdentity(readGrant());
 }
 
 export function setToken(token) {
-  write(MIGRATED_KEY, "1");
-  write(TOKEN_KEY, token);
+  write(MIGRATED_KEY, "2");
+  writeGrant(token);
   storage().removeItem(SESSION_KEY);
+  storage().removeItem(TOKEN_KEY);
 }
 
 function sessionValue(tokens, id) {
@@ -111,8 +131,9 @@ function sessionValue(tokens, id) {
 }
 
 export function setSession(tokens, id = randomHex(16)) {
-  write(MIGRATED_KEY, "1");
+  write(MIGRATED_KEY, "2");
   write(SESSION_KEY, JSON.stringify(sessionValue(tokens, id)));
+  storage().removeItem(GRANT_KEY);
   storage().removeItem(TOKEN_KEY);
 }
 
@@ -129,17 +150,23 @@ function randomToken() {
 // tab cannot restore credentials after the shared sign-in has been cleared.
 export async function initializeSession() {
   const old = tabStorage();
+  // Older versions could put a grant token in the remembered input identity.
+  // Discard those entries even when the shared sign-in has already migrated.
+  old?.removeItem(LEGACY_INPUTS_KEY);
   if (!old?.getItem(SESSION_KEY) && !old?.getItem(TOKEN_KEY) &&
-      (!getToken() || storage()?.getItem(MIGRATED_KEY))) return;
+      storage()?.getItem(MIGRATED_KEY) === "2") return;
   const migrate = () => {
     const hasOld = old && (old.getItem(SESSION_KEY) || old.getItem(TOKEN_KEY));
-    if (!hasOld && !getToken()) return;
-    if (!storage()?.getItem(MIGRATED_KEY)) {
-      const alreadyShared = Boolean(getToken());
-      write(MIGRATED_KEY, "1");
+    const marker = storage()?.getItem(MIGRATED_KEY);
+    if (marker !== "2") {
+      const sharedToken = storage()?.getItem(TOKEN_KEY);
+      const alreadyShared = Boolean(getToken() || sharedToken);
       const session = parseSession(old?.getItem(SESSION_KEY));
-      if (!alreadyShared && session) write(SESSION_KEY, JSON.stringify(session));
-      else if (!alreadyShared && old?.getItem(TOKEN_KEY)) write(TOKEN_KEY, old.getItem(TOKEN_KEY));
+      if (!getToken() && sharedToken) writeGrant(sharedToken);
+      else if (!alreadyShared && !marker && session) write(SESSION_KEY, JSON.stringify(session));
+      else if (!alreadyShared && !marker && old?.getItem(TOKEN_KEY)) writeGrant(old.getItem(TOKEN_KEY));
+      if (hasOld || alreadyShared || marker) write(MIGRATED_KEY, "2");
+      storage()?.removeItem(TOKEN_KEY);
     }
     if (old) {
       old.removeItem(SESSION_KEY);
@@ -158,14 +185,16 @@ function withSessionLock(action) {
 }
 
 export function clearToken() {
-  write(MIGRATED_KEY, "1");
+  write(MIGRATED_KEY, "2");
   storage()?.removeItem(TOKEN_KEY);
+  storage()?.removeItem(GRANT_KEY);
   storage()?.removeItem(SESSION_KEY);
   clearRememberedInputs();
 }
 
 export function clearRememberedInputs() {
   tabStorage()?.removeItem(INPUTS_KEY);
+  tabStorage()?.removeItem(LEGACY_INPUTS_KEY);
 }
 
 // Clear the shared credentials under the same lock as renewal. If a refresh
@@ -198,7 +227,7 @@ function rememberedInputs() {
 }
 
 // The API never returns a run's inputs, so the console keeps the inputs of
-// runs submitted from this tab, alongside its token, until sign-out.
+// runs submitted from this tab, bound to an opaque identity, until sign-out.
 // Each input is kept as the JSON text it was sent as.
 export function rememberInputs(runId, inputs, identity = sessionIdentity()) {
   try {
@@ -257,8 +286,9 @@ async function renewSession(identity, stale) {
 export async function request(method, path, options = {}) {
   if (options.token !== undefined) return send(method, path, options);
   const session = readSession();
-  const identity = session?.id ?? storage()?.getItem(TOKEN_KEY) ?? null;
-  let token = session?.access ?? identity ?? "";
+  const grant = readGrant();
+  const identity = session?.id ?? grantIdentity(grant);
+  let token = session?.access ?? grant?.token ?? "";
   if (session && (session.pending || (Number.isFinite(session.renewAt) && Date.now() >= session.renewAt) ||
       (Number.isFinite(session.expiresAt) && Date.now() >= session.expiresAt))) {
     token = await renewSession(identity, token);

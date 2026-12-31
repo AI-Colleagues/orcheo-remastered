@@ -276,9 +276,51 @@ def test_remembered_inputs_are_bound_to_the_signin(tmp_path):
     first.rememberInputs("late", { secret: "private" }, identity);
     const late = first.recallInputs("late");
     first.clearRememberedInputs();
-    report({ before, after, late, stored: sessionStorage.getItem("orcheo.console.runInputTexts") });
+    report({ before, after, late, stored: sessionStorage.getItem("orcheo.console.runInputs") });
     """)
     assert result == {"before": {"secret": '"private"'}, "after": None, "late": None, "stored": None}
+
+
+def test_grant_identity_never_copies_token_to_remembered_inputs(tmp_path):
+    result = run_page(tmp_path, SETUP + """
+    first.setToken("sensitive-grant");
+    const identity = first.sessionIdentity();
+    first.rememberInputs("run", { value: "private" }, identity);
+    const stored = sessionStorage.getItem("orcheo.console.runInputs");
+    const before = second.recallInputs("run");
+    await second.signOutSession();
+    // A suspended tab can restore its own storage after another tab signs out.
+    sessionStorage.setItem("orcheo.console.runInputs", stored);
+    const after = first.recallInputs("run");
+    first.rememberInputs("late", { value: "private" }, identity);
+    second.setToken("sensitive-grant");
+    report({ opaque: !identity.includes("sensitive-grant") && !stored.includes("sensitive-grant"),
+      before, after, late: first.recallInputs("late"), same: identity === first.sessionIdentity(),
+      old: first.recallInputs("run"), token: first.getToken() });
+    """)
+    assert result == {"opaque": True, "before": {"value": '"private"'}, "after": None,
+                      "late": None, "same": False, "old": None, "token": "sensitive-grant"}
+
+
+def test_shared_grant_upgrade_discards_legacy_input_records(tmp_path):
+    result = run_page(tmp_path, SETUP + """
+    first.clearToken();
+    localStorage.setItem("orcheo.console.sessionMigrated", "1");
+    localStorage.setItem("orcheo.console.token", "legacy-grant");
+    sessionStorage.setItem("orcheo.console.runInputTexts", JSON.stringify([
+      { run: "old", identity: "legacy-grant", inputs: { value: "private" } },
+    ]));
+    await first.initializeSession();
+    const identity = second.sessionIdentity();
+    await second.signOutSession();
+    // A suspended tab may still have old input records and credentials.
+    sessionStorage.setItem("orcheo.console.token", "legacy-grant");
+    await first.initializeSession();
+    report({ opaque: Boolean(identity) && !identity.includes("legacy-grant"),
+      token: first.getToken(), old: sessionStorage.getItem("orcheo.console.runInputTexts"),
+      legacy: localStorage.getItem("orcheo.console.token"), recalled: first.recallInputs("old") });
+    """)
+    assert result == {"opaque": True, "token": "", "old": None, "legacy": None, "recalled": None}
 
 
 def test_missing_web_locks_does_not_send_or_discard_refresh(tmp_path):

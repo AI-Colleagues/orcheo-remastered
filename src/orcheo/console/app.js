@@ -370,7 +370,7 @@ await initializeSession();
 let activeIdentity = sessionIdentity();
 window.addEventListener("hashchange", () => render());
 window.addEventListener("storage", (event) => {
-  if (event.key !== null && !["orcheo.console.session", "orcheo.console.token"].includes(event.key)) return;
+  if (event.key !== null && !["orcheo.console.session", "orcheo.console.grant", "orcheo.console.token"].includes(event.key)) return;
   const identity = sessionIdentity();
   if (identity === activeIdentity) return;
   clearRememberedInputs();

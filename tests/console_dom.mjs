@@ -149,6 +149,23 @@ globalThis.sessionStorage = {
   setItem: (key, value) => stored.set(key, String(value)),
   removeItem: (key) => stored.delete(key),
 };
+const shared = new Map();
+globalThis.localStorage = {
+  getItem: (key) => shared.get(key) ?? null,
+  setItem: (key, value) => shared.set(key, String(value)),
+  removeItem: (key) => shared.delete(key),
+};
+const locks = new Map();
+Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
+  locks: {
+    request(name, action) {
+      const previous = locks.get(name) ?? Promise.resolve();
+      const next = previous.catch(() => {}).then(action);
+      locks.set(name, next);
+      return next;
+    },
+  },
+} });
 
 // Lets every pending reply and handler finish. Toasts set long timers, so the
 // harness ends the process itself once the scenario is done.

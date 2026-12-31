@@ -312,6 +312,7 @@ def test_run_inputs_are_sent_as_typed_and_offered_again(tmp_path):
         tmp_path,
         """
         const { encode } = await import("./console/api.js");
+        setToken("test-grant");
         const properties = { ratio: { type: "number" }, options: { type: "object" } };
         const plan = { inputs: { properties }, route: [], steps: {}, output: {} };
         const sent = [];

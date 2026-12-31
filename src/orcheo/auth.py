@@ -518,7 +518,7 @@ class Auth:
         )
         return session, access, refresh
 
-    def rotate(self, conn, refresh, client_id=None, scopes=None):
+    def rotate(self, conn, refresh, client_id=None, scopes=None, next_tokens=None):
         """Exchange a refresh token for a new pair. Replaying an old refresh
         token ends the session, since only a copy could present it.
 
@@ -526,8 +526,9 @@ class Auth:
         keeps the session's scope (RFC 6749 section 6).
         """
         hashed = token_hash(refresh)
-        access = secrets.token_urlsafe(32)
-        new_refresh = secrets.token_urlsafe(32)
+        access, new_refresh = next_tokens or (
+            secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        )
         narrowed = None if scopes is None else Jsonb(scopes)
         domains = sorted(self.domains) or None
         row = conn.execute(
@@ -541,6 +542,9 @@ class Auth:
               AND (%s::jsonb IS NULL OR scopes @> %s::jsonb)
               AND (email IS NULL OR %s::text[] IS NULL
                 OR split_part(email, '@', 2) = ANY(%s::text[]))
+              AND EXISTS (SELECT 1 FROM grants g WHERE g.workspace_id=auth_sessions.workspace_id
+                AND g.actor=auth_sessions.actor
+                AND (g.email=auth_sessions.email OR g.token_hash=auth_sessions.token_hash))
               AND epoch=(SELECT head->>'epoch' FROM workspaces WHERE workspace_id=%s)
             RETURNING id, COALESCE(access_scopes, scopes) AS scopes,
                 GREATEST(0, CEIL(EXTRACT(EPOCH FROM access_expires - clock_timestamp())))::int
@@ -562,12 +566,46 @@ class Auth:
             ),
         ).fetchone()
         if row is None:
+            # A console can lose the response after rotation. It persists its
+            # proposed pair before sending, so an identical retry can recover
+            # only while that pair is still current. A replay without both
+            # new secrets continues to revoke the session.
+            if next_tokens is not None and client_id is None:
+                recovered = conn.execute(
+                    """
+                    SELECT s.id, COALESCE(s.access_scopes, s.scopes) AS scopes,
+                        GREATEST(0, CEIL(EXTRACT(EPOCH FROM
+                            s.access_expires - clock_timestamp())))::int AS access_seconds
+                    FROM auth_used_refresh_tokens u
+                    JOIN auth_sessions s ON s.workspace_id=u.workspace_id AND s.id=u.session_id
+                    JOIN workspaces w ON w.workspace_id=s.workspace_id
+                    WHERE u.workspace_id=%s AND u.refresh_hash=%s
+                      AND s.client_id IS NULL AND s.revoked IS NULL
+                      AND s.expires > clock_timestamp()
+                      AND s.epoch=w.head->>'epoch'
+                      AND s.access_hash=%s AND s.refresh_hash=%s
+                      AND EXISTS (SELECT 1 FROM grants g WHERE g.workspace_id=s.workspace_id
+                        AND g.actor=s.actor AND (g.email=s.email OR g.token_hash=s.token_hash))
+                      AND (s.email IS NULL OR %s::text[] IS NULL
+                        OR split_part(s.email, '@', 2) = ANY(%s::text[]))
+                    """,
+                    (
+                        self.workspace,
+                        hashed,
+                        token_hash(access),
+                        token_hash(new_refresh),
+                        domains,
+                        domains,
+                    ),
+                ).fetchone()
+                if recovered:
+                    return recovered, access, new_refresh
             conn.execute(
                 "UPDATE auth_sessions SET revoked=clock_timestamp() "
-                "WHERE workspace_id=%s AND revoked IS NULL AND id="
+                "WHERE workspace_id=%s AND revoked IS NULL AND client_id IS NOT DISTINCT FROM %s AND id="
                 "(SELECT session_id FROM auth_used_refresh_tokens "
                 "WHERE workspace_id=%s AND refresh_hash=%s)",
-                (self.workspace, self.workspace, hashed),
+                (self.workspace, client_id, self.workspace, hashed),
             )
             return None
         conn.execute(
@@ -738,8 +776,21 @@ class Auth:
         token = body.get("refreshToken")
         if not isinstance(token, str) or not token:
             raise conflict("ACCESS_DENIED")
+        next_tokens = None
+        if "nextAccessToken" in body or "nextRefreshToken" in body:
+            pair = (body.get("nextAccessToken"), body.get("nextRefreshToken"))
+            if (
+                not all(
+                    isinstance(t, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", t)
+                    for t in pair
+                )
+                or pair[0] == pair[1]
+                or token in pair
+            ):
+                raise conflict("ACCESS_DENIED")
+            next_tokens = pair
         with self.db() as conn:
-            rotated = self.rotate(conn, token)
+            rotated = self.rotate(conn, token, next_tokens=next_tokens)
         if rotated is None:
             raise conflict("ACCESS_DENIED")
         row, access, refresh = rotated

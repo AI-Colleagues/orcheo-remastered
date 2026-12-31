@@ -651,15 +651,23 @@ the revision it builds on.
 Deleting a workflow requires publish access. The service retains the workflow
 row, revisions and runs for inspection and permanently reserves the name.
 Deleted workflows are omitted from the default list and can be included with
-`include_deleted=1`. Deletion requires all triggers to be paused or deleted
-and all queued and running runs to be finished or cancelled. The workspace
-write lock serializes deletion with publication, submission and trigger changes.
-Deletion also fences creator-scoped mail work. Blocker counts include only work
-visible to the caller. When only hidden work blocks deletion, `WORKFLOW_IN_USE`
-reports no type or count.
-After deletion, publishing, submitting and activating triggers are refused.
-Paused triggers remain available for inspection and deletion. The API records
-the deletion in the audit log. Revision and run inspection remain available.
+`include_deleted=1`. POST `/workflows/{id}/delete-preview` returns the count
+of associated triggers and a signed confirmation. If triggers exist,
+execute access is also required. DELETE accepts the confirmation in its JSON
+body and atomically removes the triggers and marks the workflow deleted.
+Without triggers, DELETE may still be called without confirmation. A changed
+trigger set or record invalidates the confirmation; preview again before retrying.
+Queued and running runs block deletion. Managed mail schedules must first be
+closed by their creator using signed mail cancellation. The creator may then
+include them in a confirmed workflow deletion with read, execute and publish
+access. A creator without publish access can request removal through signed
+cancellation with `remove: true`, allowing a publisher to delete the workflow
+afterward. Foreign schedules block deletion without revealing private details.
+Removal retains only a private scope record for historical runs and events.
+The workspace write lock serializes deletion with publication,
+submission and trigger changes. Deletion is audited; revision and run inspection
+remain available. Publishing, submitting and activating triggers are refused
+after deletion.
 
 Resolve returns a candidate lock, its plan digest and the pins it adds or
 changes. The versioned lock distinguishes candidate and published revision
@@ -1114,11 +1122,20 @@ loopback port in `ORCHEO_PORT`, 8745 by default, which `orcheo serve` binds.
 The API also serves a web console at `/ui/` for operators. It is a set of
 static JavaScript modules with no build step, served with
 a restrictive content security policy. People sign in with an emailed code,
-or with a grant token where email sign-in is off. It calls the operations above with that token or the session's
-access token, which it keeps in the browser tab's session storage and renews
-before it expires, and shows only the controls the grant allows. A tab holds a
-browser lock for its session, so a duplicate of it, which copies the single-use
-refresh token, drops the copy and asks for its own sign-in. It hosts the
+or with a grant token where email sign-in is off. It keeps credentials in
+origin-local browser storage across tabs and restarts. It calls the operations
+above with the grant token or the session's access token and shows only the
+controls the grant allows. A Web Lock serializes refresh and sign-out across
+tabs. Storage events propagate sign-out and identity changes. On first use
+after an upgrade, a tab migrates its old session storage if no shared
+credential exists. An existing shared sign-in wins. An origin-local marker
+records migration or an explicit sign-in or sign-out, so a later tab cannot
+restore stale credentials after sign-out. Run inputs remain tab-local and are
+bound to an opaque sign-in identity, including for grant tokens. Older tab-local
+input records are discarded on startup because they may contain a token.
+Requests and status updates discard both successful and failed responses when
+the sign-in identity changes, so an earlier denial cannot sign out a new user.
+It hosts the
 consent page for agents and lists and disconnects connected agents. It inspects workflows, revisions,
 runs, the catalog and connections. It submits runs after their write steps
 are authorized, cancels runs, pauses and resumes execution and runs the
@@ -1218,9 +1235,13 @@ existing database, and follow the same rules.
   for `ORCHEO_SMTP_HOST` and verifies against the trusted roots of the API's
   host. `none` uses no TLS.
 - A session pairs a 15-minute access token with a refresh token that changes
-  on every use. Replaying a used refresh token, however many renewals ago it
-  was used, ends the session: the digests of used tokens are kept until the
-  session is removed. Console sessions have an absolute lifetime of 7 days by
+  on every use. Replaying a used refresh token ends the session, except for an
+  identical console exchange that proves possession of both proposed new
+  tokens while they are still current. The console stores the proposed pair
+  before sending so it can recover a lost response. The database stores only
+  token digests and keeps used refresh digests until session removal. OAuth
+  clients retain strict replay detection and cannot use the console exchange.
+  Console sessions have an absolute lifetime of 7 days by
   default. `ORCHEO_CONSOLE_SESSION_DAYS` sets it to a whole number from 1 to 30;
   an invalid value stops the API with `SERVICE_CONFIGURATION_REQUIRED` and is
   reported by `orcheo doctor`. The setting applies to new sessions only.
@@ -1229,8 +1250,15 @@ existing database, and follow the same rules.
   their separate 30 day lifetime. The console renews tokens issued for more
   than 60 seconds when they enter their last minute. For tokens issued for
   60 seconds or less, and older stored sessions without a renewal time, it
-  waits for an access denial and then renews and retries once. This avoids
-  repeatedly rotating tokens near the session deadline.
+  waits for an access denial and then renews and retries once, or renews when
+  the recorded access expiry has passed. Transient failures retain the pending
+  exchange for retry. A refused refresh clears the shared sign-in. Browsers
+  need Web Locks in a secure context to renew safely. This avoids repeatedly
+  rotating tokens near the session deadline.
+  Requests and queued renewals retain the identity that started them. If the
+  sign-in changes, the console aborts the request instead of retrying it with
+  the replacement credentials or displaying its response. Remembered run inputs
+  belong to the sign-in that submitted them and are cleared on identity changes.
 - A session belongs to an actor and acts with the grant's current
   permissions. It ends when it is signed out or disconnected, when the email
   or token it began with stops being the grant's, or when the restore epoch
@@ -1734,7 +1762,14 @@ revision. The normal trigger scheduler queues the run. Only the creating actor
 can list or cancel these schedules. Cancellation under the workspace lock stops
 a pending schedule or cancels a queued run. A running or completed run is
 reported as dispatched or unknown and cannot be recalled. Generic trigger edits
-and deletion are denied for these managed schedules. Generic trigger reads,
+and deletion are denied for these managed schedules. Signed cancellation can
+optionally remove a closed schedule with `remove: true`; its approval binds
+that choice. Removal retains the creator scope for historical runs and events.
+Listing and cancellation work locally even when the mail connection is disabled
+or removed. MCP advertises listing to readers and cancellation to callers with
+read and execute access independently of enabled mailbox connections. The
+operations enforce creator scope on the service.
+Generic trigger reads,
 firing history, run inspection, recipe summaries and events apply the same
 creator scope. Generic run cancellation rejects managed sends even for the
 creator. Use the signed schedule cancellation operation to cancel them.
@@ -3204,7 +3239,9 @@ that introduces it.
 | `STALE_BASE` | A newer revision was published since the base given. |
 | `WORKFLOW_NOT_FOUND` | The workspace has no workflow with that name. |
 | `WORKFLOW_DELETED` | The workflow was deleted and cannot be published or run again. |
-| `WORKFLOW_TRIGGERS_ACTIVE` | Pause or delete active triggers before deleting the workflow. |
+| `WORKFLOW_DELETE_CONFIRMATION` | Preview and confirm deletion of associated triggers. |
+| `WORKFLOW_DELETE_CHANGED` | Preview again and confirm the changed trigger set. |
+| `WORKFLOW_TRIGGERS_ACTIVE` | Legacy diagnostic for active triggers. |
 | `WORKFLOW_RUNS_ACTIVE` | Finish or cancel queued and running runs before deleting the workflow. |
 | `WORKFLOW_IN_USE` | Wait for active work to finish or ask the workflow owner for help before deleting the workflow. No private blocker details are returned. |
 | `REVISION_NOT_FOUND` | The workflow has no such revision. |

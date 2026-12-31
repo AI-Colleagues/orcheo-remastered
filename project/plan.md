@@ -1263,3 +1263,12 @@ notifications.
       set. Review label selections, extraction accuracy, URL preservation and
       sensitive derived fields against expected results before enabling
       unattended use. Record only safe aggregate results.
+
+## ORCH-164 · Persistent console sign-in
+
+- [x] Share console credentials across tabs and browser restarts, with
+      serialized renewal and sign-out.
+- [x] Recover an interrupted refresh and preserve sign-in through transient
+      failures. Reject expired, revoked and agent sessions at console refresh.
+- [x] Verify the session behavior with synthetic API, PostgreSQL and browser
+      tests. See [acceptance](acceptance.md#orch-164--persistent-console-sign-in).

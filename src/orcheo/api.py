@@ -219,11 +219,11 @@ def _scheduled_mail(call):
 def _cancel_scheduled_mail(call):
     from .mail_tools import cancel_scheduled
     call.service.authorize_ahead(call.token, "read")
-    body = only(call.body, {"preview", "approval"})
-    if type(body.get("preview", False)) is not bool:
+    body = only(call.body, {"preview", "approval", "remove"})
+    if any(type(body.get(key, False)) is not bool for key in ("preview", "remove")):
         raise Diagnostic("INVALID_REQUEST")
     return cancel_scheduled(call.service, call.token, call["id"],
-                            body.get("preview", False), body.get("approval"))
+                            body.get("preview", False), body.get("approval"), body.get("remove", False))
 
 
 @API("GET", "/connections/stalwart")
@@ -358,7 +358,14 @@ def _workflow(call):
 @API("DELETE", "/workflows/{recipe}")
 @API("DELETE", "/recipes/{recipe}")
 def _delete_workflow(call):
-    return call.service.delete_workflow(call.token, call["recipe"])
+    body = only(call.body, {"confirmation"})
+    return call.service.delete_workflow(call.token, call["recipe"], body.get("confirmation"))
+
+
+@API("POST", "/workflows/{recipe}/delete-preview")
+@API("POST", "/recipes/{recipe}/delete-preview")
+def _preview_workflow_deletion(call):
+    return call.service.preview_workflow_deletion(call.token, call["recipe"])
 
 
 def resolve_recipe(call, recipe):

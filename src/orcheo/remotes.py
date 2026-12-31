@@ -2165,7 +2165,8 @@ class Remotes:
         """The triggers that run one of these revisions."""
         revisions = {(item["recipe"], item["revision"]) for item in blocked}
         rows = conn.execute(
-            "SELECT record FROM triggers WHERE workspace_id=%s ORDER BY created, id",
+            "SELECT record FROM triggers WHERE workspace_id=%s "
+            "AND NOT (record ? 'deleted') ORDER BY created, id",
             (self.workspace,),
         ).fetchall()
         return [

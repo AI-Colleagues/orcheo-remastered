@@ -516,6 +516,81 @@ def test_email_sign_in_is_limited_to_the_allowed_domains(api):
 
 
 @needs_db
+def test_console_refresh_recovers_lost_response_without_weakening_replay(api):
+    service, client, mailbox, token, auth = api
+    service.change_grant(token, "ada", ["read"], email="ada@example.com")
+    session = sign_in(client, mailbox, "ada@example.com", 1)
+    access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    exchange = {
+        "refreshToken": session["refreshToken"],
+        "nextAccessToken": access,
+        "nextRefreshToken": refresh,
+    }
+    rotated = client.call("POST", "/auth/refresh", exchange)
+    assert (rotated["accessToken"], rotated["refreshToken"]) == (access, refresh)
+    recovered = client.call("POST", "/auth/refresh", exchange)
+    assert (recovered["accessToken"], recovered["refreshToken"]) == (access, refresh)
+    assert client.call("GET", "/workspace", token=access)["actor"] == "ada"
+
+    # Recovery remains possible after the access token expires.
+    with auth.db() as conn:
+        conn.execute(
+            "UPDATE auth_sessions SET access_expires=clock_timestamp() - interval '1 second' "
+            "WHERE workspace_id=%s AND refresh_hash=%s",
+            (auth.workspace, token_hash(refresh)),
+        )
+    assert client.call("POST", "/auth/refresh", exchange)["expiresIn"] == 0
+    renewed = client.call("POST", "/auth/refresh", {"refreshToken": refresh})
+    # An older pair cannot recover after a subsequent rotation.
+    with pytest.raises(Diagnostic):
+        client.call("POST", "/auth/refresh", exchange)
+    with pytest.raises(Diagnostic):
+        client.call("GET", "/workspace", token=renewed["accessToken"])
+
+
+@needs_db
+def test_console_refresh_cannot_recover_expired_revoked_or_agent_sessions(api):
+    service, client, mailbox, token, auth = api
+    service.change_grant(token, "ada", ["read"], email="ada@example.com")
+    session = sign_in(client, mailbox, "ada@example.com", 1)
+    with auth.db() as conn:
+        conn.execute(
+            "UPDATE auth_sessions SET expires=clock_timestamp() - interval '1 second' "
+            "WHERE workspace_id=%s AND refresh_hash=%s",
+            (auth.workspace, token_hash(session["refreshToken"])),
+        )
+        _, _, agent_refresh = auth.start_session(
+            conn, "ada", email="ada@example.com", client_id="synthetic-client",
+            scopes=["read"], lifetime=3600,
+        )
+        agent_rotation = auth.rotate(conn, agent_refresh, client_id="synthetic-client")
+    for refresh in (session["refreshToken"], agent_refresh):
+        with pytest.raises(Diagnostic):
+            client.call("POST", "/auth/refresh", {
+                "refreshToken": refresh,
+                "nextAccessToken": secrets.token_urlsafe(32),
+                "nextRefreshToken": secrets.token_urlsafe(32),
+            })
+    # A console replay cannot revoke a client-bound session either.
+    with auth.db() as conn:
+        assert conn.execute(
+            "SELECT revoked FROM auth_sessions WHERE workspace_id=%s AND refresh_hash=%s",
+            (auth.workspace, token_hash(agent_rotation[2])),
+        ).fetchone()["revoked"] is None
+
+    session = sign_in(client, mailbox, "ada@example.com", 2)
+    exchange = {
+        "refreshToken": session["refreshToken"],
+        "nextAccessToken": secrets.token_urlsafe(32),
+        "nextRefreshToken": secrets.token_urlsafe(32),
+    }
+    client.call("POST", "/auth/refresh", exchange)
+    client.call("POST", "/auth/logout", {}, token=exchange["nextRefreshToken"])
+    with pytest.raises(Diagnostic):
+        client.call("POST", "/auth/refresh", exchange)
+
+
+@needs_db
 def test_email_sign_in_sessions(api):
     service, client, mailbox, token, _ = api
     assert client.call("GET", "/auth/options") == {"email": True}

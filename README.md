@@ -148,11 +148,11 @@ checks every call:
 | --- | --- |
 | None | `search_nodes`, `show_node`, `validate_workflow`, `preview_workflow`, `test_workflow` |
 | Any grant | `workspace_status` |
-| read | `list_workflows`, `list_revisions`, `get_revision`, `preview_revision`, `list_runs`, `get_run`, `list_connections`, `list_connection_tools`, `list_reminders`, `get_reminder`, `list_due_reminders`, `list_mail_arrivals` |
+| read | `list_workflows`, `list_revisions`, `get_revision`, `preview_revision`, `list_runs`, `get_run`, `list_connections`, `list_connection_tools`, `list_reminders`, `get_reminder`, `list_due_reminders`, `list_mail_arrivals`, `list_scheduled_emails` |
 | publish | `resolve_workflow`, `publish_workflow`, `delete_workflow` |
 | execute | `new_request_key`, `submit_run`, `cancel_run` |
 | read and execute | `create_reminder`, `update_reminder`, `cancel_reminder` |
-| read | Enabled Stalwart mailbox reads, `list_scheduled_emails` |
+| read | Enabled Stalwart mailbox reads |
 | read and execute | Enabled Stalwart mailbox writes, `cancel_scheduled_email` |
 | administer | `pause_execution`, `resume_execution`, `check_runtime`, `probe_remote_server`, `add_remote_connection`, `update_remote_connection`, `refresh_remote_connection`, `disconnect_remote_connection`, `remove_remote_connection` |
 

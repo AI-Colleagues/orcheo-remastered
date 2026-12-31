@@ -743,7 +743,58 @@ workflow = graph.compile(name="scheduled-mail", output={})
         assert sending.result(timeout=5)["status"] == "accepted"
         assert disabling.result(timeout=5)["connection"]["disabledTools"] == ["mail.send_email"]
 
+    # Disconnect the unused replacement too, so no send-capable mailbox
+    # remains when exercising MCP discovery for historical schedules.
+    impact = service.remotes.disconnect(TOKEN, replacement["id"], dry_run=True)
+    service.remotes.disconnect(TOKEN, replacement["id"], accept=impact["impactDigest"])
     impact = service.remotes.disconnect(TOKEN, added["id"], dry_run=True)
     disconnected = service.remotes.disconnect(TOKEN, added["id"], accept=impact["impactDigest"])
     assert disconnected["revoked"] is True
     assert calls[-1] == ("POST", p["issuer"] + "/auth/revoke")
+
+    # Closing and removing schedules remains possible after disconnect. The
+    # signed removal choice cannot be added to a cancellation approval.
+    from orcheo.api import dispatch
+    from orcheo.mcp_server import Server, listing
+
+    def mail_server(token):
+        server = Server()
+        monkeypatch.setattr(server, "visible", lambda: listing({"read", "execute", "token"}))
+        monkeypatch.setattr(server, "api", lambda method, path, body=None, **kwargs:
+                            dispatch(service, method, path, body or {}, token))
+        return server
+
+    creator = mail_server(TOKEN)
+    other = mail_server(OTHER)
+    assert mail_tools.discover(service, TOKEN)["scheduled"] is False
+    listed = creator.call_tool({"name": "list_scheduled_emails"}, None)
+    assert not listed["isError"]
+    assert trigger_id in {item["id"] for item in listed["structuredContent"]["scheduled"]}
+    assert other.call_tool({"name": "list_scheduled_emails"}, None)["structuredContent"]["scheduled"] == []
+    denied = other.call_tool({"name": "cancel_scheduled_email", "arguments": {
+        "id": trigger_id, "preview": True}}, None)
+    assert denied["isError"]
+    preview = creator.call_tool({"name": "cancel_scheduled_email", "arguments": {
+        "id": trigger_id, "preview": True, "remove": True}}, None)
+    assert not preview["isError"]
+    assert trigger_id in {item["id"] for item in mail_tools.list_scheduled(service, TOKEN)["scheduled"]}
+    assert mail_tools.list_scheduled(service, OTHER)["scheduled"] == []
+    cancel = mail_tools.cancel_scheduled(service, TOKEN, trigger_id, preview=True)
+    with pytest.raises(Diagnostic, match="MAIL_APPROVAL_INVALID"):
+        mail_tools.cancel_scheduled(service, TOKEN, trigger_id, approval=cancel["approval"], remove=True)
+    removal = mail_tools.cancel_scheduled(service, TOKEN, trigger_id, preview=True, remove=True)
+    assert mail_tools.cancel_scheduled(service, TOKEN, trigger_id,
+                                       approval=removal["approval"], remove=True)["removed"]
+    assert service.get_run(TOKEN, run_id)["state"] == "cancelled"
+    with pytest.raises(Diagnostic, match="RUN_NOT_FOUND"):
+        service.get_run(OTHER, run_id)
+    cancel = mail_tools.cancel_scheduled(service, TOKEN, created["id"], preview=True)
+    assert mail_tools.cancel_scheduled(service, TOKEN, created["id"],
+                                       approval=cancel["approval"])["status"] == "dispatched_or_unknown"
+    preview = service.preview_workflow_deletion(TOKEN, "scheduled-mail")
+    assert preview["triggerCount"] == 2
+    assert service.delete_workflow(TOKEN, "scheduled-mail", preview["confirmation"])["deletedAt"]
+    with pytest.raises(Diagnostic, match="RUN_NOT_FOUND"):
+        service.get_run(OTHER, run_id)
+    assert all(e.get("run") != run_id and e.get("trigger") != trigger_id
+               for e in service.list_events(OTHER)["events"])

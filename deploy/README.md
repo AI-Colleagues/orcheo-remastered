@@ -203,11 +203,16 @@ the upgrade succeeds. Keep the old snapshot until the new helper works.
 Existing helper snapshots can upgrade to releases that accept their legacy state
 checks. State may share a disk with the application or local PostgreSQL; the
 helper still checks service access and workspace history before pausing.
-If an upgrade fails after pausing, inspect `status` and `doctor`, then follow
-[Runtime and server updates](#runtime-and-server-updates) to recover. Check
-the workspace state before resuming. Do not restore a database backup merely
-to undo a migration. An incomplete or unprotected staging directory is retained for inspection.
-The helper builds a fresh release on retry. Inspect and remove abandoned
+If an upgrade fails after pausing, inspect `status` and `doctor`. The helper
+records the sealed release and verified backup in a protected upgrade journal.
+Correct the reported problem, then run `sudo orcheo-deploy upgrade --resume`.
+This continues the recorded release without fetching or backing up again. A
+normal upgrade refuses to proceed while the journal exists. The resume command
+rechecks the release and keeps execution paused until compatibility and doctor
+checks pass. See [workspace-managed local connection secrets](#workspace-managed-local-connection-secrets)
+if doctor reports `WORKSPACE_SECRET_MIGRATION_REQUIRED`. Do not restore a database
+backup merely to undo a migration. An incomplete or unprotected staging directory
+is retained for inspection. Inspect and remove abandoned
 directories after confirming no service uses them.
 
 ### Resume a failed installation
@@ -1905,13 +1910,36 @@ The reviewed server profile's
 `credentialEnv` names the environment variable supplied to the subprocess.
 Do not place values in connection files or profiles.
 
-For existing connections with `credentialRef`, pause execution, create the
-secret by entering the credential in the console, and use **Bind secret** on
-the connection to replace the legacy reference.
+For existing connections with `credentialRef`, the managed upgrade may stop
+after starting the API with `WORKSPACE_SECRET_MIGRATION_REQUIRED`. Execution
+remains paused and the worker and Beat are stopped. Keep the new API running
+and sign in to its console as an administrator. Create the secret by entering
+the credential from your approved secret management process, then use
+**Bind secret** on the connection to replace the legacy reference. Do not
+resume execution in the console during the managed upgrade.
 Do not copy environment files into the database. Review the connection dry
 run and accept its impact, refresh affected workflow policy pins, review and
 publish revisions, then run the runtime check before resuming execution.
 Repeat for each credentialed local connection, including inference.
+For a managed upgrade, run `sudo orcheo-deploy upgrade --resume` after the
+bindings and any required revision repairs. It runs the runtime and doctor
+checks before resuming execution and starting the worker and Beat. If it
+fails, correct the reported issue and repeat the same command. Check `status`
+and `doctor` afterward. If the API is unavailable, inspect the service status
+and journal before attempting manual recovery; do not delete the upgrade
+journal or switch releases while the upgrade is in progress.
+
+If an older helper already switched the release and failed, it has no upgrade
+journal or `--resume` command. Confirm the new API is running, the migration
+completed, execution is paused, and the worker and Beat are stopped. Bind the
+secrets as above. Using the service account and workspace configuration as in
+[Installation](#installation), run `orcheo runtime check --json` and
+`orcheo doctor --json`. Resolve all failures before running
+`orcheo workspace resume --json`, then start the worker and Beat with
+`systemctl start orcheo-worker@default orcheo-beat@default`. Check status and
+doctor afterward. Retain the pre-upgrade backup and previous release. For a
+new upgrade, use the reviewed bootstrap or helper that supports `--resume`;
+the installed helper snapshot does not update itself.
 Rotation in the console preserves the binding and policy version. Revocation
 blocks new launches and calls. The worker replaces a cached process before
 its next call after rotation. Replace a revoked binding with a new secret to

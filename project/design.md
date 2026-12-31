@@ -1564,6 +1564,16 @@ The previous release and backup remain available. A failed upgrade after
 pausing leaves execution paused for operator recovery. Migrations have no
 automatic reverse operation.
 
+Before pausing, the helper durably records the sealed release, previous
+release and verified backup in a root-only upgrade journal. A pending journal
+blocks ordinary upgrades. `upgrade --resume` continues the recorded release
+without fetching or backing up again; it validates the release and repeats
+interrupted steps from its checkpoints. Once the API is ready, operators can
+bind legacy local credentials through the console while execution is paused.
+Resume pauses again and stops background services before checking runtime
+compatibility and doctor. Only passing checks permit execution to resume and
+the worker and Beat to start. The journal is removed after services are active.
+
 The helper builds as the deployment user, then copies the build to new root
 owned files before marking it complete. It validates ownership, permissions,
 links and the revision marker before reusing a release. An incomplete or

@@ -1966,7 +1966,8 @@ recover. Doctor checks each profile and its connection binding separately.
 
 If the credential key is missing or mismatched, restore the original
 ORCHEO_CREDENTIAL_KEY from its secure backup and restart the API and worker.
-If the key is lost, revoke affected remote access at the provider and reconnect
+If the key is lost, configure a new credential key on the API and worker and
+restart them. Revoke affected remote access at the provider and reconnect
 the remote connections. For affected workspace secrets, revoke the old secrets,
 create replacements from the approved credential source, and bind them to their
 local connections. Review affected policy pins and publish replacements as

@@ -853,7 +853,7 @@ def check_credential_key(report, env, conn, workspace):
                 "CREDENTIAL_KEY_REQUIRED",
                 "Set ORCHEO_CREDENTIAL_KEY to the key that encrypted this "
                 "workspace's sign-ins and secrets. Restore the original key. "
-                "If it is lost, revoke provider access and disconnect affected "
+                "If it is lost, configure a new key and restart services. Revoke provider access and disconnect affected "
                 "connections, or revoke and recreate workspace secrets and rebind them.",
                 signIns=len(rows),
                 workspaceSecrets=len(secret_rows),
@@ -893,7 +893,7 @@ def check_credential_key(report, env, conn, workspace):
             "fail",
             "CREDENTIAL_KEY_MISMATCH",
             "ORCHEO_CREDENTIAL_KEY cannot decrypt these sign-ins or workspace secrets. "
-            "Restore it from backup. If it is lost, revoke provider access and "
+            "Restore it from backup. If it is lost, configure a new key and restart services. Revoke provider access and "
             "disconnect affected connections before signing in again. Revoke and "
             "recreate affected workspace secrets, then rebind their connections.",
             connections=connections,

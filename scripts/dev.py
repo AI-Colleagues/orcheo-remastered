@@ -11,6 +11,8 @@ import sys
 import tempfile
 import time
 
+from dev_setup import prepare_environment
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src" / "orcheo"
@@ -97,11 +99,17 @@ def main():
     args = parser.parse_args()
     env_file = args.env_file or ROOT / ".env"
     try:
-        settings = load_environment(env_file) if args.env_file or env_file.exists() else {}
+        settings = load_environment(env_file) if env_file.exists() else {}
     except (OSError, ValueError):
         parser.error("could not read the environment file or parse its assignments")
     settings.update(os.environ)
     settings.setdefault("ORCHEO_SHARED_WORKSPACES", "1")
+    try:
+        prepare_environment(settings, env_file.absolute(), ROOT)
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"[dev] Setup failed: {exc}\n")
+    except (KeyboardInterrupt, EOFError):
+        parser.exit(1, "\n[dev] Setup cancelled\n")
     selected = tuple(name for name in SERVICES if name in args.services)
     stopping = False
 
@@ -119,6 +127,9 @@ def main():
         try:
             for name in selected:
                 processes[name] = start_service(name, args.synthetic, env)
+            if "api" in selected:
+                print(f"[dev] Console: http://localhost:{env.get('ORCHEO_PORT', '5230')}/ui/", flush=True)
+                print("[dev] Sign in with your configured ORCHEO_TOKEN", flush=True)
             reported = set()
             while not stopping:
                 time.sleep(0.3)

@@ -46,22 +46,30 @@ The launcher runs the API, worker and Beat from the checkout and watches
 Other package changes restart all selected services. The browser refresh
 reloads the page, so unsaved form edits can be lost.
 
-Use a disposable development database and Redis instance. Copy the root
-`.env.example` to `.env`, restrict its permissions with `chmod 600 .env`,
-and set `ORCHEO_DSN`, `ORCHEO_STATE_DIR`, `ORCHEO_PAYLOAD_KEY` and
-`ORCHEO_TOKEN`. Generate a Fernet key for the payload key and a random
-token of at least 32 characters. Keep both values for the lifetime of the
-workspace. See [`workspace.env.example`](workspace.env.example) for additional
-settings. Set
+Use a disposable development database and Redis instance. Start the launcher
+in a terminal with `uv run --locked scripts/dev.py`. On first use it prompts
+for the PostgreSQL session URL, a hidden password and the state directory.
+It generates keys and an operator token for a new database, saves settings
+to a private `.env`, and asks before migrating and initializing the workspace.
+For an existing database it requests the existing payload key and, when
+applicable, workspace token. Preserve the existing state directory and keys.
+The launcher does not provision PostgreSQL or Redis.
+
+Alternatively, copy `.env.example` to `.env`, run `chmod 600 .env`, and
+configure `ORCHEO_DSN`, `ORCHEO_STATE_DIR`, `ORCHEO_PAYLOAD_KEY` and
+`ORCHEO_TOKEN` yourself. Generate a Fernet key and a random token of at least
+32 characters for a new workspace. See
+[`workspace.env.example`](workspace.env.example) for additional settings. Set
 `ORCHEO_BROKER_URL` if Redis is not at the default
-`redis://127.0.0.1:6379/0`. Use a private state directory and keep the
-environment file outside the checkout with restricted permissions.
+`redis://127.0.0.1:6379/0`. Use a private state directory. Keep alternate
+environment files outside the checkout with restricted permissions.
 
 The launcher reads `.env` from the repository root when present. Use
 `--env-file /path/to/dev.env` to select another file. Shell environment
 variables take precedence. The file accepts assignments, comments and quoted
-values without shell expansion. Keep it private and out of Git. Restart the
-launcher after changing the file to apply its new settings.
+values without shell expansion. Keep it private and out of Git. For unattended
+launches, provide a complete configuration and an initialized workspace.
+Restart the launcher after changing the file to apply its new settings.
 
 From the repository root, load the same environment for CLI commands and
 initialize the database once for the bootstrap workspace.
@@ -84,11 +92,11 @@ Remote calls remain enabled. Run the runtime check with execution paused
 and the worker stopped if the workspace needs it.
 
 ```sh
-uv run --locked python scripts/dev.py
+uv run --locked scripts/dev.py
 ```
 
 Open `http://localhost:5230/ui/` or the port configured by `ORCHEO_PORT`.
-Sign in with the workspace token. To launch only selected services, pass
+Sign in with `ORCHEO_TOKEN` from the private environment file. To launch only selected services, pass
 `--services api`, or for example `--services api worker`. Press Ctrl-C to
 stop the launcher. For a confined worker, run the
 [systemd worker unit](orcheo-worker@.service) separately and exclude the

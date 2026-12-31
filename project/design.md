@@ -8,6 +8,12 @@ to settle before restarting services. Console changes restart only the API.
 Other package changes restart every selected service. The launcher gives
 processes time to exit and cleans up remaining processes in their groups.
 
+On first use, the launcher can collect a PostgreSQL session URL and hidden
+password, choose a state directory, and generate private local keys and a
+token. It checks for existing workspaces before generating keys and asks
+before initializing a workspace. Existing configurations can launch without
+prompts. Unattended launches require a complete, initialized configuration.
+
 The API's explicit `serve --dev-reload` option adds a console script and
 version asset. The script polls the version and reloads the page when a new
 API instance starts. Normal service startup does not add these assets.

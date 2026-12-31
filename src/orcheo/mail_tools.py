@@ -243,21 +243,20 @@ def list_scheduled(service, token):
     with service.storage.transaction() as (conn, _, _):
         actor = permissions(service, conn, token)
         rows = conn.execute("SELECT record FROM triggers WHERE workspace_id=%s "
-                            "AND record->>'owner'=%s AND record ? 'mailConnection' ORDER BY created,id",
+                            "AND record->>'owner'=%s AND record ? 'mailConnection' "
+                            "AND NOT (record ? 'deleted') ORDER BY created,id",
                             (service.workspace, actor)).fetchall()
         items = []
         for row in rows:
             trigger = row["record"]
             if matching_send(service, conn, trigger):
-                try:
-                    connection(service, conn, trigger["mailConnection"], "send_email")
-                except Diagnostic:
-                    continue
                 items.append(schedule_status(service, conn, trigger))
         return {"scheduled": items}
 
 
-def cancel_scheduled(service, token, id, preview=False, approval=None):
+def cancel_scheduled(service, token, id, preview=False, approval=None, remove=False):
+    if type(remove) is not bool:
+        raise Diagnostic("INVALID_REQUEST")
     if not isinstance(id, str) or not re.fullmatch(r"trg_[0-9a-f]{32}", id):
         raise conflict("TRIGGER_NOT_FOUND")
     with service.storage.transaction(write=not preview) as (conn, _, _):
@@ -265,24 +264,34 @@ def cancel_scheduled(service, token, id, preview=False, approval=None):
         trigger = load(conn, service.workspace, id, lock=not preview)
         if not trigger or trigger["owner"] != actor or not matching_send(service, conn, trigger):
             raise conflict("TRIGGER_NOT_FOUND")
-        connection(service, conn, trigger["mailConnection"], "send_email")
-        expected = signature(service, ["cancel", service.workspace, actor, id, trigger["mailConnection"]])
+        # Closing a local schedule does not dispatch mail and must also work
+        # after its connection has been disabled or removed.
+        intent = ["cancel", service.workspace, actor, id, trigger["mailConnection"]]
+        expected = signature(service, intent + (["remove"] if remove else []))
         if preview:
-            return {**schedule_status(service, conn, trigger), "approval": expected}
+            return {**schedule_status(service, conn, trigger), "approval": expected,
+                    **({"remove": True} if remove else {})}
         if not isinstance(approval, str) or not hmac.compare_digest(approval, expected):
             raise invalid()
-        if not trigger.get("lastRun") and not trigger["schedule"].get("next"):
-            return schedule_status(service, conn, trigger)
+        def result():
+            status = schedule_status(service, conn, trigger)
+            if remove and trigger.get("mailClosed"):
+                service.triggers.delete_managed_record(conn, actor, trigger)
+                status["removed"] = True
+            return status
+
+        if trigger.get("mailClosed"):
+            return result()
         if trigger.get("lastRun"):
             run = service.run_record(conn, trigger["lastRun"])
             if run["state"] == "queued":
                 service.finish_run(run, "cancelled", {"code": "TRIGGER_DELETED"})
                 service.update_run(conn, run)
-            elif run["state"] != "cancelled":
+            elif run["state"] == "running":
                 return schedule_status(service, conn, trigger)
-        if trigger["state"] != "paused":
-            pause(conn, service.workspace, trigger, "PAUSED_BY_CALLER", event=False)
-            from .triggers import save
-            save(conn, service.workspace, trigger)
-            service.storage.audit(conn, actor, "mail-schedule-cancel", trigger=id)
-        return schedule_status(service, conn, trigger)
+        pause(conn, service.workspace, trigger, "PAUSED_BY_CALLER", event=False)
+        trigger["mailClosed"] = True
+        from .triggers import save
+        save(conn, service.workspace, trigger)
+        service.storage.audit(conn, actor, "mail-schedule-cancel", trigger=id)
+        return result()

@@ -410,8 +410,9 @@ def stub(monkeypatch):
 
 def test_lists_only_tools_the_grant_allows(stub):
     reader = Server()
-    assert names(reader) == with_legacy(OFFLINE + READ + TRIGGERS_READ)
+    assert names(reader) == with_legacy(OFFLINE + READ + TRIGGERS_READ + ["list_scheduled_emails"])
     assert ask(reader, "tools/call", {"name": "submit_run"})["error"]["code"] == -32602
+    assert ask(reader, "tools/call", {"name": "cancel_scheduled_email"})["error"]["code"] == -32602
     assert data(reader, "workspace_status")["permissions"] == ["read"]
 
     stub.permissions = ["read", "execute"]
@@ -426,6 +427,8 @@ def test_lists_only_tools_the_grant_allows(stub):
         "cancel_run",
         *TRIGGERS_READ,
         *TRIGGERS_EXECUTE,
+        "list_scheduled_emails",
+        "cancel_scheduled_email",
     ])
     # The list is fixed for the life of the server.
     stub.permissions = ["read"]
@@ -443,7 +446,7 @@ def test_unreachable_api_reports_how_to_recover(monkeypatch):
     monkeypatch.setenv("ORCHEO_URL", f"http://127.0.0.1:{port}")
     monkeypatch.setenv("ORCHEO_TOKEN", STUB_TOKEN)
     server = Server()
-    # Ordinary tools remain available for retry. Mail requires a verified listing.
+    # Ordinary tools remain available for retry. Mail requires a verified grant.
     from orcheo.mcp_server import MAIL_NAMES
     assert names(server) == [name for name in TOOLS if name not in MAIL_NAMES]
     detail = problem(server, "workspace_status")
@@ -605,8 +608,9 @@ def test_agent_publishes_runs_and_administers(tmp_path, monkeypatch):
     monkeypatch.delenv("ORCHEO_CATALOG", raising=False)
     try:
         agent = Server()
-        from orcheo.mcp_server import MAIL_NAMES
-        assert names(agent) == [name for name in TOOLS if name not in MAIL_NAMES]
+        from orcheo.mcp_server import MAIL_NAMES, SCHEDULED_MAIL_NAMES
+        assert names(agent) == [name for name in TOOLS
+                                if name not in MAIL_NAMES or name in SCHEDULED_MAIL_NAMES]
         status = data(agent, "workspace_status")
         assert status["permissions"] == ["administer", "execute", "publish", "read"]
 
@@ -711,7 +715,9 @@ def test_agent_publishes_runs_and_administers(tmp_path, monkeypatch):
 
         monkeypatch.setenv("ORCHEO_TOKEN", "reviewer-token-for-tests-test-secret")
         reviewer = Server()
-        assert names(reviewer) == with_legacy(OFFLINE + READ + TRIGGERS_READ)
+        assert names(reviewer) == with_legacy(
+            OFFLINE + READ + TRIGGERS_READ + ["list_scheduled_emails"]
+        )
         assert (
             ask(reviewer, "tools/call", {"name": "submit_run", "arguments": request})[
                 "error"

@@ -182,6 +182,8 @@ under test."""
 HINTS = {
     "WORKFLOW_NOT_FOUND": "Use list_workflows to find the workflow in this workspace.",
     "WORKFLOW_DELETED": "The history remains readable. Publish under a new name to run a replacement.",
+    "WORKFLOW_DELETE_CONFIRMATION": "Preview deletion and confirm the associated triggers first.",
+    "WORKFLOW_DELETE_CHANGED": "Preview deletion again and review the current triggers.",
     "WORKFLOW_TRIGGERS_ACTIVE": "Pause or delete the workflow's active triggers before deleting it.",
     "WORKFLOW_RUNS_ACTIVE": "Wait for or cancel queued and running runs before deleting the workflow.",
     "WORKFLOW_IN_USE": "Wait for active work to finish or ask the workflow owner for help before deleting it.",
@@ -570,15 +572,20 @@ def list_workflows(server, args, cancelled):
     "delete_workflow",
     "Delete workflow",
     "publish",
-    "Delete a workflow from the active workspace. Pause or delete its active "
-    "triggers and finish or cancel queued and running runs first. Revision and "
-    "run history remain readable. The name cannot be reused.",
-    {"recipe": RECIPE},
+    "Delete a workflow and its associated triggers. Preview first, review the "
+    "trigger count with the user, then supply the confirmation. Finish or cancel "
+    "queued and running runs first. History remains readable.",
+    {"recipe": RECIPE, "preview": {"type": "boolean"}, "confirmation": {"type": "string"}},
     ["recipe"],
     changes(destructive=True, idempotent=False),
 )
 def delete_workflow(server, args, cancelled):
-    return server.api("DELETE", f"/workflows/{segment(args['recipe'])}")
+    path = f"/workflows/{segment(args['recipe'])}"
+    if args.get("preview"):
+        return server.api("POST", path + "/delete-preview", {})
+    if args.get("confirmation"):
+        return server.api("DELETE", path, {"confirmation": args["confirmation"]})
+    return server.api("DELETE", path)
 
 
 @tool(
@@ -1403,11 +1410,12 @@ def check_runtime(server, args, cancelled):
 
 
 # Register aliases after the canonical tools so discovery lists the preferred
-# Direct mailbox tools are advertised only after the service returns the
-# caller's enabled workspace connections and operations.
+# Direct mailbox operations require an enabled connection. Schedule cleanup
+# remains available to the creator after a connection is removed.
 from .mail_contracts import TOOLS as MAIL_CONTRACTS
 
-MAIL_NAMES = set(MAIL_CONTRACTS) | {"list_scheduled_emails", "cancel_scheduled_email"}
+SCHEDULED_MAIL_NAMES = {"list_scheduled_emails", "cancel_scheduled_email"}
+MAIL_NAMES = set(MAIL_CONTRACTS) | SCHEDULED_MAIL_NAMES
 MAIL_APPROVAL = {
     "type": "object",
     "properties": {
@@ -1470,9 +1478,10 @@ def list_scheduled_emails(server, args, cancelled):
 
 @tool("cancel_scheduled_email", "Cancel scheduled email", "read",
       "Preview cancellation with preview=true, then pass its approval. "
-      "Queued sends can be cancelled. Dispatched or unknown sends cannot be recalled.",
+      "Queued sends can be cancelled. Dispatched or unknown sends cannot be recalled. "
+      "Set remove=true in both calls to remove the closed schedule.",
       {"id": {"type": "string"}, "preview": {"type": "boolean"},
-       "approval": {"type": "string"}}, ["id"],
+       "approval": {"type": "string"}, "remove": {"type": "boolean"}}, ["id"],
       changes(destructive=True, idempotent=True))
 def cancel_scheduled_email(server, args, cancelled):
     return server.api("POST", "/mailboxes/scheduled/" + segment(args["id"]) + "/cancel",
@@ -1489,11 +1498,16 @@ for legacy_name, canonical_name in LEGACY_TOOLS.items():
 
 
 def listing(granted):
-    """The tools a grant may use. None lists them all."""
+    """List tools for a grant; unknown grants omit all mailbox tools."""
     return [
         entry
         for entry in TOOLS.values()
-        if entry.name not in MAIL_NAMES
+        if (entry.name not in MAIL_NAMES or (
+            granted is not None and "read" in granted and (
+                entry.name == "list_scheduled_emails" or
+                (entry.name == "cancel_scheduled_email" and "execute" in granted)
+            )
+        ))
         and (entry.permission is None or granted is None or entry.permission in granted)
         and (granted is None or "read" in granted or entry.name not in
              ("create_reminder", "update_reminder", "cancel_reminder"))
@@ -1721,18 +1735,17 @@ class Server:
         return self.listing
 
     def mail_visible(self, base):
-        if not any(entry.name == "list_workflows" for entry in base):
+        # A schedule listing is present only for a verified read grant. An
+        # unknown grant still lists ordinary tools for retry, but no mail.
+        if not any(entry.name == "list_scheduled_emails" for entry in base):
             return base
         try:
             snapshot = self.api("GET", "/mailboxes/tools", timeout=5)
         except Exception:
             return base
-        operations = {op for box in snapshot["mailboxes"] for op in box["operations"]}
-        names = set(operations)
-        if snapshot.get("scheduled", "send_email" in operations):
-            names.add("list_scheduled_emails")
-            if any(entry.name == "submit_run" for entry in base):
-                names.add("cancel_scheduled_email")
+        can_write = any(entry.name == "cancel_scheduled_email" for entry in base)
+        names = {op for box in snapshot["mailboxes"] for op in box["operations"]
+                 if op in MAIL_CONTRACTS and (MAIL_CONTRACTS[op][1] or can_write)}
         return [*base, *(TOOLS[name] for name in sorted(names))]
 
     def api(self, method, path, body=None, *, timeout=120):

@@ -92,11 +92,16 @@ export function mount(root, ctx) {
     if (!workflow.deletedAt && ctx.can("publish")) {
       actions.push(button(isHead ? "New revision" : "New revision from this one", { iconName: "commit", href: href.publish(recipe, isHead ? null : record.revision) }));
       actions.push(button("Delete workflow", { kind: "danger", onClick: async () => {
-        const ok = await confirmDialog({ title: `Delete ${recipe}?`, tone: "danger", confirmLabel: "Delete workflow",
-          body: h("p", null, "Pause or delete active triggers and finish or cancel queued and running runs first. Revision and run history will remain readable. This workflow name cannot be reused.") });
-        if (!ok) return;
         try {
-          await api.deleteWorkflow(recipe, { signal: ctx.signal });
+          const preview = await api.previewWorkflowDeletion(recipe, { signal: ctx.signal });
+          if (!ctx.alive()) return;
+          const count = preview.triggerCount;
+          const ok = await confirmDialog({ title: `Delete ${recipe}?`, tone: "danger", confirmLabel: "Delete workflow",
+            body: h("p", null, count
+              ? `This will delete the workflow and its ${count} associated trigger(s). Revision and run history will remain readable. This workflow name cannot be reused.`
+              : "Revision and run history will remain readable. This workflow name cannot be reused.") });
+          if (!ok || !ctx.alive()) return;
+          await api.deleteWorkflow(recipe, preview.confirmation, { signal: ctx.signal });
           if (ctx.alive()) { toast("Workflow deleted", "success"); location.hash = "#/workflows"; }
         } catch (error) {
           if (ctx.alive()) replace(feedback, errorCallout(error));

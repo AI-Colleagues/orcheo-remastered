@@ -837,9 +837,19 @@ validate`, `preview` or `test` on it.
 ## Delete a workflow
 
 With publish access, open the workflow in **Workflows** and choose **Delete
-workflow**, or use the `delete_workflow` MCP tool. Pause or delete its active
-triggers first, and finish or cancel any queued or running runs. Deletion
-prevents future runs, revisions and trigger activation. Existing revisions and
+workflow**, or use the `delete_workflow` MCP tool. The console shows the
+number of associated triggers and asks you to confirm or cancel their deletion
+with the workflow. Execute access is also required when triggers exist.
+Finish or cancel queued and running runs first. Creators must close managed mail
+schedules through `cancel_scheduled_email` before deleting their workflow.
+The creator can include the closed schedule in the workflow confirmation if
+they have read, execute and publish access. Otherwise, the creator can preview
+and submit cancellation with `remove: true` in both calls; a publisher can then
+delete the workflow. A running send cannot be removed until it finishes. If triggers
+change while the confirmation is open, review the new preview and confirm again.
+For MCP, call `delete_workflow` with `preview: true`, review the count with
+the user, then pass the returned confirmation to delete. Deletion prevents
+future runs, revisions and trigger activation. Existing revisions and
 run records remain readable. Choose **Show deleted** on the Workflows page to
 find them. The name remains reserved; use a new name for a replacement.
 If the console reports that the workflow is in use without listing a blocker,

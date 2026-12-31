@@ -411,7 +411,8 @@ def pause(conn, workspace, trigger, reason, run=None, event=True):
 
 def load(conn, workspace, trigger_id, lock=False):
     row = conn.execute(
-        "SELECT record FROM triggers WHERE workspace_id=%s AND id=%s"
+        "SELECT record FROM triggers WHERE workspace_id=%s AND id=%s "
+        "AND NOT (record ? 'deleted')"
         + (" FOR UPDATE" if lock else ""),
         (workspace, trigger_id),
     ).fetchone()
@@ -638,7 +639,8 @@ class Triggers:
         with self.storage.transaction(snapshot=True) as (conn, _, verified):
             grant = self.readable(conn, token, verified)
             rows = conn.execute(
-                "SELECT record FROM triggers WHERE workspace_id=%s ORDER BY created, id",
+                "SELECT record FROM triggers WHERE workspace_id=%s "
+                "AND NOT (record ? 'deleted') ORDER BY created, id",
                 (self.workspace,),
             ).fetchall()
             result = {"triggers": [view(row["record"]) for row in rows
@@ -857,25 +859,41 @@ class Triggers:
                 raise conflict("TRIGGER_NOT_FOUND")
             if "mailConnection" in existing:
                 raise conflict("ACCESS_DENIED")
-            # Nothing could resume a deleted trigger, or hold these runs back.
-            queued = conn.execute(
-                "SELECT record FROM runs WHERE workspace_id=%s AND record->>'trigger'=%s AND record->>'state'='queued' ORDER BY created",
-                (self.workspace, trigger_id),
-            ).fetchall()
-            for row in queued:
-                run = row["record"]
-                self.service.finish_run(run, "cancelled", {"code": "TRIGGER_DELETED"})
-                self.service.update_run(conn, run)
-            conn.execute(
-                "DELETE FROM firings WHERE workspace_id=%s AND trigger_id=%s",
-                (self.workspace, trigger_id),
-            )
-            conn.execute(
-                "DELETE FROM triggers WHERE workspace_id=%s AND id=%s",
-                (self.workspace, trigger_id),
-            )
-            self.storage.audit(conn, actor, "trigger-delete", trigger=trigger_id)
+            self.delete_record(conn, actor, trigger_id)
             return {"deleted": trigger_id}
+
+    def delete_record(self, conn, actor, trigger_id):
+        """Remove an authorized ordinary trigger under the workspace write lock."""
+        # Nothing could resume a deleted trigger, or hold these runs back.
+        queued = conn.execute(
+            "SELECT record FROM runs WHERE workspace_id=%s AND record->>'trigger'=%s AND record->>'state'='queued' ORDER BY created",
+            (self.workspace, trigger_id),
+        ).fetchall()
+        for row in queued:
+            run = row["record"]
+            self.service.finish_run(run, "cancelled", {"code": "TRIGGER_DELETED"})
+            self.service.update_run(conn, run)
+        conn.execute(
+            "DELETE FROM firings WHERE workspace_id=%s AND trigger_id=%s",
+            (self.workspace, trigger_id),
+        )
+        conn.execute(
+            "DELETE FROM triggers WHERE workspace_id=%s AND id=%s",
+            (self.workspace, trigger_id),
+        )
+        self.storage.audit(conn, actor, "trigger-delete", trigger=trigger_id)
+
+    def delete_managed_record(self, conn, actor, trigger):
+        """Remove a closed owned schedule, retaining the scope of its history."""
+        if not mail_visible(trigger, actor) or not trigger.get("mailClosed"):
+            raise conflict("WORKFLOW_IN_USE")
+        tombstone = {key: trigger[key] for key in ("id", "owner", "mailConnection")}
+        tombstone["deleted"] = True
+        conn.execute("DELETE FROM firings WHERE workspace_id=%s AND trigger_id=%s",
+                     (self.workspace, trigger["id"]))
+        conn.execute("UPDATE triggers SET record=%s WHERE workspace_id=%s AND id=%s",
+                     (Jsonb(tombstone), self.workspace, trigger["id"]))
+        self.storage.audit(conn, actor, "trigger-delete", trigger=trigger["id"])
 
     def rotate_secret(self, token, trigger_id, secret=None):
         if self.mcp_caller(token):
@@ -1204,7 +1222,7 @@ class Triggers:
                 "SELECT record FROM triggers WHERE workspace_id=%s AND id=%s",
                 (self.workspace, trigger_id),
             ).fetchone()
-        if row is None or row["record"]["kind"] != "webhook":
+        if row is None or row["record"].get("kind") != "webhook":
             raise HookRefused(404)
         webhook = row["record"]["webhook"]
         secret = self.service.decrypt(webhook["secret"])

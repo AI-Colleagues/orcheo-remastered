@@ -132,6 +132,8 @@ const MESSAGES = {
   REVISION_NOT_FOUND: ["Revision not found"],
   WORKFLOW_NOT_FOUND: ["Workflow not found", "This workspace has no workflow with that name."],
   WORKFLOW_DELETED: ["Workflow deleted", "Its history remains readable. Publish a workflow under a new name to run it again."],
+  WORKFLOW_DELETE_CONFIRMATION: ["Confirm trigger deletion", "Review the associated triggers before deleting the workflow."],
+  WORKFLOW_DELETE_CHANGED: ["Workflow triggers changed", "Review the current triggers and confirm deletion again."],
   WORKFLOW_TRIGGERS_ACTIVE: ["Workflow has active triggers", "Pause or delete its active triggers before deleting the workflow."],
   WORKFLOW_RUNS_ACTIVE: ["Workflow has unfinished runs", "Wait for queued or running runs to finish, or cancel them before deleting the workflow."],
   WORKFLOW_IN_USE: ["Workflow is in use", "Wait for active work to finish or ask the workflow owner for help before deleting it."],

@@ -178,6 +178,7 @@ def _packages(call):
                 or catalog.recommended.get(manifest["package"]) == manifest["version"]
             ],
             "recommended": catalog.recommended,
+            "hiddenBuiltinPackages": sorted(catalog.hidden_builtin_packages),
         }
 
 

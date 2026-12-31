@@ -773,6 +773,12 @@ class Remotes:
         ):
             generated = row["manifest"]
             catalog.register(generated)
+            # A legacy remote may own a reserved alias even if its package
+            # has another name. Its tools take the default alias until it is
+            # renamed; do not advertise the shadowed built-in meanwhile.
+            for name in bundled.SERVERS:
+                if holders.get(name) == row["connection_id"] and not row["removed"]:
+                    catalog.hidden_builtin_packages.add(name)
             if row["removed"] or (
                 bundled.reserved(generated["package"])
                 and holders.get(generated["package"]) != row["connection_id"]

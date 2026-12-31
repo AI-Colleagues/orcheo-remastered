@@ -316,7 +316,7 @@ def local_catalog():
     if not path:
         return Catalog()
     snapshot = read_json(path)
-    return Catalog(snapshot["manifests"], snapshot["recommended"])
+    return Catalog.from_snapshot(snapshot)
 
 
 def workspace_catalog():
@@ -326,7 +326,7 @@ def workspace_catalog():
         return local_catalog()
     try:
         snapshot = api("GET", "/packages", timeout=10)
-        return Catalog(snapshot["manifests"], snapshot["recommended"])
+        return Catalog.from_snapshot(snapshot)
     except Exception:
         return local_catalog()
 

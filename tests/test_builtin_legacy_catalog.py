@@ -197,3 +197,60 @@ def test_browser_search_follows_recommended_alias_owner(version):
     catalog.recommended["browser"] = remote["version"]
     assert [match["tool"] for match in catalog.search("browser")] == ["browser.get_issue"]
     assert catalog.resolve("browser.legacy_only", version, digest(legacy))[0] == legacy
+
+
+@pytest.mark.parametrize("name,tool", [("inference", "classify"), ("filesystem", "write_file"),
+                                      ("browser", "read_pages")])
+@pytest.mark.parametrize("remote_package", ["same", "other"])
+def test_remote_reserved_alias_hides_builtin_until_renamed(name, tool, remote_package):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from orcheo.api import _packages
+    from orcheo.remotes import Remotes
+
+    package = name if remote_package == "same" else "other"
+    remote = {"package": package, "version": "remote-123", "kind": "remote", "tools": {
+        "get_issue": {"summary": "Get issue", "effect": "read"}
+    }}
+    legacy = {"package": name, "version": "1.0.0", "tools": {
+        "legacy_only": {"summary": "Legacy tool", "effect": "write"}
+    }}
+
+    class Store:
+        alias = name
+
+        def execute(self, query, params=()):
+            if "SELECT manifest FROM packages WHERE manifest" in query:
+                return Rows([{"manifest": legacy}])
+            if "SELECT alias,connection_id FROM aliases" in query:
+                return Rows([{"alias": self.alias, "connection_id": "remote-1"}])
+            if "FROM remote_snapshots s JOIN connections c" in query:
+                return Rows([{"connection_id": "remote-1", "manifest": remote, "removed": None}])
+            return Rows([])
+
+    service = Service.__new__(Service)
+    service.workspace = "synthetic"
+    service.storage = SimpleNamespace(transaction=lambda: nullcontext((None, None, None)))
+    service.authorize = lambda *args: None
+    service.remotes = Remotes(service)
+    store = Store()
+    catalog = service.catalog(store)
+    assert name in catalog.hidden_builtin_packages
+    assert not catalog.search(f"{name}.{tool}")
+    builtin_digest = digest(Catalog().resolve(f"{name}.{tool}")[0])
+    assert catalog.resolve(f"{name}.{tool}", manifest_digest=builtin_digest)[0]
+    assert catalog.resolve(f"{name}.legacy_only", manifest_digest=digest(legacy))[0] == legacy
+    assert not catalog.search(f"{name}.legacy_only")
+    service.catalog = lambda conn: catalog
+    exported = _packages(SimpleNamespace(service=service, token="synthetic"))
+    restored = Catalog.from_snapshot(exported)
+    assert not restored.search(f"{name}.{tool}")
+
+    store.alias = "renamed"
+    service.catalog = Service.catalog.__get__(service)
+    restored = service.catalog(store)
+    assert name not in restored.hidden_builtin_packages
+    assert restored.search(f"{name}.{tool}")[0]["manifestDigest"] == builtin_digest
+    if name != "browser":
+        assert restored.search(f"{name}.legacy_only")[0]["manifestDigest"] == digest(legacy)

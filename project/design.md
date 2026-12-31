@@ -3170,7 +3170,10 @@ selected version. Colliding stored and shipped manifests remain addressable by
 digest. Built-in connections resolve the shipped manifest, and pinned compilation
 and runtime checks use the digest to distinguish contracts. Search lists the
 shipped filesystem and inference contracts first and includes retained local
-variants for inspection by digest.
+variants for inspection by digest. When a legacy remote owns a reserved alias,
+search suppresses the shadowed built-in and local variants until the alias is
+released. The manifests remain available by digest. The package snapshot carries
+the shadowed names so CLI and MCP discovery follow the same rule.
 
 The filesystem server writes text directly inside `/exports`. The worker
 mounts only `<ORCHEO_STATE_DIR>/<workspace>.exports` writable, with network

@@ -23,11 +23,18 @@ class Catalog:
             ]
         self.manifests = {}
         self.by_digest = {}
+        self.hidden_builtin_packages = set()
         for manifest in manifests:
             self.add_variant(manifest)
         self.recommended = recommended or {}
         for package, version in self.manifests:
             self.recommended.setdefault(package, version)
+
+    @classmethod
+    def from_snapshot(cls, snapshot):
+        catalog = cls(snapshot["manifests"], snapshot["recommended"])
+        catalog.hidden_builtin_packages.update(snapshot.get("hiddenBuiltinPackages", ()))
+        return catalog
 
     def add_variant(self, manifest):
         """Keep historical manifests addressable by digest when versions collide."""
@@ -76,10 +83,12 @@ class Catalog:
         # packages also expose historical local contracts by digest. Browser
         # discovery follows the current alias owner instead.
         candidates = [m for (p, v), m in sorted(self.manifests.items())
-                      if self.recommended.get(p) == v]
+                      if self.recommended.get(p) == v
+                      and (p not in self.hidden_builtin_packages or m.get("kind") == "remote")]
         seen = {digest(m) for m in candidates}
         for key, manifest in sorted(self.by_digest.items()):
             if (key not in seen and manifest["package"] in ("filesystem", "inference")
+                    and manifest["package"] not in self.hidden_builtin_packages
                     and manifest.get("kind") != "remote"):
                 candidates.append(manifest)
                 seen.add(key)

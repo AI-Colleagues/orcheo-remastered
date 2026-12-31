@@ -1191,6 +1191,8 @@ triggers. Existing revisions keep their original connection IDs.
 Legacy local connections retain their package recommendations and pinned
 manifests, including versions that share a number with a built-in package.
 The built-in connection always uses its shipped contract.
+An existing remote can also own one of these aliases. Rename it in Connections
+to restore built-in tool discovery; search hides the shadowed tools until then.
 
 ## Scoped event listing adapter
 

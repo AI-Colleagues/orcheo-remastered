@@ -1692,7 +1692,7 @@ class Server:
             snapshot = self.api("GET", "/packages", timeout=10)
         except Exception:
             return local_catalog(), False
-        return Catalog(snapshot["manifests"], snapshot["recommended"]), False
+        return Catalog.from_snapshot(snapshot), False
 
     @staticmethod
     def checked(source):

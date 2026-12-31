@@ -28,6 +28,9 @@ with the supplied email before saving the SMTP settings.
 The API's explicit `serve --dev-reload` option adds a console script and
 version asset. The script polls the version and reloads the page when a new
 API instance starts. Normal service startup does not add these assets.
+Development documents and reload assets use `no-store`. The script URL carries
+the API version, and a document URL marker prevents repeated reloads for the
+same version if a stale page is served by an intermediary cache.
 
 The launcher selects the local development runtime for the API and worker.
 This mode uses the workspace execution lock and normal build and tool

@@ -656,6 +656,15 @@ class API:
             ("Cache-Control", "no-cache"),
             ("ETag", tag),
         ]
+        if self.dev_reload and path in {
+            CONSOLE_PATH, CONSOLE_PATH + "index.html",
+            CONSOLE_PATH + "dev-reload.js", CONSOLE_PATH + "dev-version.json",
+        }:
+            # The document and reload version must come from the same API
+            # instance after a restart. Never revalidate them as cached assets.
+            return Reply(200, data, content_type, [
+                ("Content-Security-Policy", CONSOLE_POLICY), ("Cache-Control", "no-store"),
+            ], security_headers=security_headers)
         match = headers.get("If-None-Match", "")
         if tag in (value.strip() for value in match.split(",")):
             return Reply(304, b"", None, cached, security_headers=security_headers)

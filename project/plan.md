@@ -1250,3 +1250,12 @@ notifications.
 - [x] Recheck the locked schedule before pausing after an evaluation failure.
 - [x] Verify repair, resume, manual pause, recovery and genuinely invalid
       schedules with synthetic PostgreSQL regression tests.
+
+## ORCH-164 · Persistent console sign-in
+
+- [x] Share console credentials across tabs and browser restarts, with
+      serialized renewal and sign-out.
+- [x] Recover an interrupted refresh and preserve sign-in through transient
+      failures. Reject expired, revoked and agent sessions at console refresh.
+- [x] Verify the session behavior with synthetic API, PostgreSQL and browser
+      tests. See [acceptance](acceptance.md#orch-164--persistent-console-sign-in).

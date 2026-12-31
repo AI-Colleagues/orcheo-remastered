@@ -1114,11 +1114,14 @@ loopback port in `ORCHEO_PORT`, 8745 by default, which `orcheo serve` binds.
 The API also serves a web console at `/ui/` for operators. It is a set of
 static JavaScript modules with no build step, served with
 a restrictive content security policy. People sign in with an emailed code,
-or with a grant token where email sign-in is off. It calls the operations above with that token or the session's
-access token, which it keeps in the browser tab's session storage and renews
-before it expires, and shows only the controls the grant allows. A tab holds a
-browser lock for its session, so a duplicate of it, which copies the single-use
-refresh token, drops the copy and asks for its own sign-in. It hosts the
+or with a grant token where email sign-in is off. It keeps credentials in
+origin-local browser storage across tabs and restarts. It calls the operations
+above with the grant token or the session's access token and shows only the
+controls the grant allows. A Web Lock serializes refresh and sign-out across
+tabs. Storage events propagate sign-out and identity changes. On first use
+after an upgrade, a tab migrates its old session storage if no shared
+credential exists. An existing shared sign-in wins. Run inputs remain tab-local.
+It hosts the
 consent page for agents and lists and disconnects connected agents. It inspects workflows, revisions,
 runs, the catalog and connections. It submits runs after their write steps
 are authorized, cancels runs, pauses and resumes execution and runs the
@@ -1218,9 +1221,13 @@ existing database, and follow the same rules.
   for `ORCHEO_SMTP_HOST` and verifies against the trusted roots of the API's
   host. `none` uses no TLS.
 - A session pairs a 15-minute access token with a refresh token that changes
-  on every use. Replaying a used refresh token, however many renewals ago it
-  was used, ends the session: the digests of used tokens are kept until the
-  session is removed. Console sessions have an absolute lifetime of 7 days by
+  on every use. Replaying a used refresh token ends the session, except for an
+  identical console exchange that proves possession of both proposed new
+  tokens while they are still current. The console stores the proposed pair
+  before sending so it can recover a lost response. The database stores only
+  token digests and keeps used refresh digests until session removal. OAuth
+  clients retain strict replay detection and cannot use the console exchange.
+  Console sessions have an absolute lifetime of 7 days by
   default. `ORCHEO_CONSOLE_SESSION_DAYS` sets it to a whole number from 1 to 30;
   an invalid value stops the API with `SERVICE_CONFIGURATION_REQUIRED` and is
   reported by `orcheo doctor`. The setting applies to new sessions only.
@@ -1229,8 +1236,11 @@ existing database, and follow the same rules.
   their separate 30 day lifetime. The console renews tokens issued for more
   than 60 seconds when they enter their last minute. For tokens issued for
   60 seconds or less, and older stored sessions without a renewal time, it
-  waits for an access denial and then renews and retries once. This avoids
-  repeatedly rotating tokens near the session deadline.
+  waits for an access denial and then renews and retries once, or renews when
+  the recorded access expiry has passed. Transient failures retain the pending
+  exchange for retry. A refused refresh clears the shared sign-in. Browsers
+  need Web Locks in a secure context to renew safely. This avoids repeatedly
+  rotating tokens near the session deadline.
 - A session belongs to an actor and acts with the grant's current
   permissions. It ends when it is signed out or disconnected, when the email
   or token it began with stops being the grant's, or when the restore epoch

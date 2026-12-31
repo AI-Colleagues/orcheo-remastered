@@ -1,19 +1,14 @@
 // Client for the Orcheo private API.
 //
-// The console authenticates every request with a bearer token: a grant's
-// access token, exactly like the CLI, or a short-lived session
-// token from signing in with an emailed code. Session tokens are renewed with
-// their refresh token shortly before they expire. Both are kept in this tab's
-// session storage only and are sent only to the API that served the console.
+// Credentials belong to this browser origin and are sent only to the API
+// that served the console. Web Locks serialize single-use refresh tokens
+// across tabs. Run inputs remain in the tab's session storage.
 
 const TOKEN_KEY = "orcheo.console.token";
 const SESSION_KEY = "orcheo.console.session";
-// Inputs of runs submitted from this tab, so "Run again" can offer them.
 const INPUTS_KEY = "orcheo.console.runInputTexts";
 const REMEMBERED_RUNS = 20;
-// Renew a session token this long before it expires.
 const RENEW_MARGIN = 60_000;
-// The console lives at <api>/ui/, so the API root is its parent directory.
 const API_ROOT = new URL("../", import.meta.url);
 
 export class ApiError extends Error {
@@ -52,18 +47,40 @@ export function encode(body) {
 
 function storage() {
   try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function tabStorage() {
+  try {
     return window.sessionStorage;
   } catch {
     return null;
   }
 }
 
-function readSession() {
+function parseSession(text) {
   try {
-    const value = JSON.parse(storage()?.getItem(SESSION_KEY) || "null");
-    return value && typeof value.access === "string" && typeof value.refresh === "string" ? value : null;
+    const value = JSON.parse(text || "null");
+    return value && typeof value.id === "string" && typeof value.access === "string" &&
+      typeof value.refresh === "string" ? value : null;
   } catch {
     return null;
+  }
+}
+
+function readSession() {
+  return parseSession(storage()?.getItem(SESSION_KEY));
+}
+
+function write(key, value) {
+  try {
+    if (!storage()) throw new Error();
+    storage().setItem(key, value);
+  } catch {
+    throw new ApiError("SERVICE_UNAVAILABLE");
   }
 }
 
@@ -71,102 +88,94 @@ export function getToken() {
   return readSession()?.access || storage()?.getItem(TOKEN_KEY) || "";
 }
 
-// Sign in with a grant's access token.
-export function setToken(token) {
-  storage()?.removeItem(SESSION_KEY);
-  storage()?.setItem(TOKEN_KEY, token);
+export function isSession() {
+  return readSession() !== null;
 }
 
-// Sign in with the tokens from an emailed code. A renewal keeps the session's
-// id, which names the lock this tab holds for it.
-export function setSession(tokens, id = randomHex(16)) {
-  storage()?.removeItem(TOKEN_KEY);
+export function sessionIdentity() {
+  return readSession()?.id || storage()?.getItem(TOKEN_KEY) || null;
+}
+
+export function setToken(token) {
+  write(TOKEN_KEY, token);
+  storage().removeItem(SESSION_KEY);
+}
+
+function sessionValue(tokens, id) {
   const lifetime = tokens.expiresIn * 1000;
   const expiresAt = Date.now() + lifetime;
-  storage()?.setItem(
-    SESSION_KEY,
-    JSON.stringify({
-      id,
-      access: tokens.accessToken,
-      refresh: tokens.refreshToken,
-      expiresAt,
-      // Near the absolute deadline a new token can already be inside the
-      // margin. Use it until refused instead of rotating on every request.
-      renewAt: lifetime > RENEW_MARGIN ? expiresAt - RENEW_MARGIN : null,
-    }),
-  );
-  claimSession();
+  return { id, access: tokens.accessToken, refresh: tokens.refreshToken, expiresAt,
+    renewAt: lifetime > RENEW_MARGIN ? expiresAt - RENEW_MARGIN : null };
+}
+
+export function setSession(tokens, id = randomHex(16)) {
+  write(SESSION_KEY, JSON.stringify(sessionValue(tokens, id)));
+  storage().removeItem(TOKEN_KEY);
 }
 
 function randomHex(length) {
   return Array.from(crypto.getRandomValues(new Uint8Array(length)), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-// A duplicated tab gets a copy of the session storage, and so a refresh token
-// that works once: the second tab to renew would end the session for both. So
-// a tab holds a lock named after its session while it's open, and a tab that
-// finds the lock taken holds only a copy.
-const CLAIM_WAIT = 1000;
-let claim = null;
+function randomToken() {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
 
-// Returns false after dropping a copied session. Browsers without Web Locks
-// can't tell, and keep it.
-export async function claimSession() {
-  const id = readSession()?.id;
+// Migrate the current tab's old credentials once. An already shared session
+// wins if two tabs previously had separate sign-ins.
+export async function initializeSession() {
+  const old = tabStorage();
+  if (!old || (!old.getItem(SESSION_KEY) && !old.getItem(TOKEN_KEY))) return;
+  const migrate = () => {
+    if (!getToken()) {
+      const session = parseSession(old.getItem(SESSION_KEY));
+      if (session) write(SESSION_KEY, JSON.stringify(session));
+      else if (old.getItem(TOKEN_KEY)) write(TOKEN_KEY, old.getItem(TOKEN_KEY));
+    }
+    old.removeItem(SESSION_KEY);
+    old.removeItem(TOKEN_KEY);
+  };
+  if (globalThis.navigator?.locks) await withSessionLock(migrate);
+  else migrate();
+}
+
+function withSessionLock(action) {
   const locks = globalThis.navigator?.locks;
-  if (!id || !locks) return true;
-  if (claim?.id !== id) {
-    releaseSession();
-    let release;
-    const released = new Promise((resolve) => (release = resolve));
-    // A reloading tab may ask before its old page has let go, so wait a
-    // moment before taking the lock to be another tab's.
-    const granted = new Promise((resolve) => {
-      const waiting = new AbortController();
-      const timer = setTimeout(() => waiting.abort(), CLAIM_WAIT);
-      locks
-        .request(`${SESSION_KEY}.${id}`, { signal: waiting.signal }, () => {
-          clearTimeout(timer);
-          resolve(true);
-          return released;
-        })
-        .catch((error) => {
-          clearTimeout(timer);
-          resolve(error.name !== "AbortError");
-        });
-    });
-    claim = { id, granted, release };
-  }
-  const mine = claim;
-  if (await mine.granted) return true;
-  if (claim === mine) claim = null;
-  // Nothing is sent: the session belongs to the other tab.
-  if (readSession()?.id === id) clearToken();
-  return false;
-}
-
-export function releaseSession() {
-  claim?.release();
-  claim = null;
-}
-
-export function isSession() {
-  return readSession() !== null;
+  // Never send a single-use refresh token without cross-tab coordination.
+  if (!locks) return Promise.reject(new ApiError("SERVICE_UNAVAILABLE"));
+  return locks.request(SESSION_KEY, action);
 }
 
 export function clearToken() {
-  try {
-    storage()?.removeItem(TOKEN_KEY);
-    storage()?.removeItem(SESSION_KEY);
-    storage()?.removeItem(INPUTS_KEY);
-  } catch {
-    // Storage may be unavailable; nothing to clear.
-  }
+  storage()?.removeItem(TOKEN_KEY);
+  storage()?.removeItem(SESSION_KEY);
+  tabStorage()?.removeItem(INPUTS_KEY);
+}
+
+// Clear the shared credentials under the same lock as renewal. If a refresh
+// response was lost, either its proposed refresh or its old refresh is current.
+export async function signOutSession() {
+  const identity = sessionIdentity();
+  const finish = async () => {
+    if (sessionIdentity() !== identity) return;
+    const session = readSession();
+    clearToken();
+    if (!session) return;
+    const logout = (token) => send("POST", "/auth/logout", { token, body: {} });
+    if (session.pending) {
+      try { await logout(session.pending.refresh); return; }
+      catch (error) { if (error.code !== "ACCESS_DENIED") throw error; }
+    }
+    await logout(session.refresh);
+  };
+  if (!isSession() || !globalThis.navigator?.locks) return finish();
+  return withSessionLock(finish);
 }
 
 function rememberedInputs() {
   try {
-    const value = JSON.parse(storage()?.getItem(INPUTS_KEY) || "[]");
+    const value = JSON.parse(tabStorage()?.getItem(INPUTS_KEY) || "[]");
     return Array.isArray(value) ? value : [];
   } catch {
     return [];
@@ -181,7 +190,7 @@ export function rememberInputs(runId, inputs) {
     const entries = rememberedInputs().filter((entry) => entry.run !== runId);
     const texts = Object.fromEntries(Object.entries(inputs).map(([name, value]) => [name, encode(value)]));
     entries.unshift({ run: runId, inputs: texts });
-    storage()?.setItem(INPUTS_KEY, JSON.stringify(entries.slice(0, REMEMBERED_RUNS)));
+    tabStorage()?.setItem(INPUTS_KEY, JSON.stringify(entries.slice(0, REMEMBERED_RUNS)));
   } catch {
     // Storage may be full or unavailable; the inputs just aren't offered later.
   }
@@ -191,37 +200,47 @@ export function recallInputs(runId) {
   return rememberedInputs().find((entry) => entry.run === runId)?.inputs ?? null;
 }
 
-let renewing = null;
-
-// Exchange the refresh token for new tokens. Concurrent callers share one
-// exchange, since each refresh token works once.
-function renewSession(stale) {
-  if (!renewing) {
-    renewing = (async () => {
-      const current = readSession();
-      if (!current) throw new ApiError("ACCESS_DENIED");
-      if (current.access !== stale) return current.access;
+// Persist the proposed pair before sending. If the response is lost, the
+// next attempt can recover the same rotation without replaying a token alone.
+async function renewSession(stale) {
+  return withSessionLock(async () => {
+    let current = readSession();
+    if (!current) throw new ApiError("ACCESS_DENIED");
+    if (current.access !== stale && !current.pending) return current.access;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const pending = current.pending || { access: randomToken(), refresh: randomToken() };
+      if (!current.pending) {
+        current = { ...current, pending };
+        write(SESSION_KEY, JSON.stringify(current));
+      }
       try {
-        const tokens = await send("POST", "/auth/refresh", { body: { refreshToken: current.refresh }, token: null });
-        setSession(tokens, current.id);
-        return tokens.accessToken;
+        const tokens = await send("POST", "/auth/refresh", { body: {
+          refreshToken: current.refresh, nextAccessToken: pending.access, nextRefreshToken: pending.refresh,
+        }, token: null });
+        if (tokens.accessToken !== pending.access || tokens.refreshToken !== pending.refresh)
+          throw new ApiError("INVALID_RESPONSE");
+        // A new sign-in may have replaced this session while fetch was pending.
+        if (readSession()?.id !== current.id || readSession()?.refresh !== current.refresh)
+          throw new ApiError("ACCESS_DENIED");
+        current = sessionValue(tokens, current.id);
+        write(SESSION_KEY, JSON.stringify(current));
+        if (tokens.expiresIn > 0) return current.access;
+        // A recovered response can have an expired access token.
       } catch (error) {
-        if (error.code === "ACCESS_DENIED") clearToken();
+        if (error.code === "ACCESS_DENIED" && readSession()?.id === current.id &&
+            readSession()?.refresh === current.refresh) clearToken();
         throw error;
       }
-    })().finally(() => {
-      renewing = null;
-    });
-  }
-  return renewing;
+    }
+    throw new ApiError("ACCESS_DENIED");
+  });
 }
 
 export async function request(method, path, options = {}) {
   if (options.token !== undefined) return send(method, path, options);
   let session = readSession();
-  // Older stored sessions have no renewAt. Wait for a refusal rather than
-  // guessing their original lifetime from the time remaining.
-  if (session && Number.isFinite(session.renewAt) && Date.now() >= session.renewAt) {
+  if (session && (session.pending || (Number.isFinite(session.renewAt) && Date.now() >= session.renewAt) ||
+      (Number.isFinite(session.expiresAt) && Date.now() >= session.expiresAt))) {
     await renewSession(session.access);
     session = readSession();
   }
@@ -229,7 +248,6 @@ export async function request(method, path, options = {}) {
   try {
     return await send(method, path, { ...options, token });
   } catch (error) {
-    // The session may have expired in the meantime: renew once and retry.
     if (error.code !== "ACCESS_DENIED" || !session) throw error;
     const renewed = await renewSession(token);
     return send(method, path, { ...options, token: renewed });

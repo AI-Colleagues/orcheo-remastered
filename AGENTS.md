@@ -81,7 +81,8 @@ CI has no linter. A quick check for undefined names and syntax errors is
   server; stored fixtures stand in for its writes. Any error after a write
   is sent leaves the outcome `unknown`.
 - The API serves console files it reads at startup, so restart it after
-  editing the console. Each browser tab keeps its own session.
+  editing the console. Browser tabs share credentials and coordinate renewal
+  with Web Locks. Run inputs remain tab-local.
 
 ## Local runs
 

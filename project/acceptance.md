@@ -615,3 +615,16 @@ isolated PostgreSQL 17 database. The deploy and operator test modules were
 excluded to avoid reading environment files. Locked environment sync could
 not download dependencies because DNS access was unavailable, so the existing
 Python 3.12 environment was used. Physical restore remains opt-in.
+
+## ORCH-164 · Persistent console sign-in
+
+The console tests cover shared storage, expired access, concurrent renewal,
+interrupted responses, sign-out, revoked sessions and unavailable Web Locks.
+The Chromium test closes and reopens a temporary browser profile and exercises
+real cross-tab locks. PostgreSQL tests cover recovery of the same exchange,
+replay detection, expiration and OAuth isolation.
+
+Run `uv run --locked pytest -q tests/test_console_session.py
+tests/test_console_session_browser.py tests/test_auth.py` with Chromium
+installed and `ORCHEO_TEST_DSN` pointing at a disposable PostgreSQL 17 database.
+The seven-day absolute default remains configurable for new sessions.

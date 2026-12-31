@@ -876,10 +876,11 @@ revision tabs remain available. The diagram renderer is served locally in a
 sandboxed frame, so the console needs no external diagram service.
 
 Sign in with a code emailed to the address on your grant, or with a token
-issued through a grant. The console keeps the token in the browser tab's
-session storage until you sign out or close the tab, and sends it only to the
-API. A duplicate of a tab signed in by email asks you to sign in again, so
-that each tab has its own session. The console shows only the controls the
+issued through a grant. The console keeps credentials in the browser's
+origin-local storage and sends them only to the API. Tabs share the sign-in,
+which survives closing and reopening the browser. Signing out clears it across
+tabs. Use a trusted browser profile and protect it as you would an access token.
+The console shows only the controls the
 token's permissions allow, and the API enforces the same permissions.
 Administrators also add and change users and read the audit log on the
 Workspace page. Give people who only inspect workflows and runs a read-only grant.
@@ -960,11 +961,23 @@ after 7 days by default, when you sign out, when the grant's email or token chan
 token changed on the Workspace page ends only what the old token approved), or
 when history is recovered from a backup. It always acts with the grant's
 current permissions. The database stores only digests of codes and tokens.
+The console can recover a lost refresh response by retrying with the same
+proposed replacement pair while it is still current. Other replays revoke the
+session. Agent OAuth sessions retain strict replay detection.
 To change the absolute lifetime for new console sessions, set
 `ORCHEO_CONSOLE_SESSION_DAYS` in the workspace environment to a whole number
 from 1 to 30 and restart the API. Refreshing does not move the deadline;
 existing sessions keep their original deadline. An invalid setting stops the
 API and is reported by `orcheo doctor`. Agent sessions use a separate lifetime.
+The absolute deadline bounds the lifetime of a copied session even when the
+console is used regularly. A grant token remains valid until the grant token
+is changed or removed; signing out clears its browser copy.
+The console requires Web Locks in a secure browser context to coordinate
+renewal and sign-out across tabs. Use HTTPS or localhost. Network failures retain
+the session for retry. A refused refresh clears it. Signing out while offline
+clears browser credentials, but server revocation may be unconfirmed.
+After an upgrade, the first tab to migrate an old tab-local sign-in supplies
+the shared session. Existing shared sign-ins take precedence.
 Near the deadline, the console uses a short lived access token until the API
 refuses it, then attempts one renewal. Once the deadline passes, sign in again.
 

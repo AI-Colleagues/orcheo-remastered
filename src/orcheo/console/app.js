@@ -1,6 +1,6 @@
 // Orcheo console: hash router, session and application shell.
 
-import { api, claimSession, clearToken, getToken, isSession, releaseSession, setToken } from "./api.js";
+import { api, getToken, initializeSession, sessionIdentity, setToken, signOutSession } from "./api.js";
 import { brandMark, button, callout, errorCallout, h, icon, loading, pageHeader, poll, replace, statusPill } from "./ui.js";
 import * as catalog from "./page-catalog.js";
 import * as connections from "./page-connections.js";
@@ -142,6 +142,7 @@ function context(params, query) {
     // an emailed code started.
     signIn: (token, status) => {
       if (token) setToken(token);
+      activeIdentity = sessionIdentity();
       state.status = status;
       const next = query.get("next");
       location.hash = next && next.startsWith("/") && !next.startsWith("/signin") ? `#${next}` : "#/";
@@ -248,14 +249,23 @@ async function refreshStatus() {
   return state.status;
 }
 
-function signOut(message, next = null) {
-  // End the server session too; a grant token stays valid.
-  if (isSession()) api.logout().catch(() => {});
-  clearToken();
+function signedOut(message, next = null) {
   state.status = null;
   teardownPage();
   destroyShell();
   redirectToSignIn(next, message);
+}
+
+async function signOut(message, next = null) {
+  const identity = sessionIdentity();
+  try {
+    await signOutSession();
+  } catch {
+    message = "Signed out in this browser. Server sign-out could not be confirmed.";
+  }
+  if (sessionIdentity() !== null && sessionIdentity() !== identity) return;
+  activeIdentity = sessionIdentity();
+  signedOut(message, next);
 }
 
 function ensureShell() {
@@ -354,22 +364,32 @@ function notFound(root, ctx) {
   replace(root, pageHeader({ title: "Page not found" }), h("p", null, "This page doesn't exist. ", h("a", { href: "#/" }, "Go to the overview"), "."));
 }
 
-// A duplicated tab drops its copy of a session before anything can use it.
-async function claimOwnSession() {
-  if (await claimSession()) return true;
-  state.status = null;
-  sessionStorage.setItem("orcheo.console.notice", "This tab was copied from another one, which keeps the session. Sign in to give this tab its own.");
-  return false;
-}
-
-await claimOwnSession();
+await initializeSession();
+let activeIdentity = sessionIdentity();
 window.addEventListener("hashchange", () => render());
+window.addEventListener("storage", (event) => {
+  if (event.key !== null && !["orcheo.console.session", "orcheo.console.token"].includes(event.key)) return;
+  const identity = sessionIdentity();
+  if (identity === activeIdentity) return;
+  activeIdentity = identity;
+  if (!identity) signedOut("You signed out in another tab.", currentRoute());
+  else {
+    state.status = null;
+    teardownPage();
+    destroyShell();
+    render();
+  }
+});
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && state.shell) refreshStatus();
 });
-// A page kept for Back and Forward gives up its lock and takes it again.
-window.addEventListener("pagehide", releaseSession);
-window.addEventListener("pageshow", async (event) => {
-  if (event.persisted && !(await claimOwnSession())) render();
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted && sessionIdentity() !== activeIdentity) {
+    activeIdentity = sessionIdentity();
+    state.status = null;
+    teardownPage();
+    destroyShell();
+    render();
+  }
 });
 render();

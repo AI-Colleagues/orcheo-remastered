@@ -3695,6 +3695,9 @@ changes the policy version and follows the existing impact review and pin
 refresh process. Legacy `credentialRef` bindings cannot launch and must be
 replaced by an administrator. Offline discovery and compatibility use
 credential-free fixture commands.
+Local connection configurations require a string profile name. Listings of
+legacy records with malformed profile names omit secret binding controls;
+binding such records requires correcting the connection configuration first.
 
 The runtime check reports non-head revisions with obsolete connection policy
 versions under `superseded`. These versions are never reused, so those revisions

@@ -433,7 +433,8 @@ class Service:
                     result.append({**self.remotes.view(conn, record, statuses), "alias": alias})
                 else:
                     view = {"alias": alias, **safe_connection(record)}
-                    profile = self.profiles.get(record.get("profile"), {})
+                    name = record.get("profile")
+                    profile = self.profiles.get(name, {}) if isinstance(name, str) else {}
                     if admin and not bundled.is_builtin(record) and profile.get("credentialEnv"):
                         view.update(secretBindable=True, secretId=record.get("secretId"),
                                     secretMigrationRequired=bool(record.get("credentialRef")))
@@ -1728,7 +1729,8 @@ class Service:
             record = self.connection(conn, id)
             aliases = self.aliases(conn)
             alias = next((name for name, value in aliases.items() if value == id), None)
-            profile = self.profiles.get(record.get("profile"), {})
+            name = record.get("profile")
+            profile = self.profiles.get(name, {}) if isinstance(name, str) else {}
             if (is_remote(record) or bundled.is_builtin(record) or record.get("removed")
                     or not alias or not profile.get("credentialEnv")):
                 raise Diagnostic("INVALID_CONNECTION_CONFIG")
@@ -1820,6 +1822,7 @@ class Service:
                     continue
                 if (
                     not isinstance(item["enabled"], bool)
+                    or not isinstance(item["profile"], str)
                     or not isinstance(item["policy"], dict)
                     or not isinstance(item["contracts"], dict)
                 ):
@@ -1828,7 +1831,7 @@ class Service:
                     r"[0-9a-f]{64}", item["build"]
                 ):
                     raise Diagnostic("INVALID_CONNECTION_CONFIG")
-                profile = self.profiles.get(item["profile"]) if isinstance(item["profile"], str) else None
+                profile = self.profiles.get(item["profile"])
                 if profile and profile.get("package", item["package"]) != item["package"]:
                     raise Diagnostic("INVALID_CONNECTION_CONFIG")
                 secret_id = item.get("secretId")

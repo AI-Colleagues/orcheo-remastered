@@ -45,6 +45,29 @@ def bind(service, records, secret_id):
     return [{**records[0], "secretId": secret_id}]
 
 
+def test_invalid_local_profiles_are_rejected_and_legacy_rows_remain_listable(tmp_path):
+    service, records, _ = setup(tmp_path)
+    for profile in (None, 42, False, [], ["sample"], {}, {"name": "sample"}):
+        invalid = {**records[1], "profile": profile}
+        for dry_run in (True, False):
+            with pytest.raises(Diagnostic, match="INVALID_CONNECTION_CONFIG"):
+                service.connections_apply(TOKEN, [invalid], dry_run)
+        with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+            service.connections_apply(READER, [invalid], True)
+
+        with service.storage.transaction(write=True) as (conn, _, _):
+            record = service.connection(conn, records[0]["id"])
+            record["profile"] = profile
+            conn.execute("UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
+                         (Jsonb(record), service.workspace, record["id"]))
+        for token in (TOKEN, READER):
+            views = api(service, "GET", "/connections", token=token)
+            view = next(v for v in views if v["id"] == record["id"])
+            assert "secretId" not in view and "secretBindable" not in view
+        with pytest.raises(Diagnostic, match="INVALID_CONNECTION_CONFIG"):
+            service.bind_connection_secret(TOKEN, record["id"], "secret_" + "0" * 32, True)
+
+
 def test_admin_scoping_encryption_and_binding_validation(tmp_path):
     service, records, _ = setup(tmp_path / "one")
     other, other_records, _ = setup(tmp_path / "two")

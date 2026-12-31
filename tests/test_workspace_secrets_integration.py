@@ -45,6 +45,40 @@ def bind(service, records, secret_id):
     return [{**records[0], "secretId": secret_id}]
 
 
+def test_multiple_bindings_are_validated_and_applied_together(tmp_path):
+    service, records, _ = setup(tmp_path)
+    profile = service.profiles["sample"]
+    profile.pop("credentialEnv")
+    profile["credentialRequirements"] = [
+        {"env": name, "description": "", "required": True} for name in ("API_KEY", "API_TOKEN")
+    ]
+    key = api(service, "POST", "/workspace/secrets", {"name": "key", "value": VALUE})["id"]
+    token = api(service, "POST", "/workspace/secrets", {"name": "token", "value": ROTATED})["id"]
+    path = "/connections/" + records[0]["id"] + "/secret"
+    bindings = {"API_KEY": key, "API_TOKEN": token}
+    with service.storage.transaction() as (conn, _, _):
+        before = service.connection(conn, records[0]["id"])["policyVersion"]
+    for body, code in [
+        ({"bindings": {}}, "INVALID_CONNECTION_CONFIG"),
+        ({"bindings": {"OTHER": key}}, "INVALID_CONNECTION_CONFIG"),
+        ({"bindings": bindings, "secretId": key}, "INVALID_CONNECTION_CONFIG"),
+        ({"bindings": {"API_KEY": key, "API_TOKEN": "invalid"}}, "WORKSPACE_SECRET_UNAVAILABLE"),
+    ]:
+        with pytest.raises(Diagnostic, match=code):
+            api(service, "POST", path, {**body, "dryRun": True})
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        api(service, "POST", path, {"bindings": bindings, "dryRun": True}, READER)
+    preview = api(service, "POST", path, {"bindings": bindings, "dryRun": True})
+    with service.storage.transaction() as (conn, _, _):
+        record = service.connection(conn, records[0]["id"])
+        assert record["policyVersion"] == before and not record.get("secretBindings")
+    api(service, "POST", path, {"bindings": bindings, "acceptImpact": preview["impactDigest"]})
+    with service.storage.transaction() as (conn, _, _):
+        record = service.connection(conn, records[0]["id"])
+        assert record["secretBindings"] == bindings and record["policyVersion"] != before
+        assert service.workspace_secrets.resolve(conn, record) == {"API_KEY": VALUE, "API_TOKEN": ROTATED}
+
+
 def test_invalid_local_profiles_are_rejected_and_legacy_rows_remain_listable(tmp_path):
     from orcheo.doctor import Report, check_connections
     from orcheo.compatibility import check_contract
@@ -216,7 +250,9 @@ def test_migration_pin_refresh_and_offline_compatibility(tmp_path):
 
 
 def test_current_pins_on_historical_revisions_are_still_checked(tmp_path):
-    service, _, _ = setup(tmp_path)
+    service, records, _ = setup(tmp_path)
+    sid = api(service, "POST", "/workspace/secrets", {"name": "sample", "value": VALUE})["id"]
+    service.connections_apply(TOKEN, bind(service, records, sid), False)
     first = publish(service)
     second = publish(service, source=SOURCE + "\n# Updated documentation\n", base=first["revision"])
     admin = lambda conn: service.authorize(conn, TOKEN, "administer")  # noqa: E731

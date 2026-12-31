@@ -415,15 +415,14 @@ def test_the_built_in_server_is_listed_locally_and_cannot_be_removed(tmp_path):
         dom.mount(await import("./console/page-connections.js"));
         await dom.settle();
         const menus = dom.all((node) => node.getAttribute("aria-label")?.startsWith("More actions for"));
-        await dom.press("…");
         report({ shown: dom.text(), removes: dom.buttons("Remove").length, menus: menus.length });
         """,
     )
     shown = result["shown"]
     assert shown.index("Local servers") < shown.index("builtin_browser")
     assert shown.index("builtin_browser") < shown.index("conn_1")
-    assert shown.count("builtin_browser") == 1 and result["removes"] == 1
-    assert result["menus"] == 1
+    assert shown.count("builtin_browser") == 1 and result["removes"] == 0
+    assert result["menus"] == 0
 
 
 def test_a_check_says_why_the_browser_did_not_start(tmp_path):
@@ -557,16 +556,57 @@ def test_local_secret_binding_reviews_impact_before_applying(tmp_path):
       };
       dom.mount(await import("./console/page-connections.js"));
       await dom.settle();
-      await dom.press("Bind secret");
+      await dom.press("Bind secrets");
       const select = dom.one((n) => n.tagName === "SELECT", "secret select");
       const options = dom.all((n) => n.tagName === "OPTION", select).length;
       select.value = "secret_1";
-      await dom.press("Review binding");
+      await dom.press("Review bindings");
       const warning = dom.text().includes("notes");
-      await dom.press("Apply binding");
+      await dom.press("Apply bindings");
       report({ calls, options, warning });
     """)
     assert result == {"calls": [
         {"id": "local", "body": {"secretId": "secret_1", "dryRun": True}},
         {"id": "local", "body": {"secretId": "secret_1", "acceptImpact": "impact"}},
     ], "options": 2, "warning": True}
+
+
+def test_multiple_secret_bindings_share_one_dialog_and_impact_review(tmp_path):
+    result = run_page(tmp_path, """
+      const calls = [];
+      api.connections = async () => [{ id: "local", alias: "demo", package: "demo",
+        enabled: true, policy: {}, allowedTools: [], secretBindable: true,
+        secretRequirements: [
+          { env: "API_KEY", required: true, secretId: "secret_1" },
+          { env: "API_TOKEN", required: true, secretId: null },
+        ] }];
+      api.secrets = async () => ({ secrets: [
+        { id: "secret_1", name: "key" }, { id: "secret_2", name: "token" },
+        { id: "secret_3", name: "revoked", revoked: true },
+      ] });
+      api.bindConnectionSecret = async (id, body) => {
+        calls.push({ id, body });
+        return { blocked: [], impactDigest: "impact" };
+      };
+      dom.mount(await import("./console/page-connections.js"));
+      await dom.settle();
+      const buttons = dom.buttons("Bind secrets").length;
+      await dom.press("Bind secrets");
+      const dialog = dom.one((n) => n.tagName === "DIALOG", "binding dialog");
+      const headers = dom.all((n) => n.tagName === "TH", dialog).map((n) => n.textContent);
+      const selects = dom.all((n) => n.tagName === "SELECT", dialog);
+      const initial = selects.map((n) => n.value);
+      const options = selects.map((n) => dom.all((o) => o.tagName === "OPTION", n).length);
+      selects[1].value = "secret_2";
+      await dom.press("Review bindings");
+      await dom.press("Apply bindings");
+      report({ buttons, headers, initial, options, calls });
+    """)
+    assert result == {
+        "buttons": 1, "headers": ["Required secrets", "Workspace secrets", "API_KEY", "API_TOKEN"],
+        "initial": ["secret_1", ""], "options": [3, 3],
+        "calls": [
+            {"id": "local", "body": {"bindings": {"API_TOKEN": "secret_2"}, "dryRun": True}},
+            {"id": "local", "body": {"bindings": {"API_TOKEN": "secret_2"}, "acceptImpact": "impact"}},
+        ],
+    }

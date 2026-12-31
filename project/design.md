@@ -1165,7 +1165,7 @@ loopback port in `ORCHEO_PORT`, 5230 by default, which `orcheo serve` binds.
 | API operation | Responsibility |
 | --- | --- |
 | `GET /connections` | List accessible aliases, connection IDs, package IDs, capabilities and, for a remote connection, its URL and whether it needs sign-in. Administrators with read access also see the workspace secret ID and migration status for credentialed local connections. Omit secret values, legacy references, sign-in tokens and launch settings. |
-| `POST /connections/{connection}/secret` | With administer access, bind or rebind an active workspace secret to an existing reviewed credentialed local connection. Accept `secretId`, `dryRun` and `acceptImpact`. Use the connection apply impact review and policy version rules. Other connection settings cannot be changed here. |
+| `POST /connections/{connection}/secret` | With administer access, bind or rebind active workspace secrets to a reviewed local connection. Accept `secretId` and, for declared requirements, `env`, or a `bindings` map of declared environment names to secret IDs. The map updates all supplied bindings together. Use `dryRun` and `acceptImpact` for the connection apply impact review and policy version rules. Other connection settings cannot be changed here. |
 | `GET /connections/{connection}/tools` | With read access, list a remote connection's recorded tools, their effects and pinned revisions. |
 | `POST /connections/remote/probe`, `POST /connections/remote` | With administer access, check a remote server or add it. Adding with a static token requires a person. |
 | `PATCH /connections/{connection}`, `POST /connections/{connection}/refresh`, `POST /connections/{connection}/disconnect` | With administer access, update a remote connection, refresh its tools or disconnect it. |
@@ -3853,8 +3853,11 @@ Stale heads remain blocked until a replacement is published. Historical
 revisions with current pins still receive the full compatibility checks.
 Triggers and explicit runs continue to enforce the original pins.
 
-Applying a local binding checks the secret ID and its active workspace record
-against the profile's `credentialEnv` before changing the policy version.
+The Connections **Bind secrets** dialog displays declared requirements beside
+workspace-secret selectors. Applying multiple selections validates their active
+workspace records and updates the connection in one operation, with a single
+policy impact review. Legacy single-credential profiles and the built-in
+inference connection use the same dialog with one selector.
 The worker holds the workspace lock through subprocess creation, with the
 handshake outside the lock and transaction. It checks the current credential
 again at dispatch and replaces a cached process when the credential changes.

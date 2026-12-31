@@ -1494,7 +1494,7 @@ is mounted writable. Existing local filesystem connections remain available
 under their existing aliases for custom export directories or policies.
 
 For inference, create an OpenAI API key under **Workspace → Secrets**, then
-choose **Bind secret** on the built-in inference connection in **Connections**.
+choose **Bind secrets** on the built-in inference connection in **Connections**.
 The key is passed only to that workspace's server process. The default uses
 Decisions with a Responses fallback for unavailable models or endpoints. See
 the [inference guide](inference.md) for tool limits and data handling.
@@ -2216,8 +2216,9 @@ services after configuration changes.
 On the Workspace page, administrators can create, rotate and revoke a
 local connection secret. Values are never returned. On Connections, open the
 credentialed local connection's details to inspect its binding. Choose
-**Bind secret**, select an active workspace secret and review the impact before
-applying. Administrators can also use `secretId` in the connection configuration.
+**Bind secrets**, select an active workspace secret beside each required
+variable, and review the impact before applying. All changed selections are
+applied together. Administrators can also use `secretId` in the connection configuration.
 The reviewed server profile's
 `credentialEnv` names the environment variable supplied to the subprocess.
 Do not place values in connection files or profiles.
@@ -2227,7 +2228,7 @@ after starting the API with `WORKSPACE_SECRET_MIGRATION_REQUIRED`. Execution
 remains paused and the worker and Beat are stopped. Keep the new API running
 and sign in to its console as an administrator. Create the secret by entering
 the credential from your approved secret management process, then use
-**Bind secret** on the connection to replace the legacy reference. Do not
+**Bind secrets** on the connection to replace the legacy reference. Do not
 resume execution in the console during the managed upgrade.
 Do not copy environment files into the database. Review the connection dry
 run and accept its impact, refresh affected workflow policy pins, review and

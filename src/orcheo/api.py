@@ -327,12 +327,17 @@ def _remove_connection(call):
 
 @API("POST", "/connections/{connection}/secret")
 def _bind_connection_secret(call):
-    body = only(call.body, {"secretId", "env", "dryRun", "acceptImpact"})
+    body = only(call.body, {"secretId", "env", "bindings", "dryRun", "acceptImpact"})
     if not isinstance(body.get("dryRun", False), bool):
         raise ValueError("Invalid dryRun")
+    if "bindings" in body and (
+        not isinstance(body["bindings"], dict) or "secretId" in body or "env" in body
+    ):
+        raise Diagnostic("INVALID_CONNECTION_CONFIG")
     return call.service.bind_connection_secret(
         call.token, call["connection"], body.get("secretId"),
         body.get("dryRun", False), body.get("acceptImpact"), env=body.get("env"),
+        bindings=body.get("bindings"),
     )
 
 

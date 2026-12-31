@@ -1782,10 +1782,11 @@ class Service:
             (self.workspace, actor, grant_token, grant_token),
         )
 
-    def bind_connection_secret(self, token, id, secret_id, dry_run, impact=None, env=None):
-        """Change only the credential binding of an already reviewed local connection."""
+    def bind_connection_secret(self, token, id, secret_id, dry_run, impact=None, env=None,
+                               bindings=None):
+        """Change credential bindings of an already reviewed local connection."""
         if id == bundled.connection_id("inference"):
-            if env is not None:
+            if env is not None or bindings is not None:
                 raise Diagnostic("INVALID_CONNECTION_CONFIG")
             return self.bind_builtin_secret(token, id, secret_id, dry_run, impact)
         with self.storage.transaction(snapshot=True) as (conn, _, _):
@@ -1799,19 +1800,31 @@ class Service:
             if (is_remote(record) or bundled.is_builtin(record) or record.get("removed")
                     or not alias or not (profile.get("credentialEnv") or requirements)):
                 raise Diagnostic("INVALID_CONNECTION_CONFIG")
-            if requirements is not None:
-                if env not in {item["env"] for item in requirements}:
+            if bindings is not None:
+                names = {item["env"] for item in requirements or []}
+                if (secret_id is not None or env is not None or not isinstance(bindings, dict)
+                        or not bindings or not set(bindings) <= names):
                     raise Diagnostic("INVALID_CONNECTION_CONFIG")
+                for value in bindings.values():
+                    self.workspace_secrets.validate(conn, value)
+                updates = bindings
             elif env is not None:
-                raise Diagnostic("INVALID_CONNECTION_CONFIG")
-            self.workspace_secrets.validate(conn, secret_id)
+                if requirements is None or env not in {item["env"] for item in requirements}:
+                    raise Diagnostic("INVALID_CONNECTION_CONFIG")
+                self.workspace_secrets.validate(conn, secret_id)
+                updates = {env: secret_id}
+            else:
+                if requirements is not None:
+                    raise Diagnostic("INVALID_CONNECTION_CONFIG")
+                self.workspace_secrets.validate(conn, secret_id)
+                updates = None
             item = {key: record[key] for key in (
                 "id", "package", "profile", "build", "allowedTools", "contracts",
                 "policy", "enabled"
             )}
             item.update(alias=alias)
             if requirements is not None:
-                item["secretBindings"] = {**record.get("secretBindings", {}), env: secret_id}
+                item["secretBindings"] = {**record.get("secretBindings", {}), **updates}
             else:
                 item["secretId"] = secret_id
         # Recheck the snapshot under the write lock so a concurrent configuration

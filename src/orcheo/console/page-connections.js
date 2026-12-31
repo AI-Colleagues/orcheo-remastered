@@ -224,11 +224,9 @@ export function mount(root, ctx) {
         ["Allowed tools", links.length ? links : "None"],
         ["Restrictions", policySummary(connection.policy)],
       ]),
-      actions: [admin && connection.secretRequirements
-        ? connection.secretRequirements.map((item) => button("Bind " + item.env, {
-          size: "sm", onClick: () => bindSecret(connection, item),
-        }))
-        : admin && connection.secretBindable ? button("Bind secret", { size: "sm", onClick: () => bindSecret(connection) }) : null,
+      actions: [admin && connection.secretBindable ? button("Bind secrets", {
+        size: "sm", onClick: () => bindSecrets(connection),
+      }) : null,
         button("Tools", { size: "sm", onClick: () => replace(tools,
         links.length ? h("ul", null, allowed.map((tool) => h("li", null, h("a", { href: href.tool(tool) }, h("code", null, tool)))))
           : h("p", { class: "hint" }, "No tools listed.")) })],
@@ -237,45 +235,60 @@ export function mount(root, ctx) {
     });
   }
 
-  async function bindSecret(connection, requirement = null) {
+  async function bindSecrets(connection) {
     try {
       const { secrets } = await api.secrets({ signal: ctx.signal });
       if (!ctx.alive()) return;
       const active = secrets.filter((secret) => !secret.revoked);
-      if (!active.length) {
-        await confirmDialog({
-          title: "No active workspace secrets",
-          body: h("p", null, "Create a secret on the Workspace page, then return to this connection."),
-          confirmLabel: "Close",
-        });
-        return;
-      }
-      const select = h("select", { class: "input", id: uid("workspace-secret") },
-        h("option", { value: "" }, "Select a secret"),
-        active.map((secret) => h("option", { value: secret.id }, secret.name + " · " + secret.id)));
-      const currentId = requirement ? requirement.secretId : connection.secretId;
-      select.value = active.some((secret) => secret.id === currentId) ? currentId : "";
-      const chosen = await confirmDialog({
-        title: `Bind a secret to ${connection.alias}${requirement ? " · " + requirement.env : ""}`,
-        body: field("Workspace secret", select, (requirement?.description ? requirement.description + ". " : "") +
-          "Only the secret ID is used. Values stay in the workspace secret store."),
-        confirmLabel: "Review binding",
+      const requirements = connection.secretRequirements ?? [
+        { env: null, description: "Connection credential", secretId: connection.secretId },
+      ];
+      const rows = requirements.map((requirement) => {
+        const label = requirement.env || "Connection secret";
+        const select = h("select", { class: "input", id: uid("workspace-secret"),
+          "aria-label": "Workspace secret for " + label, disabled: !active.length },
+          h("option", { value: "", disabled: true }, "Select a workspace secret"),
+          active.map((secret) => h("option", { value: secret.id }, secret.name + " · " + secret.id)));
+        select.value = active.some((secret) => secret.id === requirement.secretId) ? requirement.secretId : "";
+        return { requirement, select, row: h("tr", null,
+          h("th", { scope: "row" }, h("span", { class: "mono" }, label),
+            requirement.description ? h("p", { class: "hint" }, requirement.description) : null,
+            requirement.env && !requirement.required ? h("p", { class: "hint" }, "Optional") : null),
+          h("td", null, select)) };
       });
-      if (!chosen || !select.value || select.value === currentId && !connection.secretMigrationRequired) return;
-      const secretId = select.value;
-      const binding = { secretId, ...(requirement ? { env: requirement.env } : {}) };
+      const chosen = await confirmDialog({
+        title: "Bind secrets to " + connection.alias,
+        wide: true,
+        body: [
+          h("p", { class: "hint" }, active.length
+            ? "Choose a workspace secret for each variable. Values remain in the workspace secret store."
+            : "Create a secret on the Workspace page to make it available here."),
+          h("table", { class: "secret-bindings" },
+            h("thead", null, h("tr", null, h("th", { scope: "col" }, "Required secrets"),
+              h("th", { scope: "col" }, "Workspace secrets"))),
+            h("tbody", null, rows.map((row) => row.row))),
+        ],
+        confirmLabel: "Review bindings",
+      });
+      if (!chosen) return;
+      const changed = rows.filter(({ requirement, select }) => select.value &&
+        (select.value !== requirement.secretId || connection.secretMigrationRequired));
+      if (!changed.length) return;
+      const binding = connection.secretRequirements
+        ? { bindings: Object.fromEntries(changed.map(({ requirement, select }) => [requirement.env, select.value])) }
+        : { secretId: changed[0].select.value };
       const preview = await api.bindConnectionSecret(connection.id, { ...binding, dryRun: true }, { signal: ctx.signal });
       const accepted = await confirmDialog({
-        title: `Apply the binding to ${connection.alias}?`,
+        title: "Apply bindings to " + connection.alias + "?",
         body: preview.blocked.length
           ? impactBody(preview.blocked, "These revisions need refreshed policy pins before they can run.")
           : h("p", null, "No published revisions are blocked by this change."),
-        confirmLabel: "Apply binding",
+        confirmLabel: "Apply bindings",
         tone: preview.blocked.length ? "danger" : "primary",
       });
       if (!accepted) return;
       await api.bindConnectionSecret(connection.id, { ...binding, acceptImpact: preview.impactDigest }, { signal: ctx.signal });
-      toast("Secret binding updated", "success");
+      toast("Secret bindings updated", "success");
       load();
     } catch (error) {
       if (ctx.alive()) toast(error.code, "danger");

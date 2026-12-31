@@ -94,6 +94,101 @@ They do not establish model quality. Evaluate representative authorized data
 and tune the threshold before enabling private workflows. Review each
 revision's outbound inputs and write approval before running it.
 
+## Bind a private workflow
+
+Use the reviewed connection alias `inference` for both tools. The following
+synthetic example also uses a reviewed GitHub connection named `source`.
+It fetches a release with a nonempty `body`, sends that intermediate value
+to both inference tools, and returns only selections and an impact category.
+The two inference steps run in sequence because both send data outside the host.
+Keep the actual workflow and category definitions outside the repository in a
+private location.
+
+```python
+from orcheo import END, START, Input, StateGraph, state, tool
+
+read = tool("github_oauth.get_latest_release", connection="source")
+classify = tool("inference.classify", connection="inference")
+extract = tool("inference.extract_structured_data", connection="inference")
+
+graph = StateGraph(inputs={"owner": Input(str, min_length=1), "repo": Input(str, min_length=1)})
+graph.add_node("fetch", read(owner=state.owner, repo=state.repo))
+graph.add_node("labels", classify(
+    text=state.fetch.body,
+    labels=[{"label": "fix", "description": "A correction to existing behavior"},
+            {"label": "feature", "description": "New functionality"}],
+    threshold=0.75, minSelections=0, maxSelections=2,
+))
+graph.add_node("impact", extract(
+    text=state.fetch.body,
+    schema={"type": "object", "properties": {
+        "level": {"type": "string", "enum": ["breaking", "compatible", "unknown"]},
+    }, "required": ["level"], "additionalProperties": False},
+))
+graph.add_edge(START, "fetch")
+graph.add_edge("fetch", "labels")
+graph.add_edge("labels", "impact")
+graph.add_edge("impact", END)
+workflow = graph.compile(name="release-insights", output={
+    "selections": state.labels.selections, "impact": state.impact.data.level,
+})
+```
+
+Use synthetic text in fixtures. For the example above, a passing fixture is:
+
+```json
+{
+  "inputs": {"owner": "acme", "repo": "widget"},
+  "steps": {
+    "fetch": {
+      "expectTarget": {"tool": "github_oauth.get_latest_release", "connection": "source"},
+      "expectArgs": {"owner": "acme", "repo": "widget"},
+      "returns": {"body": "Fixed a search error."}
+    },
+    "labels": {
+      "expectTarget": {"tool": "inference.classify", "version": "1.0.0", "connection": "inference"},
+      "expectArgs": {
+        "text": "Fixed a search error.",
+        "labels": [{"label": "fix", "description": "A correction to existing behavior"},
+                   {"label": "feature", "description": "New functionality"}],
+        "threshold": 0.75, "minSelections": 0, "maxSelections": 2
+      },
+      "returns": {"selections": [{"label": "fix", "score": 1}],
+                  "scores": [{"label": "fix", "score": 1}, {"label": "feature", "score": 0}],
+                  "provider": "decisions"}
+    },
+    "impact": {
+      "expectTarget": {"tool": "inference.extract_structured_data", "version": "1.0.0", "connection": "inference"},
+      "expectArgs": {"text": "Fixed a search error.", "schema": {
+        "type": "object", "properties": {"level": {"type": "string", "enum": ["breaking", "compatible", "unknown"]}},
+        "required": ["level"], "additionalProperties": false
+      }},
+      "returns": {"data": {"level": "compatible"}}
+    }
+  },
+  "expectCalls": ["fetch", "labels", "impact"],
+  "expectOutputs": {"selections": [{"label": "fix", "score": 1}], "impact": "compatible"}
+}
+```
+
+An administrator enrolls and approves the connections and checks their allowed
+tools. Authors can use the offline validation and fixture tools without a grant;
+publishing requires `publish`, and inspecting the workspace catalog requires
+`read`. In the console, check the workflow against the workspace catalog and
+publish with passing fixtures. With MCP, use `resolve_workflow` with base `new`,
+review the pins and plan digest, then use `publish_workflow` with its lock,
+fixtures and `accept_plan_digest`. Keep source and fixtures in a private location.
+
+With `read`, preview the published revision using only the owner and repo
+inputs. Review the source connection, destination, categories, schema, and both
+write steps with the user. With `execute`, after authorization, obtain a key with
+`new_request_key` and call `submit_run` with the revision, inputs, preview's
+`writeSet` as `writes`, its `approval`, and the key. Inspect the result with
+`get_run` using `read` access. For an unknown outcome, reconcile before retrying.
+Review derived fields for sensitive content as well; extraction can contain
+personal data. Verify the private binding with authorized representative data
+before enabling unattended use.
+
 When changing models, provider options or the installed build, follow the
 server build approval procedure and rerun compatibility checks. Keep source
 text and credentials out of operator logs. Extracted fields can contain personal data. Orcheo persists workflow source

@@ -637,3 +637,9 @@ checks reject broken or differing production tool lists while matching fixtures
 pass. Selection limits expressed as integral JSON numbers are normalized before
 the provider call. The focused command above, the LangGraph semantics check and
 the Ruff check passed locally.
+
+The operator guide's synthetic workflow and fixture are compiled and run
+offline by `tests/test_inference_binding.py`. The check verifies the upstream
+mapping, both inference calls and the derived output projection. Run
+`uv run --locked pytest -q tests/test_inference_binding.py`. This verifies the
+example, while the private binding and representative evaluation remain pending.

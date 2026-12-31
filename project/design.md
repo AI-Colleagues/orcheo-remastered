@@ -1746,7 +1746,9 @@ and deletion are denied for these managed schedules. Signed cancellation can
 optionally remove a closed schedule with `remove: true`; its approval binds
 that choice. Removal retains the creator scope for historical runs and events.
 Listing and cancellation work locally even when the mail connection is disabled
-or removed.
+or removed. MCP advertises listing to readers and cancellation to callers with
+read and execute access independently of enabled mailbox connections. The
+operations enforce creator scope on the service.
 Generic trigger reads,
 firing history, run inspection, recipe summaries and events apply the same
 creator scope. Generic run cancellation rejects managed sends even for the

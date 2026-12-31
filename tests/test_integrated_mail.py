@@ -136,11 +136,19 @@ def test_discovery_uses_current_workspace_operations(monkeypatch):
         "mailboxes": [{"connection": "conn", "operations": ["get_email"]}]})
     visible = {t.name for t in server.mail_visible(listing({"read", "token"}))}
     assert "get_email" in visible
+    assert "list_scheduled_emails" in visible
     assert "send_email" not in visible and "cancel_scheduled_email" not in visible
     monkeypatch.setattr(server, "api", lambda *args, **kwargs: {
-        "mailboxes": [], "scheduled": True})
-    visible = {t.name for t in server.mail_visible(listing({"read", "token"}))}
-    assert "list_scheduled_emails" in visible and "cancel_scheduled_email" not in visible
+        "mailboxes": [], "scheduled": False})
+    visible = {t.name for t in server.mail_visible(listing({"read", "execute", "token"}))}
+    assert {"list_scheduled_emails", "cancel_scheduled_email"} <= visible
+    assert "send_email" not in visible
+    def unavailable(*args, **kwargs):
+        raise OSError("unavailable")
+    monkeypatch.setattr(server, "api", unavailable)
+    visible = {t.name for t in server.mail_visible(listing({"read", "execute", "token"}))}
+    assert {"list_scheduled_emails", "cancel_scheduled_email"} <= visible
+    assert "get_email" not in visible
     assert not (set(TOOLS) & {t.name for t in server.mail_visible(listing({"token"}))})
 
 

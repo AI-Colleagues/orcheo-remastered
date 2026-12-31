@@ -169,6 +169,8 @@ revision, inputs, preview approval and an offset-aware ISO timestamp within
 The response contains the trigger ID and pending status.
 
 list_scheduled_emails shows schedules created by the current actor.
+Listing requires read access and cancellation also requires execute access.
+Both tools remain available after the mailbox connection is disabled or removed.
 Preview cancel_scheduled_email with the ID, then supply the returned approval.
 A pending schedule or queued run can be cancelled. A running or completed
 send is reported as dispatched_or_unknown. Check delivery records before

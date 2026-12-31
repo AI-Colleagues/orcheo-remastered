@@ -1410,8 +1410,8 @@ def check_runtime(server, args, cancelled):
 
 
 # Register aliases after the canonical tools so discovery lists the preferred
-# Direct mailbox tools are advertised only after the service returns the
-# caller's enabled workspace connections and operations.
+# Direct mailbox operations require an enabled connection. Schedule cleanup
+# remains available to the creator after a connection is removed.
 from .mail_contracts import TOOLS as MAIL_CONTRACTS
 
 MAIL_NAMES = set(MAIL_CONTRACTS) | {"list_scheduled_emails", "cancel_scheduled_email"}
@@ -1731,16 +1731,16 @@ class Server:
     def mail_visible(self, base):
         if not any(entry.name == "list_workflows" for entry in base):
             return base
+        # These tools operate on local, creator-scoped records. An active
+        # mailbox connection is unnecessary for listing or cancellation.
+        names = {"list_scheduled_emails"}
+        if any(entry.name == "submit_run" for entry in base):
+            names.add("cancel_scheduled_email")
         try:
             snapshot = self.api("GET", "/mailboxes/tools", timeout=5)
         except Exception:
-            return base
-        operations = {op for box in snapshot["mailboxes"] for op in box["operations"]}
-        names = set(operations)
-        if snapshot.get("scheduled", "send_email" in operations):
-            names.add("list_scheduled_emails")
-            if any(entry.name == "submit_run" for entry in base):
-                names.add("cancel_scheduled_email")
+            return [*base, *(TOOLS[name] for name in sorted(names))]
+        names.update(op for box in snapshot["mailboxes"] for op in box["operations"])
         return [*base, *(TOOLS[name] for name in sorted(names))]
 
     def api(self, method, path, body=None, *, timeout=120):

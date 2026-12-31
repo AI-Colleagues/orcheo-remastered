@@ -464,10 +464,13 @@ class Service:
             (self.workspace, recipe),
         ).fetchall()
         triggers = [row["record"] for row in rows]
-        # Managed mail schedules have their own cancellation protocol. Never
-        # disclose private schedules or remove them through workflow deletion.
-        if any("mailConnection" in t for t in triggers):
+        # A foreign schedule is private. An owned schedule must first be closed
+        # through signed mail cancellation, even when its run has finished.
+        if any("mailConnection" in t and (not mail_visible(t, actor) or not t.get("mailClosed"))
+               for t in triggers):
             raise conflict("WORKFLOW_IN_USE")
+        if any("mailConnection" in t for t in triggers):
+            self.authorize(conn, token, "read")
         if triggers:
             self.authorize(conn, token, "execute")
         running = conn.execute(
@@ -506,7 +509,10 @@ class Service:
             elif triggers:
                 raise conflict("WORKFLOW_DELETE_CONFIRMATION", count=len(triggers))
             for trigger in triggers:
-                self.triggers.delete_record(conn, actor, trigger["id"])
+                if "mailConnection" in trigger:
+                    self.triggers.delete_managed_record(conn, actor, trigger)
+                else:
+                    self.triggers.delete_record(conn, actor, trigger["id"])
             row = conn.execute(
                 "UPDATE recipes SET deleted_at=clock_timestamp() "
                 "WHERE workspace_id=%s AND id=%s RETURNING deleted_at",

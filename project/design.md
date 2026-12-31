@@ -652,14 +652,19 @@ Deleting a workflow requires publish access. The service retains the workflow
 row, revisions and runs for inspection and permanently reserves the name.
 Deleted workflows are omitted from the default list and can be included with
 `include_deleted=1`. POST `/workflows/{id}/delete-preview` returns the count
-of associated ordinary triggers and a signed confirmation. If triggers exist,
+of associated triggers and a signed confirmation. If triggers exist,
 execute access is also required. DELETE accepts the confirmation in its JSON
 body and atomically removes the triggers and marks the workflow deleted.
 Without triggers, DELETE may still be called without confirmation. A changed
 trigger set or record invalidates the confirmation; preview again before retrying.
-Queued and running runs block deletion. Managed mail schedules must use their
-own cancellation protocol and block workflow deletion without revealing private
-details. The workspace write lock serializes deletion with publication,
+Queued and running runs block deletion. Managed mail schedules must first be
+closed by their creator using signed mail cancellation. The creator may then
+include them in a confirmed workflow deletion with read, execute and publish
+access. A creator without publish access can request removal through signed
+cancellation with `remove: true`, allowing a publisher to delete the workflow
+afterward. Foreign schedules block deletion without revealing private details.
+Removal retains only a private scope record for historical runs and events.
+The workspace write lock serializes deletion with publication,
 submission and trigger changes. Deletion is audited; revision and run inspection
 remain available. Publishing, submitting and activating triggers are refused
 after deletion.
@@ -1737,7 +1742,12 @@ revision. The normal trigger scheduler queues the run. Only the creating actor
 can list or cancel these schedules. Cancellation under the workspace lock stops
 a pending schedule or cancels a queued run. A running or completed run is
 reported as dispatched or unknown and cannot be recalled. Generic trigger edits
-and deletion are denied for these managed schedules. Generic trigger reads,
+and deletion are denied for these managed schedules. Signed cancellation can
+optionally remove a closed schedule with `remove: true`; its approval binds
+that choice. Removal retains the creator scope for historical runs and events.
+Listing and cancellation work locally even when the mail connection is disabled
+or removed.
+Generic trigger reads,
 firing history, run inspection, recipe summaries and events apply the same
 creator scope. Generic run cancellation rejects managed sends even for the
 creator. Use the signed schedule cancellation operation to cancel them.

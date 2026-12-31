@@ -219,11 +219,11 @@ def _scheduled_mail(call):
 def _cancel_scheduled_mail(call):
     from .mail_tools import cancel_scheduled
     call.service.authorize_ahead(call.token, "read")
-    body = only(call.body, {"preview", "approval"})
-    if type(body.get("preview", False)) is not bool:
+    body = only(call.body, {"preview", "approval", "remove"})
+    if any(type(body.get(key, False)) is not bool for key in ("preview", "remove")):
         raise Diagnostic("INVALID_REQUEST")
     return cancel_scheduled(call.service, call.token, call["id"],
-                            body.get("preview", False), body.get("approval"))
+                            body.get("preview", False), body.get("approval"), body.get("remove", False))
 
 
 @API("GET", "/connections/stalwart")

@@ -1477,9 +1477,10 @@ def list_scheduled_emails(server, args, cancelled):
 
 @tool("cancel_scheduled_email", "Cancel scheduled email", "read",
       "Preview cancellation with preview=true, then pass its approval. "
-      "Queued sends can be cancelled. Dispatched or unknown sends cannot be recalled.",
+      "Queued sends can be cancelled. Dispatched or unknown sends cannot be recalled. "
+      "Set remove=true in both calls to remove the closed schedule.",
       {"id": {"type": "string"}, "preview": {"type": "boolean"},
-       "approval": {"type": "string"}}, ["id"],
+       "approval": {"type": "string"}, "remove": {"type": "boolean"}}, ["id"],
       changes(destructive=True, idempotent=True))
 def cancel_scheduled_email(server, args, cancelled):
     return server.api("POST", "/mailboxes/scheduled/" + segment(args["id"]) + "/cancel",

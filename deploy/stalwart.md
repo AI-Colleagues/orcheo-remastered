@@ -175,6 +175,10 @@ send is reported as dispatched_or_unknown. Check delivery records before
 considering another send. Cancellation cannot recall mail. Generic run
 cancellation cannot cancel managed sends. Use the signed schedule cancellation
 operation as the creating actor.
+To remove the closed schedule, set `remove: true` in both the cancellation
+preview and submission. This lets a workflow publisher delete the workflow
+afterward even if the creator lacks publish access. Historical activity stays
+private to the creator. A running send cannot be removed until it finishes.
 
 A workspace pause waits for admitted direct mailbox writes to settle. New
 direct writes, including workflow writes, return WORKSPACE_PAUSED until

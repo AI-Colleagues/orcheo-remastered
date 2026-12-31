@@ -747,3 +747,27 @@ workflow = graph.compile(name="scheduled-mail", output={})
     disconnected = service.remotes.disconnect(TOKEN, added["id"], accept=impact["impactDigest"])
     assert disconnected["revoked"] is True
     assert calls[-1] == ("POST", p["issuer"] + "/auth/revoke")
+
+    # Closing and removing schedules remains possible after disconnect. The
+    # signed removal choice cannot be added to a cancellation approval.
+    assert trigger_id in {item["id"] for item in mail_tools.list_scheduled(service, TOKEN)["scheduled"]}
+    assert mail_tools.list_scheduled(service, OTHER)["scheduled"] == []
+    cancel = mail_tools.cancel_scheduled(service, TOKEN, trigger_id, preview=True)
+    with pytest.raises(Diagnostic, match="MAIL_APPROVAL_INVALID"):
+        mail_tools.cancel_scheduled(service, TOKEN, trigger_id, approval=cancel["approval"], remove=True)
+    removal = mail_tools.cancel_scheduled(service, TOKEN, trigger_id, preview=True, remove=True)
+    assert mail_tools.cancel_scheduled(service, TOKEN, trigger_id,
+                                       approval=removal["approval"], remove=True)["removed"]
+    assert service.get_run(TOKEN, run_id)["state"] == "cancelled"
+    with pytest.raises(Diagnostic, match="RUN_NOT_FOUND"):
+        service.get_run(OTHER, run_id)
+    cancel = mail_tools.cancel_scheduled(service, TOKEN, created["id"], preview=True)
+    assert mail_tools.cancel_scheduled(service, TOKEN, created["id"],
+                                       approval=cancel["approval"])["status"] == "dispatched_or_unknown"
+    preview = service.preview_workflow_deletion(TOKEN, "scheduled-mail")
+    assert preview["triggerCount"] == 2
+    assert service.delete_workflow(TOKEN, "scheduled-mail", preview["confirmation"])["deletedAt"]
+    with pytest.raises(Diagnostic, match="RUN_NOT_FOUND"):
+        service.get_run(OTHER, run_id)
+    assert all(e.get("run") != run_id and e.get("trigger") != trigger_id
+               for e in service.list_events(OTHER)["events"])

@@ -131,6 +131,10 @@ def test_migration_pin_refresh_and_offline_compatibility(tmp_path):
     with pytest.raises(Diagnostic, match="IMPACT_ACCEPTANCE_REQUIRED"):
         service.connections_apply(TOKEN, changes, False)
     service.connections_apply(TOKEN, changes, False, dry["impactDigest"])
+    admin = lambda conn: service.authorize(conn, TOKEN, "administer")  # noqa: E731
+    service.storage.pause(admin, True)
+    stale = runtime_check(service, TOKEN, synthetic=True)
+    assert first["revision"] in stale["blocked"]
     candidate = service.resolve(TOKEN, RECIPE, SOURCE, first["revision"], refresh_policies=True)
     assert candidate["planDigest"] != first["planDigest"]
     second = publish(service, base=first["revision"], lock=candidate["lock"])
@@ -139,17 +143,34 @@ def test_migration_pin_refresh_and_offline_compatibility(tmp_path):
     binding = {**changes[0], "_resolvedSecret": VALUE}
     _, offline_env = launch(profile, binding, testing=True, synthetic=True)
     assert "SYNTHETIC_DEST" not in offline_env
-    service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), True)
     result = runtime_check(service, TOKEN, synthetic=True)
     assert result["contractTestsPassed"]
-    assert second["revision"] not in result["blocked"]
-    service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), False)
+    assert result["blocked"] == []
+    assert first["revision"] in result["superseded"]
+    with service.storage.transaction() as (conn, _, _):
+        old = service.revision(conn, RECIPE, first["revision"])
+        with pytest.raises(Diagnostic, match="PIN_CONFLICT"):
+            service.executable(conn, old)
+    service.storage.pause(admin, False)
     run, _, _ = submit(service, second)
     work(service)
     result = service.get_run(TOKEN, run["id"])
     assert result["state"] == "succeeded"
     assert VALUE not in json.dumps(result)
     assert (exports / "attempts").read_text().splitlines() == ["write"]
+
+
+def test_current_pins_on_historical_revisions_are_still_checked(tmp_path):
+    service, _, _ = setup(tmp_path)
+    first = publish(service)
+    second = publish(service, source=SOURCE + "\n# Updated documentation\n", base=first["revision"])
+    admin = lambda conn: service.authorize(conn, TOKEN, "administer")  # noqa: E731
+    service.storage.pause(admin, True)
+    result = runtime_check(service, TOKEN, synthetic=True)
+    assert result["blocked"] == [] and result["superseded"] == []
+    assert set(result["checkedRevisions"]) == {first["revision"], second["revision"]}
+    service.storage.pause(admin, False)
+    submit(service, first)
 
 
 @pytest.mark.parametrize("revoke", [False, True])

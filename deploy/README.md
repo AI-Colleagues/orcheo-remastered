@@ -205,7 +205,16 @@ checks. State may share a disk with the application or local PostgreSQL; the
 helper still checks service access and workspace history before pausing.
 If an upgrade fails after pausing, inspect `status` and `doctor`. The helper
 records the sealed release and verified backup in a protected upgrade journal.
-Correct the reported problem, then run `sudo orcheo-deploy upgrade --resume`.
+Correct the reported problem, then run `sudo orcheo-deploy upgrade --resume`
+if the installed helper supports resume. If its snapshot predates resume, use
+the reviewed, root-owned bootstrap provisioned above instead.
+
+```sh
+sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py upgrade --resume
+```
+
+The installed helper is updated only after a successful upgrade. Never run
+the deployment user's writable checkout as root.
 This continues the recorded release without fetching or backing up again. A
 normal upgrade refuses to proceed while the journal exists. The resume command
 rechecks the release and keeps execution paused until compatibility and doctor
@@ -1920,9 +1929,19 @@ resume execution in the console during the managed upgrade.
 Do not copy environment files into the database. Review the connection dry
 run and accept its impact, refresh affected workflow policy pins, review and
 publish revisions, then run the runtime check before resuming execution.
+In the workflow publish form choose **Take each connection's current policy**
+under **Tool versions and policies**, check the plan and publish the
+replacement. Re-point any triggers using the old revision to the
+replacement and review its write approval. The runtime check lists historical
+revisions with obsolete policy versions as `superseded`; they remain unable to
+run. A stale workflow head remains blocked until you publish its replacement.
+The upgrade prints these historical revision IDs and a reminder to re-point
+their triggers. Review and re-point them before resuming unattended work.
 Repeat for each credentialed local connection, including inference.
-For a managed upgrade, run `sudo orcheo-deploy upgrade --resume` after the
-bindings and any required revision repairs. It runs the runtime and doctor
+For a managed upgrade, run the trusted bootstrap's `upgrade --resume` command
+shown above after the bindings and any required revision repairs, or use
+`sudo orcheo-deploy upgrade --resume` if the installed helper supports it.
+It runs the runtime and doctor
 checks before resuming execution and starting the worker and Beat. If it
 fails, correct the reported issue and repeat the same command. Check `status`
 and `doctor` afterward. If the API is unavailable, inspect the service status

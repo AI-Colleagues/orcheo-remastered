@@ -975,6 +975,15 @@ def pause_for_upgrade():
         failed("workspace-recovery-required")
 
 
+def check_runtime_for_upgrade():
+    progress("Checking runtime compatibility")
+    result = service_json("runtime", "check")
+    superseded = result.get("data", {}).get("superseded", [])
+    if superseded:
+        progress("Historical revisions with obsolete policies cannot run: " + ", ".join(superseded))
+        progress("Re-point any schedules or webhooks using them to reviewed replacements.")
+
+
 def continue_upgrade(journal):
     """Continue only the sealed, recorded release. Fail closed at each checkpoint."""
     import pwd
@@ -1019,8 +1028,7 @@ def continue_upgrade(journal):
     wait_for_api()
     pause_for_upgrade()
     stop_background_services()
-    progress("Checking runtime compatibility")
-    service_json("runtime", "check")
+    check_runtime_for_upgrade()
     service_json("doctor")
     service_json("workspace", "resume")
     systemctl("enable", "--now", "orcheo-worker@default", "orcheo-beat@default")
@@ -1185,8 +1193,7 @@ def execute_locked(args):
         }
         save_journal(UPGRADE_JOURNAL, journal)
         return continue_upgrade(journal)
-    progress("Checking runtime compatibility")
-    service_json("runtime", "check")
+    check_runtime_for_upgrade()
     service_json("doctor")
     service_json("workspace", "resume")
     systemctl("enable", "--now", "orcheo-worker@default", "orcheo-beat@default")

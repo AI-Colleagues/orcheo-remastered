@@ -119,6 +119,11 @@ def check_context(service, conn, state):
                 "SELECT id FROM recipes WHERE workspace_id=%s AND deleted_at IS NOT NULL"
             )
         },
+        "heads": {
+            row["id"]: row["head"] for row in rows(
+                "SELECT id,head FROM recipes WHERE workspace_id=%s AND deleted_at IS NULL"
+            )
+        },
         "recommended": {
             row["package"]: row["version"]
             for row in rows(
@@ -179,6 +184,7 @@ def runtime_check(
         contract_results = {}
         fixture_results = {}
         blocked = []
+        superseded = []
         affected = set()
         # What stops the bundled server's Chromium from starting.
         browser = None
@@ -219,6 +225,17 @@ def runtime_check(
                 == profile_name
                 for step in steps.values()
             ):
+                continue
+            # Policy versions are never reused. An older revision with a stale
+            # policy cannot execute again, even after its replacement is published.
+            # Keep stale heads blocked so operators must repair the current workflow.
+            if baseline["heads"].get(record["recipe"]) != record["revision"] and any(
+                "custom" not in step
+                and (binding := selected.get(step["pin"]["connectionId"])) is not None
+                and step["pin"]["policyVersion"] != binding["policyVersion"]
+                for step in steps.values()
+            ):
+                superseded.append(record["revision"])
                 continue
             affected.add(record["revision"])
             if any(map(ignored, steps.values())):
@@ -325,6 +342,7 @@ def runtime_check(
         return {
             "runtime": service.runtime,
             "blocked": blocked,
+            "superseded": sorted(superseded),
             "checkedRevisions": sorted(affected),
             # With only remote connections there is nothing to test.
             "contractTestsPassed": all(contract_results.values()),

@@ -91,7 +91,7 @@ export function mount(root, ctx) {
           event.preventDefault();
           submit.disabled = true;
           try {
-            if (row) await api.rotateSecret(row.id, value.value, { signal: ctx.signal });
+            if (row) await api.rotateWorkspaceSecret(row.id, value.value, { signal: ctx.signal });
             else await api.createSecret(name.value, value.value, { signal: ctx.signal });
             value.value = "";
             await loadSecrets();
@@ -584,12 +584,14 @@ function checkSummary(result) {
     passed
       ? callout("success", "Every checked revision can run", h("p", null, "Contract tests passed and stored fixtures passed for the active runtime."))
       : callout("warning", "Some revisions are blocked", h("p", null, "Blocked revisions can't run with the active runtime and server builds until their evidence passes or they are republished.")),
+    result.superseded?.length ? callout("info", "Historical policies changed", h("p", null, "These revisions cannot run with their old policies. Re-point any triggers using them to a reviewed replacement.")) : null,
     kv([
       ["Runtime", idValue(result.runtime, { length: 16 })],
       ["Contract tests", result.contractTestsPassed ? badge("passed", "success") : badge("failed", "danger")],
       result.browser ? ["Browser", h("span", null, `${describe(result.browser).title}. ${describe(result.browser).hint ?? ""} `, h("code", null, result.browser))] : null,
       ["Checked", plural(result.checkedRevisions.length, "revision")],
       ["Blocked", result.blocked.length ? result.blocked.map((revision) => chip(revision)) : h("span", { class: "muted" }, "None")],
+      result.superseded?.length ? ["Stale historical revisions", result.superseded.map((revision) => chip(revision))] : null,
     ]),
   );
 }

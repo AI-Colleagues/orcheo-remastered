@@ -3696,6 +3696,13 @@ refresh process. Legacy `credentialRef` bindings cannot launch and must be
 replaced by an administrator. Offline discovery and compatibility use
 credential-free fixture commands.
 
+The runtime check reports non-head revisions with obsolete connection policy
+versions under `superseded`. These versions are never reused, so those revisions
+cannot pass the execution pin check and are excluded from compatibility testing.
+Stale heads remain blocked until a replacement is published. Historical
+revisions with current pins still receive the full compatibility checks.
+Triggers and explicit runs continue to enforce the original pins.
+
 Applying a local binding checks the secret ID and its active workspace record
 against the profile's `credentialEnv` before changing the policy version.
 The worker holds the workspace lock through subprocess creation, with the

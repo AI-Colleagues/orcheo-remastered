@@ -710,7 +710,7 @@ def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_pat
         deploy.execute_locked(args)
     assert exc.value.data["step"] == "initialization-outcome-unknown"
     monkeypatch.setattr(deploy, "initialization_state", lambda _: "ready")
-    monkeypatch.setattr(deploy, "service_json", lambda *a: calls.append(a[0]))
+    monkeypatch.setattr(deploy, "service_json", lambda *a: calls.append(a[0]) or {"data": {}})
     assert deploy.execute_locked(args)["changed"]
     assert calls.count("init") == 1
     assert config.read_bytes() == original_config

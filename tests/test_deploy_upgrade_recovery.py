@@ -1,6 +1,7 @@
 """Exercise upgrade checkpoints without systemd, configuration files or a database."""
 
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -88,3 +89,53 @@ def test_wrong_release_is_never_resumed(upgrade):
     with pytest.raises(Diagnostic):
         deploy.continue_upgrade(journal)
     assert path.exists() and ("workspace", "resume") not in events
+
+
+@pytest.mark.skipif(not os.environ.get("ORCHEO_TEST_DSN"), reason="requires disposable PostgreSQL")
+def test_upgrade_resume_after_real_policy_refresh(upgrade, tmp_path, monkeypatch):
+    from orcheo import cli
+    from orcheo.compatibility import runtime_check
+    from test_service import RECIPE, SOURCE, TOKEN, publish, submit
+    from test_workspace_secrets_integration import api, bind, setup, VALUE
+
+    journal, path, events, state, _, _ = upgrade
+    service, records, _ = setup(tmp_path / "workspace")
+    first = publish(service)
+    sid = api(service, "POST", "/workspace/secrets", {"name": "sample", "value": VALUE})["id"]
+    changes = bind(service, records, sid)
+    dry = service.connections_apply(TOKEN, changes, True)
+    service.connections_apply(TOKEN, changes, False, dry["impactDigest"])
+    admin = lambda conn: service.authorize(conn, TOKEN, "administer")  # noqa: E731
+    service.storage.pause(admin, True)
+    monkeypatch.setattr(cli, "api", lambda *a, **k: runtime_check(service, TOKEN, synthetic=True))
+    original_service_json = deploy.service_json
+    checks = []
+    messages = []
+    monkeypatch.setattr(deploy, "progress", messages.append)
+
+    def service_json(*command):
+        if command == ("runtime", "check"):
+            data, _, code = cli.command(cli.parser().parse_args(command))
+            checks.append((data, code))
+            if code:
+                raise Diagnostic("DEPLOY_FAILED")
+            return {"data": data}
+        return original_service_json(*command)
+
+    monkeypatch.setattr(deploy, "service_json", service_json)
+    state["legacy"] = False
+    with pytest.raises(Diagnostic):
+        deploy.continue_upgrade(journal)
+    assert path.exists() and ("workspace", "resume") not in events
+    candidate = service.resolve(TOKEN, RECIPE, SOURCE, first["revision"], refresh_policies=True)
+    second = publish(service, base=first["revision"], lock=candidate["lock"])
+    result = deploy.continue_upgrade(json.loads(path.read_text()))
+    assert result["changed"] and not path.exists()
+    assert checks[0][1] == 3 and first["revision"] in checks[0][0]["blocked"]
+    assert checks[1][1] == 0 and first["revision"] in checks[1][0]["superseded"]
+    assert any(first["revision"] in message for message in messages)
+    assert any("Re-point" in message for message in messages)
+    service.storage.pause(admin, False)
+    with pytest.raises(Diagnostic, match="PIN_CONFLICT"):
+        submit(service, first)
+    submit(service, second)

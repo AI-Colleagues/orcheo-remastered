@@ -2082,6 +2082,11 @@ listing the refresh recorded. The
 connection's policy version, not its tool snapshot, records what an
 administrator restricted.
 
+Workspace snapshots also carry alias bindings and the digests of registered
+local manifests. Offline compilation uses the selected alias to choose the
+same contract as service resolution, including when a legacy local manifest
+shares a version with a bundled one. Explicit digest inspection remains available.
+
 The worker runs the remote client in its own process, so no sandbox
 applies to it. The worker needs outbound HTTPS to the servers it calls, and
 the API needs it to list tools and to sign in. Tool results can hold

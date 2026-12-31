@@ -111,6 +111,13 @@ class Catalog:
                       if self.recommended.get(p) == v
                       and (p not in self.hidden_builtin_packages or m.get("kind") == "remote")]
         seen = {digest(m) for m in candidates}
+        for owner in self.bindings.values():
+            if owner["kind"] != "local":
+                continue
+            key = self.local_variants.get(owner["package"], {}).get(owner.get("version"))
+            if key and key not in seen:
+                candidates.append(self.by_digest[key])
+                seen.add(key)
         for key, manifest in sorted(self.by_digest.items()):
             if (key not in seen and manifest["package"] in ("filesystem", "inference")
                     and manifest["package"] not in self.hidden_builtin_packages
@@ -140,5 +147,11 @@ class Catalog:
                         # Select it without a version: a lock pins the
                         # listing it was resolved from.
                         match["remote"] = True
+                    for alias, binding in self.bindings.items():
+                        if (binding["kind"] == "local" and binding["package"] == package
+                                and self.local_variants.get(package, {}).get(binding.get("version")) == digest(manifest)
+                                and alias != package):
+                            match["connection"] = alias
+                            break
                     matches.append(match)
         return matches[:limit]

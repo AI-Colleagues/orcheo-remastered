@@ -750,6 +750,9 @@ policies in a workflow, choose **New revision** on its console page and take eac
 connection's current policy. An agent can export reviewed public package metadata
 with `orcheo packages snapshot --out catalog.json` and set `ORCHEO_CATALOG`
 to that snapshot for local search and compilation.
+Snapshots include the workspace's connection aliases and local contract digests.
+Refresh the snapshot after renaming a connection or changing its recommended
+package version so offline compilation uses the current binding.
 
 ### Migrate local GitHub pins
 

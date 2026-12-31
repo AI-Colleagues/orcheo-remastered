@@ -725,6 +725,79 @@ dispatch lock.
 
 ## Curate server builds
 
+### Add a local server with the CLI
+
+On the service host, load the workspace environment and use an administrator
+token in `ORCHEO_TOKEN`. The operator needs write access to the existing
+`ORCHEO_PROFILES` file and its directory. Install the pinned server and its
+dependencies first, then run
+
+```sh
+orcheo servers add myserver -- /opt/myserver/bin/server
+```
+
+The command discovers the tools, asks which to enable, and asks for each
+tool's effect, decoder, and success and failure cases. Use synthetic values
+in cases. Review the command and network access before confirming. The command
+adds the profile, registers the manifest and connection, and runs the
+compatibility check. It pauses dispatch if the workspace was running and
+resumes it after a successful check. A workspace already paused stays paused.
+On a systemd host, it stops the active `orcheo-worker@WORKSPACE.service`
+after running jobs finish, then starts it after verification. The operator
+needs permission to control the unit. Use `--worker-unit UNIT.service` for
+a different unit. Stop any manually managed worker before registration so
+the compatibility check can acquire the execution slot.
+The **Add local server** button on the Connections page prepares the host
+command for copying.
+
+Use `--artifact /absolute/path` for dependencies or directories that must be
+included in the build. Repeat `--read-only-path /absolute/path` for additional
+mounts. Executables and absolute paths in their arguments are included
+automatically. Do not put credentials in command arguments. To permit network
+access, pass `--network`. Network access, credentials and `--development`
+require a disposable offline test command supplied as a JSON argument array
+with `--test-command-json`. For credentials, also pass `--credential-env`
+and `--secret-id` for an existing workspace secret. Development mode runs
+without confinement and requires the API and worker to use their development
+mode too.
+
+For unattended use, supply a reviewed JSON file with `--review review.json`.
+Use `--preview` before the command separator to inspect the discovered schemas
+and fingerprints without registering.
+This authorizes registration and the pause and resume described above. Keys
+are the upstream tool names, without the package prefix. For example
+
+```json
+{
+  "lookup": {
+    "effect": "write",
+    "decoder": "text",
+    "summary": "Look up a record.",
+    "success": {"args": {"id": "sample"}, "expect": "Sample record"},
+    "failure": {"args": {"id": "missing"}, "expectError": "MCP_TOOL_ERROR"}
+  }
+}
+```
+
+Only select `read` after reviewing the server's behavior. For JSON results,
+the discovered output schema is used when available. Supply a `result`
+schema in the review when a more specific schema is needed. The command
+stores the generated manifest and connection file in a private directory
+beside the profile file. Its JSON result includes that directory. If a
+registration stops partway through, the diagnostic identifies the stage,
+connection ID and recovery directory. Inspect the saved files and current
+workspace state before completing registration with `packages apply`,
+`connections apply` and `runtime check`. A failed check can leave dispatch
+paused and the worker stopped. Start the worker after a successful check and
+resume only when the workspace is ready.
+
+Running services admit newly added profile names from the trusted profile
+file. Changes to an existing profile still require restarting the API and
+worker. Keep the profile file and its directory writable only by trusted
+host administrators.
+
+### Manual server curation
+
 The bundled Filesystem package defines a normalized contract for
 [Filesystem MCP Server 2.5.0](https://www.npmjs.com/package/@modelcontextprotocol/server-filesystem/v/2.5.0).
 The [Linux curation evidence](../project/evidence/upstream/builds.json) records
@@ -776,9 +849,9 @@ Manifest descriptions also contribute to the pinned digest. Catalog displays
 may use newer wording while the published manifest keeps its original text;
 existing browser 1.1.0 pins need no refresh for the terminology change.
 
-The API and Beat read the profile file only when they start. Restart them once the file
-is filled in, and again after any later change to it, before the commands
-below.
+For manual changes to existing profiles, restart the API and worker after
+editing the file. New profile names are loaded when first used. Before the
+commands below, restart services that still hold an older profile.
 
 ```sh
 systemctl restart orcheo-api@default
@@ -1231,8 +1304,8 @@ records a successful isolated cgroup OOM drill.
 
 ## Built-in filesystem and inference servers
 
-Every workspace includes `filesystem` and `inference` under **Built into
-Orcheo**. They need no server profile, package registration or connection file.
+Every workspace includes `filesystem` and `inference` under **Local servers**.
+They need no server profile, package registration or connection file.
 The worker starts a server only when a run calls it. Both expose write tools
 that require revision-specific approval.
 
@@ -1813,7 +1886,7 @@ Run local `orcheo` commands as in [Installation](#installation).
 
    For a patched server build, install its reviewed artifacts and profile.
 4. **Restart the API** after a new Orcheo build, migrating first, and after
-   any change to the profile file, which it reads only when it starts.
+   changes to existing profiles, which the API and worker read at startup.
    Execution stays paused. Skip the API restart only for a server build that
    leaves the profile file as it was.
 

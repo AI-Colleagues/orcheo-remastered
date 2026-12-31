@@ -165,7 +165,7 @@ class Service:
             else encryption_key
         )
         self.lock_key = hashlib.sha256(b"orcheo-lock-v1:" + key).digest()
-        self.profiles = profiles or {}
+        self.profiles = profiles if profiles is not None else {}
         self.runtime = runtime or runtime_id()
         self.retention_seconds = retention_seconds
         # The API replaces this with its notifier, which wakes waiters as
@@ -1194,6 +1194,11 @@ class Service:
                 "paused": state["paused"],
                 "verified": verified,
             }
+            if "administer" in grant["permissions"]:
+                result["activeRuns"] = conn.execute(
+                    "SELECT count(*) AS n FROM runs WHERE workspace_id=%s "
+                    "AND record->>'state'='running'", (self.workspace,)
+                ).fetchone()["n"]
             if not verified:
                 result["recoveryStatus"] = "unverified_snapshot"
             return result

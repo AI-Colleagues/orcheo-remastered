@@ -13,8 +13,7 @@ from .worker import execution_slot
 
 
 def check_candidate(service, profile_name, candidate_build):
-    """Refuse a build that this process's profiles don't make. They are the
-    ones it read when it started, so every contract test would fail."""
+    """Refuse a build that this process's loaded profile doesn't produce."""
     profile = get_profile(service.profiles, profile_name)
     if not profile:
         code = "SERVER_PROFILE_MISSING"
@@ -25,8 +24,8 @@ def check_candidate(service, profile_name, candidate_build):
     raise conflict(
         code,
         profile=profile_name,
-        hint="The API reads the profile file when it starts. Restart it after "
-        "changing the file, and take the digest from orcheo build-digest.",
+        hint="Restart the API after changing an existing profile, and take "
+        "the digest from orcheo build-digest.",
     )
 
 

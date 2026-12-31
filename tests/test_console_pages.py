@@ -403,7 +403,7 @@ def test_saving_access_does_not_restore_what_was_taken_away(tmp_path):
     assert result == {"refused": True, "sent": [], "stillOpen": 0}
 
 
-def test_the_built_in_server_is_listed_apart_and_cannot_be_removed(tmp_path):
+def test_the_built_in_server_is_listed_locally_and_cannot_be_removed(tmp_path):
     result = run_page(
         tmp_path,
         """
@@ -420,7 +420,7 @@ def test_the_built_in_server_is_listed_apart_and_cannot_be_removed(tmp_path):
         """,
     )
     shown = result["shown"]
-    assert shown.index("Built into Orcheo") < shown.index("builtin_browser")
+    assert shown.index("Local servers") < shown.index("builtin_browser")
     assert shown.index("builtin_browser") < shown.index("conn_1")
     assert shown.count("builtin_browser") == 1 and result["removes"] == 1
     assert result["menus"] == 1

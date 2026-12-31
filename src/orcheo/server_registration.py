@@ -1,0 +1,392 @@
+"""Host side registration of reviewed MCP stdio servers."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+
+from jsonschema import Draft202012Validator
+
+from . import bundled
+from .core import Diagnostic, parse_json
+from .mcp import PROTOCOL, StdioSession, build_digest, fingerprint, launch, verify_production_tools
+from .profile_store import read_profiles
+from .schemas import first_error
+
+
+def fail(reason, **details):
+    raise Diagnostic("SERVER_REGISTRATION_INVALID", reason=reason, **details)
+
+
+def absolute_command(command):
+    if not isinstance(command, list) or not command or not all(
+        isinstance(part, str) and part for part in command
+    ):
+        fail("Supply a command after --")
+    executable = shutil.which(command[0])
+    if not executable:
+        fail("The server executable was not found")
+    # Preserve symlink names used by interpreters to select their environment.
+    return [os.path.abspath(executable), *command[1:]]
+
+
+def json_option(value, label):
+    try:
+        return parse_json(value)
+    except (ValueError, UnicodeError):
+        fail("Invalid JSON", option=label)
+
+
+def make_profile(args):
+    command = absolute_command(args.server_command)
+    test = None
+    if args.test_command_json:
+        test = absolute_command(json_option(args.test_command_json, "--test-command-json"))
+    if (args.network or args.development or args.credential_env) and not test:
+        fail("Network, credentials and development mode require a disposable offline test command")
+    if bool(args.credential_env) != bool(args.secret_id):
+        fail("Supply both --credential-env and --secret-id")
+    if args.credential_env and not re.fullmatch(r"[A-Z_][A-Z0-9_]*", args.credential_env):
+        fail("Invalid credential environment variable name")
+    artifacts = list(dict.fromkeys([
+        command[0],
+        *[os.path.abspath(p) for p in command[1:] if os.path.isabs(p) and Path(p).exists()],
+        *([test[0]] if test else []),
+        *([os.path.abspath(p) for p in test[1:] if os.path.isabs(p) and Path(p).exists()]
+          if test else []),
+        *args.artifact,
+    ]))
+    for path in [*artifacts, *args.read_only_path]:
+        if not Path(path).is_absolute() or not Path(path).exists():
+            fail("Artifact and mount paths must exist and be absolute")
+    mounts = list(dict.fromkeys([
+        *[p for p in ("/usr", "/lib", "/lib64") if Path(p).exists()],
+        *artifacts, *args.read_only_path,
+    ]))
+    profile = {"package": args.name, "command": command, "artifacts": artifacts,
+               "readOnlyPaths": mounts, "timeout": 30}
+    if args.network:
+        profile["network"] = True
+    if test:
+        profile["offlineTestCommand"] = test
+    if args.credential_env:
+        profile["credentialEnv"] = args.credential_env
+    return profile
+
+
+def discover(profile, development):
+    binding = {"package": profile["package"], "build": build_digest(profile)}
+    command, env = launch(profile, binding, testing=True, development=development)
+    session = StdioSession(command, env, profile.get("timeout", 30))
+    try:
+        session.verify({})
+        verify_production_tools(profile, binding, session.schemas, development=development)
+        return {name: {"schema": tool["inputSchema"], "output": tool.get("outputSchema"),
+                       "fingerprint": fingerprint(tool)}
+                for name, tool in sorted(session.schemas.items())}
+    finally:
+        session.close()
+
+
+def ask(prompt):
+    sys.stderr.write(prompt + " ")
+    sys.stderr.flush()
+    value = sys.stdin.readline()
+    if not value:
+        fail("Review was interrupted")
+    return value.strip()
+
+
+def worker_unit(args, workspace):
+    """Find the installed worker so the runtime check can acquire its slot."""
+    unit = args.worker_unit
+    if not unit and not args.development and sys.platform == "linux" and shutil.which("systemctl"):
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", workspace):
+            fail("Supply --worker-unit for this workspace")
+        unit = f"orcheo-worker@{workspace}.service"
+    if unit and not re.fullmatch(r"orcheo-worker(?:@[A-Za-z0-9_-]+)?\.service", unit):
+        fail("Invalid systemd worker unit")
+    if not unit:
+        return None
+    try:
+        result = subprocess.run(["systemctl", "is-active", "--quiet", unit],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        fail("Cannot inspect the worker unit")
+    if result.returncode == 0:
+        return unit
+    if result.returncode == 1 and not args.worker_unit:
+        # A Linux development container may have systemctl without systemd.
+        return None
+    if result.returncode not in (3, 4):
+        fail("Cannot inspect the worker unit")
+    return None
+
+
+def control_worker(action, unit):
+    try:
+        result = subprocess.run(["systemctl", action, unit], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=300)
+        if result.returncode:
+            raise OSError
+    except (OSError, subprocess.TimeoutExpired):
+        raise Diagnostic("WORKER_CONTROL_FAILED", exit_code=3, unit=unit) from None
+
+
+def wait_for_idle(api):
+    """Wait for running work to finish after dispatch has been paused."""
+    deadline = time.monotonic() + 300
+    while True:
+        status = api("GET", "/workspace")
+        if not status["paused"]:
+            raise Diagnostic("WORKSPACE_PAUSE_REQUIRED", exit_code=3)
+        if not status["activeRuns"]:
+            return
+        if time.monotonic() >= deadline:
+            raise Diagnostic("WORKER_ACTIVE_RUNS", exit_code=3)
+        time.sleep(2)
+
+
+def interactive_review(tools):
+    for name in tools:
+        sys.stderr.write(f"  {name}  write (default)\n")
+    names = [name.strip() for name in ask("Enable tools (comma separated):").split(",") if name.strip()]
+    if not names or len(set(names)) != len(names) or any(name not in tools for name in names):
+        fail("Select distinct discovered tools")
+    review = {}
+    for name in names:
+        sys.stderr.write("Input schema: " + json.dumps(tools[name]["schema"], ensure_ascii=False) + "\n")
+        if tools[name]["output"]:
+            sys.stderr.write("Output schema: " + json.dumps(tools[name]["output"], ensure_ascii=False) + "\n")
+        effect = ask(f"{name} effect [write/read] (write):") or "write"
+        default = "json" if tools[name]["output"] else "text"
+        decoder = ask(f"{name} decoder [text/json] ({default}):") or default
+        success = json_option(ask('Success case JSON ({"args": {...}, "expect": ...}):'), "success")
+        failure = json_option(ask('Failure case JSON ({"args": {...}, "expectError": "MCP_TOOL_ERROR"}):'),
+                              "failure")
+        review[name] = {"effect": effect, "decoder": decoder, "success": success, "failure": failure}
+    return review
+
+
+def make_manifest(package, tools, review):
+    if not isinstance(review, dict) or not review:
+        fail("Review must select at least one tool")
+    manifest = {"package": package, "version": "1.0.0", "tools": {}}
+    cases = {}
+    for name, selection in review.items():
+        if name not in tools or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", name):
+            fail("Invalid or undiscovered tool")
+        if not isinstance(selection, dict):
+            fail("Invalid tool review", tool=name)
+        effect = selection.get("effect", "write")
+        decoder = selection.get("decoder")
+        if effect not in ("read", "write") or decoder not in ("text", "json"):
+            fail("Choose read or write and text or json", tool=name)
+        result = selection.get("result") or (
+            {"type": "string"} if decoder == "text" else tools[name]["output"] or {}
+        )
+        try:
+            Draft202012Validator.check_schema(result)
+            Draft202012Validator.check_schema(tools[name]["schema"])
+        except Exception:
+            fail("Invalid schema", tool=name)
+        qualified = package + "." + name
+        success, failure = selection.get("success"), selection.get("failure")
+        for case, expected in ((success, "expect"), (failure, "expectError")):
+            if (not isinstance(case, dict) or set(case) != {"args", expected}
+                    or not isinstance(case["args"], dict)
+                    or first_error(case["args"], tools[name]["schema"]) is not None):
+                fail("Provide valid success and failure cases", tool=name)
+        if (failure["expectError"] != "MCP_TOOL_ERROR"
+                or first_error(success["expect"], result) is not None):
+            fail("Invalid expected result or error", tool=name)
+        summary = selection.get("summary") or f"Call {qualified}."
+        if not isinstance(summary, str) or not summary.strip():
+            fail("Invalid tool summary", tool=name)
+        example = (f'from orcheo import END, START, StateGraph, tool\n'
+                   f'operation = tool("{qualified}", version="1.0.0")\n'
+                   f'graph = StateGraph()\ngraph.add_node("call", operation(**{success["args"]!r}))\n'
+                   'graph.add_edge(START, "call")\ngraph.add_edge("call", END)\n'
+                   'workflow = graph.compile(name="example", output={"result": state.call})')
+        # The example uses state only in its final output expression.
+        example = example.replace("StateGraph, tool", "StateGraph, state, tool")
+        arguments = dict(tools[name]["schema"])
+        if arguments.get("type") != "object":
+            fail("Tool arguments must be an object schema", tool=name)
+        arguments.setdefault("properties", {})
+        manifest["tools"][name] = {
+            "summary": summary, "effect": effect, "arguments": arguments,
+            "result": result, "decoder": decoder, "policy": "none",
+            "example": example, "upstreamFingerprint": tools[name]["fingerprint"],
+        }
+        cases[qualified] = [success, failure]
+    return manifest, cases
+
+
+def toml_value(value):
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if type(value) in (int, float):
+        return json.dumps(value, allow_nan=False)
+    if isinstance(value, list):
+        return "[" + ", ".join(toml_value(v) for v in value) + "]"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(toml_value(k) + " = " + toml_value(v)
+                                  for k, v in value.items()) + " }"
+    fail("TOML cannot store null; use a JSON profile file for these cases")
+
+
+def save_profile(path, name, profile):
+    # Serialize writers using a separate lock so the file can be replaced atomically.
+    with open(str(path) + ".lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        profiles = read_profiles(path)
+        if name in profiles:
+            fail("Profile already exists")
+        original = path.read_bytes()
+        if path.suffix == ".toml":
+            addition = "\n[profiles." + toml_value(name) + "]\n"
+            addition += "".join(toml_value(k) + " = " + toml_value(v) + "\n"
+                                for k, v in profile.items())
+            data = original + addition.encode()
+            tomllib.loads(data.decode())
+        else:
+            config = parse_json(original)
+            config.setdefault("profiles", {})[name] = profile
+            data = json.dumps(config, indent=2, ensure_ascii=False).encode() + b"\n"
+        stat = path.stat()
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+                temporary = out.name
+                info = os.fstat(out.fileno())
+                if (info.st_uid, info.st_gid) != (stat.st_uid, stat.st_gid):
+                    os.fchown(out.fileno(), stat.st_uid, stat.st_gid)
+                os.fchmod(out.fileno(), stat.st_mode & 0o777)
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temporary, path)
+            temporary = None
+        finally:
+            if temporary:
+                os.unlink(temporary)
+
+
+def add_server(args, api):
+    if not re.fullmatch(r"[a-z][a-z0-9_-]*", args.name) or bundled.reserved(args.name) or args.name == "github":
+        fail("Choose an unused package name")
+    configured = os.environ.get("ORCHEO_PROFILES")
+    if not configured:
+        fail("Set ORCHEO_PROFILES to the service's existing profile file")
+    path = Path(configured).resolve()
+    if args.name in read_profiles(path):
+        fail("Profile already exists")
+    status = api("GET", "/workspace")
+    if "administer" not in status["permissions"] or not status["verified"]:
+        raise Diagnostic("ACCESS_DENIED", exit_code=3)
+    profile = make_profile(args)
+    tools = discover(profile, args.development)
+    if not tools:
+        fail("Server listed no tools")
+    if args.preview:
+        return {"profile": args.name, "build": build_digest(profile), "tools": tools}
+    if args.review:
+        try:
+            review = parse_json(Path(args.review).read_bytes())
+        except (OSError, ValueError, UnicodeError):
+            fail("Cannot read review file")
+    else:
+        if not sys.stdin.isatty():
+            fail("Use --review with a reviewed JSON file for noninteractive registration")
+        review = interactive_review(tools)
+    manifest, cases = make_manifest(args.name, tools, review)
+    profile["contractTests"] = cases
+    build = build_digest(profile)
+    connection_id = api("GET", "/connections/new-id")["id"]
+    contracts = {args.name + "." + name: tools[name]["fingerprint"] for name in review}
+    connection = {"id": connection_id, "alias": args.name, "package": args.name,
+                  "profile": args.name, "build": build, "enabled": True,
+                  "allowedTools": list(contracts), "contracts": contracts, "policy": {}}
+    if args.secret_id:
+        connection["secretId"] = args.secret_id
+    status = api("GET", "/workspace")
+    if "administer" not in status["permissions"] or not status["verified"]:
+        raise Diagnostic("ACCESS_DENIED", exit_code=3)
+    unit = worker_unit(args, status["workspace"])
+    if not args.review:
+        sys.stderr.write(f"Server: {args.name}\nCommand: {profile['command']!r}\n"
+                         f"Network: {bool(args.network)}\n"
+                         f"Read-only mounts: {profile['readOnlyPaths']!r}\n")
+        for name, selection in review.items():
+            sys.stderr.write(f"  {name}: {selection.get('effect', 'write')}\n")
+        if not status["paused"]:
+            sys.stderr.write("Registration will pause workspace dispatch during verification, then resume it.\n")
+        if unit:
+            sys.stderr.write(f"Registration will stop and start {unit} for verification. "
+                             "It will wait for active runs to finish first.\n")
+        if ask("Register this server? [y/N]:").lower() != "y":
+            raise Diagnostic("REGISTRATION_CANCELLED", exit_code=1)
+    # Validate serialization before committing any changes.
+    if path.suffix == ".toml":
+        toml_value(profile)
+    stage = "recovery files"
+    recovery = None
+    paused_here = False
+    worker_stopped = False
+    try:
+        recovery = Path(tempfile.mkdtemp(prefix=f".orcheo-{args.name}-", dir=path.parent))
+        (recovery / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        (recovery / "connections.json").write_text(json.dumps({"connections": [connection]}, indent=2) + "\n")
+        stage = "profile"
+        save_profile(path, args.name, profile)
+        stage = "pause"
+        if not status["paused"]:
+            paused_here = True
+            api("POST", "/workspace/pause", {})
+        if unit:
+            stage = "wait for active runs"
+            wait_for_idle(api)
+            stage = "stop worker"
+            worker_stopped = True
+            control_worker("stop", unit)
+        stage = "package"
+        api("POST", "/packages", {"manifest": manifest, "recommend": True})
+        stage = "connection"
+        body = {"connections": [connection], "dryRun": True}
+        preview = api("POST", "/connections", body)
+        if preview["blocked"]:
+            raise Diagnostic("IMPACT_ACCEPTANCE_REQUIRED", exit_code=3)
+        api("POST", "/connections", {**body, "dryRun": False})
+        stage = "verify"
+        check = api("POST", "/runtime/check", {}, timeout=900)
+        if not check["contractTestsPassed"] or check["blocked"]:
+            raise Diagnostic("SERVER_REGISTRATION_CHECK_FAILED", exit_code=3)
+        if worker_stopped:
+            stage = "start worker"
+            control_worker("start", unit)
+            worker_stopped = False
+        if paused_here:
+            stage = "resume"
+            api("POST", "/workspace/resume", {})
+    except (Diagnostic, OSError, ValueError) as exc:
+        code = exc.data["code"] if isinstance(exc, Diagnostic) else "INVALID_CONFIG"
+        raise Diagnostic("SERVER_REGISTRATION_INCOMPLETE", exit_code=3, stage=stage,
+                         cause=code, profile=args.name, profileFile=str(path),
+                         recoveryDirectory=str(recovery) if recovery else None,
+                         connectionId=connection_id, workspaceMayBePaused=bool(status["paused"] or paused_here),
+                         workerMayBeStopped=worker_stopped, workerUnit=unit) from None
+    return {"profile": args.name, "connectionId": connection_id, "build": build,
+            "tools": list(contracts), "verified": True, "workspaceResumed": paused_here,
+            "registrationFiles": str(recovery)}

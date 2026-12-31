@@ -34,8 +34,16 @@ def binding_contracts(catalog, tool, fingerprint):
     """Test every compatible version, including non-recommended versions."""
     package, _, name = tool.partition(".")
     matches = []
+    local_package = any(
+        catalog.by_digest[key]["package"] == package for key in catalog.local_manifests
+    )
     for manifest in catalog.by_digest.values():
         candidate = manifest["package"]
+        # A local connection cannot use a shipped manifest that was never
+        # registered locally, even when its package and version coincide.
+        if (bundled.reserved(package) and local_package
+                and digest(manifest) not in catalog.local_manifests):
+            continue
         contract = manifest["tools"].get(name)
         if (
             candidate == package
@@ -188,9 +196,12 @@ def runtime_check(
             if profile_name and binding["profile"] != profile_name:
                 continue
             for tool in binding["allowedTools"]:
-                for manifest, contract in binding_contracts(
-                    catalog, tool, binding["contracts"][tool]
-                ):
+                try:
+                    contracts = binding_contracts(catalog, tool, binding["contracts"][tool])
+                except Diagnostic:
+                    # An invalid local binding blocks its revisions below.
+                    continue
+                for manifest, contract in contracts:
                     step = {
                         "tool": tool,
                         "pin": {

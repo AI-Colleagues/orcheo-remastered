@@ -6,7 +6,9 @@ import time
 from pathlib import Path
 
 PACKAGE, EXPORTS, MODE = sys.argv[1:4]
-name = "get_latest_release" if PACKAGE == "sample" else "write_file"
+name = sys.argv[4] if len(sys.argv) > 4 else (
+    "get_latest_release" if PACKAGE == "sample" else "write_file"
+)
 keys = ["owner", "repo"] if PACKAGE == "sample" else ["path", "content"]
 schema = {
     "type": "object",

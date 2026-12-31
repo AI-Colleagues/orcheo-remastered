@@ -273,12 +273,16 @@ class Service:
             "SELECT manifest FROM packages WHERE manifest->>'kind' IS DISTINCT FROM 'remote'"
         ).fetchall()
         catalog = Catalog()
+        catalog.local_manifests = set()
+        catalog.local_recommended = {}
         for row in stored:
             manifest = row["manifest"]
             # Older releases stored the retired local GitHub manifests here.
             # Historical locks carry their own manifests for offline inspection.
             if manifest["package"] == "github" and manifest["version"] in ("1.0.0", "1.1.0"):
                 continue
+            catalog.local_manifests.add(digest(manifest))
+            catalog.local_recommended.setdefault(manifest["package"], manifest["version"])
             # Preserve a legacy manifest even when a shipped version has the
             # same name. Built-ins retain the canonical entry in the catalog.
             if bundled.reserved(manifest["package"], manifest["version"]):
@@ -290,7 +294,9 @@ class Service:
             "SELECT package,version FROM recommendations WHERE workspace_id=%s",
             (self.workspace,),
         ):
-            catalog.recommended[row["package"]] = row["version"]
+            if not bundled.reserved(row["package"]):
+                catalog.recommended[row["package"]] = row["version"]
+            catalog.local_recommended[row["package"]] = row["version"]
         if remote:
             self.remotes.catalog(conn, catalog)
         return catalog
@@ -658,6 +664,8 @@ class Service:
             return self.remote_pin(conn, catalog, selector, alias, binding)
         if binding.get("package") == "github":
             raise conflict("PIN_CONFLICT", connectionId=binding["id"])
+        if binding["package"] != package:
+            raise conflict("TOOL_NOT_PERMITTED")
         if not bundled.is_builtin(binding) and not isinstance(binding.get("profile"), str):
             raise conflict("SERVER_PROFILE_MISSING", connectionId=binding["id"])
         if bundled.is_builtin(binding):
@@ -665,7 +673,8 @@ class Service:
         else:
             # Local connections use their workspace's historical recommendation
             # and stored manifest, including collisions with shipped versions.
-            version = selector.get("version") or catalog.recommended.get(package)
+            version = (selector.get("version") or catalog.local_recommended.get(package)
+                       or catalog.recommended.get(package))
             row = conn.execute(
                 "SELECT manifest FROM packages WHERE package=%s AND version=%s AND manifest->>'kind' IS DISTINCT FROM 'remote'",
                 (package, version),
@@ -676,10 +685,7 @@ class Service:
             manifest["version"] != bundled.version(binding["package"]) or contract["effect"] != "write"
         ):
             raise conflict("PIN_CONFLICT", connectionId=binding["id"])
-        if (
-            binding["package"] != package
-            or selector["tool"] not in binding["allowedTools"]
-        ):
+        if selector["tool"] not in binding["allowedTools"]:
             raise conflict("TOOL_NOT_PERMITTED")
         fingerprint = binding["contracts"].get(selector["tool"])
         if not fingerprint:

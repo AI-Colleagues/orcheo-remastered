@@ -173,9 +173,9 @@ def _packages(call):
             # pinned them; the catalog offers each connection's latest.
             "manifests": [
                 manifest
-                for (package, version), manifest in catalog.manifests.items()
+                for manifest in catalog.by_digest.values()
                 if manifest.get("kind") != "remote"
-                or catalog.recommended.get(package) == version
+                or catalog.recommended.get(manifest["package"]) == manifest["version"]
             ],
             "recommended": catalog.recommended,
         }

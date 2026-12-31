@@ -3012,11 +3012,13 @@ def test_a_local_package_that_had_the_name_runs_what_it_pinned(
     """Another version of an earlier release's package `browser` still resolves,
     so its revisions run. The bundled server's version is taken."""
     service, connections, _ = environment(tmp_path)
-    schema = tool_schema("filesystem")
+    schema = {**tool_schema("filesystem"), "name": name}
     tool, upstream = f"browser.{name}", fingerprint(schema)
     profile = service.profiles["filesystem"]
     profile = {
         **profile,
+        "command": [*profile["command"], name],
+        "testCommand": [*profile["testCommand"], name],
         "contractTests": {tool: profile["contractTests"]["filesystem.write_file"]},
     }
     service.profiles["mine"] = profile
@@ -3355,7 +3357,7 @@ workflow = graph.compile(name="release-notes", output={"pages": state.read.pages
                 previous["version"] = "1.0.0"
                 for contract in previous["tools"].values():
                     contract["effect"] = "read"
-                self.manifests[("browser", "1.0.0")] = previous
+                self.register(previous)
                 self.recommended["browser"] = "1.0.0"
 
     # The earlier local browser connection named its launch profile.

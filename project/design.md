@@ -3158,6 +3158,11 @@ the runtime. A runtime check starts each server used by a revision with
 synthetic inputs and a disposable export directory. It records the result for
 the runtime without contacting OpenAI or writing to a workspace export.
 
+Legacy local connections use their workspace recommendation or explicitly
+selected version. Colliding stored and shipped manifests remain addressable by
+digest. Built-in connections resolve the shipped manifest, and pinned compilation
+and runtime checks use the digest to distinguish contracts.
+
 The filesystem server writes text directly inside `/exports`. The worker
 mounts only `<ORCHEO_STATE_DIR>/<workspace>.exports` writable, with network
 access disabled. The directory is created privately on first use. The built-in

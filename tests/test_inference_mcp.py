@@ -214,12 +214,26 @@ def test_extraction_invalid_responses_are_safe(reply, code):
      "required": ["x"], "additionalProperties": False},
     {"type": "object", "properties": {"x": {"type": "string"}},
      "required": [], "additionalProperties": False},
+    {**SCHEMA, "anyOf": [SCHEMA]},
 ])
 def test_unsupported_schema_rejected_before_provider(schema):
     api = FakeAPI([])
     with pytest.raises(inf.InferenceError, match="INVALID_SCHEMA"):
         engine(api).call("extract_structured_data", {"text": "sample", "schema": schema})
     assert not api.calls
+
+
+def test_nested_anyof_is_supported():
+    schema = {
+        "type": "object", "properties": {"value": {"anyOf": [
+            {"type": "string"}, {"type": "null"},
+        ]}}, "required": ["value"], "additionalProperties": False,
+    }
+    api = FakeAPI([response({"value": None})])
+    assert engine(api).call("extract_structured_data", {
+        "text": "sample", "schema": schema,
+    }) == {"data": {"value": None}}
+    assert api.calls[0][1]["text"]["format"]["schema"] == schema
 
 
 class MockOpener:

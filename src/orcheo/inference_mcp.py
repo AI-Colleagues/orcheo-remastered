@@ -144,7 +144,8 @@ class OpenAI:
 def strict_schema(schema):
     """Accept a bounded subset supported by strict Structured Outputs."""
     try:
-        if len(canonical(schema)) > MAX_SCHEMA or schema.get("type") != "object":
+        if (len(canonical(schema)) > MAX_SCHEMA or schema.get("type") != "object"
+                or "anyOf" in schema):
             raise ValueError
         Draft202012Validator.check_schema(schema)
         pending = [(schema, 0)]

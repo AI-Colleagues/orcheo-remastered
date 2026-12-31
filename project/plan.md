@@ -1250,3 +1250,16 @@ notifications.
 - [x] Recheck the locked schedule before pausing after an evaluation failure.
 - [x] Verify repair, resume, manual pause, recovery and genuinely invalid
       schedules with synthetic PostgreSQL regression tests.
+
+## ORCH-163 · Optional inference MCP
+
+- [ ] Verify the private workflow binding before enabling it. Deferred
+      2026-12-31 pending authorized access to the private definition. Confirm
+      source is fetched as an intermediate tool result, passed directly to
+      inference, and excluded from workflow literals, run inputs and final
+      outputs. Check both inference calls and the derived output projection.
+- [ ] Evaluate classification and extraction on representative authorized
+      data. Deferred 2026-12-31 pending authorization and an approved evaluation
+      set. Review label selections, extraction accuracy, URL preservation and
+      sensitive derived fields against expected results before enabling
+      unattended use. Record only safe aggregate results.

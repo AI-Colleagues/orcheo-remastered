@@ -15,7 +15,8 @@ to allow no selection. Results contain `selections`, all ranked `scores` and
 the `provider` used. Scores measure relevance on a 0 to 1 scale.
 
 `extract_structured_data` accepts `text` and a JSON `schema` and returns
-`{data: ...}`. The root must be an object. Supported schema fields are
+`{data: ...}`. The root must be an object without `anyOf`. Nested `anyOf` is
+supported. Supported schema fields are
 `type`, `properties`, `required`, `additionalProperties`, `items`,
 `enum`, `anyOf`, `description` and `title`. Every object must require all
 its properties and set `additionalProperties` to false. Use nullable types

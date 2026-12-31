@@ -3119,7 +3119,8 @@ model is reported unavailable. Refusals, invalid results, rate limits and
 other failures do not trigger fallback.
 
 Extraction uses Responses with tools disabled and storage disabled in the
-request. It accepts a bounded subset of strict JSON Schema. Objects must
+request. It accepts a bounded subset of strict JSON Schema. The root must
+be an object without `anyOf`. Nested `anyOf` is supported. Objects must
 declare all properties as required and disallow additional properties.
 Returned data is validated locally. HTTP URLs in extracted values must appear
 verbatim in the source text. The server does not fetch or rehost images.

@@ -643,3 +643,9 @@ offline by `tests/test_inference_binding.py`. The check verifies the upstream
 mapping, both inference calls and the derived output projection. Run
 `uv run --locked pytest -q tests/test_inference_binding.py`. This verifies the
 example, while the private binding and representative evaluation remain pending.
+
+The schema regression tests reject root `anyOf` before any provider call and
+exercise nested `anyOf` with a synthetic response. The focused inference,
+binding, diagnostic and MCP tests passed (65 tests), as did the 9 LangGraph
+semantics checks and Ruff. The dated plan entries retain the private binding
+and authorized evaluation as open work.

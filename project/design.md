@@ -14,6 +14,17 @@ token. It checks for existing workspaces before generating keys and asks
 before initializing a workspace. Existing configurations can launch without
 prompts. Unattended launches require a complete, initialized configuration.
 
+The development and production installation wizards offer optional SMTP
+configuration for email sign-in. They collect the host, TLS mode, port,
+sender and optional credentials, with password entry hidden. Interactive
+development launches offer setup when SMTP is unconfigured or credentials are
+missing. Anonymous relays can continue without authentication. Settings are saved to the same protected
+environment file used by the services. New
+workspaces configured for SMTP also collect the initial administrator's email
+and bind it to the bootstrap grant. When enabling SMTP for an existing
+development workspace, the launcher updates the configured operator's grant
+with the supplied email before saving the SMTP settings.
+
 The API's explicit `serve --dev-reload` option adds a console script and
 version asset. The script polls the version and reloads the page when a new
 API instance starts. Normal service startup does not add these assets.

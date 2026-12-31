@@ -21,6 +21,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .core import Diagnostic, envelope
 from .defaults import DEFAULT_API_PORT
+from .smtp_setup import prompt_admin_email, prompt_smtp
 
 
 RELEASES = Path("/opt")
@@ -1117,6 +1118,9 @@ def execute_locked(args):
             "ORCHEO_TOKEN": secrets.token_urlsafe(32),
             "ORCHEO_BROKER_URL": "redis://127.0.0.1:6379/0",
         }
+        values.update(prompt_smtp())
+        if values.get("ORCHEO_SMTP_HOST"):
+            values["ORCHEO_BOOTSTRAP_EMAIL"] = prompt_admin_email()
     if (installing and not journal) or not uv_binary() or not (PG_BIN / "pg_dump").exists():
         prerequisites(installing and not journal)
     if journal:
@@ -1226,6 +1230,8 @@ def standalone_main():
         result = envelope(data, diagnostics, ok=code == 0)
     except Diagnostic as exc:
         result, code = envelope(diagnostics=[exc.data], ok=False), exc.exit_code
+    except (EOFError, KeyboardInterrupt):
+        result, code = envelope(diagnostics=[{"code": "DEPLOY_FAILED", "step": "setup-cancelled"}], ok=False), 1
     except (OSError, ValueError, KeyError):
         result, code = envelope(diagnostics=[{"code": "DEPLOY_FAILED", "step": "host-operation"}], ok=False), 1
     print(json.dumps(result))

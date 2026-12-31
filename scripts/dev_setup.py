@@ -72,6 +72,24 @@ def workspace_status(settings):
         raise ValueError("Could not connect to PostgreSQL. Check the URL and credentials.") from None
 
 
+def bind_admin_email(settings, email, root):
+    """Use the configured operator token to update its own grant safely."""
+    code = """
+import os, sys
+from orcheo.cli import local_service
+service = local_service()
+token = os.environ['ORCHEO_TOKEN']
+actor = service.identify(token)['actor']
+service.change_grant(token, actor, None, email=sys.argv[1])
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, email], cwd=root, env=settings,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    if result.returncode:
+        raise ValueError("Could not update the operator grant. Check the administrator token and workspace history.")
+
+
 def prepare_environment(settings, env_file, root):
     """Configure missing values and initialize a new workspace with consent."""
     interactive = sys.stdin.isatty()
@@ -131,8 +149,33 @@ def prepare_environment(settings, env_file, root):
         answer = input("Initialize the development workspace and migrate the database? [Y/n]: ")
         if answer.strip().lower() not in ("", "y", "yes"):
             raise ValueError("Workspace initialization cancelled.")
+    smtp_host = settings.get("ORCHEO_SMTP_HOST")
+    smtp_credentials_complete = bool(
+        settings.get("ORCHEO_SMTP_USERNAME") and settings.get("ORCHEO_SMTP_PASSWORD")
+    )
+    if interactive and (not smtp_host or not smtp_credentials_complete):
+        from orcheo.smtp_setup import prompt_admin_email, prompt_smtp
+
+        smtp = prompt_smtp(settings)
+        if smtp:
+            if exists and not smtp_host:
+                # The console switches to email sign-in when SMTP is enabled.
+                # Bind the operator's address before enabling it.
+                bind_admin_email(settings, prompt_admin_email(), root)
+            save_settings(env_file, smtp)
+            settings.update(smtp)
+            print(f"[dev] SMTP settings saved to {env_file}", flush=True)
+    if not exists:
+        admin_email = settings.get("ORCHEO_BOOTSTRAP_EMAIL")
+        if settings.get("ORCHEO_SMTP_HOST") and not admin_email:
+            from orcheo.smtp_setup import prompt_admin_email
+
+            admin_email = prompt_admin_email()
+        command = [sys.executable, "-m", "orcheo.cli", "init", "--actor", "operator"]
+        if admin_email:
+            command.extend(["--email", admin_email])
         result = subprocess.run(
-            [sys.executable, "-m", "orcheo.cli", "init", "--actor", "operator"],
+            command,
             cwd=root, env=settings, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         if result.returncode:

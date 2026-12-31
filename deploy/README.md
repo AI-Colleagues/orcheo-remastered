@@ -71,6 +71,14 @@ values without shell expansion. Keep it private and out of Git. For unattended
 launches, provide a complete configuration and an initialized workspace.
 Restart the launcher after changing the file to apply its new settings.
 
+Interactive launches offer SMTP configuration when it is not already set or
+when its credentials are incomplete. Anonymous relays can skip credentials.
+The wizard saves settings to the selected environment file and hides the
+password during entry. Complete SMTP settings are reused on subsequent
+launches. Edit the environment file to change them. For an existing
+workspace, enabling SMTP also asks for the operator's email and adds it to
+the grant associated with `ORCHEO_TOKEN`.
+
 From the repository root, load the same environment for CLI commands and
 initialize the database once for the bootstrap workspace.
 
@@ -228,7 +236,13 @@ and lock files. Keep it on persistent storage. The parent directory must be
 owned by root and unwritable by other users. Protect state and database backups
 against shared disk or host failure and verify consistency during restoration.
 
-The installer asks for a PostgreSQL session URL and password. For Supabase,
+The installer asks for a PostgreSQL session URL and password, then offers
+SMTP configuration for email sign-in. If enabled, enter the SMTP host,
+TLS mode, port, sender and optional username and password. The password
+is entered without echo. The installer also asks for the initial
+administrator's email address so they can sign in. Skipping SMTP leaves
+token sign-in available.
+For Supabase,
 use the direct or session pooler URL on port 5432, for example
 `postgresql://postgres.PROJECT_REF@REGION.pooler.supabase.com:5432/postgres`.
 Enter the password at the hidden prompt. The helper adds TLS verification
@@ -1148,7 +1162,9 @@ orcheo grants apply ada --permission read --permission publish --permission exec
 Once an administrator can sign in, they add everyone else on the Workspace
 page.
 
-Set the `ORCHEO_SMTP_*` variables and `ORCHEO_PUBLIC_URL` in the workspace's
+The production install wizard and development launcher can configure SMTP
+interactively. For an existing production installation, set the
+`ORCHEO_SMTP_*` variables and `ORCHEO_PUBLIC_URL` in the workspace's
 environment file (see `workspace.env.example`) and restart the API. With
 `ORCHEO_SMTP_HOST` set, the console offers only email sign-in, so give each
 person's grant an address first. Grant tokens still work for the CLI,

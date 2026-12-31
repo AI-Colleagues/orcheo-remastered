@@ -279,6 +279,8 @@ AI agents can use the same authoring and operating steps as MCP tools:
     )
     bootstrap = sub(commands, "init", "Initialize a new empty workspace")
     bootstrap.add_argument("--actor", default="operator")
+    bootstrap.add_argument("--email", default=os.environ.get("ORCHEO_BOOTSTRAP_EMAIL"),
+                           help="Email address for the initial administrator")
     server = sub(commands, "serve", "Start the private API")
     server.add_argument(
         "--port",
@@ -712,8 +714,13 @@ def command(args):
         if not token:
             raise Diagnostic("CREDENTIAL_REQUIRED", exit_code=3)
         check_grant_token(token)
+        email = None
+        if args.email:
+            from .auth import normalize_email
+
+            email = normalize_email(args.email)
         service.storage.initialize(
-            args.actor, token_hash(token), ["read", "publish", "execute", "administer"]
+            args.actor, token_hash(token), ["read", "publish", "execute", "administer"], email=email
         )
         return {"workspace": service.workspace}, [], 0
     if name == "serve":

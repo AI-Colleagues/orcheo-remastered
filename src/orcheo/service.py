@@ -59,6 +59,8 @@ from .events import (
 )
 from .reminders import Reminders
 from .mail_arrivals import MailArrivals
+from .workspace_secrets import WorkspaceSecrets
+from .mcp import get_profile
 from .remotes import Remotes, is_remote, safe_remote
 from .runtime import test_fixtures
 from .schemas import caller_checks
@@ -175,6 +177,7 @@ class Service:
         self.remotes = Remotes(
             self, credential_key, public_url, clients=oauth_clients
         )
+        self.workspace_secrets = WorkspaceSecrets(self)
         self.run_timeout = run_timeout
         self.tool_concurrency = tool_concurrency
         if retention_seconds < 0 or not 1 <= run_timeout <= 3600 or not 1 <= tool_concurrency <= 100:
@@ -419,7 +422,10 @@ class Service:
 
     def connections(self, token):
         with self.storage.transaction() as (conn, _, _):
-            self.authorize(conn, token, "read")
+            grant = self.caller(conn, token)
+            if "read" not in grant["permissions"]:
+                raise PermissionDenied
+            admin = "administer" in grant["permissions"]
             statuses = self.remotes.statuses(conn)
             result = []
             for alias, id in sorted(self.aliases(conn).items()):
@@ -427,7 +433,13 @@ class Service:
                 if is_remote(record):
                     result.append({**self.remotes.view(conn, record, statuses), "alias": alias})
                 else:
-                    result.append({"alias": alias, **safe_connection(record)})
+                    view = {"alias": alias, **safe_connection(record)}
+                    name = record.get("profile")
+                    profile = self.profiles.get(name, {}) if isinstance(name, str) else {}
+                    if admin and not bundled.is_builtin(record) and profile.get("credentialEnv"):
+                        view.update(secretBindable=True, secretId=record.get("secretId"),
+                                    secretMigrationRequired=bool(record.get("credentialRef")))
+                    result.append(view)
             return result
 
     def head(self, conn, recipe):
@@ -644,6 +656,8 @@ class Service:
             return self.remote_pin(conn, catalog, selector, alias, binding)
         if binding.get("package") == "github":
             raise conflict("PIN_CONFLICT", connectionId=binding["id"])
+        if not bundled.is_builtin(binding) and not isinstance(binding.get("profile"), str):
+            raise conflict("SERVER_PROFILE_MISSING", connectionId=binding["id"])
         manifest, contract = catalog.resolve(selector["tool"], selector.get("version"))
         if bundled.is_builtin(binding) and (
             manifest["version"] != bundled.VERSION or contract["effect"] != "write"
@@ -1036,10 +1050,11 @@ class Service:
         if bundled.is_builtin(binding):
             # The runtime identifier covers its code and dependencies.
             return {"builtin": binding["package"]}
-        profile = self.profiles.get(binding["profile"])
+        name = binding.get("profile")
+        profile = get_profile(self.profiles, name)
         return {
             "build": binding["build"],
-            "profile": binding["profile"],
+            "profile": name if isinstance(name, str) else None,
             "launchDigest": digest(profile) if profile is not None else None,
         }
 
@@ -1711,7 +1726,30 @@ class Service:
             (self.workspace, actor, grant_token, grant_token),
         )
 
-    def connections_apply(self, token, records, dry_run, impact=None):
+    def bind_connection_secret(self, token, id, secret_id, dry_run, impact=None):
+        """Change only the credential binding of an already reviewed local connection."""
+        with self.storage.transaction(snapshot=True) as (conn, _, _):
+            self.authorize(conn, token, "administer")
+            record = self.connection(conn, id)
+            aliases = self.aliases(conn)
+            alias = next((name for name, value in aliases.items() if value == id), None)
+            name = record.get("profile")
+            profile = self.profiles.get(name, {}) if isinstance(name, str) else {}
+            if (is_remote(record) or bundled.is_builtin(record) or record.get("removed")
+                    or not alias or not profile.get("credentialEnv")):
+                raise Diagnostic("INVALID_CONNECTION_CONFIG")
+            self.workspace_secrets.validate(conn, secret_id)
+            item = {key: record[key] for key in (
+                "id", "package", "profile", "build", "allowedTools", "contracts",
+                "policy", "enabled"
+            )}
+            item.update(alias=alias, secretId=secret_id)
+        # Recheck the snapshot under the write lock so a concurrent configuration
+        # change cannot be overwritten by this binding-only operation.
+        return self.connections_apply(token, [item], dry_run, impact,
+                                      expected=(id, record, alias))
+
+    def connections_apply(self, token, records, dry_run, impact=None, *, expected=None):
         if not isinstance(records, list) or not records:
             raise Diagnostic("INVALID_CONNECTION_CONFIG")
         with self.storage.transaction(write=not dry_run) as (conn, state, _):
@@ -1724,6 +1762,10 @@ class Service:
                 )
             }
             aliases = self.aliases(conn)
+            if expected is not None:
+                id, record, alias = expected
+                if current.get(id) != record or aliases.get(alias) != id:
+                    raise conflict("CONNECTION_UNAVAILABLE")
             changes, blocked = [], []
             ids, names = set(), set()
             declared = {}
@@ -1743,7 +1785,7 @@ class Service:
                 }
                 if not remote and (
                     not isinstance(item, dict)
-                    or set(item) - (required | {"credentialRef"})
+                    or set(item) - (required | {"secretId"})
                     or not required <= item.keys()
                 ):
                     raise Diagnostic("INVALID_CONNECTION_CONFIG")
@@ -1784,6 +1826,7 @@ class Service:
                     continue
                 if (
                     not isinstance(item["enabled"], bool)
+                    or not isinstance(item["profile"], str)
                     or not isinstance(item["policy"], dict)
                     or not isinstance(item["contracts"], dict)
                 ):
@@ -1792,9 +1835,19 @@ class Service:
                     r"[0-9a-f]{64}", item["build"]
                 ):
                     raise Diagnostic("INVALID_CONNECTION_CONFIG")
+                profile = self.profiles.get(item["profile"])
+                if profile and profile.get("package", item["package"]) != item["package"]:
+                    raise Diagnostic("INVALID_CONNECTION_CONFIG")
+                secret_id = item.get("secretId")
+                if secret_id is not None:
+                    self.workspace_secrets.validate(conn, secret_id)
+                    if not profile or not profile.get("credentialEnv"):
+                        raise Diagnostic("INVALID_CONNECTION_CONFIG")
+                elif profile and profile.get("credentialEnv"):
+                    raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE", exit_code=3)
                 if item["package"] == "filesystem":
                     if (
-                        item.get("credentialRef")
+                        item.get("secretId")
                         or set(item["policy"]) != {"extensions"}
                         or not isinstance(item["policy"]["extensions"], list)
                         or not all(
@@ -1826,9 +1879,11 @@ class Service:
                     "allowedTools",
                     "contracts",
                     "policy",
+                    "secretId",
+                    "credentialRef",
                 )
                 policy_changed = old is None or any(
-                    old[key] != item[key] for key in reviewed_fields
+                    old.get(key) != item.get(key) for key in reviewed_fields
                 )
                 if old and is_remote(old):
                     raise conflict("REMOTE_CONNECTION_IN_CONSOLE", connection=id)

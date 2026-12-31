@@ -203,11 +203,25 @@ the upgrade succeeds. Keep the old snapshot until the new helper works.
 Existing helper snapshots can upgrade to releases that accept their legacy state
 checks. State may share a disk with the application or local PostgreSQL; the
 helper still checks service access and workspace history before pausing.
-If an upgrade fails after pausing, inspect `status` and `doctor`, then follow
-[Runtime and server updates](#runtime-and-server-updates) to recover. Check
-the workspace state before resuming. Do not restore a database backup merely
-to undo a migration. An incomplete or unprotected staging directory is retained for inspection.
-The helper builds a fresh release on retry. Inspect and remove abandoned
+If an upgrade fails after pausing, inspect `status` and `doctor`. The helper
+records the sealed release and verified backup in a protected upgrade journal.
+Correct the reported problem, then run `sudo orcheo-deploy upgrade --resume`
+if the installed helper supports resume. If its snapshot predates resume, use
+the reviewed, root-owned bootstrap provisioned above instead.
+
+```sh
+sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py upgrade --resume
+```
+
+The installed helper is updated only after a successful upgrade. Never run
+the deployment user's writable checkout as root.
+This continues the recorded release without fetching or backing up again. A
+normal upgrade refuses to proceed while the journal exists. The resume command
+rechecks the release and keeps execution paused until compatibility and doctor
+checks pass. See [workspace-managed local connection secrets](#workspace-managed-local-connection-secrets)
+if doctor reports `WORKSPACE_SECRET_MIGRATION_REQUIRED`. Do not restore a database
+backup merely to undo a migration. An incomplete or unprotected staging directory
+is retained for inspection. Inspect and remove abandoned
 directories after confirming no service uses them.
 
 ### Resume a failed installation
@@ -1888,3 +1902,74 @@ send. Generic run cancellation cannot cancel managed sends. A workspace pause
 waits for admitted direct mailbox writes to settle. See the
 [direct mail guide](stalwart.md#schedule-a-send) for cancellation and
 reconciliation.
+
+## Workspace-managed local connection secrets
+
+Configure a dedicated operator-managed ORCHEO_CREDENTIAL_KEY on the API and
+worker, using the same key as remote sign-ins when those are enabled. Keep
+the key separate from the payload key and back it up securely. Restart the
+services after configuration changes.
+
+On the Workspace page, administrators can create, rotate and revoke a
+local connection secret. Values are never returned. On Connections, open the
+credentialed local connection's details to inspect its binding. Choose
+**Bind secret**, select an active workspace secret and review the impact before
+applying. Administrators can also use `secretId` in the connection configuration.
+The reviewed server profile's
+`credentialEnv` names the environment variable supplied to the subprocess.
+Do not place values in connection files or profiles.
+
+For existing connections with `credentialRef`, the managed upgrade may stop
+after starting the API with `WORKSPACE_SECRET_MIGRATION_REQUIRED`. Execution
+remains paused and the worker and Beat are stopped. Keep the new API running
+and sign in to its console as an administrator. Create the secret by entering
+the credential from your approved secret management process, then use
+**Bind secret** on the connection to replace the legacy reference. Do not
+resume execution in the console during the managed upgrade.
+Do not copy environment files into the database. Review the connection dry
+run and accept its impact, refresh affected workflow policy pins, review and
+publish revisions, then run the runtime check before resuming execution.
+In the workflow publish form choose **Take each connection's current policy**
+under **Tool versions and policies**, check the plan and publish the
+replacement. Re-point any triggers using the old revision to the
+replacement and review its write approval. The runtime check lists historical
+revisions with obsolete policy versions as `superseded`; they remain unable to
+run. A stale workflow head remains blocked until you publish its replacement.
+The upgrade prints these historical revision IDs and a reminder to re-point
+their triggers. Review and re-point them before resuming unattended work.
+Repeat for each credentialed local connection, including inference.
+For a managed upgrade, run the trusted bootstrap's `upgrade --resume` command
+shown above after the bindings and any required revision repairs, or use
+`sudo orcheo-deploy upgrade --resume` if the installed helper supports it.
+It runs the runtime and doctor
+checks before resuming execution and starting the worker and Beat. If it
+fails, correct the reported issue and repeat the same command. Check `status`
+and `doctor` afterward. If the API is unavailable, inspect the service status
+and journal before attempting manual recovery; do not delete the upgrade
+journal or switch releases while the upgrade is in progress.
+
+If an older helper already switched the release and failed, it has no upgrade
+journal or `--resume` command. Confirm the new API is running, the migration
+completed, execution is paused, and the worker and Beat are stopped. Bind the
+secrets as above. Using the service account and workspace configuration as in
+[Installation](#installation), run `orcheo runtime check --json` and
+`orcheo doctor --json`. Resolve all failures before running
+`orcheo workspace resume --json`, then start the worker and Beat with
+`systemctl start orcheo-worker@default orcheo-beat@default`. Check status and
+doctor afterward. Retain the pre-upgrade backup and previous release. For a
+new upgrade, use the reviewed bootstrap or helper that supports `--resume`;
+the installed helper snapshot does not update itself.
+Rotation in the console preserves the binding and policy version. Revocation
+blocks new launches and calls. The worker replaces a cached process before
+its next call after rotation. Replace a revoked binding with a new secret to
+recover. Doctor checks each profile and its connection binding separately.
+
+If the credential key is missing or mismatched, restore the original
+ORCHEO_CREDENTIAL_KEY from its secure backup and restart the API and worker.
+If the key is lost, configure a new credential key on the API and worker and
+restart them. Revoke affected remote access at the provider and reconnect
+the remote connections. For affected workspace secrets, revoke the old secrets,
+create replacements from the approved credential source, and bind them to their
+local connections. Review affected policy pins and publish replacements as
+described above before resuming execution. Doctor lists remote connection IDs
+and workspace secret IDs separately.

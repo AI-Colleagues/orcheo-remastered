@@ -1094,7 +1094,8 @@ loopback port in `ORCHEO_PORT`, 8745 by default, which `orcheo serve` binds.
 
 | API operation | Responsibility |
 | --- | --- |
-| `GET /connections` | List accessible aliases, connection IDs, package IDs, capabilities and, for a remote connection, its URL and whether it needs sign-in. Omit credential references, sign-in tokens and launch settings. |
+| `GET /connections` | List accessible aliases, connection IDs, package IDs, capabilities and, for a remote connection, its URL and whether it needs sign-in. Administrators with read access also see the workspace secret ID and migration status for credentialed local connections. Omit secret values, legacy references, sign-in tokens and launch settings. |
+| `POST /connections/{connection}/secret` | With administer access, bind or rebind an active workspace secret to an existing reviewed credentialed local connection. Accept `secretId`, `dryRun` and `acceptImpact`. Use the connection apply impact review and policy version rules. Other connection settings cannot be changed here. |
 | `GET /connections/{connection}/tools` | With read access, list a remote connection's recorded tools, their effects and pinned revisions. |
 | `POST /connections/remote/probe`, `POST /connections/remote` | With administer access, check a remote server or add it. Adding with a static token requires a person. |
 | `PATCH /connections/{connection}`, `POST /connections/{connection}/refresh`, `POST /connections/{connection}/disconnect` | With administer access, update a remote connection, refresh its tools or disconnect it. |
@@ -1562,6 +1563,16 @@ and host checks, then resumes execution and starts the worker and scheduler.
 The previous release and backup remain available. A failed upgrade after
 pausing leaves execution paused for operator recovery. Migrations have no
 automatic reverse operation.
+
+Before pausing, the helper durably records the sealed release, previous
+release and verified backup in a root-only upgrade journal. A pending journal
+blocks ordinary upgrades. `upgrade --resume` continues the recorded release
+without fetching or backing up again; it validates the release and repeats
+interrupted steps from its checkpoints. Once the API is ready, operators can
+bind legacy local credentials through the console while execution is paused.
+Resume pauses again and stops background services before checking runtime
+compatibility and doctor. Only passing checks permit execution to resume and
+the worker and Beat to start. The journal is removed after services are active.
 
 The helper builds as the deployment user, then copies the build to new root
 owned files before marking it complete. It validates ownership, permissions,
@@ -3629,6 +3640,12 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | `INTERRUPTED` | The command was interrupted. |
 | `ABORTED` | The console cancelled its own request. |
 
+| `INVALID_WORKSPACE_SECRET` | Supply a valid name and nonempty value. |
+| `WORKSPACE_SECRET_NAME_IN_USE` | Choose a different workspace secret name. |
+| `WORKSPACE_SECRET_UNAVAILABLE` | The secret is absent, revoked or unusable in this workspace. |
+| `WORKSPACE_SECRET_MIGRATION_REQUIRED` | Replace the legacy credential reference with a workspace secret ID. |
+| `LOCAL_CREDENTIAL_EXPOSED` | A local server returned credential material. Its response was withheld. |
+
 ## CI acceptance execution
 
 The acceptance workflow runs the core pytest collection on four independent
@@ -3660,3 +3677,41 @@ The step also has a ten minute outer limit. Failure stops
 the shard, and therefore the aggregate check. The locked Playwright installation
 still selects the Chromium build. A synthetic check exercises the retry wrapper
 without installing packages on shard zero.
+
+## Workspace secrets for local servers
+
+Administrators manage encrypted workspace secrets through GET and POST
+`/workspace/secrets`, and PUT or DELETE `/workspace/secrets/{secret}`.
+Responses contain only ID, name, status and timestamps. POST accepts name and
+value, PUT accepts a replacement value, and DELETE revokes the value permanently.
+The operator-managed ORCHEO_CREDENTIAL_KEY encrypts these records using Fernet,
+separately from the payload key. Ciphertext binds the workspace and secret ID.
+
+A local connection names a workspace `secretId`. The worker resolves it in
+the connection's workspace and passes it only as the trusted profile's
+`credentialEnv` in the subprocess environment. Rotation preserves the ID and
+connection policy. Revocation prevents new launches. Changing the binding
+changes the policy version and follows the existing impact review and pin
+refresh process. Legacy `credentialRef` bindings cannot launch and must be
+replaced by an administrator. Offline discovery and compatibility use
+credential-free fixture commands.
+Local connection configurations require a string profile name. Listings of
+legacy records with malformed profile names omit secret binding controls;
+binding such records requires correcting the connection configuration first.
+Doctor reports these records as missing profiles without echoing their values;
+execution and compatibility checks cannot use them.
+
+The runtime check reports non-head revisions with obsolete connection policy
+versions under `superseded`. These versions are never reused, so those revisions
+cannot pass the execution pin check and are excluded from compatibility testing.
+Stale heads remain blocked until a replacement is published. Historical
+revisions with current pins still receive the full compatibility checks.
+Triggers and explicit runs continue to enforce the original pins.
+
+Applying a local binding checks the secret ID and its active workspace record
+against the profile's `credentialEnv` before changing the policy version.
+The worker holds the workspace lock through subprocess creation, with the
+handshake outside the lock and transaction. It checks the current credential
+again at dispatch and replaces a cached process when the credential changes.
+Revocation and rotation use the same lock as launch and dispatch. Profile-only
+doctor checks validate launch configuration without resolving a secret.

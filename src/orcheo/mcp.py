@@ -17,6 +17,11 @@ from .schemas import first_error
 PROTOCOL = "2025-11-25"
 
 
+def get_profile(profiles, name):
+    """Legacy connection records may contain non-string profile names."""
+    return profiles.get(name) if isinstance(name, str) else None
+
+
 def fingerprint(tool):
     return digest(
         {
@@ -123,7 +128,8 @@ def sandbox(read_only_paths, *, network=False):
     return command
 
 
-def launch(profile, binding, *, testing=False, synthetic=False, production_inspection=False):
+def launch(profile, binding, *, testing=False, synthetic=False, production_inspection=False,
+           profile_inspection=False):
     if build_digest(profile) != binding["build"]:
         raise Diagnostic("SERVER_BUILD_MISMATCH", exit_code=3)
     # An offline test command is explicit and runs without network access.
@@ -141,29 +147,15 @@ def launch(profile, binding, *, testing=False, synthetic=False, production_inspe
     ):
         raise Diagnostic("INVALID_SERVER_PROFILE", exit_code=3)
     env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "HOME": "/tmp"}
-    if (
-        not testing
-        and not production_inspection
-        and binding.get("credentialRef")
-        and binding["package"] != "filesystem"
-    ):
-        reference = binding["credentialRef"]
+    if not testing and not production_inspection and not profile_inspection:
+        if binding.get("credentialRef"):
+            raise Diagnostic("WORKSPACE_SECRET_MIGRATION_REQUIRED", exit_code=3)
+        credential = binding.get("_resolvedSecret")
         name = profile.get("credentialEnv")
-        if not name or reference not in os.environ:
-            raise Diagnostic("CREDENTIAL_UNAVAILABLE", exit_code=3)
-        env[name] = os.environ[reference]
-    if (
-        testing
-        and not production_inspection
-        and not offline_test
-        and profile.get("testCredentialRef")
-        and binding["package"] != "filesystem"
-    ):
-        reference = profile["testCredentialRef"]
-        name = profile.get("credentialEnv")
-        if not name or reference not in os.environ:
-            raise Diagnostic("CREDENTIAL_UNAVAILABLE", exit_code=3)
-        env[name] = os.environ[reference]
+        if (credential and not name) or (name and not credential):
+            raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE", exit_code=3)
+        if credential:
+            env[name] = credential
     if synthetic:
         if not profile.get("synthetic"):
             raise Diagnostic("SYNTHETIC_PROFILE_REQUIRED", exit_code=3)
@@ -207,7 +199,7 @@ def verify_production_tools(profile, binding, test_tools, *, synthetic=False):
 
 
 class StdioSession:
-    def __init__(self, command, env, timeout=30, lifetime=600):
+    def __init__(self, command, env, timeout=30, lifetime=600, *, defer_initialize=False):
         self.timeout = min(max(timeout, 1), 120)
         self.deadline = time.monotonic() + min(max(lifetime, 1), 3600)
         try:
@@ -232,6 +224,11 @@ class StdioSession:
         self.schemas = {}
         self.expected = {}
         self.notifications = False
+        if not defer_initialize:
+            self.initialize()
+
+    def initialize(self):
+        """Complete the handshake after launch admission releases the workspace lock."""
         try:
             result = self.request(
                 "initialize",

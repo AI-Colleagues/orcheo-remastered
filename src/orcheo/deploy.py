@@ -31,6 +31,7 @@ HELPER = Path("/usr/local/lib/orcheo-deploy")
 BOOTSTRAP = Path("/opt/orcheo-bootstrap")
 UNIT_DIR = Path("/etc/systemd/system")
 INSTALL_JOURNAL = Path("/etc/orcheo/install-in-progress.json")
+UPGRADE_JOURNAL = Path("/etc/orcheo/upgrade-in-progress.json")
 BACKUPS = Path("/var/backups/orcheo")
 UV = Path("/opt/orcheo-tools/uv/bin/uv")
 PG_BIN = Path("/usr/lib/postgresql/17/bin")
@@ -68,6 +69,7 @@ def add_arguments(commands):
     install.add_argument("--public-url", default="http://localhost:8745")
     upgrade = commands.add_parser("upgrade", help="Deploy the latest main revision")
     upgrade.add_argument("--source", help="Git checkout, needed when adopting an installation")
+    upgrade.add_argument("--resume", action="store_true", help="Continue the recorded upgrade after operator recovery")
     for parser in (install, upgrade):
         parser.add_argument("--deploy-user", help="Unprivileged user with Git access")
     commands.add_parser("status", help="Show the installed release and service states")
@@ -582,17 +584,39 @@ def install_journal():
 
 
 def save_install_journal(value):
-    INSTALL_JOURNAL.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(dir=INSTALL_JOURNAL.parent)
+    save_journal(INSTALL_JOURNAL, value)
+
+
+def save_journal(path, value):
+    path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, "w") as file:
             json.dump(value, file)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(name, INSTALL_JOURNAL)
-        sync_directory(INSTALL_JOURNAL.parent)
+        os.replace(name, path)
+        sync_directory(path.parent)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def upgrade_journal():
+    if not UPGRADE_JOURNAL.exists() and not UPGRADE_JOURNAL.is_symlink():
+        return None
+    info = UPGRADE_JOURNAL.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+        failed("unsafe-upgrade-journal")
+    try:
+        value = json.loads(UPGRADE_JOURNAL.read_text())
+        if value["phase"] not in ("prepared", "switching", "switched", "ready"):
+            failed("unsafe-upgrade-journal")
+        for key in ("source", "release", "previous", "revision", "deployUser", "backup"):
+            if not isinstance(value[key], str) or not value[key]:
+                failed("unsafe-upgrade-journal")
+        return value
+    except (ValueError, KeyError, TypeError):
+        failed("unsafe-upgrade-journal")
 
 
 def database_preflight(release, values):
@@ -925,9 +949,11 @@ def stop_background_services():
     group = run("read worker cgroup", [
         SYSTEMCTL, "show", "-p", "ControlGroup", "--value", "orcheo-worker@default",
     ]).decode().strip()
-    if not group.startswith("/") or ".." in Path(group).parts:
+    if group and (not group.startswith("/") or ".." in Path(group).parts):
         failed("read worker cgroup")
     systemctl("stop", "orcheo-beat@default", "orcheo-worker@default")
+    if not group:
+        return  # systemd has no cgroup for an already stopped worker
     events = Path("/sys/fs/cgroup") / group.lstrip("/") / "cgroup.events"
     if events.exists() and "populated 0" not in events.read_text().splitlines():
         failed("worker-cgroup-still-active")
@@ -943,10 +969,88 @@ def wait_for_api():
     failed("api-readiness")
 
 
+def pause_for_upgrade():
+    state = service_json("workspace", "pause")
+    if state.get("data", {}).get("paused") is not True or state["data"].get("verified") is not True:
+        failed("workspace-recovery-required")
+
+
+def check_runtime_for_upgrade():
+    progress("Checking runtime compatibility")
+    result = service_json("runtime", "check")
+    superseded = result.get("data", {}).get("superseded", [])
+    if superseded:
+        progress("Historical revisions with obsolete policies cannot run: " + ", ".join(superseded))
+        progress("Re-point any schedules or webhooks using them to reviewed replacements.")
+
+
+def continue_upgrade(journal):
+    """Continue only the sealed, recorded release. Fail closed at each checkpoint."""
+    import pwd
+
+    release = Path(journal["release"])
+    marker = release / ".orcheo-deploy-revision"
+    if (release.parent != RELEASES or not protected_release(release) or marker.is_symlink()
+            or not marker.is_file() or marker.read_text().strip() != journal["revision"]):
+        failed("unsafe-upgrade-release")
+    check_units(release)
+    check_state_filesystem(release)
+
+    def checkpoint(phase):
+        journal["phase"] = phase
+        save_journal(UPGRADE_JOURNAL, journal)
+
+    if journal["phase"] == "prepared":
+        if ROOT.resolve() != Path(journal["previous"]):
+            failed("upgrade-release-mismatch")
+        pause_for_upgrade()
+        checkpoint("switching")
+    if journal["phase"] == "switching":
+        if ROOT.resolve() not in (Path(journal["previous"]), release):
+            failed("upgrade-release-mismatch")
+        stop_background_services()
+        systemctl("stop", "orcheo-api@default")
+        if ROOT.resolve() != release:
+            switch_release(release)
+        checkpoint("switched")
+    if ROOT.resolve() != release:
+        failed("upgrade-release-mismatch")
+    if journal["phase"] == "switched":
+        # Migration is idempotent; an interrupted attempt may already have started the API.
+        systemctl("stop", "orcheo-api@default")
+        service_json("migrate")
+        systemctl("start", "orcheo-api@default")
+        wait_for_api()
+        checkpoint("ready")
+    # A previous attempt may have resumed just before failing to start services.
+    # Pause again and stop background services before repeating checks.
+    systemctl("start", "orcheo-api@default")
+    wait_for_api()
+    pause_for_upgrade()
+    stop_background_services()
+    check_runtime_for_upgrade()
+    service_json("doctor")
+    service_json("workspace", "resume")
+    systemctl("enable", "--now", "orcheo-worker@default", "orcheo-beat@default")
+    for unit in UNITS:
+        systemctl("is-active", f"orcheo-{unit}@default")
+    record_installation(Path(journal["source"]), pwd.getpwnam(journal["deployUser"]))
+    UPGRADE_JOURNAL.unlink()
+    sync_directory(UPGRADE_JOURNAL.parent)
+    return {"release": journal["revision"], "changed": True, "backup": journal["backup"]}
+
+
 def execute_locked(args):
     import pwd
 
     require_ubuntu()
+    pending = upgrade_journal()
+    if getattr(args, "resume", False):
+        if not pending or args.source or args.deploy_user:
+            failed("resume-requires-recorded-upgrade-without-options")
+        return continue_upgrade(pending)
+    if pending:
+        failed("upgrade-in-progress-run-upgrade-resume")
     settings = read_settings()
     installing = args.operation == "install"
     journal = install_journal()
@@ -1082,16 +1186,14 @@ def execute_locked(args):
         service_json("workspace", "pause")
     else:
         backup_path = backup(release)
-        progress("Pausing and stopping services")
-        service_json("workspace", "pause")
-        stop_background_services()
-        systemctl("stop", "orcheo-api@default")
-        switch_release(release)
-        service_json("migrate")
-        systemctl("start", "orcheo-api@default")
-        wait_for_api()
-    progress("Checking runtime compatibility")
-    service_json("runtime", "check")
+        journal = {
+            "phase": "prepared", "source": str(source), "deployUser": user.pw_name,
+            "release": str(release), "previous": str(ROOT.resolve()),
+            "revision": revision, "backup": backup_path,
+        }
+        save_journal(UPGRADE_JOURNAL, journal)
+        return continue_upgrade(journal)
+    check_runtime_for_upgrade()
     service_json("doctor")
     service_json("workspace", "resume")
     systemctl("enable", "--now", "orcheo-worker@default", "orcheo-beat@default")

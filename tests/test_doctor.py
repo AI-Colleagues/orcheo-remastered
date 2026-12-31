@@ -201,7 +201,6 @@ def test_profile_checks_mirror_what_the_worker_needs(tmp_path):
             "warn",
             "DISPOSABLE_VOLUME_REQUIRED",
         ),
-        (profile(tmp_path), "warn", "CREDENTIAL_UNAVAILABLE"),
     ]
     for value, status, code in cases:
         found = doctor.profile_problem(value, {}, False)

@@ -3354,7 +3354,8 @@ workflow = graph.compile(name="release-notes", output={"pages": state.read.pages
                 self.manifests[("browser", "1.0.0")] = previous
                 self.recommended["browser"] = "1.0.0"
 
-    old_binding = {**bundled.connection(), "policyVersion": "1"}
+    # The earlier local browser connection named its launch profile.
+    old_binding = {**bundled.connection(), "policyVersion": "1", "profile": "browser"}
     check_pin = service.check_pin
     pin_for = service.pin_for
     with monkeypatch.context() as earlier:
@@ -3394,8 +3395,8 @@ def test_publish_and_run(tmp_path, monkeypatch):
     waits = []
 
     class Session(worker.StdioSession):
-        def __init__(self, command, env, timeout=30, lifetime=600):
-            super().__init__(command, env, timeout, lifetime)
+        def __init__(self, command, env, timeout=30, lifetime=600, *, defer_initialize=False):
+            super().__init__(command, env, timeout, lifetime, defer_initialize=defer_initialize)
             waits.append(self.timeout)
 
     monkeypatch.setattr(worker, "StdioSession", Session)
@@ -3475,8 +3476,10 @@ def test_the_worker_confines_the_browser_it_starts(monkeypatch, synthetic):
     service = SimpleNamespace(
         run_timeout=60,
         storage=SimpleNamespace(
+            lock=lambda: nullcontext(),
             transaction=lambda **_: nullcontext((None, None, None))
         ),
+        workspace_secrets=SimpleNamespace(resolve=lambda conn, binding: None),
         run_record=lambda conn, run_id: None,
         check_pin=lambda conn, definition: bundled.connection(),
     )

@@ -541,3 +541,32 @@ def test_run_preserves_exact_numeric_defaults(tmp_path):
                 + ',"decimal":1.0,"options":{"nested":9007199254740993}}')
     assert result["initial"] == ["9007199254740993", "9" * 400, "1.0"]
     assert result["sent"] == [original, original.replace('"decimal":1.0', '"decimal":2'), original]
+
+
+def test_local_secret_binding_reviews_impact_before_applying(tmp_path):
+    result = run_page(tmp_path, """
+      const calls = [];
+      api.connections = async () => [{ id: "local", alias: "inference", package: "inference",
+        enabled: true, policy: {}, allowedTools: [], policyVersion: "v1",
+        secretBindable: true, secretId: null, secretMigrationRequired: true }];
+      api.secrets = async () => ({ secrets: [{ id: "secret_1", name: "sample", revoked: false },
+        { id: "secret_2", name: "revoked", revoked: true }] });
+      api.bindConnectionSecret = async (id, body) => {
+        calls.push({ id, body });
+        return { blocked: [{ recipe: "notes", revision: "rev_123456", head: true }], impactDigest: "impact" };
+      };
+      dom.mount(await import("./console/page-connections.js"));
+      await dom.settle();
+      await dom.press("Bind secret");
+      const select = dom.one((n) => n.tagName === "SELECT", "secret select");
+      const options = dom.all((n) => n.tagName === "OPTION", select).length;
+      select.value = "secret_1";
+      await dom.press("Review binding");
+      const warning = dom.text().includes("notes");
+      await dom.press("Apply binding");
+      report({ calls, options, warning });
+    """)
+    assert result == {"calls": [
+        {"id": "local", "body": {"secretId": "secret_1", "dryRun": True}},
+        {"id": "local", "body": {"secretId": "secret_1", "acceptImpact": "impact"}},
+    ], "options": 2, "warning": True}

@@ -180,6 +180,9 @@ connection that list_connections shows for that alias, never from the lock
 under test."""
 
 HINTS = {
+    "WORKSPACE_SECRET_UNAVAILABLE": "Ask an administrator to check the workspace secret binding.",
+    "WORKSPACE_SECRET_MIGRATION_REQUIRED": "An administrator must migrate the local connection to a workspace secret.",
+
     "WORKFLOW_NOT_FOUND": "Use list_workflows to find the workflow in this workspace.",
     "WORKFLOW_DELETED": "The history remains readable. Publish under a new name to run a replacement.",
     "WORKFLOW_DELETE_CONFIRMATION": "Preview deletion and confirm the associated triggers first.",

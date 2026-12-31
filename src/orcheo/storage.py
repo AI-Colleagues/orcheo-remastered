@@ -22,10 +22,11 @@ from .events import record_event, run_finished
 from .reminders import SCHEMA as REMINDERS_SCHEMA
 from .mail_arrivals import SCHEMA as MAIL_ARRIVALS_SCHEMA
 from .remotes import SCHEMA as REMOTES_SCHEMA
+from .workspace_secrets import SCHEMA as WORKSPACE_SECRETS_SCHEMA
 from .triggers import SCHEMA as TRIGGERS_SCHEMA
 from .triggers import pause_all as pause_triggers
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -172,7 +173,7 @@ TABLES = (
     "auth_used_refresh_tokens", "oauth_clients", "oauth_requests", "events",
     "triggers", "firings", "remote_snapshots", "remote_credentials",
     "remote_sign_ins", "stalwart_claims", "reminders", "reminder_deliveries", "run_publications",
-    "mail_arrival_cursors", "mail_arrivals",
+    "mail_arrival_cursors", "mail_arrivals", "workspace_secrets",
 )
 # Roles used by hosted PostgreSQL web APIs such as Supabase.
 WEB_API_ROLES = ("anon", "authenticated", "service_role")
@@ -343,6 +344,7 @@ class Storage:
             conn.execute(EVENTS_SCHEMA)
             conn.execute(TRIGGERS_SCHEMA)
             conn.execute(REMOTES_SCHEMA)
+            conn.execute(WORKSPACE_SECRETS_SCHEMA)
             conn.execute(REMINDERS_SCHEMA)
             conn.execute(MAIL_ARRIVALS_SCHEMA)
             conn.execute(BACKGROUND_SCHEMA)
@@ -378,7 +380,7 @@ class Storage:
                         )
         with self.connect() as conn:
             conn.execute(
-                "INSERT INTO schema_migrations(version) VALUES (7), (9), (%s) ON CONFLICT DO NOTHING",
+                "INSERT INTO schema_migrations(version) VALUES (7), (9), (10), (%s) ON CONFLICT DO NOTHING",
                 (SCHEMA_VERSION,),
             )
 

@@ -14,7 +14,7 @@ from . import bundled, github_pr, mailbox_integration, stalwart
 from .background import TRIGGER_ELIGIBLE
 from .compiler import flat_steps, graph_path, invocation_key, invocation_path, write_limits
 from .core import Diagnostic, conflict
-from .mcp import StdioSession, launch
+from .mcp import StdioSession, get_profile, launch
 from .remote import CallNotSent
 from .runtime import Executor, check_result, execute
 from .service import now
@@ -134,6 +134,18 @@ def execution_slot(storage, *, synthetic=False):
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
+
+def contains_credential(value, credential):
+    if isinstance(value, str):
+        return credential in value
+    if isinstance(value, dict):
+        return any(contains_credential(k, credential) or contains_credential(v, credential)
+                   for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(contains_credential(v, credential) for v in value)
+    return False
+
+
 class LiveExecutor(Executor):
     def __init__(self, worker, run, record):
         self.worker = worker
@@ -176,23 +188,41 @@ class LiveExecutor(Executor):
             if step["pin"]["connectionId"] == connection_id
         }
         session_key = self.session_key(definition)
-        session = self.sessions.get(session_key)
-        if session is None:
-            if bundled.is_builtin(binding):
-                command, env = bundled.launch(synthetic=self.worker.synthetic)
-                timeout = bundled.TIMEOUT
+        previous = None
+        # Revocation and rotation use the same lock. Spawn while holding it,
+        # after closing the read transaction, then handshake outside the lock.
+        with self.service.storage.lock():
+            with self.service.storage.transaction(
+                execution=True, session=self.worker.session, locked=True
+            ) as (conn, _, _):
+                self.gate(conn, self.service.run_record(conn, self.run_id))
+                binding = self.service.check_pin(conn, definition)
+                local_secret = self.service.workspace_secrets.resolve(conn, binding)
+            session = self.sessions.get(session_key)
+            if session is not None and getattr(session, "local_credential", None) != local_secret:
+                previous = session
+                session = None
+            if session is None:
+                if bundled.is_builtin(binding):
+                    command, env = bundled.launch(synthetic=self.worker.synthetic)
+                    timeout = bundled.TIMEOUT
+                else:
+                    profile = get_profile(self.service.profiles, binding.get("profile"))
+                    if not profile:
+                        raise conflict("SERVER_PROFILE_UNAVAILABLE")
+                    command, env = launch(profile, {**binding, "_resolvedSecret": local_secret}, synthetic=self.worker.synthetic)
+                    timeout = profile.get("timeout", 30)
+                session = StdioSession(command, env, timeout,
+                                       lifetime=max(1, self.deadline - time.monotonic()),
+                                       defer_initialize=True)
+                session.local_credential = local_secret
+                created = True
             else:
-                profile = self.service.profiles.get(binding["profile"])
-                if not profile:
-                    raise conflict("SERVER_PROFILE_UNAVAILABLE")
-                command, env = launch(profile, binding, synthetic=self.worker.synthetic)
-                timeout = profile.get("timeout", 30)
-            session = StdioSession(
-                command,
-                env,
-                timeout,
-                lifetime=max(1, self.deadline - time.monotonic()),
-            )
+                created = False
+        if previous is not None:
+            previous.close()
+        if created:
+            session.initialize()
             self.sessions[session_key] = session
         session.prepare(expected)
         return session
@@ -306,6 +336,10 @@ class LiveExecutor(Executor):
                     run = self.service.run_record(conn, self.run_id)
                     self.gate(conn, run)
                     binding = self.service.check_pin(conn, definition)
+                    if binding.get("kind") != "remote":
+                        credential = self.service.workspace_secrets.resolve(conn, binding)
+                        if credential != getattr(session, "local_credential", None):
+                            raise conflict("WORKSPACE_SECRET_UNAVAILABLE")
                     enforce_policy(binding, definition, args)
                     path_parts = authorize_reservation(run, step, definition["effect"])
                     run["steps"][step] = {
@@ -351,6 +385,9 @@ class LiveExecutor(Executor):
                                              approved_recipients=recipients)
             else:
                 result = session.call_result(request_id, definition["tool"], contract)
+            credential = getattr(session, "local_credential", None)
+            if credential and contains_credential(result, credential):
+                raise Diagnostic("LOCAL_CREDENTIAL_EXPOSED")
             if getattr(session, "remote", False):
                 # A remote reply that isn't an error settles the call, so a
                 # write that succeeded is never unknown because of its shape.

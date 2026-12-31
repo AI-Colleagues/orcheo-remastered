@@ -7,7 +7,7 @@ import asyncio
 from . import bundled
 from .compiler import flat_steps
 from .core import Diagnostic, canonical, conflict, digest
-from .mcp import StdioSession, build_digest, launch, verify_production_tools
+from .mcp import StdioSession, build_digest, get_profile, launch, verify_production_tools
 from .runtime import check_arguments, check_result, test_fixtures
 from .worker import execution_slot
 
@@ -15,7 +15,7 @@ from .worker import execution_slot
 def check_candidate(service, profile_name, candidate_build):
     """Refuse a build that this process's profiles don't make. They are the
     ones it read when it started, so every contract test would fail."""
-    profile = service.profiles.get(profile_name)
+    profile = get_profile(service.profiles, profile_name)
     if not profile:
         code = "SERVER_PROFILE_MISSING"
     elif build_digest(profile) != candidate_build:
@@ -48,7 +48,7 @@ def binding_contracts(catalog, tool, fingerprint):
 
 
 def check_contract(service, binding, step, contract, *, synthetic=False):
-    profile = service.profiles.get(binding["profile"])
+    profile = get_profile(service.profiles, binding.get("profile"))
     if not profile:
         return False
     cases = profile.get("contractTests", {}).get(step["tool"], [])
@@ -119,6 +119,11 @@ def check_context(service, conn, state):
                 "SELECT id FROM recipes WHERE workspace_id=%s AND deleted_at IS NOT NULL"
             )
         },
+        "heads": {
+            row["id"]: row["head"] for row in rows(
+                "SELECT id,head FROM recipes WHERE workspace_id=%s AND deleted_at IS NULL"
+            )
+        },
         "recommended": {
             row["package"]: row["version"]
             for row in rows(
@@ -179,6 +184,7 @@ def runtime_check(
         contract_results = {}
         fixture_results = {}
         blocked = []
+        superseded = []
         affected = set()
         # What stops the bundled server's Chromium from starting.
         browser = None
@@ -219,6 +225,17 @@ def runtime_check(
                 == profile_name
                 for step in steps.values()
             ):
+                continue
+            # Policy versions are never reused. An older revision with a stale
+            # policy cannot execute again, even after its replacement is published.
+            # Keep stale heads blocked so operators must repair the current workflow.
+            if baseline["heads"].get(record["recipe"]) != record["revision"] and any(
+                "custom" not in step
+                and (binding := selected.get(step["pin"]["connectionId"])) is not None
+                and step["pin"]["policyVersion"] != binding["policyVersion"]
+                for step in steps.values()
+            ):
+                superseded.append(record["revision"])
                 continue
             affected.add(record["revision"])
             if any(map(ignored, steps.values())):
@@ -325,6 +342,7 @@ def runtime_check(
         return {
             "runtime": service.runtime,
             "blocked": blocked,
+            "superseded": sorted(superseded),
             "checkedRevisions": sorted(affected),
             # With only remote connections there is nothing to test.
             "contractTestsPassed": all(contract_results.values()),

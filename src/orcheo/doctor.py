@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hmac
 import os
+import re
 import socket
 import subprocess
 from pathlib import Path
@@ -31,7 +32,7 @@ USERNS_SYSCTLS = {
         "sys/kernel/apparmor_restrict_unprivileged_userns"
     ),
 }
-SCHEMA_VERSIONS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+SCHEMA_VERSIONS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
 MIN_POSTGRESQL = 170000
 # Repairs for the worker's own profile diagnostics, raised by launch().
 PROFILE_HINTS = {
@@ -737,7 +738,8 @@ def profile_problem(profile, env, linux):
         build = build_digest(profile)
         if linux:
             # The worker's own launch rules, without starting anything.
-            launch(profile, {"package": profile.get("package"), "build": build})
+            launch(profile, {"package": profile.get("package"), "build": build},
+                   profile_inspection=True)
     except Diagnostic as exc:
         code = exc.data["code"]
         return "fail", {
@@ -795,13 +797,6 @@ def profile_problem(profile, env, linux):
                 "hint": "testExportDirectory must not contain or sit inside "
                 "exportDirectory.",
             }
-    reference = profile.get("testCredentialRef")
-    if reference and profile.get("package") != "filesystem" and not env.get(reference):
-        return "warn", {
-            "code": "CREDENTIAL_UNAVAILABLE",
-            "hint": f"Set {reference} in the workspace's environment file. orcheo "
-            "runtime check and servers discover use this test credential.",
-        }
     return "pass", {"build": build}
 
 
@@ -840,25 +835,30 @@ def remote_statuses(conn, workspace):
 
 
 def check_credential_key(report, env, conn, workspace):
-    """ORCHEO_CREDENTIAL_KEY decrypts every stored remote sign-in, and is
+    """ORCHEO_CREDENTIAL_KEY decrypts stored sign-ins and workspace secrets, and is
     kept apart from the payload key."""
     from cryptography.fernet import Fernet, InvalidToken
 
     rows = remote_rows(conn, workspace, "connection_id, sealed")
+    exists = conn.execute("SELECT to_regclass('workspace_secrets') AS name").fetchone()["name"]
+    secret_rows = conn.execute(
+        "SELECT id,sealed FROM workspace_secrets WHERE workspace_id=%s AND NOT revoked",
+        (workspace,)).fetchall() if exists else []
     key = env.get("ORCHEO_CREDENTIAL_KEY")
     if not key:
-        if rows:
+        if rows or secret_rows:
             return report.add(
                 "credential key",
                 "fail",
                 "CREDENTIAL_KEY_REQUIRED",
                 "Set ORCHEO_CREDENTIAL_KEY to the key that encrypted this "
-                "workspace's remote sign-ins. Restore the original key, or "
-                "revoke access at the provider and disconnect affected connections "
-                "before signing in again.",
+                "workspace's sign-ins and secrets. Restore the original key. "
+                "If it is lost, configure a new key and restart services. Revoke provider access and disconnect affected "
+                "connections, or revoke and recreate workspace secrets and rebind them.",
                 signIns=len(rows),
+                workspaceSecrets=len(secret_rows),
             )
-        return report.skip("credential key", "not set: remote sign-in unavailable")
+        return report.skip("credential key", "not set: sign-ins and workspace secrets unavailable")
     try:
         cipher = Fernet(key)
     except (ValueError, TypeError):
@@ -876,30 +876,37 @@ def check_credential_key(report, env, conn, workspace):
             "CREDENTIAL_KEY_REUSED",
             "Use a credential key of its own, kept apart from the payload key.",
         )
-    unreadable = []
-    for row in rows:
-        try:
-            cipher.decrypt(row["sealed"].encode())
-        except InvalidToken:
-            unreadable.append(row["connection_id"])
-    if unreadable:
+    def unreadable_ids(records, id_field):
+        result = []
+        for row in records:
+            try:
+                cipher.decrypt(row["sealed"].encode())
+            except InvalidToken:
+                result.append(row[id_field])
+        return sorted(result)
+
+    connections = unreadable_ids(rows, "connection_id")
+    secrets = unreadable_ids(secret_rows, "id")
+    if connections or secrets:
         return report.add(
             "credential key",
             "fail",
             "CREDENTIAL_KEY_MISMATCH",
-            "ORCHEO_CREDENTIAL_KEY isn't the key these sign-ins were stored "
-            "with. Restore it from its backup. If it is lost, revoke access "
-            "at the provider, disconnect the affected connections, then sign in again.",
-            connections=sorted(unreadable),
+            "ORCHEO_CREDENTIAL_KEY cannot decrypt these sign-ins or workspace secrets. "
+            "Restore it from backup. If it is lost, configure a new key and restart services. Revoke provider access and "
+            "disconnect affected connections before signing in again. Revoke and "
+            "recreate affected workspace secrets, then rebind their connections.",
+            connections=connections,
+            workspaceSecrets=secrets,
         )
-    return report.add("credential key", "pass", signIns=len(rows))
+    return report.add("credential key", "pass", signIns=len(rows), workspaceSecrets=len(secret_rows))
 
 
 def check_connections(report, env, profiles, conn, workspace):
     """Each enabled connection's approved build is the installed one and its
     credential is set: otherwise a run is accepted and then fails."""
     from .catalog import Catalog
-    from .mcp import build_digest
+    from .mcp import build_digest, get_profile
 
     packaged = Catalog().manifests
     for row in conn.execute(
@@ -970,14 +977,15 @@ def check_connections(report, env, profiles, conn, workspace):
             local.append(row["alias"] or record.get("alias") or record["id"])
             report.skip(name, "no profile file" if unset else "profile file unreadable")
             continue
-        profile = profiles.get(record.get("profile"))
+        profile_name = record.get("profile")
+        profile = get_profile(profiles, profile_name)
         if profile is None:
             report.add(
                 name,
                 "fail",
                 "SERVER_PROFILE_MISSING",
                 "Add the connection's profile to ORCHEO_PROFILES.",
-                profile=record.get("profile"),
+                **({"profile": profile_name} if isinstance(profile_name, str) else {}),
             )
             continue
         try:
@@ -1006,20 +1014,26 @@ def check_connections(report, env, profiles, conn, workspace):
                 installed=installed,
             )
             continue
-        reference = record.get("credentialRef")
-        if (
-            reference
-            and record["package"] != "filesystem"
-            and (not profile.get("credentialEnv") or not env.get(reference))
-        ):
-            report.add(
-                name,
-                "fail",
-                "CREDENTIAL_UNAVAILABLE",
-                f"Set {reference} in the workspace's environment file, and "
-                "credentialEnv in the connection's profile.",
-                credentialRef=reference,
-            )
+        if record.get("credentialRef"):
+            report.add(name, "fail", "WORKSPACE_SECRET_MIGRATION_REQUIRED",
+                       "Create a workspace secret and replace credentialRef with secretId.")
+            continue
+        secret_id = record.get("secretId")
+        if secret_id is not None:
+            if not isinstance(secret_id, str) or not re.fullmatch(r"secret_[0-9a-f]{32}", secret_id):
+                report.add(name, "fail", "WORKSPACE_SECRET_UNAVAILABLE",
+                           "Check the workspace secret binding.")
+                continue
+            found = conn.execute(
+                "SELECT 1 FROM workspace_secrets WHERE workspace_id=%s AND id=%s AND NOT revoked AND sealed IS NOT NULL",
+                (workspace, secret_id)).fetchone()
+            if not found or not profile.get("credentialEnv"):
+                report.add(name, "fail", "WORKSPACE_SECRET_UNAVAILABLE",
+                           "Check the workspace secret and the profile credentialEnv.")
+                continue
+        elif profile.get("credentialEnv"):
+            report.add(name, "fail", "WORKSPACE_SECRET_UNAVAILABLE",
+                       "Bind a workspace secret to this connection.")
             continue
         report.add(name, "pass", build=installed)
     if unset and local:

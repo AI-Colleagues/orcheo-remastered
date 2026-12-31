@@ -200,7 +200,7 @@ export function mount(root, ctx) {
     });
     if (!ok) return;
     try {
-      const { secret } = await api.rotateSecret(trigger.id, { signal: ctx.signal });
+      const { secret } = await api.rotateTriggerSecret(trigger.id, { signal: ctx.signal });
       showSecret(trigger, secret);
     } catch (error) {
       if (ctx.alive()) toast(error.code, "danger");

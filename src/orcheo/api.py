@@ -320,6 +320,17 @@ def _remove_connection(call):
     )
 
 
+@API("POST", "/connections/{connection}/secret")
+def _bind_connection_secret(call):
+    body = only(call.body, {"secretId", "dryRun", "acceptImpact"})
+    if not isinstance(body.get("dryRun", False), bool):
+        raise ValueError("Invalid dryRun")
+    return call.service.bind_connection_secret(
+        call.token, call["connection"], body.get("secretId"),
+        body.get("dryRun", False), body.get("acceptImpact"),
+    )
+
+
 @API("POST", "/connections/{connection}/remote/remove")
 def _remove_remote_connection(call):
     body = only(call.body, {"dryRun", "acceptImpact"})
@@ -525,6 +536,29 @@ def _approve_server(call):
         profile_name=call["profile"],
         candidate_build=call.body["build"],
     )
+
+
+@API("GET", "/workspace/secrets")
+def _workspace_secrets(call):
+    return {"secrets": call.service.workspace_secrets.list(call.token)}
+
+
+@API("POST", "/workspace/secrets")
+def _create_workspace_secret(call):
+    body = only(call.body, {"name", "value"})
+    return call.service.workspace_secrets.change(call.token, name=body.get("name"), value=body.get("value"))
+
+
+@API("PUT", "/workspace/secrets/{secret}")
+def _rotate_workspace_secret(call):
+    body = only(call.body, {"value"})
+    return call.service.workspace_secrets.change(call.token, id=call["secret"], value=body.get("value"))
+
+
+@API("DELETE", "/workspace/secrets/{secret}")
+def _revoke_workspace_secret(call):
+    only(call.body, set())
+    return call.service.workspace_secrets.change(call.token, id=call["secret"], revoke=True)
 
 
 @API("GET", "/grants")

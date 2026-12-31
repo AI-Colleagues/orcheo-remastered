@@ -4,6 +4,25 @@ from console_page import needs_node, run_page
 
 pytestmark = needs_node
 
+
+def test_workspace_and_trigger_secret_rotations_use_distinct_requests(tmp_path):
+    result = run_page(tmp_path, """
+    const calls = [];
+    globalThis.fetch = async (url, options) => {
+      const start = url.pathname.includes("/workspace/") ? "/workspace/" : "/triggers/";
+      const path = url.pathname.slice(url.pathname.indexOf(start));
+      calls.push({ path, method: options.method, body: JSON.parse(options.body) });
+      return { status: 200, json: async () => ({ version: 1, ok: true, data: {} }) };
+    };
+    await api.rotateWorkspaceSecret("secret_123", "synthetic", { token: "test" });
+    await api.rotateTriggerSecret("trigger_123", { token: "test" });
+    report(calls);
+    """)
+    assert result == [
+        {"path": "/workspace/secrets/secret_123", "method": "PUT", "body": {"value": "synthetic"}},
+        {"path": "/triggers/trigger_123/secret", "method": "POST", "body": {}},
+    ]
+
 SETUP = """
 const first = await import("./console/api.js");
 const second = await import("./console/api.js?second-tab");

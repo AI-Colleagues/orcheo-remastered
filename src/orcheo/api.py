@@ -358,7 +358,14 @@ def _workflow(call):
 @API("DELETE", "/workflows/{recipe}")
 @API("DELETE", "/recipes/{recipe}")
 def _delete_workflow(call):
-    return call.service.delete_workflow(call.token, call["recipe"])
+    body = only(call.body, {"confirmation"})
+    return call.service.delete_workflow(call.token, call["recipe"], body.get("confirmation"))
+
+
+@API("POST", "/workflows/{recipe}/delete-preview")
+@API("POST", "/recipes/{recipe}/delete-preview")
+def _preview_workflow_deletion(call):
+    return call.service.preview_workflow_deletion(call.token, call["recipe"])
 
 
 def resolve_recipe(call, recipe):

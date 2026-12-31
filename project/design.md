@@ -651,15 +651,18 @@ the revision it builds on.
 Deleting a workflow requires publish access. The service retains the workflow
 row, revisions and runs for inspection and permanently reserves the name.
 Deleted workflows are omitted from the default list and can be included with
-`include_deleted=1`. Deletion requires all triggers to be paused or deleted
-and all queued and running runs to be finished or cancelled. The workspace
-write lock serializes deletion with publication, submission and trigger changes.
-Deletion also fences creator-scoped mail work. Blocker counts include only work
-visible to the caller. When only hidden work blocks deletion, `WORKFLOW_IN_USE`
-reports no type or count.
-After deletion, publishing, submitting and activating triggers are refused.
-Paused triggers remain available for inspection and deletion. The API records
-the deletion in the audit log. Revision and run inspection remain available.
+`include_deleted=1`. POST `/workflows/{id}/delete-preview` returns the count
+of associated ordinary triggers and a signed confirmation. If triggers exist,
+execute access is also required. DELETE accepts the confirmation in its JSON
+body and atomically removes the triggers and marks the workflow deleted.
+Without triggers, DELETE may still be called without confirmation. A changed
+trigger set or record invalidates the confirmation; preview again before retrying.
+Queued and running runs block deletion. Managed mail schedules must use their
+own cancellation protocol and block workflow deletion without revealing private
+details. The workspace write lock serializes deletion with publication,
+submission and trigger changes. Deletion is audited; revision and run inspection
+remain available. Publishing, submitting and activating triggers are refused
+after deletion.
 
 Resolve returns a candidate lock, its plan digest and the pins it adds or
 changes. The versioned lock distinguishes candidate and published revision
@@ -3152,7 +3155,9 @@ that introduces it.
 | `STALE_BASE` | A newer revision was published since the base given. |
 | `WORKFLOW_NOT_FOUND` | The workspace has no workflow with that name. |
 | `WORKFLOW_DELETED` | The workflow was deleted and cannot be published or run again. |
-| `WORKFLOW_TRIGGERS_ACTIVE` | Pause or delete active triggers before deleting the workflow. |
+| `WORKFLOW_DELETE_CONFIRMATION` | Preview and confirm deletion of associated triggers. |
+| `WORKFLOW_DELETE_CHANGED` | Preview again and confirm the changed trigger set. |
+| `WORKFLOW_TRIGGERS_ACTIVE` | Legacy diagnostic for active triggers. |
 | `WORKFLOW_RUNS_ACTIVE` | Finish or cancel queued and running runs before deleting the workflow. |
 | `WORKFLOW_IN_USE` | Wait for active work to finish or ask the workflow owner for help before deleting the workflow. No private blocker details are returned. |
 | `REVISION_NOT_FOUND` | The workflow has no such revision. |

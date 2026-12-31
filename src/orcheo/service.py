@@ -457,36 +457,56 @@ class Service:
             return {"recipe": recipe, "head": row["head"],
                     "deletedAt": row["deleted_at"].isoformat() if row["deleted_at"] else None}
 
-    def delete_workflow(self, token, recipe):
-        # All trigger changes, submissions and publications use the same
-        # workspace write lock, so none can slip past these checks.
+    def _workflow_deletion(self, conn, actor, recipe, token):
+        self.require_workflow(conn, recipe)
+        rows = conn.execute(
+            "SELECT record FROM triggers WHERE workspace_id=%s AND record->>'recipe'=%s ORDER BY id",
+            (self.workspace, recipe),
+        ).fetchall()
+        triggers = [row["record"] for row in rows]
+        # Managed mail schedules have their own cancellation protocol. Never
+        # disclose private schedules or remove them through workflow deletion.
+        if any("mailConnection" in t for t in triggers):
+            raise conflict("WORKFLOW_IN_USE")
+        if triggers:
+            self.authorize(conn, token, "execute")
+        running = conn.execute(
+            "SELECT count(*) AS total, count(*) FILTER (WHERE "
+            + visible_reference("runs.workspace_id", "runs.record->>'trigger'") + ") AS visible "
+            "FROM runs WHERE workspace_id=%s AND recipe=%s "
+            "AND record->>'state' IN ('queued','running')",
+            (actor, self.workspace, recipe),
+        ).fetchone()
+        if running["visible"]:
+            raise conflict("WORKFLOW_RUNS_ACTIVE", count=running["visible"])
+        if running["total"]:
+            raise conflict("WORKFLOW_IN_USE")
+        return triggers
+
+    def _deletion_signature(self, actor, recipe, triggers):
+        content = ["workflow-delete-v1", self.workspace, actor, recipe, triggers]
+        return hmac.new(self.lock_key, canonical(content), hashlib.sha256).hexdigest()
+
+    def preview_workflow_deletion(self, token, recipe):
+        with self.storage.transaction() as (conn, _, _):
+            actor = self.authorize(conn, token, "publish")
+            triggers = self._workflow_deletion(conn, actor, recipe, token)
+            return {"triggerCount": len(triggers),
+                    "confirmation": self._deletion_signature(actor, recipe, triggers)}
+
+    def delete_workflow(self, token, recipe, confirmation=None):
+        # The workspace lock serializes this with submissions and trigger changes.
         with self.storage.transaction(write=True) as (conn, _, _):
             actor = self.authorize(conn, token, "publish")
-            self.require_workflow(conn, recipe)
-            # The fence covers all work, including creator-scoped mail. Only
-            # count visible work in diagnostics, and avoid identifying hidden
-            # blockers by their type or number.
-            active = conn.execute(
-                "SELECT count(*) AS total, count(*) FILTER (WHERE "
-                "NOT (record ? 'mailConnection') OR record->>'owner'=%s) AS visible "
-                "FROM triggers WHERE workspace_id=%s "
-                "AND record->>'recipe'=%s AND (record->>'state'='active' "
-                "OR record->>'drainRun' IS NOT NULL)",
-                (actor, self.workspace, recipe),
-            ).fetchone()
-            if active["visible"]:
-                raise conflict("WORKFLOW_TRIGGERS_ACTIVE", count=active["visible"])
-            running = conn.execute(
-                "SELECT count(*) AS total, count(*) FILTER (WHERE "
-                + visible_reference("runs.workspace_id", "runs.record->>'trigger'") + ") AS visible "
-                "FROM runs WHERE workspace_id=%s AND recipe=%s "
-                "AND record->>'state' IN ('queued','running')",
-                (actor, self.workspace, recipe),
-            ).fetchone()
-            if running["visible"]:
-                raise conflict("WORKFLOW_RUNS_ACTIVE", count=running["visible"])
-            if active["total"] or running["total"]:
-                raise conflict("WORKFLOW_IN_USE")
+            triggers = self._workflow_deletion(conn, actor, recipe, token)
+            if confirmation is not None:
+                expected = self._deletion_signature(actor, recipe, triggers)
+                if not isinstance(confirmation, str) or not hmac.compare_digest(confirmation, expected):
+                    raise conflict("WORKFLOW_DELETE_CHANGED")
+            elif triggers:
+                raise conflict("WORKFLOW_DELETE_CONFIRMATION", count=len(triggers))
+            for trigger in triggers:
+                self.triggers.delete_record(conn, actor, trigger["id"])
             row = conn.execute(
                 "UPDATE recipes SET deleted_at=clock_timestamp() "
                 "WHERE workspace_id=%s AND id=%s RETURNING deleted_at",

@@ -339,7 +339,8 @@ export const api = {
   recipes: (options) => request("GET", "/workflows", options),
   workflows: (includeDeleted, options) => request("GET", `/workflows${includeDeleted ? "?include_deleted=1" : ""}`, options),
   workflow: (recipe, options) => request("GET", `/workflows/${segment(recipe)}`, options),
-  deleteWorkflow: (recipe, options) => request("DELETE", `/workflows/${segment(recipe)}`, options),
+  previewWorkflowDeletion: (recipe, options) => request("POST", `/workflows/${segment(recipe)}/delete-preview`, { ...options, body: {} }),
+  deleteWorkflow: (recipe, confirmation, options) => request("DELETE", `/workflows/${segment(recipe)}`, { ...options, body: { confirmation } }),
   history: (recipe, options) =>
     request("GET", `/workflows/${segment(recipe)}/revisions`, options),
   revision: (recipe, revision, options) =>

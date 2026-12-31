@@ -182,6 +182,8 @@ under test."""
 HINTS = {
     "WORKFLOW_NOT_FOUND": "Use list_workflows to find the workflow in this workspace.",
     "WORKFLOW_DELETED": "The history remains readable. Publish under a new name to run a replacement.",
+    "WORKFLOW_DELETE_CONFIRMATION": "Preview deletion and confirm the associated triggers first.",
+    "WORKFLOW_DELETE_CHANGED": "Preview deletion again and review the current triggers.",
     "WORKFLOW_TRIGGERS_ACTIVE": "Pause or delete the workflow's active triggers before deleting it.",
     "WORKFLOW_RUNS_ACTIVE": "Wait for or cancel queued and running runs before deleting the workflow.",
     "WORKFLOW_IN_USE": "Wait for active work to finish or ask the workflow owner for help before deleting it.",
@@ -570,15 +572,20 @@ def list_workflows(server, args, cancelled):
     "delete_workflow",
     "Delete workflow",
     "publish",
-    "Delete a workflow from the active workspace. Pause or delete its active "
-    "triggers and finish or cancel queued and running runs first. Revision and "
-    "run history remain readable. The name cannot be reused.",
-    {"recipe": RECIPE},
+    "Delete a workflow and its associated triggers. Preview first, review the "
+    "trigger count with the user, then supply the confirmation. Finish or cancel "
+    "queued and running runs first. History remains readable.",
+    {"recipe": RECIPE, "preview": {"type": "boolean"}, "confirmation": {"type": "string"}},
     ["recipe"],
     changes(destructive=True, idempotent=False),
 )
 def delete_workflow(server, args, cancelled):
-    return server.api("DELETE", f"/workflows/{segment(args['recipe'])}")
+    path = f"/workflows/{segment(args['recipe'])}"
+    if args.get("preview"):
+        return server.api("POST", path + "/delete-preview", {})
+    if args.get("confirmation"):
+        return server.api("DELETE", path, {"confirmation": args["confirmation"]})
+    return server.api("DELETE", path)
 
 
 @tool(

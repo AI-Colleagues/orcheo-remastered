@@ -857,25 +857,29 @@ class Triggers:
                 raise conflict("TRIGGER_NOT_FOUND")
             if "mailConnection" in existing:
                 raise conflict("ACCESS_DENIED")
-            # Nothing could resume a deleted trigger, or hold these runs back.
-            queued = conn.execute(
-                "SELECT record FROM runs WHERE workspace_id=%s AND record->>'trigger'=%s AND record->>'state'='queued' ORDER BY created",
-                (self.workspace, trigger_id),
-            ).fetchall()
-            for row in queued:
-                run = row["record"]
-                self.service.finish_run(run, "cancelled", {"code": "TRIGGER_DELETED"})
-                self.service.update_run(conn, run)
-            conn.execute(
-                "DELETE FROM firings WHERE workspace_id=%s AND trigger_id=%s",
-                (self.workspace, trigger_id),
-            )
-            conn.execute(
-                "DELETE FROM triggers WHERE workspace_id=%s AND id=%s",
-                (self.workspace, trigger_id),
-            )
-            self.storage.audit(conn, actor, "trigger-delete", trigger=trigger_id)
+            self.delete_record(conn, actor, trigger_id)
             return {"deleted": trigger_id}
+
+    def delete_record(self, conn, actor, trigger_id):
+        """Remove an authorized ordinary trigger under the workspace write lock."""
+        # Nothing could resume a deleted trigger, or hold these runs back.
+        queued = conn.execute(
+            "SELECT record FROM runs WHERE workspace_id=%s AND record->>'trigger'=%s AND record->>'state'='queued' ORDER BY created",
+            (self.workspace, trigger_id),
+        ).fetchall()
+        for row in queued:
+            run = row["record"]
+            self.service.finish_run(run, "cancelled", {"code": "TRIGGER_DELETED"})
+            self.service.update_run(conn, run)
+        conn.execute(
+            "DELETE FROM firings WHERE workspace_id=%s AND trigger_id=%s",
+            (self.workspace, trigger_id),
+        )
+        conn.execute(
+            "DELETE FROM triggers WHERE workspace_id=%s AND id=%s",
+            (self.workspace, trigger_id),
+        )
+        self.storage.audit(conn, actor, "trigger-delete", trigger=trigger_id)
 
     def rotate_secret(self, token, trigger_id, secret=None):
         if self.mcp_caller(token):

@@ -184,7 +184,7 @@ HINTS = {
     "WORKSPACE_SECRET_MIGRATION_REQUIRED": "An administrator must migrate the local connection to a workspace secret.",
 
     "WORKFLOW_NOT_FOUND": "Use list_workflows to find the workflow in this workspace.",
-    "WORKFLOW_DELETED": "The history remains readable. Publish under a new name to run a replacement.",
+    "WORKFLOW_DELETED": "The history remains readable. Publish with base new to reuse the name.",
     "WORKFLOW_DELETE_CONFIRMATION": "Preview deletion and confirm the associated triggers first.",
     "WORKFLOW_DELETE_CHANGED": "Preview deletion again and review the current triggers.",
     "WORKFLOW_TRIGGERS_ACTIVE": "Pause or delete the workflow's active triggers before deleting it.",

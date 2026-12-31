@@ -26,7 +26,7 @@ from .workspace_secrets import SCHEMA as WORKSPACE_SECRETS_SCHEMA
 from .triggers import SCHEMA as TRIGGERS_SCHEMA
 from .triggers import pause_all as pause_triggers
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS recipes (
     PRIMARY KEY(workspace_id, id)
 );
 ALTER TABLE recipes ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+ALTER TABLE recipes ADD COLUMN IF NOT EXISTS generation text;
 CREATE TABLE IF NOT EXISTS revisions (
     workspace_id text, recipe text, id text, record jsonb NOT NULL,
     created timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -380,7 +381,7 @@ class Storage:
                         )
         with self.connect() as conn:
             conn.execute(
-                "INSERT INTO schema_migrations(version) VALUES (7), (9), (10), (%s) ON CONFLICT DO NOTHING",
+                "INSERT INTO schema_migrations(version) VALUES (7), (9), (10), (11), (%s) ON CONFLICT DO NOTHING",
                 (SCHEMA_VERSION,),
             )
 

@@ -72,8 +72,7 @@ def test_delete_preserves_history_and_blocks_new_work(tmp_path):
     assert not service.preview_revision(reader, RECIPE, first["revision"], INPUTS)["readiness"]["executable"]
     with pytest.raises(Diagnostic, match="WORKFLOW_DELETED"):
         submit(service, first)
-    with pytest.raises(Diagnostic, match="WORKFLOW_DELETED"):
-        service.resolve(TOKEN, RECIPE, SOURCE, "new")
+    assert service.resolve(TOKEN, RECIPE, SOURCE, "new")["lock"]["base"] == "new"
     with pytest.raises(Diagnostic, match="WORKFLOW_DELETED"):
         publish(service, SOURCE, first["revision"], first["lock"])
     with pytest.raises(Diagnostic, match="TRIGGER_NOT_FOUND"):
@@ -82,6 +81,26 @@ def test_delete_preserves_history_and_blocks_new_work(tmp_path):
         schedule(service, first, reviewed)
     assert service.triggers.list(TOKEN)["triggers"] == []
     assert any(row["action"] == "workflow-delete" for row in service.list_audit(TOKEN)["events"])
+
+
+@needs_database
+def test_deleted_name_can_be_reused_without_reactivating_old_revisions(tmp_path):
+    service, _, _ = environment(tmp_path)
+    old = publish(service)
+    compatibility(service)
+    service.delete_workflow(TOKEN, RECIPE)
+    replacement = publish(service)
+    assert replacement["revision"] != old["revision"]
+    assert service.workflow_status(TOKEN, RECIPE)["deletedAt"] is None
+    assert service.get_revision(TOKEN, RECIPE, old["revision"])["revision"] == old["revision"]
+    with pytest.raises(Diagnostic, match="WORKFLOW_DELETED"):
+        submit(service, old)
+    reviewed = approval(service.workspace, RECIPE, old["revision"], old["planDigest"])
+    with pytest.raises(Diagnostic, match="WORKFLOW_DELETED"):
+        schedule(service, old, reviewed)
+    with pytest.raises(Diagnostic, match="STALE_BASE"):
+        service.resolve(TOKEN, RECIPE, SOURCE, old["revision"])
+    assert submit(service, replacement)[0]["state"] == "queued"
 
 
 @needs_database

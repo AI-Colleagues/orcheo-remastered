@@ -1174,7 +1174,8 @@ For MCP, call `delete_workflow` with `preview: true`, review the count with
 the user, then pass the returned confirmation to delete. Deletion prevents
 future runs, revisions and trigger activation. Existing revisions and
 run records remain readable. Choose **Show deleted** on the Workflows page to
-find them. The name remains reserved; use a new name for a replacement.
+find them. Publish a new workflow with the same name to reuse it. Earlier
+revisions remain readable and cannot run or be scheduled.
 If the console reports that the workflow is in use without listing a blocker,
 wait for active work to finish or ask the workflow owner for help.
 

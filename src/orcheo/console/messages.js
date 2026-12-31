@@ -139,7 +139,7 @@ const MESSAGES = {
   REQUEST_TIMEOUT: ["The request timed out", "The server didn't answer in time. The action may still have happened, so check before retrying."],
   REVISION_NOT_FOUND: ["Revision not found"],
   WORKFLOW_NOT_FOUND: ["Workflow not found", "This workspace has no workflow with that name."],
-  WORKFLOW_DELETED: ["Workflow deleted", "Its history remains readable. Publish a workflow under a new name to run it again."],
+  WORKFLOW_DELETED: ["Workflow deleted", "Its history remains readable. Publish a new workflow with the same name to reuse it."],
   WORKFLOW_DELETE_CONFIRMATION: ["Confirm trigger deletion", "Review the associated triggers before deleting the workflow."],
   WORKFLOW_DELETE_CHANGED: ["Workflow triggers changed", "Review the current triggers and confirm deletion again."],
   WORKFLOW_TRIGGERS_ACTIVE: ["Workflow has active triggers", "Pause or delete its active triggers before deleting the workflow."],

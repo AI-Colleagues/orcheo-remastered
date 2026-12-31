@@ -718,8 +718,10 @@ workflow** resolves it (`POST /workflows/resolve`, which reads the workflow's na
 from the source). For an existing workflow, `POST /workflows/{id}/resolve` takes
 the revision it builds on.
 
-Deleting a workflow requires publish access. The service retains the workflow
-row, revisions and runs for inspection and permanently reserves the name.
+Deleting a workflow requires publish access. The service retains revisions and
+runs for inspection. A new publication with base `new` can reuse the name.
+Each publication after deletion starts a new generation. Revisions from an
+earlier generation remain readable and cannot run or be scheduled.
 Deleted workflows are omitted from the default list and can be included with
 `include_deleted=1`. POST `/workflows/{id}/delete-preview` returns the count
 of associated triggers and a signed confirmation. If triggers exist,
@@ -736,8 +738,8 @@ afterward. Foreign schedules block deletion without revealing private details.
 Removal retains only a private scope record for historical runs and events.
 The workspace write lock serializes deletion with publication,
 submission and trigger changes. Deletion is audited; revision and run inspection
-remain available. Publishing, submitting and activating triggers are refused
-after deletion.
+remain available. Submitting or activating triggers for a deleted generation
+is refused. Publishing with base `new` releases the name for a new generation.
 
 Resolve returns a candidate lock, its plan digest and the pins it adds or
 changes. The versioned lock distinguishes candidate and published revision
@@ -1178,7 +1180,7 @@ loopback port in `ORCHEO_PORT`, 5230 by default, which `orcheo serve` binds.
 | `GET /workflows/{id}/revisions/{revision}` | Return source, the stored fixtures with their inputs and the pinned resolution context for offline review, including the IR and safe connection summaries. |
 | `GET /workflows` | List each active workflow with its head revision, revision count, head author and time, step count, write set and most recent run. `include_deleted=1` includes deleted workflows with `deletedAt`. |
 | `GET /workflows/{id}` | Return the workflow head and deletion time, including for deleted workflows. |
-| `DELETE /workflows/{id}` | With publish access, mark the workflow deleted after checking for active triggers and unfinished runs. Preserve history and reserve its name. The `/recipes` aliases support the same operations. |
+| `DELETE /workflows/{id}` | With publish access, mark the workflow deleted after checking for active triggers and unfinished runs. Preserve history and release the name for a new publication. The `/recipes` aliases support the same operations. |
 | `POST /workflows/{id}/revisions/{revision}/preview` | Preview a published revision from its stored source and lock as `orcheo preview` would, with optional inputs. Return the calls with resolved arguments, the write set and the revision's approval, whether it is the workflow head and whether it is currently executable or what blocks it. |
 | `GET /workspace/epoch` | With execute access and verified, unpaused history, return the current restore epoch for creating request keys. |
 | `GET /workspace` | Return the caller's actor and permissions and whether execution is paused and history verified. While history is unverified, only administer access may read it, as a snapshot. |
@@ -3351,7 +3353,7 @@ that introduces it.
 | --- | --- |
 | `STALE_BASE` | A newer revision was published since the base given. |
 | `WORKFLOW_NOT_FOUND` | The workspace has no workflow with that name. |
-| `WORKFLOW_DELETED` | The workflow was deleted and cannot be published or run again. |
+| `WORKFLOW_DELETED` | The workflow generation was deleted and cannot run. Publish with base `new` to reuse its name. |
 | `WORKFLOW_DELETE_CONFIRMATION` | Preview and confirm deletion of associated triggers. |
 | `WORKFLOW_DELETE_CHANGED` | Preview again and confirm the changed trigger set. |
 | `WORKFLOW_TRIGGERS_ACTIVE` | Legacy diagnostic for active triggers. |

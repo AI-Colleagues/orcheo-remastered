@@ -555,6 +555,7 @@ class Triggers:
         POST /runs does."""
         self.service.require_workflow(conn, recipe)
         record = self.service.revision(conn, recipe, revision)
+        self.service.require_current_revision(conn, record)
         plan = record["lock"]["plan"]
         writes = write_set(plan)
         expected = approval_for(

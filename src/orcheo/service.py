@@ -504,7 +504,7 @@ class Service:
 
     def workflow(self, conn, recipe):
         row = conn.execute(
-            "SELECT head, deleted_at FROM recipes WHERE workspace_id=%s AND id=%s",
+            "SELECT head, deleted_at, generation FROM recipes WHERE workspace_id=%s AND id=%s",
             (self.workspace, recipe),
         ).fetchone()
         if not row:
@@ -512,8 +512,10 @@ class Service:
         return row
 
     def require_workflow(self, conn, recipe):
-        if self.workflow(conn, recipe)["deleted_at"] is not None:
+        row = self.workflow(conn, recipe)
+        if row["deleted_at"] is not None:
             raise conflict("WORKFLOW_DELETED")
+        return row
 
     def workflow_status(self, token, recipe):
         with self.storage.transaction() as (conn, _, _):
@@ -693,6 +695,10 @@ class Service:
             (self.workspace, recipe),
         ).fetchone()
         if row and row["deleted_at"] is not None:
+            # A new publication may reuse the name. Historical revisions
+            # remain readable and belong to the previous generation.
+            if base == "new":
+                return
             raise conflict("WORKFLOW_DELETED")
         head = self.head(conn, recipe)
         if base != head:
@@ -1058,10 +1064,15 @@ class Service:
                 if frozen["fingerprint"] != pin["contractFingerprint"]:
                     raise conflict("CONTRACT_PACKAGE_MISMATCH")
             revision = "r_" + new_id()
+            if base == "new":
+                generation = revision
+            else:
+                generation = self.workflow(conn, recipe)["generation"]
             published_lock = self.lock_for(conn, authoritative, base, revision)
             record = {
                 "recipe": recipe,
                 "revision": revision,
+                "generation": generation,
                 "parent": base,
                 "source": source,
                 "lock": published_lock,
@@ -1071,8 +1082,10 @@ class Service:
             }
             if base == "new":
                 conn.execute(
-                    "INSERT INTO recipes(workspace_id,id,head) VALUES (%s,%s,%s)",
-                    (self.workspace, recipe, revision),
+                    "INSERT INTO recipes(workspace_id,id,head,generation) VALUES (%s,%s,%s,%s) "
+                    "ON CONFLICT(workspace_id,id) DO UPDATE SET head=EXCLUDED.head, "
+                    "generation=EXCLUDED.generation, deleted_at=NULL",
+                    (self.workspace, recipe, revision, generation),
                 )
             else:
                 conn.execute(
@@ -1171,8 +1184,13 @@ class Service:
         builds = self.build_map(conn, record, allow_disabled=True)
         self.set_evidence(conn, "fixture", self.evidence_key(record, builds), passed)
 
+    def require_current_revision(self, conn, record):
+        workflow = self.require_workflow(conn, record["recipe"])
+        if record.get("generation") != workflow["generation"]:
+            raise conflict("WORKFLOW_DELETED")
+
     def executable(self, conn, record):
-        self.require_workflow(conn, record["recipe"])
+        self.require_current_revision(conn, record)
         builds = self.build_map(conn, record)
         if not self.evidence(conn, "fixture", self.evidence_key(record, builds)):
             raise conflict("FIXTURE_EVIDENCE_REQUIRED")

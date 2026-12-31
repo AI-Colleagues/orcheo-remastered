@@ -137,6 +137,13 @@ def execution_slot(storage, *, synthetic=False, development=False):
 
 
 def contains_credential(value, credential):
+    """Detect any resolved secret in a tool result, including multi-secret profiles."""
+    if isinstance(credential, dict):
+        return any(contains_credential(value, secret) for secret in credential.values())
+    if credential is None or credential == "":
+        return False
+    if not isinstance(credential, str):
+        raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE")
     if isinstance(value, str):
         return credential in value
     if isinstance(value, dict):

@@ -698,7 +698,7 @@ def test_agent_publishes_runs_and_administers(tmp_path, monkeypatch):
         assert recipe["head"] == revision
         assert [
             item["alias"] for item in data(agent, "list_connections")["connections"]
-        ] == ["browser", "docs", "source"]
+        ] == ["browser", "docs", "filesystem", "inference", "source"]
 
         fresh = {**request, "key": data(agent, "new_request_key")["key"]}
         assert data(agent, "pause_execution")["paused"] is True

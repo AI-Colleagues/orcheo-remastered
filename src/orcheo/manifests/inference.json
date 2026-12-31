@@ -1,0 +1,162 @@
+{
+  "package": "inference",
+  "version": "1.0.0",
+  "tools": {
+    "classify": {
+      "summary": "Score each supplied label for relevance and return ranked selections.",
+      "effect": "write",
+      "arguments": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100000
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "description": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2000
+                }
+              },
+              "required": [
+                "label",
+                "description"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 100
+          },
+          "threshold": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "default": 0.5
+          },
+          "minSelections": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100,
+            "default": 1
+          },
+          "maxSelections": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 5
+          }
+        },
+        "required": [
+          "text",
+          "labels"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "selections": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "label": {
+                  "type": "string"
+                },
+                "score": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "label",
+                "score"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "scores": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "label": {
+                  "type": "string"
+                },
+                "score": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "label",
+                "score"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "provider": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "selections",
+          "scores",
+          "provider"
+        ],
+        "additionalProperties": false
+      },
+      "decoder": "json",
+      "policy": "inference",
+      "upstreamFingerprint": "7e6a97d471364ab5814a4fa2c2a5706807dc4e19034cfb6913fedde359bb11b1",
+      "example": "classify = tool(\"inference.classify\", connection=\"inference\")"
+    },
+    "extract_structured_data": {
+      "summary": "Extract a JSON object matching a supplied strict JSON schema.",
+      "effect": "write",
+      "arguments": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100000
+          },
+          "schema": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "text",
+          "schema"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "additionalProperties": false
+      },
+      "decoder": "json",
+      "policy": "inference",
+      "upstreamFingerprint": "30620969ed6af6ca6423bdd0fe00a490375a6ed6517f08f0c16c0164ee535d72",
+      "example": "extract_structured_data = tool(\"inference.extract_structured_data\", connection=\"inference\")"
+    }
+  }
+}

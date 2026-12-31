@@ -1158,11 +1158,33 @@ ending one of the browser's processes doesn't stop the worker. The
 [Linux browser verification](../project/evidence/browser-linux-2026-12-27.md)
 records a successful isolated cgroup OOM drill.
 
-## Project inference server
+## Built-in filesystem and inference servers
 
-The optional [inference MCP server](inference.md) runs as a local profile.
-The guide covers model selection, credentials, offline compatibility checks
-and enrollment.
+Every workspace includes `filesystem` and `inference` under **Built into
+Orcheo**. They need no server profile, package registration or connection file.
+The worker starts a server only when a run calls it. Both expose write tools
+that require revision-specific approval.
+
+Filesystem writes directly under `/exports` in the workspace's private
+`<ORCHEO_STATE_DIR>/<workspace>.exports` directory. It is created on first use
+by the worker, with mode 0700. The built-in policy allows `.md`, `.txt`, `.json`
+and `.csv`. The process has no network and only its workspace export directory
+is mounted writable. Existing local filesystem connections remain available
+under their existing aliases for custom export directories or policies.
+
+For inference, create an OpenAI API key under **Workspace → Secrets**, then
+choose **Bind secret** on the built-in inference connection in **Connections**.
+The key is passed only to that workspace's server process. The default uses
+Decisions with a Responses fallback for unavailable models or endpoints. See
+the [inference guide](inference.md) for tool limits and data handling.
+
+After upgrading, pause execution and run `orcheo runtime check --json` before
+resuming. The check uses synthetic inference and a disposable export directory.
+Existing local connections keep their aliases. If a local connection already
+uses `filesystem` or `inference`, rename it with `connections apply` to free
+the built-in alias. Refresh and review policy pins when switching workflows to
+the built-in connection, publish replacement revisions, and re-point affected
+triggers. Existing revisions keep their original connection IDs.
 
 ## Scoped event listing adapter
 

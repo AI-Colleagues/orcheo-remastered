@@ -892,10 +892,11 @@ def test_doctor_reports_a_package_that_the_bundled_browser_hides():
             rows = []
             if "FROM packages" in query:
                 rows = [
-                    {"version": shipped, "manifest": {"package": "browser"}},
+                    {"package": "browser", "version": shipped, "manifest": {"package": "browser"}},
                     # The bundled server's own, and a version it doesn't have.
-                    {"version": shipped, "manifest": browser.manifest()},
-                    {"version": "2.0.0", "manifest": {"package": "browser"}},
+                    {"package": "browser", "version": shipped, "manifest": browser.manifest()},
+                    {"package": "browser", "version": "2.0.0", "manifest": {"package": "browser"}},
+                    {"package": "inference", "version": "1.0.0", "manifest": {"package": "inference"}},
                 ]
             # No table of sign-ins, and no connection.
             return SimpleNamespace(
@@ -906,7 +907,8 @@ def test_doctor_reports_a_package_that_the_bundled_browser_hides():
     doctor.check_connections(report, {}, {}, Conn(), "workspace")
     found = [(item["check"], item.get("code")) for item in report.checks]
     assert [item for item in found if item[0].startswith("package ")] == [
-        (f"package browser {shipped}", "PACKAGE_NAME_IN_USE")
+        (f"package browser {shipped}", "PACKAGE_NAME_IN_USE"),
+        ("package inference 1.0.0", "PACKAGE_NAME_IN_USE"),
     ]
 
 
@@ -2676,7 +2678,7 @@ def test_probe_starts_chromium():
 def test_every_workspace_has_it(tmp_path):
     service, connections, _ = environment(tmp_path)
     listed = {item["alias"]: item for item in service.connections(TOKEN)}
-    assert set(listed) == {"browser", "docs", "source"}
+    assert set(listed) == {"browser", "filesystem", "inference", "docs", "source"}
     builtin = listed["browser"]
     assert builtin["kind"] == "builtin"
     assert builtin["id"] == bundled.CONNECTION_ID

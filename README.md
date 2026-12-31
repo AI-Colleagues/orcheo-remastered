@@ -73,9 +73,12 @@ Every workspace includes a `browser` server for reading public web pages. Run
 Both browser tools require revision-specific write approval because requests
 can carry run data to public hosts.
 
-The optional [inference MCP server](deploy/inference.md) provides classification
-and structured extraction through OpenAI. Enroll it as a local connection
-before using it in a workflow.
+Every workspace also includes `filesystem` and `inference` under **Built into
+Orcheo**. Filesystem writes approved text files to a private workspace export
+directory. Inference provides classification and structured extraction through
+OpenAI. An administrator must [bind a workspace secret](deploy/inference.md)
+before inference calls can run. Both servers require revision-specific write
+approval.
 
 ## Web console
 

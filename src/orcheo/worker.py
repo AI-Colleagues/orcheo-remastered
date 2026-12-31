@@ -204,8 +204,11 @@ class LiveExecutor(Executor):
                 session = None
             if session is None:
                 if bundled.is_builtin(binding):
-                    command, env = bundled.launch(synthetic=self.worker.synthetic)
-                    timeout = bundled.TIMEOUT
+                    command, env = bundled.launch_server(
+                        binding, self.service.storage, synthetic=self.worker.synthetic,
+                        credential=local_secret,
+                    )
+                    timeout = bundled.TIMEOUT if binding["package"] == "browser" else 120
                 else:
                     profile = get_profile(self.service.profiles, binding.get("profile"))
                     if not profile:

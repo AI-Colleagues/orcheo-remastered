@@ -3147,11 +3147,35 @@ No live installation or provider certification is implied by the synthetic
 PostgreSQL tests. A dispatched write that loses its reply remains unknown;
 inspect the authoritative listing before retrying.
 
-## Optional inference MCP server
+## Built-in filesystem and inference MCP servers
 
-The project ships an optional stdio server, `orcheo-inference-mcp`, with
-`classify` and `extract_structured_data`. It is installed and enrolled as a
-local server profile. It is not started by default. Private workflow definitions,
+Every workspace has `builtin_filesystem` and `builtin_inference` connections
+under the `filesystem` and `inference` aliases, unless an existing connection
+already owns an alias. Existing connections retain their IDs and can release
+the alias by being renamed. Built-in connections cannot be removed or edited
+through the local connection configuration. Their code and contracts ship with
+the runtime. A runtime check starts each server used by a revision with
+synthetic inputs and a disposable export directory. It records the result for
+the runtime without contacting OpenAI or writing to a workspace export.
+
+The filesystem server writes text directly inside `/exports`. The worker
+mounts only `<ORCHEO_STATE_DIR>/<workspace>.exports` writable, with network
+access disabled. The directory is created privately on first use. The built-in
+policy permits `.md`, `.txt`, `.json` and `.csv`. Writes replace the directory
+entry atomically and never follow a destination symlink. Existing local
+filesystem profiles can retain custom export directories and policies.
+
+The inference connection requires a workspace secret bound by an administrator.
+Only the selected secret is passed to the subprocess as `OPENAI_API_KEY`.
+Binding a different secret changes the policy version and requires impact
+review and refreshed workflow pins. Rotating the same secret preserves the
+binding. The built-in server uses Decisions with a Responses fallback for
+unavailable endpoints or models. Its offline checks use deterministic fixtures.
+
+## Inference tool behavior
+
+The stdio server, `orcheo-inference-mcp`, provides `classify` and
+`extract_structured_data`. It starts only when a run uses it. Private workflow definitions,
 category lists and credentials remain operator owned.
 
 Classification asks one Decisions score question per label using the same
@@ -3317,7 +3341,7 @@ that introduces it.
 | `DESTINATION_DENIED` | The connection's policy doesn't allow the file type. |
 | `REMOTE_CONNECTION_IN_CONSOLE` | `connections apply` can't change a remote connection. |
 | `REMOTE_CONNECTION_REQUIRED` | The operation applies only to a remote connection. |
-| `BUILTIN_CONNECTION` | The bundled browser connection can't be removed. |
+| `BUILTIN_CONNECTION` | A built-in connection can't be removed or edited through local connection configuration. |
 
 ### Local servers
 

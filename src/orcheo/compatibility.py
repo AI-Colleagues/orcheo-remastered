@@ -158,7 +158,8 @@ def runtime_check(
             else binding
             for id, binding in bindings.items()
         }
-        selected[bundled.CONNECTION_ID] = bundled.connection()
+        for name in bundled.SERVERS:
+            selected.setdefault(bundled.connection_id(name), bundled.connection_for(name))
         # Connections to a package that an earlier release let take the
         # bundled server's name. Its tools resolve only by version, so each
         # is tested for the revisions that pin it.
@@ -268,15 +269,19 @@ def runtime_check(
                     break
                 builds[binding["id"]] = service.build_identity(binding)
                 if bundled.is_builtin(binding):
-                    # It has no build to test, but its Chromium is installed
-                    # apart from the runtime, so it is started once.
-                    key = service.browser_key()
+                    name = binding["package"]
+                    key = bundled.server_key(service.runtime, name)
                     keys.append(key)
                     if key not in contract_results:
-                        problem = bundled.probe(synthetic=synthetic)
-                        if problem != "BROWSER_SANDBOX_UNAVAILABLE":
-                            browser = problem
-                        contract_results[key] = browser is None
+                        if name == bundled.NAME:
+                            problem = bundled.probe(synthetic=synthetic)
+                            if problem != "BROWSER_SANDBOX_UNAVAILABLE":
+                                browser = problem
+                            contract_results[key] = browser is None
+                        else:
+                            contract_results[key] = bundled.probe_server(
+                                binding, storage, synthetic=synthetic
+                            )
                     continue
                 key = service.contract_key(binding, step)
                 keys.append(key)

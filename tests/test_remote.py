@@ -2993,7 +2993,9 @@ def test_the_console_signs_in_through_the_api_and_agents_see_remote_tools(tmp_pa
             assert status == 200 and removed["removed"] is True
             status, _, listed = call(port, "GET", "/connections")
             assert status == 200
-            assert [item["kind"] for item in listed] == ["builtin"]
+            assert [(item["alias"], item["kind"]) for item in listed] == [
+                ("browser", "builtin"), ("filesystem", "builtin"), ("inference", "builtin")
+            ]
             scan(service, server, probed, added, started, finished, tools, refreshed, updated, gone, removed)
     finally:
         instance.shutdown()

@@ -910,16 +910,16 @@ def check_connections(report, env, profiles, conn, workspace):
 
     packaged = Catalog().manifests
     for row in conn.execute(
-        "SELECT version, manifest FROM packages WHERE package=%s ORDER BY version",
-        (bundled.NAME,),
+        "SELECT package, version, manifest FROM packages WHERE package=ANY(%s) ORDER BY package,version",
+        (list(bundled.SERVERS),),
     ).fetchall():
-        current = packaged.get((bundled.NAME, row["version"]))
-        if row["version"] in bundled.RESERVED_VERSIONS and row["manifest"] != current:
+        current = packaged.get((row["package"], row["version"]))
+        if bundled.reserved(row["package"], row["version"]) and row["manifest"] != current:
             report.add(
-                f"package {bundled.NAME} {row['version']}",
+                f"package {row['package']} {row['version']}",
                 "warn",
                 "PACKAGE_NAME_IN_USE",
-                "This registered package is ignored: the bundled browser server "
+                "This registered package is ignored: the built-in server "
                 "has its name and version. Register it under another name, add "
                 "a connection to it and publish its workflows again.",
             )
@@ -962,6 +962,19 @@ def check_connections(report, env, profiles, conn, workspace):
                     "the console's Connections page.",
                     remote=record["package"],
                 )
+            continue
+        if bundled.is_builtin(record):
+            secret_id = record.get("secretId")
+            if record["package"] == "inference" and secret_id is not None:
+                found = conn.execute(
+                    "SELECT 1 FROM workspace_secrets WHERE workspace_id=%s AND id=%s "
+                    "AND NOT revoked AND sealed IS NOT NULL", (workspace, secret_id)
+                ).fetchone()
+                if not found:
+                    report.add(name, "fail", "WORKSPACE_SECRET_UNAVAILABLE",
+                               "Bind an active workspace secret to the inference connection.")
+                    continue
+            report.add(name, "pass", builtin=record["package"])
             continue
         if record.get("package") == "github":
             report.add(

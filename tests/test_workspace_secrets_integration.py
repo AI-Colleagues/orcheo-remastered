@@ -68,6 +68,27 @@ def test_invalid_local_profiles_are_rejected_and_legacy_rows_remain_listable(tmp
             service.bind_connection_secret(TOKEN, record["id"], "secret_" + "0" * 32, True)
 
 
+def test_doctor_reports_unreadable_workspace_secrets_separately(tmp_path):
+    from orcheo.doctor import Report, check_credential_key
+
+    service, _, _ = setup(tmp_path)
+    active = api(service, "POST", "/workspace/secrets", {"name": "active", "value": VALUE})["id"]
+    revoked = api(service, "POST", "/workspace/secrets", {"name": "revoked", "value": ROTATED})["id"]
+    api(service, "DELETE", "/workspace/secrets/" + revoked)
+    with service.storage.transaction() as (conn, _, _):
+        report = Report()
+        check_credential_key(report, {"ORCHEO_CREDENTIAL_KEY": Fernet.generate_key()}, conn, service.workspace)
+        check = report.checks[0]
+        assert check["code"] == "CREDENTIAL_KEY_MISMATCH"
+        assert check["detail"]["connections"] == []
+        assert check["detail"]["workspaceSecrets"] == [active]
+        assert "rebind" in check["hint"]
+        assert VALUE not in json.dumps(check) and ROTATED not in json.dumps(check)
+        missing = Report()
+        check_credential_key(missing, {}, conn, service.workspace)
+        assert missing.checks[0]["detail"]["workspaceSecrets"] == 1
+
+
 def test_admin_scoping_encryption_and_binding_validation(tmp_path):
     service, records, _ = setup(tmp_path / "one")
     other, other_records, _ = setup(tmp_path / "two")

@@ -835,7 +835,7 @@ def remote_statuses(conn, workspace):
 
 
 def check_credential_key(report, env, conn, workspace):
-    """ORCHEO_CREDENTIAL_KEY decrypts every stored remote sign-in, and is
+    """ORCHEO_CREDENTIAL_KEY decrypts stored sign-ins and workspace secrets, and is
     kept apart from the payload key."""
     from cryptography.fernet import Fernet, InvalidToken
 
@@ -852,12 +852,13 @@ def check_credential_key(report, env, conn, workspace):
                 "fail",
                 "CREDENTIAL_KEY_REQUIRED",
                 "Set ORCHEO_CREDENTIAL_KEY to the key that encrypted this "
-                "workspace's remote sign-ins. Restore the original key, or "
-                "revoke access at the provider and disconnect affected connections "
-                "before signing in again.",
+                "workspace's sign-ins and secrets. Restore the original key. "
+                "If it is lost, revoke provider access and disconnect affected "
+                "connections, or revoke and recreate workspace secrets and rebind them.",
                 signIns=len(rows),
+                workspaceSecrets=len(secret_rows),
             )
-        return report.skip("credential key", "not set: remote sign-in unavailable")
+        return report.skip("credential key", "not set: sign-ins and workspace secrets unavailable")
     try:
         cipher = Fernet(key)
     except (ValueError, TypeError):
@@ -875,21 +876,28 @@ def check_credential_key(report, env, conn, workspace):
             "CREDENTIAL_KEY_REUSED",
             "Use a credential key of its own, kept apart from the payload key.",
         )
-    unreadable = []
-    for row in rows + [{"connection_id": r["id"], "sealed": r["sealed"]} for r in secret_rows]:
-        try:
-            cipher.decrypt(row["sealed"].encode())
-        except InvalidToken:
-            unreadable.append(row["connection_id"])
-    if unreadable:
+    def unreadable_ids(records, id_field):
+        result = []
+        for row in records:
+            try:
+                cipher.decrypt(row["sealed"].encode())
+            except InvalidToken:
+                result.append(row[id_field])
+        return sorted(result)
+
+    connections = unreadable_ids(rows, "connection_id")
+    secrets = unreadable_ids(secret_rows, "id")
+    if connections or secrets:
         return report.add(
             "credential key",
             "fail",
             "CREDENTIAL_KEY_MISMATCH",
-            "ORCHEO_CREDENTIAL_KEY isn't the key these sign-ins were stored "
-            "with. Restore it from its backup. If it is lost, revoke access "
-            "at the provider, disconnect the affected connections, then sign in again.",
-            connections=sorted(unreadable),
+            "ORCHEO_CREDENTIAL_KEY cannot decrypt these sign-ins or workspace secrets. "
+            "Restore it from backup. If it is lost, revoke provider access and "
+            "disconnect affected connections before signing in again. Revoke and "
+            "recreate affected workspace secrets, then rebind their connections.",
+            connections=connections,
+            workspaceSecrets=secrets,
         )
     return report.add("credential key", "pass", signIns=len(rows), workspaceSecrets=len(secret_rows))
 

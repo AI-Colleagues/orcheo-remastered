@@ -1963,3 +1963,12 @@ Rotation in the console preserves the binding and policy version. Revocation
 blocks new launches and calls. The worker replaces a cached process before
 its next call after rotation. Replace a revoked binding with a new secret to
 recover. Doctor checks each profile and its connection binding separately.
+
+If the credential key is missing or mismatched, restore the original
+ORCHEO_CREDENTIAL_KEY from its secure backup and restart the API and worker.
+If the key is lost, revoke affected remote access at the provider and reconnect
+the remote connections. For affected workspace secrets, revoke the old secrets,
+create replacements from the approved credential source, and bind them to their
+local connections. Review affected policy pins and publish replacements as
+described above before resuming execution. Doctor lists remote connection IDs
+and workspace secret IDs separately.

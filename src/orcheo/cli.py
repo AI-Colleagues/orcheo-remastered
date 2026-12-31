@@ -186,6 +186,16 @@ AI agents can use the same authoring and operating steps as MCP tools:
     approve = sub(servers, "approve", "Test and approve a candidate server build")
     approve.add_argument("profile")
     approve.add_argument("--build", required=True)
+    remove = sub(servers, "remove", "Remove a host-managed local server")
+    remove.add_argument("name", help="Host profile name")
+    remove.add_argument("--workspace", help="Workspace to remove the connection from")
+    remove.add_argument("--connection-id", help="Select a connection if the profile is used more than once")
+    remove.add_argument("--env-file", help="Service environment file for direct host access")
+    remove.add_argument("--development", action="store_true", help=argparse.SUPPRESS)
+    remove.add_argument("--keep-profile", action="store_true", help="Keep the host profile for other workspaces")
+    remove.add_argument("--dry-run", action="store_true", help="Preview removal and affected revisions")
+    remove.add_argument("--accept-impact", help="Impact digest from the preview")
+    remove.add_argument("--yes", action="store_true", help="Confirm removal without prompting")
     add = sub(servers, "add", "Discover, review and register a host stdio server")
     add.add_argument("name")
     add.add_argument("--artifact", action="append", default=[],
@@ -197,8 +207,7 @@ AI agents can use the same authoring and operating steps as MCP tools:
     add.add_argument("--credential-env", help="Environment variable used by the server for its secret")
     add.add_argument("--secret-id", help="Existing workspace secret ID")
     add.add_argument("--worker-unit", help="Systemd worker unit to stop and start for verification")
-    add.add_argument("--development", action="store_true",
-                     help="Discover without Linux confinement")
+    add.add_argument("--development", action="store_true", help=argparse.SUPPRESS)
     add.add_argument("--install", action="store_true",
                      help="Approve running the source definition's installation command if needed")
     add.add_argument("--trust-definition", action="store_true",
@@ -592,6 +601,10 @@ def command(args):
             0 if result["contractTestsPassed"] and not result["blocked"] else 3,
         )
     if name == "servers":
+        if args.operation == "remove":
+            from .server_registration import remove_server
+
+            return remove_server(args), [], 0
         if args.operation == "add":
             from .server_registration import add_server
 
@@ -758,10 +771,14 @@ def main():
     argv = [arg for arg in raw if arg != "--json"]
     try:
         args = parser().parse_args(argv)
-        if args.command == "servers" and args.operation == "add":
-            from .profile_store import configure_registration_environment
+        if args.command == "servers" and args.operation == "remove":
+            from .server_registration import load_host_environment
 
-            configure_registration_environment()
+            load_host_environment(args)
+        if args.command == "servers" and args.operation == "add":
+            from .server_registration import configure_add_environment
+
+            configure_add_environment(args)
             args.server_command = server_command
         if args.command == "mcp":
             # The protocol owns stdout, so no result envelope follows.

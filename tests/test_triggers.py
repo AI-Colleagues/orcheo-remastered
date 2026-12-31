@@ -1136,7 +1136,7 @@ def test_a_trigger_pauses_when_its_connection_is_removed(tmp_path):
     clock = service.triggers.clock = Clock("2026-12-21T08:00:00+00:00")
     trigger = schedule(service, published, reviewed, cron="* * * * *")
     source = service.connections(TOKEN)[-1]
-    preview = service.remotes.remove(TOKEN, source["id"], dry_run=True)
+    preview = service.remotes.remove(TOKEN, source["id"], dry_run=True, host_local=True)
     assert preview["triggers"] == [
         {
             "id": trigger["id"],
@@ -1146,7 +1146,7 @@ def test_a_trigger_pauses_when_its_connection_is_removed(tmp_path):
             "state": "active",
         }
     ]
-    service.remotes.remove(TOKEN, source["id"], accept=preview["impactDigest"])
+    service.remotes.remove(TOKEN, source["id"], accept=preview["impactDigest"], host_local=True)
     clock.moment = at("2026-12-21T08:01:00+00:00")
     [firing] = service.triggers.fire_due(clock.moment)
     assert (firing["outcome"], firing["code"]) == ("refused", "CONNECTION_REMOVED")

@@ -232,7 +232,7 @@ export function mount(root, ctx) {
         button("Tools", { size: "sm", onClick: () => replace(tools,
         links.length ? h("ul", null, allowed.map((tool) => h("li", null, h("a", { href: href.tool(tool) }, h("code", null, tool)))))
           : h("p", { class: "hint" }, "No tools listed.")) })],
-      more: admin && connection.kind !== "builtin" ? [["Remove", () => remove(connection), "danger"]] : [],
+      more: [],
       after: tools,
     });
   }
@@ -471,7 +471,6 @@ export function mount(root, ctx) {
                 h("ul", null, preview.triggers.map((item) => h("li", null, `${item.kind} trigger on `, h("code", null, `${item.recipe}@${item.revision.slice(0, 8)}`)))),
               )
             : null,
-          remote ? null : h("p", null, "Then delete its entry from the connections file, or the next ", h("code", null, "orcheo connections apply"), " is refused."),
         ),
         confirmLabel: "Remove",
         tone: "danger",

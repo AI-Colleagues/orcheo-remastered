@@ -396,6 +396,195 @@ def save_profile(path, name, profile):
                 os.unlink(temporary)
 
 
+def development_host_directory():
+    """Find a checkout with a development registry and environment file."""
+    for root in (Path.cwd(), Path(__file__).resolve().parents[2]):
+        if (root / ".orcheo-dev" / "profiles.json").is_file() and (root / ".env").is_file():
+            return root
+    return None
+
+
+def configure_add_environment(args):
+    """Select development discovery only for a local development checkout."""
+    from urllib.parse import urlsplit
+
+    from .cli import api_url
+    from .profile_store import configure_registration_environment
+
+    root = None
+    if not any(os.environ.get(key) for key in ("ORCHEO_DSN", "ORCHEO_PROFILES", "ORCHEO_URL")):
+        root = development_host_directory()
+    configure_registration_environment()
+    if (root and os.environ.get("ORCHEO_PROFILES")
+            and Path(os.environ["ORCHEO_PROFILES"]).resolve() == (root / ".orcheo-dev" / "profiles.json").resolve()
+            and urlsplit(api_url()).hostname in ("localhost", "127.0.0.1", "::1")):
+        args.development = True
+
+
+def load_host_environment(args):
+    """Load service settings for direct host administration without executing shell code."""
+    import shlex
+
+    root = None
+    if not args.env_file and (args.development or not any(
+        os.environ.get(key) for key in ("ORCHEO_DSN", "ORCHEO_PROFILES")
+    )):
+        root = development_host_directory()
+    if root:
+        args.development = True
+    path = Path(args.env_file) if args.env_file else (root / ".env" if root else None)
+    if path:
+        allowed = {"PGPASSWORD", "PGPASSFILE", "ORCHEO_DSN", "ORCHEO_STATE_DIR", "ORCHEO_PAYLOAD_KEY",
+                   "ORCHEO_CREDENTIAL_KEY", "ORCHEO_PROFILES", "ORCHEO_TOKEN",
+                   "ORCHEO_WORKSPACE", "ORCHEO_SHARED_WORKSPACES", "ORCHEO_PUBLIC_URL"}
+        try:
+            for line in path.read_text().splitlines():
+                line = line.strip()
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                key, sep, value = line.partition("=")
+                key = key.strip()
+                if sep and key in allowed and key not in os.environ:
+                    parts = shlex.split(value, comments=True, posix=True)
+                    if len(parts) > 1:
+                        fail("Invalid host environment file")
+                    os.environ[key] = parts[0] if parts else ""
+        except (OSError, ValueError):
+            fail("Cannot read host environment file")
+    if not os.environ.get("ORCHEO_PROFILES"):
+        if root:
+            os.environ["ORCHEO_PROFILES"] = str(root / ".orcheo-dev" / "profiles.json")
+        else:
+            production = Path("/etc/orcheo/profiles.toml")
+            if production.is_file():
+                os.environ["ORCHEO_PROFILES"] = str(production)
+
+
+def without_profile(path, name):
+    """Produce a verified edit, preserving unrelated TOML sections and comments."""
+    original = path.read_bytes()
+    if path.suffix != ".toml":
+        config = parse_json(original)
+        config["profiles"].pop(name)
+        return (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode()
+    config = tomllib.loads(original.decode())
+    del config["profiles"][name]
+    lines = original.decode().splitlines(keepends=True)
+    kept, dropping = [], False
+    for line in lines:
+        if line.lstrip().startswith("["):
+            try:
+                header = tomllib.loads(line)
+            except ValueError:
+                header = {}
+            if header:
+                dropping = name in header.get("profiles", {}) if isinstance(header.get("profiles"), dict) else False
+        if not dropping:
+            kept.append(line)
+    data = "".join(kept).encode()
+    try:
+        parsed = tomllib.loads(data.decode())
+        parsed.setdefault("profiles", {})
+        if parsed != config:
+            fail("Cannot safely edit this TOML layout; use --keep-profile and edit it on the host")
+    except ValueError:
+        fail("Cannot safely edit this TOML layout; use --keep-profile and edit it on the host")
+    return data
+
+
+def replace_profile_file(path, data):
+    stat = path.stat()
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+            temporary = out.name
+            info = os.fstat(out.fileno())
+            if (info.st_uid, info.st_gid) != (stat.st_uid, stat.st_gid):
+                os.fchown(out.fileno(), stat.st_uid, stat.st_gid)
+            os.fchmod(out.fileno(), stat.st_mode & 0o777)
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary:
+            os.unlink(temporary)
+
+
+def remove_server(args):
+    """Remove a local connection from the selected workspace and its host profile."""
+    from .cli import local_service
+    from .workspaces import valid_id
+
+    if not re.fullmatch(r"[a-z][a-z0-9_-]*", args.name) or bundled.reserved(args.name):
+        fail("Choose a non-builtin host profile")
+    configured = os.environ.get("ORCHEO_PROFILES")
+    token = os.environ.get("ORCHEO_TOKEN")
+    if not configured or not token:
+        fail("Set ORCHEO_PROFILES and an administrator ORCHEO_TOKEN")
+    path = Path(configured).resolve()
+    workspace = args.workspace or os.environ.get("ORCHEO_WORKSPACE", "default")
+    if not valid_id(workspace):
+        fail("Invalid workspace")
+    service = local_service(workspace, development=args.development)
+    # The registry lock coordinates with servers add. Workspace API requests
+    # cannot invoke the host-only removal path.
+    with open(str(path) + ".lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.name not in read_profiles(path):
+            fail("Host profile does not exist")
+        with service.storage.connect() as conn:
+            service.authorize(conn, token, "administer")
+            rows = conn.execute(
+                "SELECT workspace_id,id FROM connections WHERE record->>'profile'=%s "
+                "AND NOT COALESCE((record->>'removed')::boolean,false) "
+                "AND COALESCE(record->>'kind','local')='local' ORDER BY workspace_id,id",
+                (args.name,),
+            ).fetchall()
+        selected = [r for r in rows if r["workspace_id"] == workspace
+                    and (not args.connection_id or r["id"] == args.connection_id)]
+        if len(selected) > 1 or (args.connection_id and not selected):
+            fail("Select one matching connection with --connection-id")
+        connection = selected[0]["id"] if selected else None
+        if not connection and args.keep_profile:
+            fail("No matching connection in the selected workspace")
+        others = [r for r in rows if not (r["workspace_id"] == workspace and r["id"] == connection)]
+        if others and not args.keep_profile:
+            fail("Other connections use this profile; remove them first or use --keep-profile")
+        data = None if args.keep_profile else without_profile(path, args.name)
+        preview = service.remotes.remove(token, connection, dry_run=True, host_local=True) if connection else {}
+        result = {"profile": args.name, "workspace": workspace, "connectionId": connection,
+                  "removeProfile": not args.keep_profile, **preview}
+        if args.dry_run:
+            return result
+        if preview.get("blocked") and args.accept_impact != preview["impactDigest"]:
+            if args.yes or not sys.stdin.isatty():
+                raise Diagnostic("IMPACT_ACCEPTANCE_REQUIRED", exit_code=3, **preview)
+        if not args.yes:
+            sys.stderr.write(json.dumps(result, indent=2) + "\n")
+            if not sys.stdin.isatty() or ask("Remove this local server? [y/N]:").lower() != "y":
+                raise Diagnostic("REGISTRATION_CANCELLED", exit_code=1)
+        if connection:
+            service.remotes.remove(token, connection, accept=preview["impactDigest"], host_local=True)
+        if data is not None:
+            try:
+                # Check again after removal in case another workspace registered it.
+                with service.storage.connect() as conn:
+                    used = conn.execute(
+                        "SELECT 1 FROM connections WHERE record->>'profile'=%s "
+                        "AND NOT COALESCE((record->>'removed')::boolean,false) LIMIT 1", (args.name,)
+                    ).fetchone()
+                if used:
+                    fail("Profile is still in use")
+                replace_profile_file(path, data)
+            except (OSError, Diagnostic):
+                raise Diagnostic("SERVER_REGISTRATION_INCOMPLETE", exit_code=3,
+                                 stage="remove profile", profile=args.name,
+                                 profileFile=str(path)) from None
+        return {**result, "removed": True, "restartServices": data is not None}
+
+
 def add_server(args, api):
     if not re.fullmatch(r"[a-z][a-z0-9_-]*", args.name) or bundled.reserved(args.name) or args.name == "github":
         fail("Choose an unused package name")
@@ -414,6 +603,8 @@ def add_server(args, api):
     definition_path = getattr(args, "source_definition", None) or server_definition.locate(absolute_command(args.server_command))
     trust_definition(args, definition_path)
     profile = make_profile(args)
+    if args.development:
+        sys.stderr.write("Development discovery runs the server on the host without Linux confinement.\n")
     tools = discover(profile, args.development)
     if not tools:
         fail("Server listed no tools")

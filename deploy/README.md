@@ -839,7 +839,38 @@ executable in `.venv/bin`, it also checks the project root. If no definition
 exists, registration uses the command and discovered tools directly. The
 development CLI finds the launcher's private profile file and reads the
 checkout's `.env` for API settings when `ORCHEO_PROFILES` is unset.
-Production uses the configured service profile file.
+For a local development checkout, `servers add` automatically uses development
+discovery when the registry and `.env` are present and the API is on loopback.
+This runs the server on the host without Linux confinement. Production uses
+the configured service profile file and confined discovery.
+
+### Remove a local server
+
+Run the host command with the service environment and an administrator
+token. For a development checkout, use
+
+```sh
+orcheo servers remove gathereasy --dry-run
+orcheo servers remove gathereasy
+```
+
+The command detects the checkout's `.orcheo-dev/profiles.json` and loads its
+`.env` when no host configuration is set in the environment.
+
+In production, pass `--env-file /path/to/service.env` or export the service's
+`ORCHEO_DSN`, `ORCHEO_STATE_DIR`, `ORCHEO_PAYLOAD_KEY` and
+`ORCHEO_PROFILES` alongside `ORCHEO_TOKEN`. Use `--workspace ID` to select
+a workspace. Review affected revisions and triggers at the prompt. For
+unattended removal, supply `--yes` and the preview's `--accept-impact` digest
+when revisions are affected.
+
+The command removes the workspace connection and its host profile. If other
+connections use the profile, remove them first with `--keep-profile`, then
+remove the final connection without it. Restart the API, worker and scheduler
+after deleting the profile to clear cached profiles. The source checkout,
+virtual environment, package history and run history remain. Workspace users
+cannot remove local servers from the console or API. Built-in servers cannot
+be removed.
 
 A server can provide a definition such as
 
@@ -1060,8 +1091,9 @@ required upstream tools have a true read-only hint and the required schema.
    new revision and review its inputs and new write approval. Re-pointing
    resumes a paused trigger and makes the caller its owner, so keep workspace
    execution paused until the migration is reviewed. Resume execution when safe.
-   Remove the old local connection after reviewing its impact, and remove
-   the retired profile and credential reference from the operator's configuration.
+   Have the host administrator remove the old local connection and profile
+   with `orcheo servers remove` after reviewing the impact. Remove the retired
+   credential reference from the operator's configuration.
    Old revisions and run records remain readable.
 
 The former local profile used `GITHUB_PERSONAL_ACCESS_TOKEN` and
@@ -1382,11 +1414,12 @@ run the check again.
 
 The name `browser` is now Orcheo's. A connection of yours that already has the
 alias keeps it, and workflows can't call the bundled server while it does. To
-free the name, rename a remote connection in the console, or remove a local
-one. Workflows then reach a renamed connection by naming its new alias with
+free the name, rename a remote connection in the console, or have a host
+administrator remove a local one. Workflows then reach a renamed connection by naming its new alias with
 `connection=`. If its package is `browser` too, `orcheo nodes search` and
 offline validation list Orcheo's tools under that package and not the
-connection's own; remove it and add it again to give it another package name.
+connection's own. Have a host administrator remove it and add it again to give
+it another package name.
 
 Existing local connections retain their registered contracts even when the
 version matches a bundled one. `orcheo doctor` warns with
@@ -1767,8 +1800,9 @@ prepared before the connection was re-enabled.
 Disabling a tool, disabling the connection or disconnecting it blocks the
 published revisions that use it, and asks you to accept that first.
 
-**Remove** takes a connection out of the workspace for good, whether it's
-remote or local. It is always allowed and can't be undone. First it lists the
+**Remove** takes a remote connection out of the workspace for good. Local
+servers are removed by host administrators using `orcheo servers remove`.
+Removal can't be undone. First it lists the
 published revisions that will never run again and the triggers on them, which
 pause when they next fire. It then deletes the connection's sign-in or token,
 after revoking a sign-in at the provider, and frees its alias and package

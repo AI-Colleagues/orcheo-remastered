@@ -46,6 +46,21 @@ def test_cards_share_summary_and_disclose_full_values(tmp_path):
     }
 
 
+def test_local_servers_have_no_remove_action(tmp_path):
+    result = run_page(tmp_path, SETUP + """
+      api.connections = async () => [local, builtin, remote];
+      dom.mount(page);
+      await dom.settle();
+      const localActions = dom.all((n) => n.getAttribute("aria-label") === "More actions for files");
+      const builtinActions = dom.all((n) => n.getAttribute("aria-label") === "More actions for browser");
+      const remoteActions = byLabel("More actions for tracker");
+      remoteActions.click();
+      report({ localActions: localActions.length, builtinActions: builtinActions.length,
+        remoteRemove: dom.buttons("Remove").length });
+    """)
+    assert result == {"localActions": 0, "builtinActions": 0, "remoteRemove": 1}
+
+
 def test_menu_is_keyboard_disclosable_and_remove_reviews_impact(tmp_path):
     result = run_page(tmp_path, SETUP + """
       const calls = [];

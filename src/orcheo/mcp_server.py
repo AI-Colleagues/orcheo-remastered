@@ -210,6 +210,7 @@ HINTS = {
     "BROWSER_NOT_INSTALLED": "Ask the operator to run orcheo browser install on the service host, then run again.",
     "BROWSER_START_FAILED": "Chromium can't be started on the service host. Ask the operator to run orcheo doctor there and fix what it says of the browser, then run again.",
     "BUILTIN_CONNECTION": "This connection ships with Orcheo and can't be removed or renamed.",
+    "LOCAL_CONNECTION_HOST_MANAGED": "Ask a host administrator to remove the local server with orcheo servers remove.",
     "CONNECTION_REMOVED": "A connection this revision uses was removed, for good. Resolve again with refresh_steps against a current connection from list_connections, then review and publish a new revision.",
     "MAIL_APPROVAL_INVALID": "Preview the exact mailbox request and review its recipients again.",
     "MAIL_REQUEST_CONFLICT": "Retry with the original arguments or use a new key for a new request.",

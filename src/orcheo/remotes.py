@@ -2181,8 +2181,8 @@ class Remotes:
             if (row["record"]["recipe"], row["record"]["revision"]) in revisions
         ]
 
-    def remove(self, token, connection_id, dry_run=False, accept=None, *, remote_only=False):
-        """Take a connection, remote or local, out of the workspace for good:
+    def remove(self, token, connection_id, dry_run=False, accept=None, *, remote_only=False, host_local=False):
+        """Take a remote connection or host-authorized local connection out for good:
         free its alias and package name and delete its sign-in. Its record
         stays, so revisions and runs that name it can still be read, but no
         revision pinned to it runs again. The record is changed first, so
@@ -2195,10 +2195,12 @@ class Remotes:
             record = self.service.connection(conn, connection_id)
             if remote_only and not is_remote(record):
                 raise conflict("REMOTE_CONNECTION_REQUIRED")
-            if not is_remote(record):
-                self.person(token)
             if bundled.is_builtin(record):
                 raise conflict("BUILTIN_CONNECTION", connection=connection_id)
+            if not is_remote(record) and not host_local:
+                raise conflict("LOCAL_CONNECTION_HOST_MANAGED", connection=connection_id)
+            if not is_remote(record):
+                self.person(token)
             removed = record.get("removed")
             if removed and not self.holds_sign_in(conn, connection_id):
                 raise conflict("CONNECTION_REMOVED", connection=connection_id)

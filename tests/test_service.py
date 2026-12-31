@@ -1537,9 +1537,13 @@ def test_a_removed_local_connection_stays_out_of_checks_and_the_file(tmp_path):
     published = publish(service)
     compatibility(service)
     source = connections[0]
-    preview = service.remotes.remove(TOKEN, source["id"], dry_run=True)
+    with pytest.raises(Diagnostic, match="LOCAL_CONNECTION_HOST_MANAGED"):
+        service.remotes.remove(TOKEN, source["id"], dry_run=True)
+    with pytest.raises(Diagnostic, match="LOCAL_CONNECTION_HOST_MANAGED"):
+        service.remotes.remove(TOKEN, source["id"])
+    preview = service.remotes.remove(TOKEN, source["id"], dry_run=True, host_local=True)
     assert [item["revision"] for item in preview["blocked"]] == [published["revision"]]
-    service.remotes.remove(TOKEN, source["id"], accept=preview["impactDigest"])
+    service.remotes.remove(TOKEN, source["id"], accept=preview["impactDigest"], host_local=True)
     assert [item["alias"] for item in service.connections(TOKEN)] == [
         "browser", "docs", "filesystem", "inference"
     ]
@@ -1560,3 +1564,27 @@ def test_a_removed_local_connection_stays_out_of_checks_and_the_file(tmp_path):
         record = service.revision(conn, RECIPE, published["revision"])
         with pytest.raises(Diagnostic, match="CONNECTION_REMOVED"):
             service.executable(conn, record)
+
+
+def test_host_removes_profile_and_connection(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from orcheo.server_registration import remove_server
+
+    service, connections, _ = environment(tmp_path)
+    profile_file = tmp_path / "profiles.json"
+    profile_file.write_text(json.dumps({"profiles": service.profiles}))
+    monkeypatch.setenv("ORCHEO_PROFILES", str(profile_file))
+    monkeypatch.setenv("ORCHEO_TOKEN", TOKEN)
+    monkeypatch.setattr("orcheo.cli.local_service", lambda *a, **kw: service)
+    args = SimpleNamespace(name="sample", workspace=service.workspace, connection_id=None,
+                           keep_profile=False, development=True, dry_run=True, yes=True,
+                           accept_impact=None)
+    preview = remove_server(args)
+    assert preview["connectionId"] == connections[0]["id"]
+    assert "sample" in json.loads(profile_file.read_text())["profiles"]
+    args.dry_run = False
+    result = remove_server(args)
+    assert result["removed"] and result["restartServices"]
+    assert "sample" not in json.loads(profile_file.read_text())["profiles"]
+    assert "sample" not in [item["package"] for item in service.connections(TOKEN)]

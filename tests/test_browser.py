@@ -2727,7 +2727,7 @@ def test_a_connection_that_already_had_the_alias_keeps_it(tmp_path):
     listed = {item["alias"]: item for item in service.connections(TOKEN)}
     assert listed["browser"]["id"] == connections[0]["id"]
     # Removing it gives the name back.
-    service.remotes.remove(TOKEN, connections[0]["id"])
+    service.remotes.remove(TOKEN, connections[0]["id"], host_local=True)
     listed = {item["alias"]: item for item in service.connections(TOKEN)}
     assert listed["browser"]["id"] == bundled.CONNECTION_ID
 

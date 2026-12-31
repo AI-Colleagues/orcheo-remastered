@@ -1493,7 +1493,7 @@ local connections.
 | --- | --- | --- |
 | Change connections | `orcheo connections apply connections.toml --dry-run` | Create connections, change secret handles, retarget aliases, enable or disable connections and issue policy versions from a reviewed file that holds no secrets. The dry run lists each change and the workflow heads and revisions it would block, with an impact digest. Applying a change that blocks anything requires `--accept-impact` with that digest, and the service rejects it if the impact has changed since. |
 | Manage remote connections | Console Connections page or MCP | Add, refresh, rename, enable, disable or disconnect a remote connection. Sign in or replace its access token in the console. Changes that block revisions require the impact digest. Refreshing the tool list changes no pin. `connections apply` can also declare remote connections without credentials, which then need sign-in in the console: an entry with `kind = "remote"`, a new connection ID, an unused alias and package name, `url`, `auth` (`oauth`, or `token` for a static token), `enabled` and optionally `disabledTools`. Applying it contacts no server, so the connection lists no tools until someone signs in or enters its token there. An entry that matches an existing remote connection changes nothing, and any other entry for one is refused with `REMOTE_CONNECTION_IN_CONSOLE`. |
-| Remove a connection | Console Connections page or MCP for remote connections | Take a remote or local connection out of the workspace for good, as [removing a connection](#removing-a-connection) describes. The request must accept the impact on published revisions and triggers. |
+| Remove a connection | Console or MCP for remote connections, host CLI for local connections | Take a connection out of the workspace for good, as [removing a connection](#removing-a-connection) describes. The request must accept the impact on published revisions and triggers. |
 | Approve a server build | `orcheo servers approve <profile> --build <digest>` | The digest must be the one the profiles the API read when it started produce, or the approval is refused with `SERVER_BUILD_MISMATCH`, or with `SERVER_PROFILE_MISSING` for a profile it lacks. Requires passing package contract tests with the active runtime against the candidate build and, for a profile that verifies once per process, a recorded fixed-list finding for that build. Rerun affected revisions' stored fixtures and report any that would be blocked before activation. |
 | Check a runtime | `orcheo runtime check` | Run from a candidate installation. Reruns stored fixtures and package contract tests with its runtime and the selected server builds, starts the [bundled browser server](#the-bundled-browser-server) where a revision uses it, records passing evidence for that combination and lists the revisions that would be blocked. |
 | Pause or resume execution | `orcheo workspace pause`, `orcheo workspace resume` | Pause closes dispatch under the send lock and remains set across restarts. The worker keeps running while paused, without claiming runs or recovering interrupted ones, and resumes claiming when execution resumes, so neither operation needs a restart. Unverified history still stops the worker. Resuming requires the database's history head to match the external state exactly, with no pending transaction. |
@@ -1519,8 +1519,16 @@ report pending. The private subject and credentials are never projected.
 
 #### Removing a connection
 
-Disabling or disconnecting a connection can be undone. Removing it can't, and
-nothing prevents it, so it is always preceded by a warning: published
+Workspace administrators can remove remote connections. Local connections are
+host-managed and the workspace API rejects their removal, including previews.
+Host administrators use `orcheo servers remove NAME` with direct service
+configuration and an administrator token. Built-in connections cannot be
+removed. The host command previews the impact and removes the host profile
+when no other live connections reference it. `--keep-profile` removes only the
+selected workspace connection. Restart services after deleting a profile to
+discard their startup snapshots. Server source and historical records remain.
+
+Removing a connection is irreversible and is preceded by a warning: published
 revisions that pin the connection stop working, and nothing brings them back.
 `POST /connections/{connection}/remove` previews with `dryRun`, returning the
 blocked revisions, the triggers on them and an impact digest, and applies with
@@ -3403,6 +3411,10 @@ discover a stdio server, review its tools and contract cases, and generate its
 profile, manifest and connection. The command uses the existing package and
 connection APIs and the paused runtime check. The console prepares this host
 command for copying. It never launches host commands through the API.
+With no explicit host configuration, a checkout with the development registry
+and `.env` selects development discovery for a loopback API. The CLI warns
+that discovery runs without Linux confinement. Other configurations retain
+confined discovery by default.
 Running services load new profile names from the trusted host file on first
 use and retain their startup or first use snapshot for existing names until
 restart. Registration preserves recovery files beside the profile file.
@@ -3449,6 +3461,7 @@ workspace status.
 | `REMOTE_CONNECTION_IN_CONSOLE` | `connections apply` can't change a remote connection. |
 | `REMOTE_CONNECTION_REQUIRED` | The operation applies only to a remote connection. |
 | `BUILTIN_CONNECTION` | A built-in connection can't be removed or edited through local connection configuration. |
+| `LOCAL_CONNECTION_HOST_MANAGED` | Remove a local server through the host CLI. Workspace requests cannot remove it. |
 
 ### Local servers
 
@@ -3579,7 +3592,7 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | `PUBLIC_URL_REQUIRED` | OAuth needs `ORCHEO_PUBLIC_URL`. |
 | `CREDENTIAL_KEY_REQUIRED` | Storing or reading a sign-in needs `ORCHEO_CREDENTIAL_KEY`. |
 | `CREDENTIAL_KEY_MISMATCH` | The credential key isn't the one the sign-ins were stored with. |
-| `REMOTE_REQUIRES_CONSOLE` | Sign-in, token entry or removal of a local connection requires a person. |
+| `REMOTE_REQUIRES_CONSOLE` | Sign-in or token entry requires a person. |
 
 ### Tool sessions and calls
 

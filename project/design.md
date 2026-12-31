@@ -3122,8 +3122,13 @@ Extraction uses Responses with tools disabled and storage disabled in the
 request. It accepts a bounded subset of strict JSON Schema. The root must
 be an object without `anyOf`. Nested `anyOf` is supported. Objects must
 declare all properties as required and disallow additional properties.
-Returned data is validated locally. HTTP URLs in extracted values must appear
-verbatim in the source text. The server does not fetch or rehost images.
+Returned data is validated locally. HTTP and HTTPS URLs anywhere in extracted
+JSON strings, including Markdown and nested fields, must occur in the source.
+The URL scanner retains balanced brackets and ignores trailing sentence
+punctuation. It compares the resulting URL text exactly, without normalizing
+hosts, paths or query strings. It is a lexical check and does not validate
+other schemes or the contents of linked resources. The server does not fetch
+or rehost images.
 Provider errors and refusals produce fixed tool errors without source text,
 credentials or provider response bodies.
 

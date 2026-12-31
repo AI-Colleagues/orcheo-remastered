@@ -277,18 +277,53 @@ def fixture_value(schema):
             "boolean": False, "null": None}[kind]
 
 
+URL_START = re.compile(r"https?://", re.IGNORECASE)
+URL_DELIMITERS = frozenset('<>"\'`')
+URL_BRACKETS = {"(": ")", "[": "]", "{": "}"}
+
+
+def source_urls(text):
+    """Find HTTP URLs in prose or Markdown, retaining balanced URL brackets."""
+    pos = 0
+    while match := URL_START.search(text, pos):
+        end = match.end()
+        closing = []
+        while end < len(text):
+            char = text[end]
+            if char.isspace() or char in URL_DELIMITERS or ord(char) < 32:
+                break
+            if char in URL_BRACKETS:
+                closing.append(URL_BRACKETS[char])
+            elif char in ")]}":
+                if not closing or char != closing[-1]:
+                    break
+                closing.pop()
+            end += 1
+        # Sentence punctuation is ambiguous at the end of a URL. Ignore it
+        # consistently in source and output, while keeping internal punctuation.
+        url = text[match.start():end].rstrip(".,;:!?")
+        if len(url) > match.end() - match.start():
+            yield url
+        pos = max(end, match.end())
+
+
 def check_source_urls(value, source):
-    """Do not accept rewritten or invented URLs in extracted data."""
-    if isinstance(value, dict):
-        for item in value.values():
-            check_source_urls(item, source)
-    elif isinstance(value, list):
-        for item in value:
-            check_source_urls(item, source)
-    elif isinstance(value, str) and value.lower().startswith(("https://", "http://")):
-        urls = re.findall(r"https?://[^\s<>\x22\x27]+", source, flags=re.IGNORECASE)
-        if not any(value == url or value == url.rstrip(".,;:!?)]}") for url in urls):
-            raise InferenceError("PROVIDER_RESPONSE_INVALID")
+    """Require HTTP URLs anywhere in extracted JSON strings to occur in source."""
+    allowed = set(source_urls(source))
+
+    def check(item):
+        if isinstance(item, dict):
+            for key, child in item.items():
+                check(key)
+                check(child)
+        elif isinstance(item, list):
+            for child in item:
+                check(child)
+        elif isinstance(item, str):
+            if any(url not in allowed for url in source_urls(item)):
+                raise InferenceError("PROVIDER_RESPONSE_INVALID")
+
+    check(value)
 
 
 class Inference:

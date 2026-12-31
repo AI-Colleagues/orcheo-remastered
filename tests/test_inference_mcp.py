@@ -191,6 +191,42 @@ def test_extraction_preserves_source_url_and_disables_tools():
     assert body["text"]["format"]["schema"] == SCHEMA
 
 
+@pytest.mark.parametrize("value", [
+    "https://example.org/a_(b).png?size=large",
+    "See https://example.org/a_(b).png?size=large.",
+    "![image](https://example.org/a_(b).png?size=large)",
+    "<https://example.org/a_(b).png?size=large>",
+    {"nested": ["https://[::1]/image.png", "![x](https://example.org/other)"]},
+])
+def test_extraction_accepts_urls_in_source_including_embedded(value):
+    source = ("Image [link](https://example.org/a_(b).png?size=large). "
+              "Other <https://[::1]/image.png> and https://example.org/other, done.")
+    inf.check_source_urls(value, source)
+
+
+@pytest.mark.parametrize("value", [
+    "https://invented.example/a.png",
+    "![image](https://invented.example/a.png)",
+    "Read https://example.org/original and https://invented.example/a.png.",
+    {"nested": ["![image](https://invented.example/a.png)"]},
+    {"https://invented.example/a.png": "value"},
+    "https://example.org/original?changed=1",
+    "https://example.org/orig",
+])
+def test_extraction_rejects_urls_absent_from_source(value):
+    with pytest.raises(inf.InferenceError, match="PROVIDER_RESPONSE_INVALID"):
+        inf.check_source_urls(value, "Original https://example.org/original.")
+
+
+def test_extraction_rejects_invented_markdown_url_without_fetching():
+    api = FakeAPI([response({"title": "![image](https://invented.example/a.png)", "image": None})])
+    with pytest.raises(inf.InferenceError, match="PROVIDER_RESPONSE_INVALID"):
+        engine(api).call("extract_structured_data", {
+            "text": "Original https://example.org/original.", "schema": SCHEMA,
+        })
+    assert [endpoint for endpoint, _ in api.calls] == ["responses"]
+
+
 @pytest.mark.parametrize(("reply", "code"), [
     ({"status": "incomplete", "output": []}, "PROVIDER_RESPONSE_INCOMPLETE"),
     ({"status": "completed"}, "PROVIDER_RESPONSE_INVALID"),

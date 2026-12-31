@@ -21,8 +21,12 @@ supported. Supported schema fields are
 `enum`, `anyOf`, `description` and `title`. Every object must require all
 its properties and set `additionalProperties` to false. Use nullable types
 for optional values. References and other schema keywords are rejected.
-Returned HTTP URLs must occur in the source text. The server does not
-download or rehost images.
+HTTP and HTTPS URLs anywhere in the returned JSON, including Markdown and
+nested fields, must occur in the source text. The check ignores trailing
+sentence punctuation and retains balanced brackets. It compares URL text
+without normalizing hosts, paths or query strings. Other schemes and linked
+resource contents are outside this check. The server does not download or
+rehost images.
 
 The server accepts up to 100 labels and 100,000 characters of text per call.
 Schemas are limited to 32 KiB and 16 levels of nesting. The server batches

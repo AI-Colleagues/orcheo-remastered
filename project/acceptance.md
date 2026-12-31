@@ -649,3 +649,8 @@ exercise nested `anyOf` with a synthetic response. The focused inference,
 binding, diagnostic and MCP tests passed (65 tests), as did the 9 LangGraph
 semantics checks and Ruff. The dated plan entries retain the private binding
 and authorized evaluation as open work.
+
+URL regression tests cover nested strings and keys, Markdown links, multiple
+URLs, balanced brackets, sentence punctuation, and invented or changed URLs.
+The extraction test uses a synthetic provider and confirms no URL fetch is
+made. Run `uv run --locked pytest -q tests/test_inference_mcp.py`.

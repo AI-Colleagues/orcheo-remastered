@@ -150,6 +150,7 @@ AI agents can use the same authoring and operating steps as MCP tools:
     show = sub(nodes, "show", "Inspect a single node contract")
     show.add_argument("tool")
     show.add_argument("--version")
+    show.add_argument("--manifest-digest", help="Exact manifest digest from nodes search")
     for name in ("schema", "validate", "preview", "test"):
         offline = sub(commands, name, "Offline " + name)
         offline.formatter_class = argparse.RawDescriptionHelpFormatter
@@ -489,7 +490,7 @@ def command(args):
         data = (
             catalog.search(args.query)
             if args.operation == "search"
-            else catalog.show(args.tool, args.version)
+            else catalog.show(args.tool, args.version, args.manifest_digest)
         )
         return data, [], 0
     if name in ("schema", "validate", "preview", "test"):

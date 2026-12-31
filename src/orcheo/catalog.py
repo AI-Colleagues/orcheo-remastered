@@ -45,17 +45,21 @@ class Catalog:
 
     def resolve(self, qualified, version=None, manifest_digest=None):
         package, _, name = qualified.partition(".")
-        version = version or self.recommended.get(package)
-        manifest = (self.by_digest.get(manifest_digest) if manifest_digest
-                    else self.manifests.get((package, version)))
+        if manifest_digest:
+            manifest = self.by_digest.get(manifest_digest)
+            if version is None and manifest:
+                version = manifest["version"]
+        else:
+            version = version or self.recommended.get(package)
+            manifest = self.manifests.get((package, version))
         if manifest and (manifest["package"], manifest["version"]) != (package, version):
             manifest = None
         if not manifest or name not in manifest["tools"]:
             raise Diagnostic("UNKNOWN_TOOL", tool=qualified, packageVersion=version)
         return manifest, manifest["tools"][name]
 
-    def show(self, qualified, version=None):
-        manifest, definition = self.resolve(qualified, version)
+    def show(self, qualified, version=None, manifest_digest=None):
+        manifest, definition = self.resolve(qualified, version, manifest_digest)
         return {
             "tool": qualified,
             "version": manifest["version"],
@@ -66,11 +70,22 @@ class Catalog:
         }
 
     def search(self, query, limit=20):
+        from . import bundled
+
         terms = re.findall(r"[a-z0-9]+", query.casefold())
         matches = []
-        for (package, version), manifest in sorted(self.manifests.items()):
-            if self.recommended.get(package) != version:
-                continue
+        # Keep the recommended contract first. Built-in names may also have
+        # historical local contracts, including two manifests at one version.
+        candidates = [m for (p, v), m in sorted(self.manifests.items())
+                      if self.recommended.get(p) == v]
+        seen = {digest(m) for m in candidates}
+        for key, manifest in sorted(self.by_digest.items()):
+            if (key not in seen and bundled.reserved(manifest["package"])
+                    and manifest.get("kind") != "remote"):
+                candidates.append(manifest)
+                seen.add(key)
+        for manifest in candidates:
+            package, version = manifest["package"], manifest["version"]
             for name, tool in sorted(manifest["tools"].items()):
                 qualified = f"{package}.{name}"
                 summary = display_summary(package, version, name, tool["summary"])
@@ -79,6 +94,7 @@ class Catalog:
                     match = {
                         "tool": qualified,
                         "version": version,
+                        "manifestDigest": digest(manifest),
                         "summary": summary,
                         "effect": tool["effect"],
                     }

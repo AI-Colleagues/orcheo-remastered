@@ -96,7 +96,9 @@ def test_discovery_keeps_builtin_and_exposes_legacy_variants(version):
 
     legacy = {"package": "inference", "version": version, "tools": {
         "legacy_only": {"summary": "Legacy tool", "effect": "write",
-                        "upstreamFingerprint": "a" * 64}
+                        "upstreamFingerprint": "a" * 64},
+        "classify": {"summary": "Historical classification", "effect": "write",
+                     "upstreamFingerprint": "b" * 64},
     }}
     service = Service.__new__(Service)
     service.workspace = "synthetic"
@@ -116,3 +118,49 @@ def test_discovery_keeps_builtin_and_exposes_legacy_variants(version):
         "inference.classify"
     )["manifestDigest"]
     assert restored.resolve("inference.legacy_only", version, digest(legacy))[0] == legacy
+
+    # Exercise the same entry points used by MCP and the CLI, after exporting
+    # and reloading the workspace snapshot.
+    from orcheo import cli, mcp_server
+
+    server = SimpleNamespace(catalog=lambda: restored)
+    matches = mcp_server.search_nodes(server, {"query": "inference legacy_only"}, None)["matches"]
+    assert len(matches) == 1
+    selector = matches[0]["manifestDigest"]
+    assert selector == digest(legacy)
+    shown = mcp_server.show_node(server, {"tool": "inference.legacy_only", "manifest_digest": selector}, None)
+    assert shown["version"] == version and shown["manifestDigest"] == selector
+    assert mcp_server.show_node(server, {"tool": "inference.classify"}, None)["version"] == "1.0.0"
+    both = mcp_server.search_nodes(server, {"query": "inference.classify"}, None)["matches"]
+    assert {m["manifestDigest"] for m in both} == {
+        digest(legacy), restored.show("inference.classify")["manifestDigest"]
+    }
+    assert mcp_server.show_node(server, {"tool": "inference.classify", "manifest_digest": selector}, None)["summary"] == "Historical classification"
+    args = cli.parser().parse_args(["nodes", "show", "inference.legacy_only", "--manifest-digest", selector])
+    from unittest.mock import patch
+    with patch.object(cli, "workspace_catalog", return_value=restored):
+        assert cli.command(args)[0] == shown
+    with pytest.raises(Diagnostic, match="UNKNOWN_TOOL"):
+        restored.show("filesystem.legacy_only", manifest_digest=selector)
+    with pytest.raises(Diagnostic, match="UNKNOWN_TOOL"):
+        restored.show("inference.legacy_only", "9.0.0", selector)
+
+
+def test_doctor_reports_preserved_local_collision(monkeypatch):
+    from orcheo import doctor
+
+    legacy = {"package": "inference", "version": "1.0.0", "tools": {}}
+
+    class Store:
+        def execute(self, query, params=()):
+            if "SELECT package, version, manifest FROM packages" in query:
+                return Rows([legacy | {"manifest": legacy}])
+            return Rows([])
+
+    monkeypatch.setattr(doctor, "remote_statuses", lambda *args: {})
+    report = doctor.Report()
+    doctor.check_connections(report, {}, None, Store(), "synthetic")
+    warning = next(c for c in report.checks if c.get("code") == "PACKAGE_NAME_IN_USE")
+    assert warning["status"] == "warn"
+    assert "retain this registered contract" in warning["hint"]
+    assert "If migrating" in warning["hint"]

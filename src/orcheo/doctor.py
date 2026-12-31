@@ -919,9 +919,9 @@ def check_connections(report, env, profiles, conn, workspace):
                 f"package {row['package']} {row['version']}",
                 "warn",
                 "PACKAGE_NAME_IN_USE",
-                "This registered package is ignored: the built-in server "
-                "has its name and version. Register it under another name, add "
-                "a connection to it and publish its workflows again.",
+                "The built-in server uses its shipped contract. Existing local "
+                "connections retain this registered contract. If migrating them "
+                "to the built-in server, review and publish workflows again.",
             )
     rows = conn.execute(
         "SELECT a.alias, c.record FROM connections c LEFT JOIN aliases a "

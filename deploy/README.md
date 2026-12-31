@@ -1109,12 +1109,14 @@ one. Workflows then reach a renamed connection by naming its new alias with
 offline validation list Orcheo's tools under that package and not the
 connection's own; remove it and add it again to give it another package name.
 
-Workflows reach a package `browser` of yours only by naming its version, and
-revisions that pinned one keep running after `orcheo runtime check`. Where its
-version is the bundled one's, `1.0.0`, it is ignored: the check blocks the
-revisions that pinned it, and `orcheo doctor` warns with `PACKAGE_NAME_IN_USE`.
-Register it under another name, add a connection to it and publish those
-workflows again.
+Existing local connections retain their registered contracts even when the
+version matches a bundled one. `orcheo doctor` warns with
+`PACKAGE_NAME_IN_USE` for a conflicting version. Search with
+`orcheo nodes search browser --json`, then inspect the desired result with
+`orcheo nodes show browser.read_pages --manifest-digest <digest> --json`
+using its `manifestDigest`. Agents can pass the same digest as
+`manifest_digest` to `show_node`. If migrating a local connection to the
+built-in server, review its workflows and publish new revisions as needed.
 
 Workflows call `browser.read_pages` for a page's title, text, links, meta tags
 and JSON-LD, and `browser.run_script` to run a literal script in each page and

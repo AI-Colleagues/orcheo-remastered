@@ -555,6 +555,12 @@ remote connections, and `orcheo packages snapshot` saves it for later offline
 work. Without a token or an answering API, or with `ORCHEO_CATALOG` naming a
 snapshot, they read the local catalog. A lock file carries the generated
 contracts its steps use, so reviewing and editing a revision stays offline.
+Search also includes historical local contracts that share a built-in package
+name. Each match includes `manifestDigest`; `nodes show --manifest-digest` and
+`show_node`'s `manifest_digest` select that exact manifest, with an optional
+version checked for agreement. Without a digest, show retains its canonical
+version selection. Workflows select the historical contract through the local
+connection alias; built-in connections continue to use shipped contracts.
 
 Each MVP fixture declares its workflow `inputs`, the exact ordered
 `expectCalls` and either `expectOutputs` or `expectFailure`. The inputs must
@@ -2109,12 +2115,13 @@ no other connection can be given it as an alias. A connection that already had
 the alias keeps it until renamed or removed. Renaming a local connection with
 `connections apply` releases its previous alias in the same transaction. The
 built-in one gets the alias back when the legacy connection releases it. The
-built-in connection resolves against
-the bundled manifest. A package `browser` that an earlier release registered is
-never recommended, and one at the bundled server's version is ignored, which
-`orcheo doctor` reports with `PACKAGE_NAME_IN_USE`. Its other versions resolve
-when a workflow names one, so revisions that pinned them keep running after a
-passing `orcheo runtime check`, which blocks those that pinned the ignored one.
+built-in connection resolves against the bundled manifest. A package `browser`
+that an earlier release registered remains available to its local connections,
+including when its version matches the bundled one. The bundled contract remains
+canonical for discovery; use the search result's digest to inspect the local
+variant. `orcheo doctor` reports a conflicting version with
+`PACKAGE_NAME_IN_USE`. Revisions that pinned local contracts remain subject to
+the normal runtime check and connection requirements.
 A connection to such a package has its contract tests run only for the
 revisions that pin it, so `orcheo servers approve` approves no build for it
 before there is one.

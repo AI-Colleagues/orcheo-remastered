@@ -443,7 +443,8 @@ RUN = {"type": "string", "minLength": 1, "description": "Run ID (run_...)."}
     None,
     "Search the curated MCP tools that workflow steps can call, by keyword or "
     "qualified name (for example release or filesystem.write_file). Returns "
-    "short matches; inspect one with show_node. With a token, searches the "
+    "short matches; inspect one with show_node using its manifestDigest to "
+    "select an exact contract when names or versions collide. With a token, searches the "
     "workspace's catalog, including the tools of its remote servers (marked "
     "remote: select those without a version); otherwise the bundled catalog, "
     "or the snapshot named by ORCHEO_CATALOG.",
@@ -477,11 +478,16 @@ def search_nodes(server, args, cancelled):
             "minLength": 1,
             "description": "Package version. Omit for the recommended version.",
         },
+        "manifest_digest": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Exact manifestDigest from search_nodes. Omit for the canonical contract.",
+        },
     },
     ["tool"],
 )
 def show_node(server, args, cancelled):
-    return server.catalog().show(args["tool"], args.get("version"))
+    return server.catalog().show(args["tool"], args.get("version"), args.get("manifest_digest"))
 
 
 @tool(

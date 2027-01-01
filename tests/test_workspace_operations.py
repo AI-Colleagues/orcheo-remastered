@@ -6,12 +6,15 @@ import os
 import threading
 from types import SimpleNamespace
 
+from cryptography.fernet import Fernet
 import pytest
 
+from orcheo import celery_app, shared_beat
 from orcheo.core import Diagnostic
 from orcheo.workspace_router import NoRoom, WorkspaceRouter
-from orcheo.worker import execution_slot
+from orcheo.worker import Worker, execution_slot
 from orcheo.triggers import view
+from test_service import TOKEN, compatibility, environment, publish, submit
 
 
 def fake_router(existing, built):
@@ -196,10 +199,56 @@ def test_a_workspace_that_cannot_run_does_not_stop_the_shared_worker(monkeypatch
 
 @pytest.mark.parametrize("worker", [
     {"recovered": False},  # Paused: ownership succeeds, but recovery waits.
+    {"ownership": failing("HISTORY_UNVERIFIED")},
     {"ownership": failing("HISTORY_STATE_UNREADABLE")},
 ])
-def test_shared_recovery_is_retried_until_the_workspace_can_recover(monkeypatch, worker):
-    assert shared_handlers(monkeypatch, **worker)["recovery_handler"]("test") is False
+def test_shared_recovery_queues_no_retry_of_its_own(monkeypatch, worker):
+    # False would make the task queue itself again, on top of Beat's next scan.
+    assert shared_handlers(monkeypatch, **worker)["recovery_handler"]("test") is True
+
+
+@pytest.mark.skipif(not os.environ.get("ORCHEO_TEST_DSN"), reason="requires disposable PostgreSQL")
+def test_beat_alone_retries_the_recovery_of_a_paused_workspace(tmp_path, monkeypatch):
+    from orcheo import workflow_tasks
+
+    key = Fernet.generate_key().decode()
+    service, _, _ = environment(tmp_path, key=key)
+    compatibility(service)
+    run, _, _ = submit(service, publish(service))
+    worker = Worker(service, synthetic=True)
+    with worker.ownership():
+        assert worker.claim(run["id"])[0]["state"] == "running"  # never finished
+
+    def pause(paused):
+        service.storage.pause(lambda conn: service.authorize(conn, TOKEN, "administer"), paused)
+
+    pause(True)
+    monkeypatch.setenv("ORCHEO_DSN", service.storage.dsn)
+    monkeypatch.setenv("ORCHEO_STATE_DIR", str(service.storage.directory))
+    monkeypatch.setenv("ORCHEO_PAYLOAD_KEY", key)
+    monkeypatch.delenv("ORCHEO_PROFILES", raising=False)
+    sent = []
+    for module in (celery_app, shared_beat):
+        monkeypatch.setattr(module, "send_recovery",
+                            lambda app, workspace, **options: sent.append(workspace))
+    # The database is shared with other tests, so Beat does nothing else here.
+    for name in ("send_run", "send_maintenance", "send_oauth_refresh", "send_mail_poll"):
+        monkeypatch.setattr(shared_beat, name, lambda *args: None)
+    monkeypatch.setattr(shared_beat, "Publications", lambda storage: SimpleNamespace(
+        reconcile=lambda: 0, next_due=lambda: None))
+    app = workflow_tasks.shared_worker_app(SimpleNamespace(development=True), synthetic=True)
+    beat = shared_beat.SharedBeat(app, lazy=True)
+    recover = app.tasks[celery_app.RECOVER_TASK]
+
+    for scan in (1, 2):
+        beat.reconcile_at = 0
+        beat.tick()
+        recover(service.workspace)
+        # One message for each scan, from Beat, and none from the task.
+        assert sent.count(service.workspace) == scan
+    pause(False)
+    recover(service.workspace)
+    assert service.get_run(TOKEN, run["id"])["state"] == "failed"
 
 
 def test_other_run_failures_still_stop_the_shared_worker(monkeypatch):

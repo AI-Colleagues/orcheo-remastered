@@ -1296,6 +1296,8 @@ notifications.
       rather than 404 when every cached workspace is busy.
 - [x] Keep the shared worker running when a workspace is paused or its history
       state can't be read.
+- [x] Leave the shared worker's recovery retries to Beat, so that a paused
+      workspace doesn't add a retry chain at every scan.
 - [x] Let an upgrade that has switched releases resume after another workspace
       is created.
 - [x] Bring the failing tests and R20 in line with account kinds, permanent

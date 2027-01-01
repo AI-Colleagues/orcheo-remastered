@@ -3973,9 +3973,10 @@ returned by shared deployments include the workspace prefix.
 Background refresh, mail polling and maintenance failures are contained to
 the selected workspace. The shared worker also keeps running when a workspace
 is paused, its history is unverified or its history state can't be read; the
-run stays queued and is published again, and recovery of such a workspace is
-tried again every 30 seconds. Other failures of run dispatch or recovery stop
-the worker, as for a single workspace.
+run stays queued and is published again. Beat asks for a workspace's recovery
+every 30 seconds while it has a running run, so the shared worker queues no
+retry of its own; one would start another chain at every scan. Other failures
+of run dispatch or recovery stop the worker, as for a single workspace.
 API key usage is throttled in a bounded process-local cache before opening
 a database connection; the database also retains its one-minute limit.
 

@@ -181,8 +181,10 @@ def shared_worker_app(base, *, synthetic=False):
                 elif operation == "mail":
                     selected.mail_arrivals.poll()
                 elif operation == "recover":
-                    # False while paused, so recovery is tried again.
-                    return worker.recovered
+                    # Taking ownership already recovered what it could. Beat
+                    # asks again while a run stays interrupted, so reporting
+                    # failure here would queue a second, endless retry.
+                    return True
         except Diagnostic as exc:
             if exc.data["code"] == "HISTORY_STATE_UNREADABLE":
                 log.warning("Orcheo can't read the history state of workspace %s", workspace)
@@ -191,9 +193,8 @@ def shared_worker_app(base, *, synthetic=False):
                 "HISTORY_STATE_UNREADABLE", "WORKER_CLEANUP_UNCONFIRMED", "WORKSPACE_PAUSED",
             ):
                 # Isolate an unavailable or paused workspace. Its publication
-                # remains eligible for retry while other workspaces continue,
-                # and its recovery is scheduled again.
-                return operation != "recover"
+                # remains eligible for retry while other workspaces continue.
+                return True
             if operation in ("oauth", "mail", "maintenance"):
                 log.warning("Workspace background operation failed (%s)", operation)
                 return False

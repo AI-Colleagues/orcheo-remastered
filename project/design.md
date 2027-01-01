@@ -480,7 +480,10 @@ The allowed builtins include `isinstance` for checking JSON values against
 Existing nodes may bind the name `isinstance` as a function, parameter or
 local variable. A call through a shadowed name is rejected.
 
-The runner limits guest memory to 16 MiB and fuel to 20 million units.
+The runner limits guest memory to 16 MiB. It allocates 20 million fuel
+units for inputs up to 4,096 canonical JSON bytes and 80 million for
+larger inputs. The larger budget accommodates decoding and formatting
+long text fields. Both budgets retain the same time and memory limits.
 The worker has a three-second CPU limit, a five-second parent deadline,
 a 1.5-second epoch deadline and a 64 KiB combined stream budget. Start the
 epoch deadline after compiling the WASM module and before instantiation so
@@ -812,6 +815,13 @@ the source when present, or accepts an explicit `--defaults JSON_FILE`.
 The Python declarations remain the authority for types and constraints.
 Unknown names and invalid values are rejected during compilation and
 resolution. Inputs without defaults remain required.
+
+A direct top-level string input with a default can supply a literal-only
+tool argument, including a mail recipient. Compilation substitutes the
+default into the reviewed argument and pins the input to that value with
+an input schema constraint. A different destination requires a new
+revision. Dynamic expressions and inputs without defaults remain invalid
+for literal-only arguments.
 
 The resolve API and `resolve_workflow` accept a `defaults` object. The
 candidate lock includes it in the plan digest, and publication recompiles
@@ -1628,7 +1638,12 @@ dependencies and a locked Python environment. The operator supplies a
 PostgreSQL session URL and enters the password at a hidden prompt. Remote
 connections use TLS verification. The installer generates the payload key,
 credential key and operator token in the protected workspace configuration.
-It initializes the workspace and installs the systemd units.
+The installer prompts for the browser-facing public origin unless
+`--public-url` is supplied. The development launcher prompts for
+`ORCHEO_PUBLIC_URL` when it is unset in an interactive session and saves
+it to the selected environment file. Both use the API's origin validation
+and allow HTTP only on loopback.
+The installer initializes the workspace and installs the systemd units.
 Before creating configuration or state it checks database connectivity,
 the absence of an existing workspace schema. It
 records a protected journal before publishing the configuration atomically.

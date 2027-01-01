@@ -21,6 +21,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .core import Diagnostic, envelope
 from .defaults import DEFAULT_API_PORT
+from .public_url import prompt_public_url, public_origin
 from .smtp_setup import prompt_admin_email, prompt_smtp
 
 
@@ -68,7 +69,7 @@ def add_arguments(commands):
         "--state-dir", default=DEFAULT_STATE,
         help=f"State directory (default {DEFAULT_STATE})",
     )
-    install.add_argument("--public-url", default=f"http://localhost:{DEFAULT_API_PORT}")
+    install.add_argument("--public-url", help="Browser-facing origin (prompted if omitted)")
     upgrade = commands.add_parser("upgrade", help="Deploy the latest main revision")
     upgrade.add_argument("--source", help="Git checkout, needed when adopting an installation")
     upgrade.add_argument("--resume", action="store_true", help="Continue the recorded upgrade after operator recovery")
@@ -1101,16 +1102,14 @@ def execute_locked(args):
         password = getpass.getpass("Database password: ")
         if not password:
             failed("database-password-required")
-        public = urlsplit(args.public_url)
-        if (not public.hostname or public.username or public.password or public.query
-                or public.fragment or public.path not in ("", "/")
-                or (public.scheme != "https" and not (
-                    public.scheme == "http" and public.hostname in ("localhost", "127.0.0.1")
-                ))):
+        try:
+            public_url = (public_origin(args.public_url) if args.public_url else
+                          prompt_public_url(f"http://localhost:{DEFAULT_API_PORT}"))
+        except ValueError:
             failed("invalid-public-url")
         values = {
             "ORCHEO_DSN": url, "PGPASSWORD": password,
-            "ORCHEO_STATE_DIR": str(state), "ORCHEO_PUBLIC_URL": args.public_url.rstrip("/"),
+            "ORCHEO_STATE_DIR": str(state), "ORCHEO_PUBLIC_URL": public_url,
             "ORCHEO_PORT": str(DEFAULT_API_PORT),
             "ORCHEO_SHARED_WORKSPACES": "1",
             "ORCHEO_PAYLOAD_KEY": base64.urlsafe_b64encode(os.urandom(32)).decode(),

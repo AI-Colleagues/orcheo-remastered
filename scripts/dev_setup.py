@@ -142,6 +142,18 @@ def prepare_environment(settings, env_file, root):
         settings.update(added)
         print(f"[dev] Configuration saved to {env_file}", flush=True)
 
+    from orcheo.defaults import DEFAULT_API_PORT
+    from orcheo.public_url import prompt_public_url, public_origin
+
+    if not settings.get("ORCHEO_PUBLIC_URL") and interactive:
+        default = f"http://localhost:{settings.get('ORCHEO_PORT', DEFAULT_API_PORT)}"
+        public_url = prompt_public_url(default)
+        save_settings(env_file, {"ORCHEO_PUBLIC_URL": public_url})
+        settings["ORCHEO_PUBLIC_URL"] = public_url
+        print(f"[dev] Public URL saved to {env_file}", flush=True)
+    elif settings.get("ORCHEO_PUBLIC_URL"):
+        public_origin(settings["ORCHEO_PUBLIC_URL"])
+
     exists, _ = workspace_status(settings)
     if not exists:
         if not interactive:

@@ -362,11 +362,13 @@ class Compiler:
         filename="workflow.py",
         catalog=None,
         resolve_pin: Callable | None = None,
+        defaults=None,
     ):
         self.source = source
         self.filename = filename
         self.catalog = catalog or Catalog()
         self.resolve_pin = resolve_pin
+        self.literal_defaults = defaults if isinstance(defaults, dict) else {}
         self.definitions = {}
         self.custom = {}
         self.each = {}
@@ -391,6 +393,23 @@ class Compiler:
         self.source_map = {}
         self.lines = None
         self.columns = {}
+
+    def bind_literal_defaults(self, expr):
+        """Pin direct string input defaults used in literal-only tool arguments."""
+        if reference(expr):
+            path = expr["$state"]
+            if (len(path) == 1 and path[0] in self.inputs
+                    and isinstance(self.literal_defaults.get(path[0]), str)
+                    and self.inputs[path[0]].get("type") == "string"):
+                name = path[0]
+                value = self.literal_defaults[name]
+                # An override must never imply that the reviewed literal changed.
+                self.inputs[name]["const"] = value
+                return value
+            return expr
+        if isinstance(expr, list):
+            return [self.bind_literal_defaults(value) for value in expr]
+        return expr
 
     def location(self, node):
         # A workflow has a position for every input and argument, so the source
@@ -1256,6 +1275,8 @@ class Compiler:
                 expr = self.expression(arg)
                 path = f"/steps/{step}/args/{pointer(key)}"
                 expected = properties[key]
+                if keywords_of(expected).get("x-literal"):
+                    expr = self.bind_literal_defaults(expr)
                 inferred = self.inferred_schema(expr, available, arg, path, step)
                 server = server_validator(contract)
                 self.check_expression(
@@ -1319,7 +1340,7 @@ def declared_name(source):
 
 
 def compile_source(source, filename="workflow.py", catalog=None, resolve_pin=None, defaults=None):
-    result = Compiler(source, filename, catalog, resolve_pin).compile()
+    result = Compiler(source, filename, catalog, resolve_pin, defaults).compile()
     if defaults is not None:
         validate_defaults(defaults, result.plan["inputs"])
         if defaults:

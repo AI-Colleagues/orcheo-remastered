@@ -49,6 +49,10 @@ reloads the page, so unsaved form edits can be lost.
 Use a disposable development database and Redis instance. Start the launcher
 in a terminal with `uv run --locked scripts/dev.py`. On first use it prompts
 for the PostgreSQL session URL, a hidden password and the state directory.
+It also prompts for the browser-facing public URL if
+`ORCHEO_PUBLIC_URL` is unset, and saves it to the selected environment file.
+Use the origin where the console is opened, such as
+`http://localhost:5230` for local development. HTTPS is required off loopback.
 It generates keys and an operator token for a new database, saves settings
 to a private `.env`, and asks before migrating and initializing the workspace.
 For an existing database it requests the existing payload key and, when
@@ -255,8 +259,10 @@ for remote connections. See [Hosted databases](#hosted-databases) for role
 permissions and API access restrictions. The installer does not create a
 Supabase project or configure its permissions.
 
-Use `--public-url https://orcheo.example.com` when a TLS reverse proxy is
-configured. The default is `http://localhost:5230` for an SSH tunnel. The
+The installer prompts for the browser-facing public URL, defaulting to
+`http://localhost:5230` for an SSH tunnel. Use
+`--public-url https://orcheo.example.com` to supply it without a prompt when
+a TLS reverse proxy is configured. The
 helper generates the operator token and encryption keys in
 `/etc/orcheo/default.env`. Keep that file and the keys secure. Configure
 email sign-in or the reverse proxy using the sections below when needed.
@@ -1878,6 +1884,11 @@ check the workflow and publish with passing fixtures. Agents supply the
 the desired defaults when resolving a new revision, even if they are unchanged.
 Download the defaults with the source and lock from the revision page.
 
+For literal-only tool arguments such as mail recipients, a direct string
+input with a default is bound to the reviewed value at publication. It cannot
+be overridden at run time. Edit the companion defaults and publish a new
+revision to change the destination, then update the trigger.
+
 The run form starts with the published defaults. Edit any value for that run
 or choose **Reset to defaults**. Unchanged defaults retain their original JSON
 values, including large integers. API and MCP callers can omit inputs that have
@@ -1978,6 +1989,9 @@ run reports `NODE_OUTPUT_LIMIT`, reduce the result size and publish a tested
 revision. The 64 KiB limit includes JSON escapes and the result envelope.
 `NODE_LIMIT` indicates an input, time, memory or computation limit; costly
 computation or traversal can reach it before the output size is known.
+The runner allows 80 million fuel units for inputs above 4,096 canonical JSON
+bytes and 20 million for smaller inputs. The time and memory limits remain
+the same for both.
 Invalid JSON results are reported as `NODE_INVALID_RESULT`; check the node's
 return value and annotation with a synthetic fixture.
 

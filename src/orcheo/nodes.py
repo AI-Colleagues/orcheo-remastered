@@ -23,6 +23,7 @@ WASM_SHA256 = "1c054a4d21d4a6589bc568821ebf562889988ddaaf8a17a2e2985a56cf228051"
 MAX_SOURCE = 64 * 1024
 MAX_OUTPUT = 64 * 1024
 WALL_SECONDS = 5
+LARGE_INPUT_BYTES = 4096
 # Frame strings as raw UTF-8, escaping only the two framing bytes. Both
 # framing bytes require six bytes in JSON, so the wire never exceeds JSON.
 RESULT_WRITER = r"""
@@ -218,14 +219,15 @@ def definition(fn):
     return spec
 
 
-def guest(code):
+def guest(code, *, large_input=False):
     """Run one WASI instance in a disposable process with bounded streams."""
     if len(code.encode()) > 4 * 1024 * 1024:
         raise Diagnostic("NODE_LIMIT")
     env = {"PATH": os.defpath, "LANG": "C.UTF-8"}
     try:
         proc = subprocess.Popen(
-            [sys.executable, "-I", "-m", "orcheo.node_worker"],
+            [sys.executable, "-I", "-m", "orcheo.node_worker",
+             *(["--large-input"] if large_input else [])],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             env=env, close_fds=True,
         )
@@ -302,7 +304,8 @@ def invoke(spec, args):
             raise Diagnostic("NODE_LIMIT")
         # MicroPython's JSON decoder does not combine escaped surrogate pairs.
         # Transport UTF-8 as ASCII so it sees actual Unicode characters.
-        payload = base64.b64encode(canonical(args)).decode("ascii")
+        input_bytes = canonical(args)
+        payload = base64.b64encode(input_bytes).decode("ascii")
     except (ValueError, TypeError, RecursionError):
         raise Diagnostic("NODE_INVALID_RESULT") from None
     code = (
@@ -311,7 +314,8 @@ def invoke(spec, args):
         + f"_limit = {MAX_OUTPUT}\n" + RESULT_WRITER
     )
     try:
-        value = decode_result(guest(code))
+        wire = guest(code, large_input=True) if len(input_bytes) > LARGE_INPUT_BYTES else guest(code)
+        value = decode_result(wire)
         if not isinstance(value, dict) or set(value) != {"result"}:
             raise ValueError
         canonical(value)

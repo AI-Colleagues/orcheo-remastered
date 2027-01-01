@@ -18,7 +18,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import ipaddress
 import os
 import re
 import secrets
@@ -36,6 +35,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from .core import Diagnostic, conflict
+from .public_url import is_loopback, public_origin
 from .service import PERMISSIONS, MCPToken, token_hash
 
 CODE_SECONDS = 15 * 60
@@ -118,33 +118,6 @@ def challenge_hash(challenge, code):
     # Binding the code to its challenge keeps equal codes from matching
     # across challenges.
     return digest(f"{challenge}:{code}")
-
-
-def is_loopback(host):
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host.strip("[]")).is_loopback
-    except ValueError:
-        return False
-
-
-def public_origin(url):
-    """Validate the origin the API is reached at. Plain HTTP is loopback only."""
-    parts = urlsplit(url)
-    if (
-        parts.scheme not in ("http", "https")
-        or not parts.hostname
-        or parts.path not in ("", "/")
-        or parts.query
-        or parts.fragment
-        or parts.username
-        or parts.password
-    ):
-        raise ValueError("ORCHEO_PUBLIC_URL must be an origin such as https://host")
-    if parts.scheme == "http" and not is_loopback(parts.hostname):
-        raise ValueError("ORCHEO_PUBLIC_URL must use https unless it is loopback")
-    return f"{parts.scheme}://{parts.netloc}".lower()
 
 
 class RateLimited(Exception):

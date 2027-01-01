@@ -568,6 +568,29 @@ def test_run_preserves_exact_numeric_defaults(tmp_path):
     assert result["sent"] == [original, original.replace('"decimal":1.0', '"decimal":2'), original]
 
 
+def test_workspace_secret_remove_requires_confirmation_and_refreshes(tmp_path):
+    result = run_page(tmp_path, """
+      let secrets = [{ id: "secret_1", name: "sample", revoked: false }];
+      const calls = [];
+      let confirmed = false;
+      globalThis.confirm = () => confirmed;
+      api.secrets = async () => ({ secrets });
+      api.grants = async () => ({ grants: [], signIn: { email: true, domains: [] } });
+      api.audit = async () => ({ events: [], next: null });
+      api.agents = async () => ({ agents: [] });
+      api.removeSecret = async (id) => { calls.push(id); secrets = []; };
+      dom.mount(await import("./console/page-workspace.js"));
+      await dom.settle();
+      await dom.press("Remove");
+      const cancelled = calls.length === 0;
+      confirmed = true;
+      await dom.press("Remove");
+      await dom.settle();
+      report({ cancelled, calls, gone: !dom.text().includes("sample"), revoke: dom.buttons("Revoke").length });
+    """)
+    assert result == {"cancelled": True, "calls": ["secret_1"], "gone": True, "revoke": 0}
+
+
 def test_local_secret_binding_reviews_impact_before_applying(tmp_path):
     result = run_page(tmp_path, """
       const calls = [];

@@ -26,7 +26,7 @@ from .workspace_secrets import SCHEMA as WORKSPACE_SECRETS_SCHEMA
 from .triggers import SCHEMA as TRIGGERS_SCHEMA
 from .triggers import pause_all as pause_triggers
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -67,6 +67,10 @@ CREATE TABLE IF NOT EXISTS runs (
     created timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY(workspace_id, id), UNIQUE(workspace_id, actor, request_key),
     FOREIGN KEY(workspace_id, recipe, revision) REFERENCES revisions
+);
+CREATE TABLE IF NOT EXISTS retired_run_keys (
+    workspace_id text REFERENCES workspaces, actor text, request_key text,
+    PRIMARY KEY(workspace_id, actor, request_key)
 );
 CREATE TABLE IF NOT EXISTS evidence (
     workspace_id text REFERENCES workspaces, kind text, id text,
@@ -193,7 +197,7 @@ SESSION_SETTINGS = (
 # privilege changes to Orcheo's tables in the active schema.
 TABLES = (
     "schema_migrations", "workspaces", "grants", "api_keys", "api_key_usage", "connections", "aliases",
-    "recipes", "revisions", "runs", "evidence", "audit", "recommendations",
+    "recipes", "revisions", "runs", "retired_run_keys", "evidence", "audit", "recommendations",
     "package_contracts", "packages", "auth_challenges", "auth_sessions",
     "auth_used_refresh_tokens", "oauth_clients", "oauth_requests", "events",
     "triggers", "firings", "remote_snapshots", "remote_credentials",
@@ -202,6 +206,19 @@ TABLES = (
 )
 # Roles used by hosted PostgreSQL web APIs such as Supabase.
 WEB_API_ROLES = ("anon", "authenticated", "service_role")
+
+
+def purge_workflow(conn, workspace, recipe):
+    """Remove a workflow's records while retaining unlinked request-key fences."""
+    conn.execute(
+        "INSERT INTO retired_run_keys(workspace_id,actor,request_key) "
+        "SELECT workspace_id,actor,request_key FROM runs WHERE workspace_id=%s AND recipe=%s "
+        "ON CONFLICT DO NOTHING", (workspace, recipe),
+    )
+    conn.execute("DELETE FROM events WHERE workspace_id=%s AND recipe=%s", (workspace, recipe))
+    conn.execute("DELETE FROM runs WHERE workspace_id=%s AND recipe=%s", (workspace, recipe))
+    conn.execute("DELETE FROM revisions WHERE workspace_id=%s AND recipe=%s", (workspace, recipe))
+    conn.execute("DELETE FROM recipes WHERE workspace_id=%s AND id=%s", (workspace, recipe))
 
 
 def protect_tables(conn):
@@ -386,6 +403,39 @@ class Storage:
         if exists:
             with self.transaction() as (conn, _, _):
                 rows = missing_invocation_paths(conn, self.workspace)
+                legacy_secrets = conn.execute(
+                    "SELECT 1 FROM workspace_secrets WHERE workspace_id=%s AND revoked LIMIT 1",
+                    (self.workspace,),
+                ).fetchone()
+                deleted = conn.execute(
+                    "SELECT id FROM recipes WHERE workspace_id=%s AND deleted_at IS NOT NULL",
+                    (self.workspace,),
+                ).fetchall()
+            if legacy_secrets or deleted:
+                # Legacy deletions were already authorized. Fence the cleanup
+                # through the same workspace history as ordinary deletions.
+                with self.transaction(write=True) as (conn, _, _):
+                    conn.execute(
+                        "DELETE FROM workspace_secrets WHERE workspace_id=%s AND revoked",
+                        (self.workspace,),
+                    )
+                    for row in deleted:
+                        recipe = row["id"]
+                        current = conn.execute(
+                            "SELECT 1 FROM recipes WHERE workspace_id=%s AND id=%s AND deleted_at IS NOT NULL",
+                            (self.workspace, recipe),
+                        ).fetchone()
+                        if not current:
+                            continue
+                        busy = conn.execute(
+                            "SELECT 1 FROM runs WHERE workspace_id=%s AND recipe=%s "
+                            "AND record->>'state' IN ('queued','running') UNION ALL "
+                            "SELECT 1 FROM triggers WHERE workspace_id=%s AND record->>'recipe'=%s LIMIT 1",
+                            (self.workspace, recipe, self.workspace, recipe),
+                        ).fetchone()
+                        if busy:
+                            raise conflict("WORKFLOW_IN_USE")
+                        purge_workflow(conn, self.workspace, recipe)
             if rows:
                 from .compiler import invocation_path
 
@@ -396,7 +446,10 @@ class Storage:
                         current = conn.execute(
                             "SELECT record FROM runs WHERE workspace_id=%s AND id=%s",
                             (self.workspace, row["id"]),
-                        ).fetchone()["record"]
+                        ).fetchone()
+                        if current is None:
+                            continue
+                        current = current["record"]
                         for key, step in current.get("steps", {}).items():
                             step.setdefault("path", invocation_path(key))
                         conn.execute(
@@ -405,7 +458,7 @@ class Storage:
                         )
         with self.connect() as conn:
             conn.execute(
-                "INSERT INTO schema_migrations(version) VALUES (7), (9), (10), (11), (12), (%s) ON CONFLICT DO NOTHING",
+                "INSERT INTO schema_migrations(version) VALUES (7), (9), (10), (11), (12), (13), (%s) ON CONFLICT DO NOTHING",
                 (SCHEMA_VERSION,),
             )
 

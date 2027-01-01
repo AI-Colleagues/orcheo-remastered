@@ -581,9 +581,9 @@ def _rotate_workspace_secret(call):
 
 
 @API("DELETE", "/workspace/secrets/{secret}")
-def _revoke_workspace_secret(call):
+def _remove_workspace_secret(call):
     only(call.body, set())
-    return call.service.workspace_secrets.change(call.token, id=call["secret"], revoke=True)
+    return call.service.workspace_secrets.remove(call.token, call["secret"])
 
 
 @API("GET", "/grants")

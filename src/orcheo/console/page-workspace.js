@@ -141,9 +141,9 @@ export function mount(root, ctx) {
           submit, button("Cancel", { onClick: () => { value.value = ""; replace(form); } }), error);
         replace(form, element);
       }
-      async function revoke(row) {
-        if (!window.confirm(`Revoke ${row.name}? New launches using this secret will fail.`)) return;
-        try { await api.revokeSecret(row.id, { signal: ctx.signal }); await loadSecrets(); }
+      async function remove(row) {
+        if (!window.confirm(`Remove ${row.name} permanently? Connections bound to it will fail until you bind a replacement.`)) return;
+        try { await api.removeSecret(row.id, { signal: ctx.signal }); await loadSecrets(); }
         catch (problem) { replace(form, errorCallout(problem)); }
       }
       replace(secretsSlot, card({
@@ -156,7 +156,7 @@ export function mount(root, ctx) {
             { label: "Status", render: row => row.revoked ? "Revoked" : "Active" },
             { label: "Actions", render: row => row.revoked ? null : [
               button("Rotate", { size: "sm", onClick: () => open(row) }),
-              button("Revoke", { size: "sm", onClick: () => revoke(row) })] }
+              button("Remove", { size: "sm", onClick: () => remove(row) })] }
           ], rows: secrets }), form]
       }));
     } catch (problem) {

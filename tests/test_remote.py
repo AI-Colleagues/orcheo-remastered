@@ -53,7 +53,7 @@ from orcheo.worker import Worker
 from remote_server import DEFAULT_TOOLS, TRICKLES, RemoteServer
 
 TOKEN = "operator-token-for-remote-tests"
-READER = "reader-token-for-remote-tests"
+READER = "reader-token-for-remote-tests-only"
 OTHER = "second-administrator-token-for-remote-tests"
 RECIPE = "triage"
 INPUTS = {"key": "ENG-7", "team": "eng"}
@@ -1587,21 +1587,7 @@ def workspace(tmp_path, *, public_url="http://127.0.0.1:9"):
     storage.initialize(
         "operator", token_hash(TOKEN), ["read", "publish", "execute", "administer"]
     )
-    with storage.transaction(write=True) as (conn, _, _):
-        conn.execute(
-            "INSERT INTO grants(workspace_id,actor,token_hash,permissions) VALUES (%s,%s,%s,%s)",
-            (storage.workspace, "reader", token_hash(READER), '["read"]'),
-        )
-        conn.execute(
-            "INSERT INTO grants(workspace_id,actor,token_hash,permissions) VALUES (%s,%s,%s,%s)",
-            (
-                storage.workspace,
-                "other",
-                token_hash(OTHER),
-                '["read","publish","execute","administer"]',
-            ),
-        )
-    return Service(
+    service = Service(
         storage,
         Fernet.generate_key(),
         {},
@@ -1609,6 +1595,9 @@ def workspace(tmp_path, *, public_url="http://127.0.0.1:9"):
         credential_key=Fernet.generate_key(),
         public_url=public_url,
     )
+    service.change_grant(TOKEN, "reader", ["read"], READER)
+    service.change_grant(TOKEN, "other", ["read", "publish", "execute", "administer"], OTHER)
+    return service
 
 
 def target(lock, step, tool):

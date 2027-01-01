@@ -33,7 +33,7 @@ USERNS_SYSCTLS = {
         "sys/kernel/apparmor_restrict_unprivileged_userns"
     ),
 }
-SCHEMA_VERSIONS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}
+SCHEMA_VERSIONS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}
 MIN_POSTGRESQL = 170000
 # Repairs for the worker's own profile diagnostics, raised by launch().
 PROFILE_HINTS = {
@@ -855,7 +855,7 @@ def check_credential_key(report, env, conn, workspace):
                 "Set ORCHEO_CREDENTIAL_KEY to the key that encrypted this "
                 "workspace's sign-ins and secrets. Restore the original key. "
                 "If it is lost, configure a new key and restart services. Revoke provider access and disconnect affected "
-                "connections, or revoke and recreate workspace secrets and rebind them.",
+                "connections, or remove and recreate workspace secrets and rebind them.",
                 signIns=len(rows),
                 workspaceSecrets=len(secret_rows),
             )

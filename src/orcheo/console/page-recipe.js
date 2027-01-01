@@ -95,11 +95,8 @@ export function mount(root, ctx) {
         try {
           const preview = await api.previewWorkflowDeletion(recipe, { signal: ctx.signal });
           if (!ctx.alive()) return;
-          const count = preview.triggerCount;
           const ok = await confirmDialog({ title: `Delete ${recipe}?`, tone: "danger", confirmLabel: "Delete workflow",
-            body: h("p", null, count
-              ? `This will delete the workflow and its ${count} associated trigger(s). Revision and run history will remain readable. This workflow name cannot be reused.`
-              : "Revision and run history will remain readable. This workflow name cannot be reused.") });
+            body: h("p", null, `This permanently deletes the workflow, its ${preview.revisionCount} revision(s), ${preview.runCount} run(s) and ${preview.triggerCount} trigger(s). This cannot be undone. The name can be reused.`) });
           if (!ok || !ctx.alive()) return;
           await api.deleteWorkflow(recipe, preview.confirmation, { signal: ctx.signal });
           if (ctx.alive()) { toast("Workflow deleted", "success"); location.hash = "#/workflows"; }

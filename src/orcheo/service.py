@@ -64,7 +64,7 @@ from .mcp import get_profile
 from .remotes import Remotes, is_remote, safe_remote
 from .runtime import test_fixtures
 from .schemas import caller_checks
-from .storage import Storage
+from .storage import Storage, purge_workflow
 from .mail_scope import managed_trigger, visible as mail_visible, visible_reference
 from .triggers import Triggers, clear_drain, pause_for_run
 from .triggers import expired as firings_expired
@@ -578,26 +578,47 @@ class Service:
             raise conflict("WORKFLOW_RUNS_ACTIVE", count=running["visible"])
         if running["total"]:
             raise conflict("WORKFLOW_IN_USE")
-        return triggers
+        private = conn.execute(
+            "SELECT count(*) FILTER (WHERE NOT " + visible_reference("r.workspace_id", "r.record->>'trigger'") + ") AS hidden, "
+            "count(*) FILTER (WHERE EXISTS (SELECT 1 FROM triggers t WHERE t.workspace_id=r.workspace_id "
+            "AND t.id=r.record->>'trigger' AND t.record ? 'mailConnection')) AS managed "
+            "FROM runs r WHERE r.workspace_id=%s AND r.recipe=%s",
+            (actor, self.workspace, recipe),
+        ).fetchone()
+        if private["hidden"]:
+            raise conflict("WORKFLOW_IN_USE")
+        if private["managed"]:
+            self.authorize(conn, token, "read")
+        revisions = [r["id"] for r in conn.execute(
+            "SELECT id FROM revisions WHERE workspace_id=%s AND recipe=%s ORDER BY id",
+            (self.workspace, recipe),
+        )]
+        runs = [r["id"] for r in conn.execute(
+            "SELECT id FROM runs WHERE workspace_id=%s AND recipe=%s ORDER BY id",
+            (self.workspace, recipe),
+        )]
+        return triggers, revisions, runs
 
-    def _deletion_signature(self, actor, recipe, triggers):
-        content = ["workflow-delete-v1", self.workspace, actor, recipe, triggers]
+    def _deletion_signature(self, actor, recipe, records):
+        content = ["workflow-delete-v2", self.workspace, actor, recipe, records]
         return hmac.new(self.lock_key, canonical(content), hashlib.sha256).hexdigest()
 
     def preview_workflow_deletion(self, token, recipe):
         with self.storage.transaction() as (conn, _, _):
             actor = self.authorize(conn, token, "publish")
-            triggers = self._workflow_deletion(conn, actor, recipe, token)
-            return {"triggerCount": len(triggers),
-                    "confirmation": self._deletion_signature(actor, recipe, triggers)}
+            records = self._workflow_deletion(conn, actor, recipe, token)
+            triggers, revisions, runs = records
+            return {"triggerCount": len(triggers), "revisionCount": len(revisions), "runCount": len(runs),
+                    "confirmation": self._deletion_signature(actor, recipe, records)}
 
     def delete_workflow(self, token, recipe, confirmation=None):
         # The workspace lock serializes this with submissions and trigger changes.
         with self.storage.transaction(write=True) as (conn, _, _):
             actor = self.authorize(conn, token, "publish")
-            triggers = self._workflow_deletion(conn, actor, recipe, token)
+            records = self._workflow_deletion(conn, actor, recipe, token)
+            triggers, _, _ = records
             if confirmation is not None:
-                expected = self._deletion_signature(actor, recipe, triggers)
+                expected = self._deletion_signature(actor, recipe, records)
                 if not isinstance(confirmation, str) or not hmac.compare_digest(confirmation, expected):
                     raise conflict("WORKFLOW_DELETE_CHANGED")
             elif triggers:
@@ -607,13 +628,9 @@ class Service:
                     self.triggers.delete_managed_record(conn, actor, trigger)
                 else:
                     self.triggers.delete_record(conn, actor, trigger["id"])
-            row = conn.execute(
-                "UPDATE recipes SET deleted_at=clock_timestamp() "
-                "WHERE workspace_id=%s AND id=%s RETURNING deleted_at",
-                (self.workspace, recipe),
-            ).fetchone()
+            purge_workflow(conn, self.workspace, recipe)
             self.storage.audit(conn, actor, "workflow-delete", recipe=recipe)
-            return {"recipe": recipe, "deletedAt": row["deleted_at"].isoformat()}
+            return {"recipe": recipe, "deleted": True}
 
     def revision(self, conn, recipe, revision):
         row = conn.execute(
@@ -670,9 +687,9 @@ class Service:
                         ORDER BY u.created DESC, u.id DESC LIMIT 1) AS last_run
                 FROM recipes r JOIN revisions h
                     ON h.workspace_id=r.workspace_id AND h.recipe=r.id AND h.id=r.head
-                WHERE r.workspace_id=%s AND (%s OR r.deleted_at IS NULL) ORDER BY r.id
+                WHERE r.workspace_id=%s AND r.deleted_at IS NULL ORDER BY r.id
                 """,
-                (actor, self.workspace, include_deleted),
+                (actor, self.workspace),
             ).fetchall()
             return [
                 {
@@ -1353,6 +1370,11 @@ class Service:
             if old["record"]["payloadDigest"] != payload:
                 raise conflict("REQUEST_KEY_CONFLICT")
             return self.safe_run(old["record"], include_outputs=True)
+        if conn.execute(
+            "SELECT 1 FROM retired_run_keys WHERE workspace_id=%s AND actor=%s AND request_key=%s",
+            (self.workspace, actor, key),
+        ).fetchone():
+            raise conflict("REQUEST_KEY_CONFLICT")
         if key.split(":")[0] != state["committed"]["epoch"]:
             raise conflict("REQUEST_EPOCH_LOST")
         builds = self.executable(conn, record)

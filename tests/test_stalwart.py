@@ -793,7 +793,7 @@ workflow = graph.compile(name="scheduled-mail", output={})
                                        approval=cancel["approval"])["status"] == "dispatched_or_unknown"
     preview = service.preview_workflow_deletion(TOKEN, "scheduled-mail")
     assert preview["triggerCount"] == 2
-    assert service.delete_workflow(TOKEN, "scheduled-mail", preview["confirmation"])["deletedAt"]
+    assert service.delete_workflow(TOKEN, "scheduled-mail", preview["confirmation"])["deleted"]
     with pytest.raises(Diagnostic, match="RUN_NOT_FOUND"):
         service.get_run(OTHER, run_id)
     assert all(e.get("run") != run_id and e.get("trigger") != trigger_id

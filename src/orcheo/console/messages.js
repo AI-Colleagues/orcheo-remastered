@@ -101,7 +101,7 @@ const MESSAGES = {
   CLIENT_REGISTRATION_FAILED: ["Registration with the provider failed", "The provider refused to register Orcheo, or its answer couldn't be used. Try again, or check the provider's settings."],
   CLIENT_REGISTRATION_UNSUPPORTED: ["The provider can't register Orcheo", "It offers no way for Orcheo to register as a client, so its sign-in can't be used. For GitHub, the operator can set up a GitHub App first."],
   CREDENTIAL_KEY_REQUIRED: ["Credential key is missing", "Restore ORCHEO_CREDENTIAL_KEY used for sign-ins and workspace secrets. If it is lost, configure a new key and restart services before replacing affected credentials."],
-  CREDENTIAL_KEY_MISMATCH: ["Stored credentials can't be read", "Restore the original credential key. If it is lost, configure a new key and restart the services. Revoke provider access and reconnect affected remote connections. Revoke and recreate affected workspace secrets, then rebind their local connections."],
+  CREDENTIAL_KEY_MISMATCH: ["Stored credentials can't be read", "Restore the original credential key. If it is lost, configure a new key and restart the services. Revoke provider access and reconnect affected remote connections. Remove and recreate affected workspace secrets, then rebind their local connections."],
   HTTPS_REQUIRED: ["HTTPS is required", "Remote servers must use HTTPS. Plain HTTP is allowed only on this machine."],
   IMPACT_ACCEPTANCE_REQUIRED: ["This change blocks published revisions", "Preview it and accept its impact to apply it."],
   INVALID_ALIAS: ["That alias isn't valid", "Use lowercase letters, digits, - and _, starting with a letter."],
@@ -141,9 +141,9 @@ const MESSAGES = {
   REQUEST_TIMEOUT: ["The request timed out", "The server didn't answer in time. The action may still have happened, so check before retrying."],
   REVISION_NOT_FOUND: ["Revision not found"],
   WORKFLOW_NOT_FOUND: ["Workflow not found", "This workspace has no workflow with that name."],
-  WORKFLOW_DELETED: ["Workflow deleted", "Its history remains readable. Publish a new workflow with the same name to reuse it."],
+  WORKFLOW_DELETED: ["Workflow revision is no longer current", "Publish a new revision or use the current workflow."],
   WORKFLOW_DELETE_CONFIRMATION: ["Confirm trigger deletion", "Review the associated triggers before deleting the workflow."],
-  WORKFLOW_DELETE_CHANGED: ["Workflow triggers changed", "Review the current triggers and confirm deletion again."],
+  WORKFLOW_DELETE_CHANGED: ["Workflow changed", "Review the current workflow records and triggers and confirm deletion again."],
   WORKFLOW_TRIGGERS_ACTIVE: ["Workflow has active triggers", "Pause or delete its active triggers before deleting the workflow."],
   WORKFLOW_RUNS_ACTIVE: ["Workflow has unfinished runs", "Wait for queued or running runs to finish, or cancel them before deleting the workflow."],
   WORKFLOW_IN_USE: ["Workflow is in use", "Wait for active work to finish or ask the workflow owner for help before deleting it."],
@@ -203,6 +203,11 @@ export const AUDIT_ACTIONS = {
   resume: "Resumed execution",
   "runtime-check": "Ran a compatibility check",
   "server-approve": "Approved a server build",
+  "workflow-delete": "Deleted a workflow",
+  "workspace-secret-create": "Created a workspace secret",
+  "workspace-secret-rotate": "Rotated a workspace secret",
+  "workspace-secret-revoke": "Revoked a workspace secret",
+  "workspace-secret-remove": "Removed a workspace secret",
 };
 
 export const PERMISSIONS = {

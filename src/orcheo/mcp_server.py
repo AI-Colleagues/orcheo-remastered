@@ -184,9 +184,9 @@ HINTS = {
     "WORKSPACE_SECRET_MIGRATION_REQUIRED": "An administrator must migrate the local connection to a workspace secret.",
 
     "WORKFLOW_NOT_FOUND": "Use list_workflows to find the workflow in this workspace.",
-    "WORKFLOW_DELETED": "The history remains readable. Publish with base new to reuse the name.",
+    "WORKFLOW_DELETED": "This revision is no longer current. Publish with base new to reuse a deleted name.",
     "WORKFLOW_DELETE_CONFIRMATION": "Preview deletion and confirm the associated triggers first.",
-    "WORKFLOW_DELETE_CHANGED": "Preview deletion again and review the current triggers.",
+    "WORKFLOW_DELETE_CHANGED": "Preview deletion again and review the current workflow records and triggers.",
     "WORKFLOW_TRIGGERS_ACTIVE": "Pause or delete the workflow's active triggers before deleting it.",
     "WORKFLOW_RUNS_ACTIVE": "Wait for or cancel queued and running runs before deleting the workflow.",
     "WORKFLOW_IN_USE": "Wait for active work to finish or ask the workflow owner for help before deleting it.",
@@ -569,8 +569,8 @@ def workspace_status(server, args, cancelled):
     "List workflows",
     "read",
     "List the workspace's workflows with their head revision, revision count, "
-    "step count, write steps and most recent run. Deleted workflows are hidden "
-    "unless include_deleted is true.",
+    "step count, write steps and most recent run. Deleted workflows are removed. "
+    "The legacy include_deleted option has no effect.",
     {"include_deleted": {"type": "boolean"}},
 )
 def list_workflows(server, args, cancelled):
@@ -582,9 +582,9 @@ def list_workflows(server, args, cancelled):
     "delete_workflow",
     "Delete workflow",
     "publish",
-    "Delete a workflow and its associated triggers. Preview first, review the "
-    "trigger count with the user, then supply the confirmation. Finish or cancel "
-    "queued and running runs first. History remains readable.",
+    "Permanently delete a workflow, its revisions, runs and associated triggers. "
+    "Preview first, review the counts with the user, then supply the confirmation. "
+    "Finish or cancel queued and running runs first. The audit entry remains.",
     {"recipe": RECIPE, "preview": {"type": "boolean"}, "confirmation": {"type": "string"}},
     ["recipe"],
     changes(destructive=True, idempotent=False),

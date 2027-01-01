@@ -106,7 +106,7 @@ def test_builtin_connections_and_secret_binding_are_workspace_scoped(tmp_path):
     service.workspace_secrets.change(TOKEN, id=secret, value="rotated-key")
     with service.storage.transaction() as (conn, _, _):
         assert service.workspace_secrets.resolve(conn, service.connection(conn, id)) == "rotated-key"
-    service.workspace_secrets.change(TOKEN, id=secret, revoke=True)
+    service.workspace_secrets.remove(TOKEN, secret)
     with service.storage.transaction() as (conn, _, _):
         with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNAVAILABLE"):
             service.workspace_secrets.resolve(conn, service.connection(conn, id))
@@ -234,7 +234,7 @@ workflow = graph.compile(name="builtin-inference", output={"result": state.class
         assert worker.run_once()
     assert service.get_run(TOKEN, run["id"])["outputs"] == {"result": result}
     assert seen == ["rotated-synthetic-key"]
-    service.workspace_secrets.change(TOKEN, id=secret, revoke=True)
+    service.workspace_secrets.remove(TOKEN, secret)
     with service.storage.transaction() as (conn, _, _):
         record = service.revision(conn, "builtin-inference", revision)
         with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNAVAILABLE"):

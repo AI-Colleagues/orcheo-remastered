@@ -1172,8 +1172,8 @@ validate`, `preview` or `test` on it.
 
 With publish access, open the workflow in **Workflows** and choose **Delete
 workflow**, or use the `delete_workflow` MCP tool. The console shows the
-number of associated triggers and asks you to confirm or cancel their deletion
-with the workflow. Execute access is also required when triggers exist.
+number of revisions, runs and associated triggers and asks you to confirm their
+permanent deletion with the workflow. Execute access is also required when triggers exist.
 Finish or cancel queued and running runs first. Creators must close managed mail
 schedules through `cancel_scheduled_email` before deleting their workflow.
 The creator can include the closed schedule in the workflow confirmation if
@@ -1181,12 +1181,11 @@ they have read, execute and publish access. Otherwise, the creator can preview
 and submit cancellation with `remove: true` in both calls; a publisher can then
 delete the workflow. A running send cannot be removed until it finishes. If triggers
 change while the confirmation is open, review the new preview and confirm again.
-For MCP, call `delete_workflow` with `preview: true`, review the count with
-the user, then pass the returned confirmation to delete. Deletion prevents
-future runs, revisions and trigger activation. Existing revisions and
-run records remain readable. Choose **Show deleted** on the Workflows page to
-find them. Publish a new workflow with the same name to reuse it. Earlier
-revisions remain readable and cannot run or be scheduled.
+For MCP, call `delete_workflow` with `preview: true`, review the counts with
+the user, then pass the returned confirmation to delete. Deletion removes the
+workflow, revisions, runs and associated triggers. The audit entry and
+unlinked request-key fences remain. The name can be reused for a new workflow.
+If records change while the confirmation is open, preview and confirm again.
 If the console reports that the workflow is in use without listing a blocker,
 wait for active work to finish or ask the workflow owner for help.
 
@@ -2233,8 +2232,10 @@ worker, using the same key as remote sign-ins when those are enabled. Keep
 the key separate from the payload key and back it up securely. Restart the
 services after configuration changes.
 
-On the Workspace page, administrators can create, rotate and revoke a
-local connection secret. Values are never returned. On Connections, open the
+On the Workspace page, administrators can create, rotate and remove a
+local connection secret. Removal is permanent and frees the name for reuse.
+Existing bindings to the removed ID fail until rebound to a replacement.
+Values are never returned. On Connections, open the
 credentialed local connection's details to inspect its binding. A
 **Needs secrets** badge shows how many required bindings are active.
 Choose
@@ -2287,14 +2288,14 @@ new upgrade, use the reviewed bootstrap or helper that supports `--resume`;
 the installed helper snapshot does not update itself.
 Rotation in the console preserves the binding and policy version. Revocation
 blocks new launches and calls. The worker replaces a cached process before
-its next call after rotation. Replace a revoked binding with a new secret to
+its next call after rotation. Replace a removed binding with a new secret to
 recover. Doctor checks each profile and its connection binding separately.
 
 If the credential key is missing or mismatched, restore the original
 ORCHEO_CREDENTIAL_KEY from its secure backup and restart the API and worker.
 If the key is lost, configure a new credential key on the API and worker and
 restart them. Revoke affected remote access at the provider and reconnect
-the remote connections. For affected workspace secrets, revoke the old secrets,
+the remote connections. For affected workspace secrets, remove the old secrets,
 create replacements from the approved credential source, and bind them to their
 local connections. Review affected policy pins and publish replacements as
 described above before resuming execution. Doctor lists remote connection IDs

@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -114,6 +115,124 @@ asyncio.run(browser.serve())
         assert result["pages"][0]["error"] == "blocked_address"
         reply = client.request("tools/call", {"name": "read_pages", "arguments": {"urls": []}})
         assert reply == {"isError": True, "content": [{"type": "text", "text": "Failed."}]}
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("module,args", [
+    ("browser", []),
+    ("builtin_filesystem", ["--root", "/unused"]),
+    ("inference_mcp", ["--fixture"]),
+])
+@pytest.mark.parametrize("initialized", [False, True])
+def test_unknown_method_does_not_echo_request(module, args, initialized):
+    client = StdioSession([sys.executable, "-I", "-m", "orcheo." + module, *args],
+                          {"PATH": "/usr/bin:/bin"}, timeout=20, defer_initialize=not initialized)
+    try:
+        request = client.begin("SYNTHETIC_PRIVATE_METHOD", {})
+        reply = client.receive(min(client.deadline, time.monotonic() + 10))
+        assert reply == {"jsonrpc": "2.0", "id": request,
+                         "error": {"code": -32601, "message": "Method not found"}}
+        if not initialized:
+            client.initialize()
+        assert client.request("ping", {}) == {}
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("depth", [250, 255, 260, 300, 900])
+def test_browser_script_deep_json_survives_sdk_transport(depth):
+    # No browser or network: return a value of the same shape as a page script.
+    code = '''
+import asyncio
+from orcheo import browser
+async def start(self):
+    pass
+async def synthetic(self, tool, url, args):
+    value = "synthetic"
+    for _ in range(DEPTH):
+        value = [value]
+    page = browser.empty_page(tool, url)
+    page["value"] = value
+    return page
+browser.Browser.start = start
+browser.Browser.visit = synthetic
+asyncio.run(browser.serve())
+'''.replace("DEPTH", str(depth))
+    client = StdioSession([sys.executable, "-I", "-c", code], {"PATH": "/usr/bin:/bin"}, timeout=20)
+    try:
+        client.prepare({"browser." + name: c["upstreamFingerprint"]
+                        for name, c in browser.manifest()["tools"].items()})
+        request = client.begin_call("browser.run_script", {
+            "urls": ["https://example.org/"], "script": "() => null",
+        })
+        result = client.call_result(request, "browser.run_script", {"decoder": "json"})
+        value = result["pages"][0]["value"]
+        for _ in range(depth):
+            assert isinstance(value, list) and len(value) == 1
+            value = value[0]
+        assert value == "synthetic"
+        assert client.request("ping", {}) == {}
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("depth", [260, 900])
+def test_browser_script_deep_argument_survives_sdk_transport(depth):
+    code = '''
+import asyncio
+from orcheo import browser
+async def start(self):
+    pass
+async def synthetic(self, tool, url, args):
+    page = browser.empty_page(tool, url)
+    page["value"] = args["arg"]
+    return page
+browser.Browser.start = start
+browser.Browser.visit = synthetic
+asyncio.run(browser.serve())
+'''
+    client = StdioSession([sys.executable, "-I", "-c", code], {"PATH": "/usr/bin:/bin"}, timeout=20)
+    try:
+        client.prepare({"browser." + name: c["upstreamFingerprint"]
+                        for name, c in browser.manifest()["tools"].items()})
+        value = "synthetic"
+        for _ in range(depth):
+            value = [value]
+        request = client.begin_call("browser.run_script", {
+            "urls": ["https://example.org/"], "script": "x => x", "arg": value,
+        })
+        result = client.call_result(request, "browser.run_script", {"decoder": "json"})
+        value = result["pages"][0]["value"]
+        for _ in range(depth):
+            value = value[0]
+        assert value == "synthetic"
+    finally:
+        client.close()
+
+
+def test_browser_utf8_results_stay_within_client_frame_limit():
+    code = '''
+import asyncio
+from orcheo import browser
+async def start(self):
+    pass
+async def visit(self, tool, url, args):
+    return {**browser.empty_page(tool, url), "value": "é" * 220000}
+browser.Browser.start = start
+browser.Browser.visit = visit
+asyncio.run(browser.serve())
+'''
+    client = StdioSession([sys.executable, "-I", "-c", code], {"PATH": "/usr/bin:/bin"}, timeout=20)
+    try:
+        client.prepare({"browser." + name: c["upstreamFingerprint"]
+                        for name, c in browser.manifest()["tools"].items()})
+        request = client.begin_call("browser.run_script", {
+            "urls": ["https://example.org/1", "https://example.org/2", "https://example.org/3"],
+            "script": "() => null",
+        })
+        result = client.call_result(request, "browser.run_script", {"decoder": "json"})
+        assert [page["value"] for page in result["pages"]] == ["é" * 220000] * 3
     finally:
         client.close()
 

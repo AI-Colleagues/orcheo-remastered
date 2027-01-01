@@ -705,3 +705,19 @@ PLAYWRIGHT_BROWSERS_PATH=/tmp/orcheo-test-chromium uv run --no-env-file --locked
 PLAYWRIGHT_BROWSERS_PATH=/tmp/orcheo-test-chromium uv run --no-env-file --locked pytest -q \
   tests/test_browser.py tests/test_builtin_mcp_sdk.py
 ```
+
+### ORCH-167 · Wire compatibility follow-up (2027-01-01)
+
+Synthetic stdio tests cover unknown methods before and after initialization,
+deep browser arguments and results through 900 levels, and UTF-8 output near
+the client frame limit. They use `StdioSession` and the real browser tool
+handler with a synthetic page visitor. All **22** SDK tests passed. The local
+Chromium suite with the SDK tests passed **218**, with **22 skipped** (no test
+database and platform-specific checks). The nine LangGraph semantics checks
+and Ruff F/E9 passed. The browser checks used a temporary Chromium install.
+
+```sh
+uv sync --locked --python 3.12
+uv run --no-env-file --locked python -m pytest -q tests/test_builtin_mcp_sdk.py
+uv run --no-env-file --locked python -m pytest -q tests/test_browser.py tests/test_builtin_mcp_sdk.py
+```

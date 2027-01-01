@@ -1282,3 +1282,6 @@ notifications.
 - [x] Run synthetic runtime checks, the regression suite and Chromium tests.
       See [acceptance](acceptance.md#orch-167--official-sdk-for-built-in-mcp-servers)
       for platform limits and exclusions (2027-01-01).
+- [x] Preserve fixed errors and deeply nested browser JSON on the SDK wire.
+      Verify with synthetic stdio calls before and after initialization
+      (2027-01-01).

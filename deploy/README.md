@@ -1173,6 +1173,9 @@ run `orcheo runtime check --json` before resuming execution. The check uses
 synthetic inference and a disposable export; it does not call OpenAI. A new
 runtime identity requires fresh compatibility evidence even when tool
 fingerprints are unchanged.
+Browser script results and arguments retain their JSON structure even when
+deeply nested. Unknown MCP methods return a fixed error without echoing the
+method name.
 
 Every workspace includes `filesystem` and `inference` under **Built into
 Orcheo**. They need no server profile, package registration or connection file.

@@ -1177,9 +1177,9 @@ async def serve():
     async def call(name, arguments):
         return await call_tool(browser, package, name, arguments)
 
-    server = tool_server("browser", package["version"], tool_list(package), call)
+    server = tool_server("browser", package["version"], tool_list(package), call, lossless_json=True)
     try:
-        await serve_stdio(server)
+        await serve_stdio(server, lossless_json=True)
     finally:
         await browser.close()
 

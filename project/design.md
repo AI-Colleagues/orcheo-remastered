@@ -3170,6 +3170,12 @@ Tool names, schemas, fingerprints, results and write policy remain unchanged.
 The SDK validates protocol request shapes before invoking tool handlers, so
 malformed protocol requests can receive SDK protocol errors. Tool failures
 retain the fixed safe messages described below.
+Middleware removes request data from method-not-found errors. The browser uses
+the SDK's message types and dispatch with a Python JSON stdio adapter for
+deeply nested script arguments and results. Its adapter retains the SDK's
+descriptor isolation; the SDK's Pydantic JSON serializer has a lower nesting
+limit than the browser's JSON handling. Tool results still use the same
+structured content and are checked by `StdioSession` against the pinned schema.
 
 Every workspace has `builtin_filesystem` and `builtin_inference` connections
 under the `filesystem` and `inference` aliases, unless an existing connection

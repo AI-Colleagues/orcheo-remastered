@@ -1062,7 +1062,7 @@ class Service:
             )
             if authoritative.digest != result.digest or authoritative.recipe != recipe:
                 raise conflict("PLAN_DIGEST_MISMATCH")
-        if not isinstance(fixtures, dict) or not fixtures:
+        if not isinstance(fixtures, dict):
             raise Diagnostic("FIXTURES_REQUIRED")
         for name in fixtures:
             if not re.fullmatch(r"[a-zA-Z0-9_.-]+\.json", name) or name in (".", ".."):
@@ -1076,7 +1076,7 @@ class Service:
             if item["ok"] and item["workflowOutcome"] == "succeeded"
         ]
         covered = {step for item in successful for step in item["observedCalls"]}
-        if (
+        if fixtures and (
             not all(item["ok"] for item in results)
             or not successful
             or set(write_limits(write_set(authoritative.plan))) - {
@@ -1164,7 +1164,8 @@ class Service:
                     "INSERT INTO packages VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
                     (manifest["package"], manifest["version"], Jsonb(manifest)),
                 )
-            self.record_fixture_evidence(conn, record)
+            if fixtures:
+                self.record_fixture_evidence(conn, record)
             return {
                 "recipe": recipe,
                 "revision": revision,
@@ -1246,7 +1247,9 @@ class Service:
     def executable(self, conn, record):
         self.require_current_revision(conn, record)
         builds = self.build_map(conn, record)
-        if not self.evidence(conn, "fixture", self.evidence_key(record, builds)):
+        if record["fixtures"] and not self.evidence(
+            conn, "fixture", self.evidence_key(record, builds)
+        ):
             raise conflict("FIXTURE_EVIDENCE_REQUIRED")
         for step in flat_steps(record["lock"]["plan"]).values():
             if "custom" in step:

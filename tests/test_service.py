@@ -239,6 +239,17 @@ def test_synthetic_filenames_and_legacy_signed_lock(tmp_path):
     assert published["lock"]["planDigest"] == candidate["planDigest"]
 
 
+def test_publish_without_fixtures_and_run_after_runtime_check(tmp_path):
+    service, _, _ = environment(tmp_path)
+    published = publish(service, data={})
+    record = service.get_revision(TOKEN, RECIPE, published["revision"])
+    assert record["fixtures"] == {}
+    compatibility(service)
+    run, _, _ = submit(service, published)
+    work(service)
+    assert service.get_run(TOKEN, run["id"])["state"] == "succeeded"
+
+
 def test_publish_edit_run_and_deduplication(tmp_path):
     service, _, exports = environment(tmp_path)
     with pytest.raises(Diagnostic, match="PIN_ACCEPTANCE_REQUIRED"):

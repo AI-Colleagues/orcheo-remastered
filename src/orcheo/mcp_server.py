@@ -539,8 +539,8 @@ def preview_workflow(server, args, cancelled):
     "Test workflow",
     None,
     "Run fixtures against a workflow offline. No servers start and no live calls "
-    "occur. Publishing requires every fixture to pass, at least one successful "
-    "fixture, and successful fixtures that together reach every write step.\n\n"
+    "occur. Publication can omit fixtures. If supplied, every fixture must pass, "
+    "at least one must succeed, and successful fixtures must reach every write step.\n\n"
     + FIXTURE_GUIDE,
     {"source": SOURCE, "fixtures": FIXTURES, "lock": LOCK, "defaults": INPUTS},
     ["source", "fixtures"],
@@ -1078,8 +1078,9 @@ def resolve_workflow(server, args, cancelled):
     "Publish revision",
     "publish",
     "Publish the workflow as a new immutable revision. The server recompiles it, "
-    "checks that base is still the head, verifies the lock's pins and runs "
-    "every fixture. When pins are added or changed, as for every new workflow, "
+    "checks that base is still the head and verifies the lock's pins. If supplied, "
+    "every fixture must pass, with a successful run and coverage of all write steps. "
+    "When pins are added or changed, as for every new workflow, "
     "pass the plan digest you reviewed from resolve_workflow as "
     "accept_plan_digest. Returns the revision, plan digest, write set and the "
     "published lock's handle.",
@@ -1087,14 +1088,14 @@ def resolve_workflow(server, args, cancelled):
         "source": SOURCE,
         "base": BASE,
         "lock": LOCK,
-        "fixtures": FIXTURES,
+        "fixtures": {key: value for key, value in FIXTURES.items() if key != "minProperties"},
         "accept_plan_digest": {
             "type": "string",
             "pattern": "^[0-9a-f]{64}$",
             "description": "The reviewed plan digest from resolve_workflow.",
         },
     },
-    ["source", "base", "lock", "fixtures"],
+    ["source", "base", "lock"],
     changes(destructive=False, idempotent=False),
 )
 def publish_workflow(server, args, cancelled):
@@ -1108,7 +1109,7 @@ def publish_workflow(server, args, cancelled):
             "base": args["base"],
             "lock": lock,
             "accepted": args.get("accept_plan_digest"),
-            "fixtures": args["fixtures"],
+            "fixtures": args.get("fixtures", {}),
             "planDigest": compiled.digest,
         },
     )

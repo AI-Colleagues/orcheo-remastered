@@ -694,3 +694,11 @@ The full suite initially reported 11 failures in stale development-mode test
 doubles. After updating those doubles, all 11 cases passed on rerun. The
 initial suite also reported 1,323 passes and 398 skips. Database and physical
 restore tests require their documented environments.
+
+## Optional publication fixtures · 2027-01-01
+
+Nine focused tests passed for optional fixtures, including console, MCP, HTTP
+and execution evidence behavior. The LangGraph semantics checks and Ruff
+checks passed. The PostgreSQL integration test was added but could not be
+run locally because PostgreSQL startup was blocked by shared-memory restrictions.
+The broader suite encountered environment failures and has not been verified.

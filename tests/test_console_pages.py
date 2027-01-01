@@ -51,6 +51,27 @@ def publish_page(tmp_path, scenario):
     return run_page(tmp_path, PUBLISH + scenario)
 
 
+def test_publish_without_fixtures(tmp_path):
+    result = publish_page(
+        tmp_path,
+        """
+        head = "new";
+        const answer = api.publish;
+        let fixtures;
+        api.publish = async (recipe, body) => {
+          fixtures = body.fixtures;
+          return answer(recipe, body);
+        };
+        await open(null);
+        edit("# new workflow\\n");
+        await dom.press("Check workflow");
+        await dom.press("Publish revision");
+        report({ fixtures, published: sent.publish.length });
+        """,
+    )
+    assert result == {"fixtures": {}, "published": 1}
+
+
 def test_an_unchanged_draft_is_read_again_once_the_head_moves(tmp_path):
     result = publish_page(
         tmp_path,

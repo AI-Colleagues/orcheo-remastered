@@ -613,7 +613,7 @@ repeated. Tests
 inject a fixture executor with no live fallback. The same argument checks
 and result validation apply to fixture and live execution. Provider
 contract tests separately exercise raw MCP replies from local servers.
-Remote servers have no contract tests, so their fixtures are the only
+Remote servers have no contract tests. Optional fixtures provide simulated
 evidence for remote writes.
 
 The bundled catalog holds only curated packages. With a token and a
@@ -777,8 +777,8 @@ Use each step's own reviewed ID, then publish the candidate with its fixtures
 Publication requires the exact candidate digest as `accepted` whenever it adds
 or changes pins, which includes every pin of a new workflow. The console sends
 it once the person accepts the listed pins.
-Every publication needs at least one fixture that ends successfully, and
-the successful fixtures together must reach every write step. Expected
+Fixtures are optional at publication. If supplied, at least one must end
+successfully, and the successful fixtures together must reach every write step. Expected
 failures, such as the invalid release bodies, are further evidence that
 later upgrades must preserve. The service validates each fixture's inputs
 against the workflow's input schema, reruns every fixture, rejects the
@@ -1186,7 +1186,7 @@ loopback port in `ORCHEO_PORT`, 5230 by default, which `orcheo serve` binds.
 | `GET /packages` | Return the workspace's catalog: the curated and registered packages, the generated package of each remote connection and the recommended versions, as `nodes search`, `nodes show` and `packages snapshot` use them. |
 | `GET /events`, `GET /events/stream` | With read access, return workspace events after a cursor, or stream them, as [notifications](#notifications) describes. |
 | `POST /workflows/{id}/resolve` | Check publish access and prepare a candidate lock and plan digest against the expected base, including `new`. Refresh every selector, named steps or only policy versions on request. Before resolving a remote step, fetch the connection's current tool list from its server, so an agent can adopt a changed tool without an administrator. Return the proposed pin changes for review. |
-| `POST /workflows/{id}/revisions` | Check base revision and that the source's name matches the workflow, recompile source, compare the resolved plan digest and verify the requested pins against current connection records. Require the accepted digest when pins are added or changed, including every pin of a new workflow. Require at least one successful fixture, with the successful fixtures together reaching every write step. Validate each fixture's inputs, run every fixture, reject the publication if any fails and store each fixture with its inputs. Return revision ID, plan digest and write set. |
+| `POST /workflows/{id}/revisions` | Check base revision and that the source's name matches the workflow, recompile source, compare the resolved plan digest and verify the requested pins against current connection records. Require the accepted digest when pins are added or changed, including every pin of a new workflow. Fixtures may be omitted or empty. If supplied, require at least one successful fixture, with the successful fixtures together reaching every write step. Validate each fixture's inputs, run every fixture, reject the publication if any fails and store each fixture with its inputs. Return revision ID, plan digest and write set. |
 | `GET /workflows/{id}/revisions` | List revision IDs, parents, timestamps and authors, newest first. |
 | `GET /workflows/{id}/revisions/{revision}` | Return source, the stored fixtures with their inputs and the pinned resolution context for offline review, including the IR and safe connection summaries. |
 | `GET /workflows` | List each active workflow with its head revision, revision count, head author and time, step count, write set and most recent run. The legacy `include_deleted` option has no effect. |
@@ -2685,7 +2685,7 @@ every revision.
 - Rerun the stored fixtures with their stored inputs for every affected
   revision with still-valid pins and a supported IR, including disabled
   connections and revisions missing compatibility evidence.
-  Test against the stored plan and pins and record passing fixture evidence
+  For revisions with fixtures, test against the stored plan and pins and record passing fixture evidence
   for the revision, runtime ID and exact mapping of its pinned connections
   to selected server profile and build digests. A runtime change
   affects all such revisions. A server-build change affects revisions
@@ -2693,10 +2693,10 @@ every revision.
   fixtures fail stay blocked until their checks pass or they are
   republished. Activate the tested runtime and builds while execution is
   paused and the old worker group has stopped.
-- Submission and claiming both require passing fixture and contract
-  evidence for the active runtime and builds, with the two exceptions for
+- Submission and claiming both require passing contract evidence and, when
+  fixtures were supplied, passing fixture evidence for the active runtime and builds, with the two exceptions for
   remote and bundled servers below. Publication remains an
-  offline fixture check in the service and records the revision's first
+  offline fixture check when fixtures are supplied and records the revision's first
   fixture evidence for the tested combination. It can reuse passing
   package contract evidence already recorded for that combination. A
   revision without the required evidence, such as one the upgrade check
@@ -2716,8 +2716,8 @@ every revision.
 - A compatible new server build can serve the existing package version
   without changing its pins or policy version.
 - A remote server has no build, so no upgrade, approval or compatibility
-  check calls one. For steps that use remote connections, fixture evidence
-  for the active runtime is the whole requirement, and the fingerprint
+  check calls one. For steps that use remote connections, supplied fixtures
+  require evidence for the active runtime, and the fingerprint
   check before every call catches provider changes at run time. A runtime
   upgrade reruns the stored fixtures of every revision, including those
   using remote connections. Where no local contract is there to test, as in
@@ -2725,8 +2725,8 @@ every revision.
   contract tests passed; a server build is still approved only after at
   least one passed.
 - The [bundled browser server](#the-bundled-browser-server) has no build
-  either. A check starts it instead of testing one, and its steps need
-  fixture evidence alone unless a check found that it doesn't start.
+  either. A check starts it instead of testing one. Supplied fixtures need
+  evidence, and a failed browser start check blocks revisions using it.
 - Before resuming after an upgrade, `orcheo doctor` reports a connection
   whose installed server artifacts differ from its approved build as
   `SERVER_BUILD_MISMATCH`, and lists the workflow heads still missing
@@ -3454,7 +3454,7 @@ that introduces it.
 
 | Code | Meaning |
 | --- | --- |
-| `FIXTURES_REQUIRED` | No fixtures were given. |
+| `FIXTURES_REQUIRED` | A fixture collection was required for the operation or the publication fixture collection was invalid. |
 | `INVALID_FIXTURE` | A fixture doesn't have the required shape. |
 | `INVALID_FIXTURE_NAME` | A fixture's name isn't a plain `.json` file name. |
 | `DUPLICATE_FIXTURE_NAME` | Two fixture files have the same name. |

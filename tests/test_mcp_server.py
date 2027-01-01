@@ -15,6 +15,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -87,6 +88,30 @@ META = {
     "io.modelcontextprotocol/clientCapabilities": {},
 }
 SERVER_INFO = "io.modelcontextprotocol/serverInfo"
+
+
+@pytest.mark.parametrize("fixtures", [None, {}])
+def test_publish_workflow_allows_no_fixtures(fixtures):
+    from orcheo.mcp_server import publish_workflow
+
+    args = {"source": SOURCE, "base": "new", "lock": "lock_0123456789abcdef"}
+    if fixtures is not None:
+        args["fixtures"] = fixtures
+    for name in ("publish_workflow", "publish_recipe"):
+        TOOLS[name].validator.validate(args)
+
+    lock = {"plan": {"steps": {}}}
+    sent = []
+    server = SimpleNamespace(
+        lock=lambda value: lock,
+        compile=lambda source, value: SimpleNamespace(
+            recipe="notes", source=source, digest="digest"
+        ),
+        api=lambda method, path, body: sent.append(body) or {"lock": lock},
+        remember=lambda value: "lock_published",
+    )
+    publish_workflow(server, args, None)
+    assert sent[0]["fixtures"] == {}
 OFFLINE = [
     "search_nodes",
     "show_node",

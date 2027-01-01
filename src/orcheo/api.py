@@ -464,7 +464,7 @@ def _publish(call):
         body["base"],
         parse_json(lock) if isinstance(lock, str) else lock,
         body.get("accepted"),
-        fixture_values(body["fixtures"]),
+        fixture_values(body.get("fixtures", {})),
         body["planDigest"],
     )
 

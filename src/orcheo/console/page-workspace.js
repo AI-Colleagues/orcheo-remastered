@@ -407,7 +407,7 @@ function checkSummary(result) {
     "div",
     { class: "check-result" },
     passed
-      ? callout("success", "Every checked revision can run", h("p", null, "Contract tests passed and stored fixtures passed for the active runtime."))
+      ? callout("success", "Every checked revision can run", h("p", null, "Contract tests and any stored fixtures passed for the active runtime."))
       : callout("warning", "Some revisions are blocked", h("p", null, "Blocked revisions can't run with the active runtime and server builds until their evidence passes or they are republished.")),
     result.superseded?.length ? callout("info", "Historical policies changed", h("p", null, "These revisions cannot run with their old policies. Re-point any triggers using them to a reviewed replacement.")) : null,
     kv([

@@ -140,8 +140,9 @@ connections and zero MCP subprocesses.
       only from a published revision lock matching its exact source digest,
       workflow name and plan digest. Reject mismatched pins,
       execution plan digests and a source whose name differs from its
-      lock's workflow on publication. Require a successful fixture, with the
-      successful fixtures together reaching every write step. Validate each
+      lock's workflow on publication. Allow publication without fixtures. When
+      supplied, require a successful fixture, with the successful fixtures
+      together reaching every write step. Validate each
       submitted fixture's inputs, rerun the fixtures on the service, reject
       the publication if any fails and store each fixture with its inputs.
 - [x] Implement candidate lock resolution, including for new workflows,
@@ -233,7 +234,7 @@ connections and zero MCP subprocesses.
    cross-workspace reads, writes and job claims with colliding names and
    known foreign IDs. All must fail without exposing data.
 4. **First publication.** Reject a new workflow published without its
-   accepted candidate digest, without a fixture, with only expected-failure
+   accepted candidate digest, with only expected-failure
    fixtures, with a failing fixture or with fixture inputs that fail the
    input schema. After a successful publication, rerun its stored fixtures
    from the revision record alone and verify that they pass. Fetch the
@@ -1280,3 +1281,10 @@ notifications.
       with the existing stdio client.
 - [x] Verify confinement, credential handling and offline runtime probes.
       See [acceptance](acceptance.md#orch-167--built-in-mcp-sdk).
+
+## Optional publication fixtures · 2027-01-01
+
+- [x] Allow the console and MCP to publish without fixtures, preserving checks
+      for supplied fixtures and applicable contracts.
+- [ ] Verify publication and execution against disposable PostgreSQL 17.
+      The local PostgreSQL startup was blocked by shared-memory restrictions.

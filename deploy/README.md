@@ -1132,6 +1132,12 @@ with the [MCP tools](#ai-agents); the CLI only checks workflows offline. Copy th
 [fixtures](../project/examples/fixtures) to the computer you use the console
 from. Retain the example fixture inputs as synthetic data.
 
+Fixtures are optional in both publishing paths. Without fixtures, publication
+skips simulated execution and write coverage checks. With fixtures, all must
+pass, at least one must succeed, and successful fixtures must cover every
+write step. In MCP, omit `fixtures` or send `{}`. Pin approval and applicable
+runtime contract checks still apply.
+
 1. Signed in with publish access, open **Workflows** and choose **New workflow**.
    Open `release.py`, choose **Check workflow**, review the plan and the pins it
    resolved, and accept them.
@@ -1882,7 +1888,7 @@ with revision read access.
 The CLI reads the companion automatically for offline validation, preview and
 tests. Use `--defaults /path/to/inputs.json` to select another file. In the
 console, enter the object under **Input defaults** on the publish page, then
-check the workflow and publish with passing fixtures. Agents supply the
+check the workflow and optionally publish with passing fixtures. Agents supply the
 `defaults` object to `resolve_workflow` before publishing its lock. Include
 the desired defaults when resolving a new revision, even if they are unchanged.
 Download the defaults with the source and lock from the revision page.

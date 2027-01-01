@@ -187,41 +187,68 @@ class Service:
             raise ValueError("Invalid retention period or run deadline")
 
     def caller(self, conn, token):
-        """Return the actor and permissions behind a grant or session token.
-
-        A session acts with its grant's current permissions, narrowed to the
-        scopes an OAuth client was granted. It ends when the grant's email
-        or token changes, when the restore epoch changes, or when it expires
-        or is revoked.
-        """
+        """Resolve a key or session against the actor's current permissions."""
         hashed = token_hash(token)
         row = conn.execute(
-            "SELECT actor,permissions FROM grants WHERE workspace_id=%s AND token_hash=%s",
+            """SELECT g.actor, g.permissions, k.permissions AS key_permissions
+               FROM api_keys k JOIN grants g USING (workspace_id, actor)
+               WHERE k.workspace_id=%s AND k.token_hash=%s AND k.revoked IS NULL""",
             (self.workspace, hashed),
         ).fetchone()
         if row:
-            return row
+            return {"actor": row["actor"], "permissions": self.key_permissions(row)}
         session = conn.execute(
             """
             SELECT g.actor, g.permissions, s.client_id,
-                COALESCE(s.access_scopes, s.scopes) AS scopes
+                k.permissions AS key_permissions, COALESCE(s.access_scopes, s.scopes) AS scopes
             FROM auth_sessions s
             JOIN grants g ON g.workspace_id=s.workspace_id AND g.actor=s.actor
             JOIN workspaces w ON w.workspace_id=s.workspace_id
+            LEFT JOIN api_keys k ON k.workspace_id=s.workspace_id AND k.actor=s.actor
+                AND k.token_hash=s.token_hash AND k.revoked IS NULL
             WHERE s.workspace_id=%s AND s.access_hash=%s AND s.revoked IS NULL
               AND s.access_expires > clock_timestamp()
               AND s.expires > clock_timestamp()
               AND s.epoch = w.head->>'epoch'
-              AND (g.email = s.email OR g.token_hash = s.token_hash)
+              AND (g.email = s.email OR k.id IS NOT NULL)
             """,
             (self.workspace, hashed),
         ).fetchone()
         if not session or (session["client_id"] and not isinstance(token, MCPToken)):
             raise conflict("ACCESS_DENIED")
-        permissions = session["permissions"]
+        permissions = self.key_permissions(session)
         if session["scopes"] is not None:
             permissions = [p for p in permissions if p in session["scopes"]]
         return {"actor": session["actor"], "permissions": permissions}
+
+    @staticmethod
+    def key_permissions(row):
+        """A key can only use permissions its owner still has."""
+        scopes = row["key_permissions"]
+        return [p for p in row["permissions"] if scopes is None or p in scopes]
+
+    def record_key_use(self, token):
+        """Record advisory usage outside the workspace history transaction."""
+        hashed = token_hash(token)
+        try:
+            with self.storage.connect() as conn:
+                conn.execute(
+                    """INSERT INTO api_key_usage(workspace_id,key_id,last_used)
+                       SELECT k.workspace_id,k.id,clock_timestamp() FROM api_keys k
+                       WHERE k.workspace_id=%s AND k.revoked IS NULL AND
+                         (k.token_hash=%s OR EXISTS (
+                           SELECT 1 FROM auth_sessions s JOIN workspaces w USING (workspace_id)
+                           WHERE s.workspace_id=k.workspace_id AND s.actor=k.actor
+                             AND s.token_hash=k.token_hash AND s.access_hash=%s
+                             AND s.revoked IS NULL AND s.access_expires > clock_timestamp()
+                             AND s.expires > clock_timestamp() AND s.epoch=w.head->>'epoch'))
+                       ON CONFLICT(workspace_id,key_id) DO UPDATE SET last_used=excluded.last_used
+                       WHERE api_key_usage.last_used < excluded.last_used - interval '1 minute'""",
+                    (self.workspace, hashed, hashed),
+                )
+        except psycopg.Error:
+            # Usage is advisory and must not interrupt an operation.
+            pass
 
     def identify(self, token):
         """Return the caller's actor and permissions, even while history is
@@ -1613,7 +1640,7 @@ class Service:
         with self.storage.transaction(snapshot=True) as (conn, _, verified):
             self.authorize(conn, token, "administer")
             rows = conn.execute(
-                "SELECT actor, permissions, email, token_hash IS NOT NULL AS token FROM grants WHERE workspace_id=%s ORDER BY actor",
+                "SELECT actor, permissions, email, kind, token_hash IS NOT NULL AS token FROM grants WHERE workspace_id=%s ORDER BY actor",
                 (self.workspace,),
             ).fetchall()
             result = {
@@ -1624,6 +1651,7 @@ class Service:
                             name for name in PERMISSIONS if name in row["permissions"]
                         ],
                         "email": row["email"],
+                        "kind": row["kind"],
                         "token": row["token"],
                     }
                     for row in rows
@@ -1695,6 +1723,7 @@ class Service:
         credential=None,
         email=None,
         token_action=None,
+        kind=None,
     ):
         """Create or change an actor's grant.
 
@@ -1723,6 +1752,8 @@ class Service:
             token_action and credential
         ):
             raise Diagnostic("INVALID_REQUEST")
+        if kind not in (None, "user", "service"):
+            raise Diagnostic("INVALID_REQUEST")
         if credential is not None:
             check_grant_token(credential)
         if email is not None:
@@ -1737,47 +1768,67 @@ class Service:
         ) as (conn, _, _):
             admin = self.authorize(conn, token, "administer")
             row = conn.execute(
-                "SELECT token_hash, email, permissions FROM grants WHERE workspace_id=%s AND actor=%s",
+                "SELECT token_hash, email, permissions, kind FROM grants WHERE workspace_id=%s AND actor=%s",
                 (self.workspace, actor),
             ).fetchone()
             current = row["permissions"] if row else []
             if permissions is None:
                 permissions = current
             old = row["token_hash"] if row else None
-            if "administer" in current and (
-                "administer" not in permissions or token_action == "remove" and old
+            had_admin_key = self.has_admin_key(conn)
+            if row and kind and kind != row["kind"] and not (
+                row["kind"] == "service" and kind == "user" and email
             ):
-                # Keep a token able to administer, so the host CLI can still change
-                # grants if email sign-in stops working.
-                if not conn.execute(
-                    "SELECT 1 FROM grants WHERE workspace_id=%s AND actor<>%s AND token_hash IS NOT NULL AND permissions @> %s",
-                    (self.workspace, actor, Jsonb(["administer"])),
-                ).fetchone():
-                    raise conflict("LAST_ADMINISTRATOR")
+                raise Diagnostic("INVALID_REQUEST")
+            explicit_service = kind == "service"
+            kind = ("user" if email else row["kind"]) if row else kind or ("user" if email else "service")
+            if kind == "service" and email:
+                raise Diagnostic("INVALID_REQUEST")
             secret = issued or credential
             hashed = token_hash(secret) if secret else old
             if token_action == "remove":
                 hashed = None
             email = email or (row and row["email"])
             # An account whose token was removed may have neither.
-            if not row and not hashed and not email:
+            if not row and not hashed and not email and not explicit_service:
                 raise Diagnostic("CREDENTIAL_REQUIRED")
             taken = conn.execute(
-                "SELECT 1 FROM grants WHERE workspace_id=%s AND actor<>%s AND (token_hash=%s OR email=%s)",
-                (self.workspace, actor, hashed, email),
+                """SELECT 1 FROM grants WHERE workspace_id=%s AND actor<>%s AND email=%s
+                   UNION ALL SELECT 1 FROM api_keys WHERE workspace_id=%s AND token_hash=%s
+                     AND id<>%s LIMIT 1""",
+                (self.workspace, actor, email, self.workspace, hashed, 'legacy:' + actor),
             ).fetchone()
             if taken:
                 raise conflict("CREDENTIAL_IN_USE")
             conn.execute(
                 """
-                INSERT INTO grants(workspace_id, actor, token_hash, permissions, email)
-                VALUES (%s,%s,%s,%s,%s)
+                INSERT INTO grants(workspace_id, actor, token_hash, permissions, email, kind)
+                VALUES (%s,%s,%s,%s,%s,%s)
                 ON CONFLICT(workspace_id,actor) DO UPDATE SET
                     token_hash=excluded.token_hash,
-                    permissions=excluded.permissions, email=excluded.email
+                    permissions=excluded.permissions, email=excluded.email, kind=excluded.kind
                 """,
-                (self.workspace, actor, hashed, Jsonb(permissions), email),
+                (self.workspace, actor, hashed, Jsonb(permissions), email, kind),
             )
+            if hashed and hashed != old:
+                conn.execute(
+                    """INSERT INTO api_keys(workspace_id,id,actor,name,token_hash)
+                       VALUES (%s,%s,%s,'Default',%s)
+                       ON CONFLICT(workspace_id,id) DO UPDATE SET
+                         token_hash=excluded.token_hash, permissions=NULL, revoked=NULL""",
+                    (self.workspace, 'legacy:' + actor, actor, hashed),
+                )
+                conn.execute(
+                    "DELETE FROM api_key_usage WHERE workspace_id=%s AND key_id=%s",
+                    (self.workspace, 'legacy:' + actor),
+                )
+            elif old and not hashed:
+                conn.execute(
+                    "UPDATE api_keys SET revoked=clock_timestamp() WHERE workspace_id=%s AND id=%s",
+                    (self.workspace, 'legacy:' + actor),
+                )
+            if had_admin_key and not self.has_admin_key(conn):
+                raise conflict("LAST_ADMINISTRATOR")
             if row and (email != row["email"] or credential and hashed != old):
                 self.end_sign_ins(conn, actor)
             elif old and hashed != old:
@@ -1786,7 +1837,7 @@ class Service:
             if token_action and hashed != old:
                 details["token"] = "issued" if issued else "removed"
             self.storage.audit(conn, admin, "grant", target=actor, **details)
-            result = {"actor": actor, "permissions": permissions, "email": email}
+            result = {"actor": actor, "permissions": permissions, "email": email, "kind": kind}
             if issued:
                 result["token"] = issued
             return result
@@ -1816,6 +1867,109 @@ class Service:
             "AND (%s::text IS NULL OR token_hash=%s)",
             (self.workspace, actor, grant_token, grant_token),
         )
+
+    def has_admin_key(self, conn):
+        """Keep a working administrator credential for host recovery."""
+        return bool(conn.execute(
+            """SELECT 1 FROM api_keys k JOIN grants g USING (workspace_id, actor)
+               WHERE k.workspace_id=%s AND k.revoked IS NULL
+                 AND g.permissions @> %s
+                 AND (k.permissions IS NULL OR k.permissions @> %s) LIMIT 1""",
+            (self.workspace, Jsonb(["administer"]), Jsonb(["administer"])),
+        ).fetchone())
+
+    def list_api_keys(self, token):
+        with self.storage.transaction(snapshot=True) as (conn, _, verified):
+            self.authorize(conn, token, "administer")
+            rows = conn.execute(
+                """SELECT k.id,k.actor,k.name,k.token_hash,k.permissions,k.created,k.revoked,u.last_used,
+                          g.permissions AS owner_permissions
+                   FROM api_keys k JOIN grants g USING (workspace_id, actor)
+                   LEFT JOIN api_key_usage u ON u.workspace_id=k.workspace_id AND u.key_id=k.id
+                   WHERE k.workspace_id=%s ORDER BY k.created DESC,k.id""",
+                (self.workspace,),
+            ).fetchall()
+            result = {"keys": [
+                {"id": r["id"], "actor": r["actor"], "name": r["name"],
+                 "permissions": [p for p in r["owner_permissions"]
+                                 if r["permissions"] is None or p in r["permissions"]],
+                 "current": r["token_hash"] == token_hash(token) and not r["revoked"],
+                 "created": r["created"].isoformat(),
+                 "lastUsed": r["last_used"].isoformat() if r["last_used"] else None,
+                 "revoked": r["revoked"].isoformat() if r["revoked"] else None}
+                for r in rows
+            ]}
+            if not verified:
+                result["recoveryStatus"] = "unverified_snapshot"
+            return result
+
+    def create_api_key(self, token, actor, name, permissions):
+        if (not isinstance(actor, str) or not actor or not isinstance(name, str)
+                or not name.strip() or len(name.strip()) > 100
+                or not isinstance(permissions, list) or not permissions
+                or any(not isinstance(p, str) or p not in PERMISSIONS for p in permissions)):
+            raise Diagnostic("INVALID_REQUEST")
+        secret, key_id = secrets.token_urlsafe(32), new_id()
+        with self.storage.transaction(write=True) as (conn, _, _):
+            admin = self.authorize(conn, token, "administer")
+            owner = conn.execute(
+                "SELECT permissions FROM grants WHERE workspace_id=%s AND actor=%s",
+                (self.workspace, actor),
+            ).fetchone()
+            if not owner or not set(permissions) <= set(owner["permissions"]):
+                raise conflict("SCOPE_NOT_GRANTABLE")
+            conn.execute(
+                """INSERT INTO api_keys(workspace_id,id,actor,name,token_hash,permissions)
+                   VALUES (%s,%s,%s,%s,%s,%s)""",
+                (self.workspace, key_id, actor, name.strip(), token_hash(secret),
+                 Jsonb(sorted(set(permissions)))),
+            )
+            self.storage.audit(conn, admin, "api_key_created", target=actor,
+                               keyId=key_id, name=name.strip(), permissions=sorted(set(permissions)))
+        return {"id": key_id, "actor": actor, "name": name.strip(), "token": secret}
+
+    def change_api_key(self, token, key_id, *, revoke=False):
+        if not isinstance(key_id, str) or not key_id:
+            raise Diagnostic("INVALID_REQUEST")
+        secret = None if revoke else secrets.token_urlsafe(32)
+        session = self.storage.connect()
+        session.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
+        with closing(session), self.storage.transaction(write=True, session=session) as (conn, _, _):
+            admin = self.authorize(conn, token, "administer")
+            row = conn.execute(
+                """SELECT actor,token_hash FROM api_keys
+                   WHERE workspace_id=%s AND id=%s AND revoked IS NULL""",
+                (self.workspace, key_id),
+            ).fetchone()
+            if not row:
+                raise conflict("API_KEY_NOT_FOUND")
+            had_admin_key = self.has_admin_key(conn)
+            if revoke:
+                conn.execute(
+                    "UPDATE api_keys SET revoked=clock_timestamp() WHERE workspace_id=%s AND id=%s",
+                    (self.workspace, key_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE api_keys SET token_hash=%s WHERE workspace_id=%s AND id=%s",
+                    (token_hash(secret), self.workspace, key_id),
+                )
+                conn.execute(
+                    "DELETE FROM api_key_usage WHERE workspace_id=%s AND key_id=%s",
+                    (self.workspace, key_id),
+                )
+            # Keep the host command's default key in sync.
+            if key_id == 'legacy:' + row["actor"]:
+                conn.execute(
+                    "UPDATE grants SET token_hash=%s WHERE workspace_id=%s AND actor=%s",
+                    (None if revoke else token_hash(secret), self.workspace, row["actor"]),
+                )
+            self.end_sign_ins(conn, row["actor"], row["token_hash"])
+            if had_admin_key and not self.has_admin_key(conn):
+                raise conflict("LAST_ADMINISTRATOR")
+            self.storage.audit(conn, admin, "api_key_revoked" if revoke else "api_key_rotated",
+                               target=row["actor"], keyId=key_id)
+        return {"id": key_id, **({"token": secret} if secret else {})}
 
     def bind_connection_secret(self, token, id, secret_id, dry_run, impact=None, env=None,
                                bindings=None):

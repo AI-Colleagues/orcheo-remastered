@@ -195,6 +195,7 @@ class Endpoint:
             if exc.data["code"] == "ACCESS_DENIED":
                 return self.unauthorized("invalid_token")
             raise
+        self.service.record_key_use(token)
         version = headers.get("MCP-Protocol-Version")
         if version is not None and version not in SUPPORTED_VERSIONS:
             return (

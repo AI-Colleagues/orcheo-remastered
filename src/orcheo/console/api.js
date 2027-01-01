@@ -490,6 +490,10 @@ export const api = {
   firings: (id, params, options) => request("GET", `/triggers/${segment(id)}/firings${query(params)}`, options),
   grants: (options) => request("GET", "/grants", options),
   changeGrant: (body, options) => request("POST", "/grants", { ...options, body }),
+  apiKeys: (options) => request("GET", "/api-keys", options),
+  createApiKey: (body, options) => request("POST", "/api-keys", { ...options, body }),
+  rotateApiKey: (id, options) => request("POST", "/api-keys/" + encodeURIComponent(id) + "/rotate", { ...options, body: {} }),
+  revokeApiKey: (id, options) => request("POST", "/api-keys/" + encodeURIComponent(id) + "/revoke", { ...options, body: {} }),
   audit: (params, options) => request("GET", `/audit${query(params)}`, options),
 };
 

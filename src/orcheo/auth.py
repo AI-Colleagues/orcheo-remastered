@@ -521,7 +521,10 @@ class Auth:
                 OR split_part(email, '@', 2) = ANY(%s::text[]))
               AND EXISTS (SELECT 1 FROM grants g WHERE g.workspace_id=auth_sessions.workspace_id
                 AND g.actor=auth_sessions.actor
-                AND (g.email=auth_sessions.email OR g.token_hash=auth_sessions.token_hash))
+                AND (g.email=auth_sessions.email OR EXISTS (
+                    SELECT 1 FROM api_keys k WHERE k.workspace_id=g.workspace_id
+                      AND k.actor=g.actor AND k.token_hash=auth_sessions.token_hash
+                      AND k.revoked IS NULL)))
               AND epoch=(SELECT head->>'epoch' FROM workspaces WHERE workspace_id=%s)
             RETURNING id, COALESCE(access_scopes, scopes) AS scopes,
                 GREATEST(0, CEIL(EXTRACT(EPOCH FROM access_expires - clock_timestamp())))::int
@@ -562,7 +565,10 @@ class Auth:
                       AND s.epoch=w.head->>'epoch'
                       AND s.access_hash=%s AND s.refresh_hash=%s
                       AND EXISTS (SELECT 1 FROM grants g WHERE g.workspace_id=s.workspace_id
-                        AND g.actor=s.actor AND (g.email=s.email OR g.token_hash=s.token_hash))
+                        AND g.actor=s.actor AND (g.email=s.email OR EXISTS (
+                            SELECT 1 FROM api_keys k WHERE k.workspace_id=g.workspace_id
+                              AND k.actor=g.actor AND k.token_hash=s.token_hash
+                              AND k.revoked IS NULL)))
                       AND (s.email IS NULL OR %s::text[] IS NULL
                         OR split_part(s.email, '@', 2) = ANY(%s::text[]))
                     """,

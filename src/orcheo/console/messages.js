@@ -8,6 +8,8 @@ const MESSAGES = {
   ACCESS_DENIED: ["Access denied", "The token isn't recognized, or its grant lacks the permission this action needs."],
   ACCESS_REVOKED: ["Access was revoked", "The actor that submitted the run lost execute access before this step was sent."],
   AGENT_NOT_FOUND: ["Agent not found", "It was already disconnected, or it isn't yours to disconnect."],
+  API_KEY_NOT_FOUND: ["API key not found", "The key was already revoked. Refresh the key list."],
+  SCHEMA_MIGRATION_REQUIRED: ["Database update required", "An operator must run orcheo migrate with the service's workspace environment."],
   AUDIT_EVENT_NOT_FOUND: ["Audit event not found", "The page anchor no longer exists. Reload the audit log."],
   COMPATIBILITY_CONTEXT_CHANGED: ["The workspace changed during the check", "Execution resumed, or a revision or connection changed, while the check ran. Run the check again."],
   BROWSER_NOT_INSTALLED: ["The browser isn't installed", "An operator runs orcheo browser install on the host."],
@@ -72,7 +74,7 @@ const MESSAGES = {
   INVALID_WEBHOOK: ["Invalid webhook settings", "Check the highlighted setting: header names, JSON pointers and conditions."],
   INVALID_WRITE_APPROVAL: ["Invalid write approval"],
   INVALID_WRITE_SET: ["Invalid write set"],
-  LAST_ADMINISTRATOR: ["An administrator with a token must remain", "Keep administer and a token on this actor, or first create a token for another administrator."],
+  LAST_ADMINISTRATOR: ["An administrator with a key must remain", "Create a key with effective administer access for another actor first."],
   LOCK_RECIPE_MISMATCH: ["The workflow has another name", "A new revision keeps the workflow's name in compile(...)."],
   MCP_CALL_TIMEOUT: ["The MCP server didn't reply in time"],
   MCP_CONNECT_FAILED: ["Couldn't reach the MCP server", "Check the address, and that the server is running."],
@@ -150,7 +152,7 @@ const MESSAGES = {
   RUN_CANCELLED: ["The run was cancelled"],
   RUN_DEADLINE: ["The run exceeded its deadline"],
   RUN_NOT_FOUND: ["Run not found"],
-  SCOPE_NOT_GRANTABLE: ["Those permissions can't be granted", "Choose only permissions that the agent requested and your grant includes."],
+  SCOPE_NOT_GRANTABLE: ["Those permissions can't be granted", "Choose permissions included in the owner's grant and, for an agent, its request."],
   SERVER_BUILD_MISMATCH: ["Server build mismatch", "The installed server artifacts don't match the approved build digest."],
   SERVER_PROFILE_UNAVAILABLE: ["Server profile unavailable", "The worker has no launch profile for this connection."],
   SERVICE_BUSY: ["The server is busy", "It has too many connections or checks in progress. Try again in a few seconds."],
@@ -190,6 +192,9 @@ function humanize(code) {
 
 // Labels for the actions recorded in the audit log.
 export const AUDIT_ACTIONS = {
+  api_key_created: "Created an API key",
+  api_key_rotated: "Rotated an API key",
+  api_key_revoked: "Revoked an API key",
   "acknowledge-loss": "Acknowledged lost history",
   "connections-apply": "Applied connection changes",
   grant: "Changed a grant",

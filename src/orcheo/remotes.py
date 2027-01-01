@@ -830,7 +830,7 @@ class Remotes:
 
         value = token_hash(token)
         if conn.execute(
-            "SELECT 1 FROM grants WHERE workspace_id=%s AND token_hash=%s",
+            "SELECT 1 FROM api_keys WHERE workspace_id=%s AND token_hash=%s AND revoked IS NULL",
             (self.workspace, value),
         ).fetchone():
             return "grant:" + value

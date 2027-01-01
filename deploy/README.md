@@ -14,7 +14,9 @@ the bootstrap workspace. After signing in, use the Workspace page to create
 or switch workspaces. Each workspace has its own grants and history files.
 Email users may need to sign in again after switching.
 
-Any signed-in person can create a workspace and becomes its administrator.
+Any person signed in by email can create a workspace and becomes its administrator.
+An API key needs administer access to create a workspace. Its permissions
+remain limited to the key's scope in the new workspace.
 Set `ORCHEO_ALLOW_WORKSPACE_CREATION=0` to restrict the deployment to
 existing workspaces. Agents using OAuth cannot create workspaces.
 
@@ -781,21 +783,22 @@ Revocation uses the same command with the permissions that remain, or
 `orcheo grants apply editor --token-env EDITOR_TOKEN` replaces only the token.
 A variable that is unset or empty is an error (`CREDENTIAL_REQUIRED`), and the
 last administrator with a token keeps `administer` (`LAST_ADMINISTRATOR`).
-Administrators can choose **Workspace → Access → Create API key** for a
-script or integration. Name the actor and select its permissions. Orcheo shows
-the token once after saving. Existing actors also have token controls on their
-row. **Add user** takes an
-email address, **Create an API key**, or both; a script's or agent's
-account needs no email address. Orcheo makes the token and shows it once. It
-doesn't expire, so remove it when its job ends. Replacing or removing one there
-stops it at once and disconnects the agents approved with it; email sign-ins
-stay. Removing the last administrator token is refused
-(`LAST_ADMINISTRATOR`). Setting a token with `orcheo grants apply` ends every
-session and agent connection of that actor.
+In **Workspace**, administrators can add users with email addresses and
+service accounts for scripts and integrations. Under **API keys**, create a
+named key for either kind of actor and select permissions from its grant.
+An actor can own multiple keys. Copy the token when it is shown and store it
+securely. Keys do not expire automatically.
 
-Review who has access there or with `orcheo grants list --json`, which shows each
-actor's permissions, email address and whether it has a token, never the
-token itself. Administrative actions, including grant and connection
+Rotate or revoke a key from its row. The old token and agent sessions approved
+with it stop working immediately. Email sign-ins stay active. Rotating a key
+used by the console updates that console's sign-in. Revoking the last key with
+effective administrator access is refused (`LAST_ADMINISTRATOR`).
+
+The host command `orcheo grants apply --token-env` replaces the actor's default
+key and ends all its sessions. Existing tokens migrate to default keys with
+their owner's permissions. Actors without email addresses migrate as service
+accounts. Review actors with `orcheo grants list --json` or in Workspace.
+Administrative actions, including grant and connection
 changes, package registration, pauses, compatibility checks and loss
 acknowledgments, are recorded with their actor and time. Read them with
 `orcheo audit list --json`, newest first, filtered by `--action` and paged

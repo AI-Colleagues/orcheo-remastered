@@ -46,7 +46,7 @@ def identity(service, token):
         caller = service.caller(conn, token)
         hashed = token_hash(token)
         direct = conn.execute(
-            "SELECT 1 FROM grants WHERE workspace_id=%s AND token_hash=%s",
+            "SELECT 1 FROM api_keys WHERE workspace_id=%s AND token_hash=%s AND revoked IS NULL",
             (service.workspace, hashed),
         ).fetchone()
         if direct:
@@ -65,16 +65,19 @@ def list_for(service, token):
     if not service.shared_workspaces:
         raise PermissionDenied
     _, email, hashed = identity(service, token)
+    can_create = bool(email or "administer" in service.identify(token)["permissions"])
     with service.storage.connect() as conn:
         rows = conn.execute(
-            "SELECT workspace_id,actor,permissions FROM grants "
-            "WHERE (%s::text IS NOT NULL AND email=%s) "
-            "OR (%s::text IS NOT NULL AND token_hash=%s) ORDER BY workspace_id",
-            (email, email, hashed, hashed),
+            """SELECT g.workspace_id,g.permissions,k.permissions AS key_permissions
+               FROM grants g LEFT JOIN api_keys k ON k.workspace_id=g.workspace_id
+                 AND k.actor=g.actor AND k.token_hash=%s AND k.revoked IS NULL
+               WHERE (%s::text IS NOT NULL AND g.email=%s) OR k.id IS NOT NULL
+               ORDER BY g.workspace_id""",
+            (hashed, email, email),
         ).fetchall()
     return {
-        "workspaces": [{"id": row["workspace_id"], "permissions": row["permissions"]} for row in rows],
-        "canCreate": os.environ.get("ORCHEO_ALLOW_WORKSPACE_CREATION", "1") == "1",
+        "workspaces": [{"id": row["workspace_id"], "permissions": service.key_permissions(row)} for row in rows],
+        "canCreate": (can_create and os.environ.get("ORCHEO_ALLOW_WORKSPACE_CREATION", "1") == "1"),
     }
 
 
@@ -87,5 +90,10 @@ def create(service, token, workspace):
     if not email and not hashed:
         raise PermissionDenied
     target = service_for(workspace, development=service.development)
-    target.storage.initialize(actor, hashed, list(PERMISSIONS), email=email, migrate=False)
+    with service.storage.connect() as conn:
+        caller = service.caller(conn, token)
+        if not email and "administer" not in caller["permissions"]:
+            raise PermissionDenied
+    target.storage.initialize(actor, hashed, list(PERMISSIONS), email=email, migrate=False,
+                              key_permissions=caller["permissions"] if hashed else None)
     return {"id": workspace}

@@ -53,8 +53,9 @@ at the public origin. Each workspace retains its own history file, lock,
 grants, sessions and execution state.
 
 The console lists workspaces matching the signed-in email or grant token.
-An authenticated person can create a workspace and receives its administrator
-grant. Set `ORCHEO_ALLOW_WORKSPACE_CREATION=0` to disable creation. OAuth
+An email user can create a workspace and receives its administrator grant.
+A key needs administer access to create a workspace, and retains its scope
+in the new workspace. Set `ORCHEO_ALLOW_WORKSPACE_CREATION=0` to disable creation. OAuth
 agent sessions cannot create or list workspaces. Email sessions remain scoped
 to their workspace, so switching may require another sign-in.
 
@@ -1292,14 +1293,20 @@ can't start a second run.
 
 ### Sign-in and agent authorization
 
-A grant identifies its actor by a token, an email address, or both. People
-can sign in to the console with a one-time code sent to the grant's address,
-and agents can be authorized with OAuth 2.1 to use the MCP endpoint as a
-person. Both are implemented in the API with the standard library and the
-existing database, and follow the same rules.
+An actor has workspace permissions and is either a user or a service account.
+Users can sign in with an emailed code. Service accounts have no email address
+and use API keys for automation. An actor can own multiple keys. Agents can
+also authorize with OAuth to use the MCP endpoint as an actor.
 
-- Where email sign-in is on, the console offers only that. The API still
-  accepts grant tokens, which the CLI, `orcheo mcp` and scripts use.
+Keys have a name, an owner, a creation time and a permission scope. Each
+request uses the intersection of the key scope and the owner's current
+permissions. A key can be rotated or revoked independently. Existing grant
+tokens migrate to default keys that inherit their owner's permissions. Grants
+without an email address migrate as service accounts. Adding an email address
+to such an actor converts it to a user.
+
+- The API accepts keys for the CLI, MCP and scripts. The console offers email
+  sign-in where configured and key sign-in otherwise.
 - `ORCHEO_EMAIL_DOMAINS` lists the domains whose addresses may sign in by
   email; unset, any address on a grant may. A domain matches exactly, without
   its subdomains. Another address gets the same answers as one without a
@@ -1344,7 +1351,7 @@ existing database, and follow the same rules.
   belong to the sign-in that submitted them and are cleared on identity changes.
 - A session belongs to an actor and acts with the grant's current
   permissions. It ends when it is signed out or disconnected, when the email
-  or token it began with stops being the grant's, or when the restore epoch
+  or key it began with is no longer active, or when the restore epoch
   changes. Changing a grant's email, or setting its token with
   `orcheo grants apply`, revokes every session of its actor, and any approval
   an agent hasn't yet exchanged for tokens. Creating, replacing or removing a
@@ -1571,29 +1578,31 @@ so delete the entry after removing a connection that a file declares.
 Cancelling a run needs execute access, not administer access. Listing runs and
 workflows needs read access.
 
-Administrators can also review access and past administrative actions.
-`GET /grants` (`orcheo grants list`) lists each actor's permissions, email
-address and whether it has a token, never a token or its digest.
-`POST /grants` (`orcheo grants apply`, or **Add user** and **Edit** on the
-console's Workspace page) changes them. Whatever a request leaves out keeps
-its value, so replacing a token keeps the permissions, and removing every
-permission takes `--no-permissions` or clearing every box.
+The Workspace console separates Users, Service accounts and API keys.
+`GET /grants` lists actors, their kind, permissions, email and presence of a
+legacy default key. `POST /grants` changes the actor. Omitted values retain
+their current values. Creating a service account with `kind: service` needs
+no credential. The host command `orcheo grants apply` continues to manage the
+default key using `--token-env`. The legacy `tokenAction` values `issue` and
+`remove` also operate on that default key.
 
-A token is set in one of two ways. `orcheo grants apply --token-env` takes it
-from a variable on the host, which must be set. A request with `tokenAction`
-`issue`, sent by **Create token**, **Replace token** or **Add user** on the
-Workspace page, has the server make a random one, which the reply carries that
-once; `tokenAction` `remove`, sent by **Remove token**, takes the actor's token
-away. A token doesn't expire. An account whose token was removed keeps its
-permissions, though nobody can sign in as it without an email address. A
-request that names both a token and a `tokenAction`, or another action, is
-refused with `INVALID_REQUEST`.
+Administrators can use these API operations to manage independent keys.
 
-A change that would leave no administrator with a token is refused with
-`LAST_ADMINISTRATOR`, so the host can still change grants if email sign-in
-stops working. `GET /grants` also reports whether email sign-in is on and which
-domains may use it, so the console can refuse an address that couldn't sign
-in.
+| Operation | Behavior |
+| --- | --- |
+| `GET /api-keys` | List key metadata, effective permissions, last use and revocation state. Never return a token or digest. |
+| `POST /api-keys` | Create a named key for an actor with permissions drawn from its grant. Return the new token once. |
+| `POST /api-keys/{id}/rotate` | Replace the token, preserve the key ID and scope, and return the new token once. |
+| `POST /api-keys/{id}/revoke` | Revoke the key and its associated agent sessions. |
+
+Rotation and revocation end sessions and pending approvals bound to the old
+key. Email sessions remain active. Changing an actor's email ends all its
+sessions. A change that would remove the last key with effective administer
+access is refused with `LAST_ADMINISTRATOR`. Key changes and actor changes
+are audited without recording token values. `GET /grants` also reports
+whether email sign-in is enabled and which domains may use it.
+Last use is advisory and updated at most once per minute. Rotation clears it.
+
 `GET /audit` (`orcheo audit list`) lists recorded administrative actions
 newest first with their actor, time and details, filtered by action and paged
 like `GET /runs`. Both read a marked snapshot while history is unverified.
@@ -3711,6 +3720,7 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | Code | Meaning |
 | --- | --- |
 | `ACCESS_DENIED` | The token or session is missing, invalid or lacks the permission. |
+| `API_KEY_NOT_FOUND` | The key does not exist or has already been revoked. |
 | `INVALID_PERMISSIONS` | A grant names an actor or permission that isn't valid. |
 | `CREDENTIAL_REQUIRED` | A needed token or secret wasn't given, or a grant has neither a token nor an email. |
 | `INVALID_GRANT_TOKEN` | A newly supplied grant token is outside the permitted length or contains whitespace. |

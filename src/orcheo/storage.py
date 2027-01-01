@@ -26,7 +26,7 @@ from .workspace_secrets import SCHEMA as WORKSPACE_SECRETS_SCHEMA
 from .triggers import SCHEMA as TRIGGERS_SCHEMA
 from .triggers import pause_all as pause_triggers
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -98,6 +98,30 @@ AUTH_SCHEMA = """
 ALTER TABLE grants ALTER COLUMN token_hash DROP NOT NULL;
 ALTER TABLE grants ADD COLUMN IF NOT EXISTS email text;
 CREATE UNIQUE INDEX IF NOT EXISTS grants_email ON grants(workspace_id, email);
+-- Grants are stable actors. The token column remains the legacy default key
+-- handle for host commands; authentication uses api_keys.
+ALTER TABLE grants ADD COLUMN IF NOT EXISTS kind text;
+UPDATE grants SET kind=CASE WHEN email IS NULL THEN 'service' ELSE 'user' END
+    WHERE kind IS NULL;
+ALTER TABLE grants ALTER COLUMN kind SET DEFAULT 'user';
+ALTER TABLE grants ALTER COLUMN kind SET NOT NULL;
+CREATE TABLE IF NOT EXISTS api_keys (
+    workspace_id text NOT NULL, id text NOT NULL, actor text NOT NULL,
+    name text NOT NULL, token_hash text NOT NULL, permissions jsonb,
+    created timestamptz NOT NULL DEFAULT clock_timestamp(), revoked timestamptz,
+    PRIMARY KEY(workspace_id, id), UNIQUE(workspace_id, token_hash),
+    FOREIGN KEY(workspace_id, actor) REFERENCES grants(workspace_id, actor)
+);
+-- Usage is advisory metadata, outside the fenced history like sessions.
+CREATE TABLE IF NOT EXISTS api_key_usage (
+    workspace_id text NOT NULL, key_id text NOT NULL, last_used timestamptz NOT NULL,
+    PRIMARY KEY(workspace_id, key_id)
+);
+-- Import the old token once, preserving its inherited permissions and sessions.
+INSERT INTO api_keys(workspace_id,id,actor,name,token_hash)
+    SELECT workspace_id, 'legacy:' || actor, actor, 'Default', token_hash
+    FROM grants WHERE token_hash IS NOT NULL
+    ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS auth_challenges (
     workspace_id text REFERENCES workspaces, id text, email text NOT NULL,
     code_hash text NOT NULL, attempts integer NOT NULL DEFAULT 0,
@@ -168,7 +192,7 @@ SESSION_SETTINGS = (
 # Tables created by the schemas above and by the component schemas. Restrict
 # privilege changes to Orcheo's tables in the active schema.
 TABLES = (
-    "schema_migrations", "workspaces", "grants", "connections", "aliases",
+    "schema_migrations", "workspaces", "grants", "api_keys", "api_key_usage", "connections", "aliases",
     "recipes", "revisions", "runs", "evidence", "audit", "recommendations",
     "package_contracts", "packages", "auth_challenges", "auth_sessions",
     "auth_used_refresh_tokens", "oauth_clients", "oauth_requests", "events",
@@ -381,11 +405,12 @@ class Storage:
                         )
         with self.connect() as conn:
             conn.execute(
-                "INSERT INTO schema_migrations(version) VALUES (7), (9), (10), (11), (%s) ON CONFLICT DO NOTHING",
+                "INSERT INTO schema_migrations(version) VALUES (7), (9), (10), (11), (12), (%s) ON CONFLICT DO NOTHING",
                 (SCHEMA_VERSION,),
             )
 
-    def initialize(self, actor, token_hash, permissions, *, email=None, migrate=True):
+    def initialize(self, actor, token_hash, permissions, *, email=None, migrate=True,
+                   key_permissions=None):
         if migrate:
             self.migrate()
         with self.lock(), self.connect() as conn:
@@ -405,9 +430,16 @@ class Storage:
                 "INSERT INTO workspaces VALUES (%s,%s)", (self.workspace, Jsonb(head))
             )
             conn.execute(
-                "INSERT INTO grants(workspace_id,actor,token_hash,permissions,email) VALUES (%s,%s,%s,%s,%s)",
-                (self.workspace, actor, token_hash, Jsonb(permissions), email),
+                "INSERT INTO grants(workspace_id,actor,token_hash,permissions,email,kind) VALUES (%s,%s,%s,%s,%s,%s)",
+                (self.workspace, actor, token_hash, Jsonb(permissions), email, 'user' if email else 'service'),
             )
+            if token_hash:
+                conn.execute(
+                    """INSERT INTO api_keys(workspace_id,id,actor,name,token_hash,permissions)
+                       VALUES (%s,%s,%s,'Default',%s,%s)""",
+                    (self.workspace, 'legacy:' + actor, actor, token_hash,
+                     Jsonb(key_permissions) if key_permissions is not None else None),
+                )
             self.save_state(state)
             conn.commit()
             self.save_state({**state, "committed": head, "pending": None})

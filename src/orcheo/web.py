@@ -26,6 +26,7 @@ from dataclasses import dataclass, fields as dataclass_fields
 import anyio
 import anyio.to_thread
 import h11
+import psycopg
 import uvicorn
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -749,6 +750,24 @@ class API:
         if exc.data["code"] == "ACCESS_DENIED" and not isinstance(exc, PermissionDenied):
             self.auth.note_denial(ip)
 
+    def schema_needs_migration(self):
+        """Check the schema version after a missing table or column error."""
+        from .storage import SCHEMA_VERSION
+
+        try:
+            with self.service.storage.connect() as conn:
+                exists = conn.execute(
+                    "SELECT to_regclass('schema_migrations') IS NOT NULL AS present"
+                ).fetchone()["present"]
+                if not exists:
+                    return True
+                version = conn.execute(
+                    "SELECT max(version) AS version FROM schema_migrations"
+                ).fetchone()["version"]
+                return version is None or version < SCHEMA_VERSION
+        except Exception:
+            return False
+
     def operation(self, method, target_text, path, request, body):
         headers = []
         ip = self.ip(request)
@@ -765,6 +784,7 @@ class API:
             elif not token:
                 raise Diagnostic("ACCESS_DENIED", exit_code=3)
             else:
+                self.service.record_key_use(token)
                 data = dispatch(
                     self.service,
                     method,
@@ -800,6 +820,10 @@ class API:
                 "exitCode": 2,
             }
             status = 400
+        except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn):
+            code = "SCHEMA_MIGRATION_REQUIRED" if self.schema_needs_migration() else "OPERATIONAL_FAILURE"
+            response = {**envelope(diagnostics=[{"code": code}], ok=False), "exitCode": 1}
+            status = 500
         except Exception:
             response = {
                 **envelope(diagnostics=[{"code": "OPERATIONAL_FAILURE"}], ok=False),
@@ -939,6 +963,7 @@ class API:
             after = request.headers.get("Last-Event-ID") or query.get("after")
             recipe = query.get("recipe")
             caller = await self.run(self.service.identify, token)
+            await self.run(self.service.record_key_use, token)
             # Taken before each read, so that an event committed after it
             # wakes the stream.
             seen = self.notifier.generation

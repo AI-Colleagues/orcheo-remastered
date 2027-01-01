@@ -93,7 +93,7 @@ approval.
 
 The API serves an operations console at <http://127.0.0.1:5230/ui/>. Sign in
 with a 6-digit code emailed to the address on your grant, or with an access
-token. An administrator adds people and creates tokens on the Workspace page.
+token. An administrator manages users, service accounts and API keys on the Workspace page.
 The first administrator's address is added on the host:
 
 ```sh

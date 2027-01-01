@@ -605,7 +605,29 @@ def _change_grant(call):
         body.get("credential"),
         body.get("email"),
         body.get("tokenAction"),
+        body.get("kind"),
     )
+
+
+@API("GET", "/api-keys")
+def _api_keys(call):
+    return call.service.list_api_keys(call.token)
+
+
+@API("POST", "/api-keys")
+def _create_api_key(call):
+    body = only(call.body, {"actor", "name", "permissions"})
+    return call.service.create_api_key(call.token, body["actor"], body["name"], body["permissions"])
+
+
+@API("POST", "/api-keys/{id}/rotate")
+def _rotate_api_key(call):
+    return call.service.change_api_key(call.token, call.params["id"])
+
+
+@API("POST", "/api-keys/{id}/revoke")
+def _revoke_api_key(call):
+    return call.service.change_api_key(call.token, call.params["id"], revoke=True)
 
 
 @API("GET", "/audit")

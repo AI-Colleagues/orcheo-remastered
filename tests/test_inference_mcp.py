@@ -1,5 +1,6 @@
 """Synthetic inference contracts. No credentials or external requests are used."""
 
+import asyncio
 import io
 import json
 import sys
@@ -443,8 +444,7 @@ def test_mcp_never_echoes_unexpected_exceptions():
         def call(self, name, args):
             raise RuntimeError("PRIVATE_SOURCE")
 
-    reply = inf.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                        "params": {"name": "classify", "arguments": {"text": "PRIVATE_SOURCE"}}}, Broken())
-    assert reply["result"]["isError"]
-    assert reply["result"]["content"][0]["text"] == "INFERENCE_INTERNAL_ERROR"
+    reply = asyncio.run(inf.call_tool(Broken(), "classify", {"text": "PRIVATE_SOURCE"}))
+    assert reply["isError"]
+    assert reply["content"][0]["text"] == "INFERENCE_INTERNAL_ERROR"
     assert "PRIVATE_SOURCE" not in json.dumps(reply)

@@ -675,3 +675,33 @@ Run `uv run --locked pytest -q tests/test_console_session.py
 tests/test_console_session_browser.py tests/test_auth.py` with Chromium
 installed and `ORCHEO_TEST_DSN` pointing at a disposable PostgreSQL 17 database.
 The seven-day absolute default remains configurable for new sessions.
+
+## ORCH-167 · Official SDK for built-in MCP servers
+
+On 2027-01-01, Python 3.12.6 and `uv sync --locked` installed `mcp` 2.2.0.
+The SDK wire tests compare the full tool listings and fingerprints with the
+reviewed contracts, exercise successful and failed calls through `StdioSession`,
+and verify the filesystem boundary and request size limit. Built-in runtime
+checks passed with synthetic inference and a disposable export on PostgreSQL
+17. The custom client and agent MCP endpoint were unchanged.
+
+The synthetic regression suite passed **1,595**, with **86 skipped**, using
+disposable PostgreSQL 17 and Redis 7. Deployment and operator modules were
+excluded to avoid reading environment files. The browser suite with a temporary
+Chromium installation passed **231**, with **1 skipped** (Linux only). Nine
+LangGraph semantics checks and Ruff F/E9 passed. The macOS run did not exercise
+Linux bubblewrap confinement or physical restore drills; those remain CI checks.
+
+```sh
+uv sync --locked --python 3.12
+uv run --no-env-file --locked python project/checks/langgraph_semantics.py
+ruff check --select F,E9 src tests
+# Set ORCHEO_TEST_DSN and ORCHEO_TEST_REDIS_URL to disposable instances.
+uv run --no-env-file --locked pytest -q \
+  --ignore=tests/test_deploy.py --ignore=tests/test_deploy_upgrade_recovery.py \
+  --ignore=tests/test_operator.py
+# Install Chromium in a temporary directory, then run local browser fixtures.
+PLAYWRIGHT_BROWSERS_PATH=/tmp/orcheo-test-chromium uv run --no-env-file --locked orcheo browser install
+PLAYWRIGHT_BROWSERS_PATH=/tmp/orcheo-test-chromium uv run --no-env-file --locked pytest -q \
+  tests/test_browser.py tests/test_builtin_mcp_sdk.py
+```

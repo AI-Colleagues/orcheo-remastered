@@ -3161,6 +3161,16 @@ inspect the authoritative listing before retrying.
 
 ## Built-in filesystem and inference MCP servers
 
+The built-in browser, filesystem and inference servers use the official Python
+`mcp` SDK, pinned to 2.2.0 in the lock file. The low-level server publishes
+the existing explicit JSON schemas and annotations without deriving them from
+Python signatures. The SDK handles stdio framing, initialization and dispatch;
+Orcheo's worker still negotiates its 2025-11-25 profile with `StdioSession`.
+Tool names, schemas, fingerprints, results and write policy remain unchanged.
+The SDK validates protocol request shapes before invoking tool handlers, so
+malformed protocol requests can receive SDK protocol errors. Tool failures
+retain the fixed safe messages described below.
+
 Every workspace has `builtin_filesystem` and `builtin_inference` connections
 under the `filesystem` and `inference` aliases, unless an existing connection
 already owns an alias. Existing connections retain their IDs and can release

@@ -2170,9 +2170,8 @@ def test_a_call_that_cannot_be_made_fails_without_saying_why(name, arguments):
             called.append(tool)
             raise RuntimeError("/srv/secret/chromium")
 
-    params = {"name": name, "arguments": arguments}
     result = asyncio.run(
-        browser.answer(Browser(), browser.manifest(), "tools/call", params)
+        browser.call_tool(Browser(), browser.manifest(), name, arguments)
     )
     assert result == {"content": [{"type": "text", "text": "Failed."}], "isError": True}
     fits = name == "read_pages" and arguments == {"urls": ["https://events.example/"]}
@@ -2349,14 +2348,8 @@ def test_a_value_too_deep_to_send_does_not_stop_the_server():
         server, package = stubbed(visit), browser.manifest()
         errors = []
         for depth in range(low - 40, low + 2):
-            result = await browser.answer(
-                server,
-                package,
-                "tools/call",
-                {
-                    "name": "run_script",
-                    "arguments": {"urls": ["https://events.example/"], "script": "1"},
-                },
+            result = await browser.call_tool(
+                server, package, "run_script", {"urls": ["https://events.example/"], "script": "1"}
             )
             # As the server writes it out.
             json.dumps({"jsonrpc": "2.0", "id": 1, "result": result}).encode()

@@ -1165,6 +1165,15 @@ records a successful isolated cgroup OOM drill.
 
 ## Built-in filesystem and inference servers
 
+The browser, filesystem and inference processes use the official Python MCP
+SDK (2.2.0), installed by `uv sync --locked`. Their existing stdio launch
+commands and reviewed tool contracts are unchanged. After installing this
+build, follow the [runtime update procedure](#runtime-and-server-updates) and
+run `orcheo runtime check --json` before resuming execution. The check uses
+synthetic inference and a disposable export; it does not call OpenAI. A new
+runtime identity requires fresh compatibility evidence even when tool
+fingerprints are unchanged.
+
 Every workspace includes `filesystem` and `inference` under **Built into
 Orcheo**. They need no server profile, package registration or connection file.
 The worker starts a server only when a run calls it. Both expose write tools

@@ -3208,7 +3208,7 @@ def test_removing_a_connection_is_always_possible_after_accepting_its_impact(tmp
         assert tokens <= set(server.revoked)
         assert own_connections(service) == []
         with service.remotes.db() as conn:
-            for table in ("remote_credentials", "remote_sign_ins", "aliases"):
+            for table in ("remote_credentials", "remote_sign_ins", "remote_snapshots", "aliases", "connections"):
                 assert conn.execute(
                     f"SELECT count(*) AS n FROM {table} WHERE workspace_id=%s",
                     (service.workspace,),
@@ -3269,6 +3269,61 @@ def test_an_unused_connection_is_removed_without_acceptance(tmp_path):
 
 
 @needs_database
+def test_refresh_cannot_restore_snapshots_after_removal(tmp_path, monkeypatch):
+    service = workspace(tmp_path)
+    with RemoteServer(auth="none") as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+        listed, resume = threading.Event(), threading.Event()
+        original = service.remotes.listing
+
+        def delayed(*args, **kwargs):
+            snapshot = original(*args, **kwargs)
+            listed.set()
+            assert resume.wait(10)
+            return snapshot
+
+        monkeypatch.setattr(service.remotes, "listing", delayed)
+        with ThreadPoolExecutor(1) as pool:
+            refresh = pool.submit(service.remotes.refresh, TOKEN, added["id"])
+            try:
+                assert listed.wait(10)
+                service.remotes.remove(TOKEN, added["id"])
+            finally:
+                resume.set()
+            with pytest.raises(Diagnostic, match="CONNECTION_REMOVED"):
+                refresh.result(timeout=10)
+        with service.storage.transaction() as (conn, _, _):
+            for table, column in (("connections", "id"), ("remote_snapshots", "connection_id")):
+                assert conn.execute(
+                    f"SELECT 1 FROM {table} WHERE workspace_id=%s AND {column}=%s",
+                    (service.workspace, added["id"]),
+                ).fetchone() is None
+
+
+@needs_database
+def test_migration_purges_legacy_removed_connections_without_sign_in(tmp_path, monkeypatch):
+    service = workspace(tmp_path)
+    with RemoteServer(auth="none") as server:
+        added = service.remotes.add(TOKEN, server.url, "tracker", "tracker")
+
+        def stop(_):
+            raise RuntimeError("interrupted")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(service.remotes, "forget_sign_in", stop)
+            with pytest.raises(RuntimeError, match="interrupted"):
+                service.remotes.remove(TOKEN, added["id"])
+        service.storage.migrate()
+        with service.storage.transaction() as (conn, _, _):
+            assert conn.execute("SELECT 1 FROM connections WHERE workspace_id=%s AND id=%s",
+                                (service.workspace, added["id"])).fetchone() is None
+            assert conn.execute("SELECT 1 FROM remote_snapshots WHERE workspace_id=%s AND connection_id=%s",
+                                (service.workspace, added["id"])).fetchone() is None
+            with pytest.raises(Diagnostic, match="CONNECTION_REMOVED"):
+                service.connection(conn, added["id"])
+
+
+@needs_database
 def test_a_sign_in_finishing_after_removal_stores_nothing(tmp_path):
     service = workspace(tmp_path)
     with RemoteServer(auth="oauth") as server:
@@ -3321,6 +3376,10 @@ def test_removing_again_finishes_a_removal_that_stopped(tmp_path, monkeypatch):
             ]
 
         assert held()
+        service.storage.migrate()
+        assert held()
+        with service.storage.transaction() as (conn, _, _):
+            assert service.connection(conn, added["id"])["removed"]
         assert doctored() == [("warn", "CONNECTION_REMOVED")]
         preview = service.remotes.remove(TOKEN, added["id"], dry_run=True)
         assert preview["blocked"] == preview["triggers"] == []

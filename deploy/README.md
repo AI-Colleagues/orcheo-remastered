@@ -1817,7 +1817,8 @@ Removal can't be undone. First it lists the
 published revisions that will never run again and the triggers on them, which
 pause when they next fire. It then deletes the connection's sign-in or token,
 after revoking a sign-in at the provider, and frees its alias and package
-name. Past runs and revisions stay readable. To run an affected workflow again,
+name. The connection record and tool snapshots are deleted after cleanup.
+Past runs and revisions stay readable. To run an affected workflow again,
 resolve it with `refresh_steps` against another connection and publish.
 `orcheo doctor` warns while a workflow's head revision still uses a removed
 connection. For a connection that a connections file declares, delete its

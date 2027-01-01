@@ -475,7 +475,7 @@ export function mount(root, ctx) {
         body: h(
           "div",
           null,
-          h("p", null, `This can't be undone. Its alias and package name become free${remote ? ", and any sign-in or access token is deleted" : ""}.`),
+          h("p", null, `This can't be undone. The connection record is deleted. Its alias and package name become free${remote ? ", and any sign-in or access token is deleted" : ""}.`),
           preview.blocked.length
             ? impactBody(preview.blocked, "Existing workflows stop working: these published revisions can never run again. Publish a new revision against another connection to run them. Run history stays.")
             : h("p", null, "No published revision uses it."),

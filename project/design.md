@@ -1553,15 +1553,16 @@ revisions that pin the connection stop working, and nothing brings them back.
 blocked revisions, the triggers on them and an impact digest, and applies with
 `acceptImpact` when any revision is blocked. Removing:
 
-- disables the connection and marks its record removed. The record, its tool
-  snapshots and every revision and run that names it stay readable;
-- frees its alias and package name for a new connection;
-- deletes its tokens and pending sign-ins, revoking a sign-in at the provider
-  when it supports that. The record changes first and the sign-in is deleted
-  after, so a process that stops in between leaves the sign-in stored. Removing
-  the connection again then revokes and deletes it, and `orcheo doctor` warns
-  until it has. No start-up task does this: Orcheo contacts a provider only when
-  asked to;
+- marks the connection removed to fence dispatch and callbacks, deletes its
+  aliases, then revokes and deletes stored credentials and pending sign-ins
+  outside the workspace transaction. Once cleanup finishes, it deletes the
+  connection record and its tool snapshots. Revisions and runs remain readable;
+- frees its alias and package name for a new connection. The audit entry retains
+  the removed ID and prevents reuse of that ID. A new connection gets a new ID;
+- can be retried if the process stops during credential cleanup. Migration
+  removes legacy removed records without stored sign-ins. It leaves records
+  with credentials for an administrator to finish removing. No provider is
+  contacted during migration;
 - fails every later use of a pinned step with `CONNECTION_REMOVED`, before
   anything is sent: queued runs, running runs at their next step, new runs,
   resolving from a revision that carries the pin and trigger firings, which
@@ -2562,7 +2563,7 @@ documents stand for actual identifiers returned by the service.
 
 | Record | Data and invariants |
 | --- | --- |
-| Connection | Stable connection ID, server profile and approved build, grant, secret handle, policy version and enabled state. An active alias names one connection in the workspace. Credential rotation preserves the connection ID. Changing reviewed connection restrictions requires a new, never-reused policy version for that connection. Retargeting points the alias at another connection ID. Retain the old connection record for referenced revisions. A remote connection holds its URL, package name and sign-in state instead of a server profile and build, and its disabled tools are its policy. Its package belongs to it alone, so its alias isn't retargeted: moving to another server means adding that server and resolving the workflow against its tools. `connections apply` refuses to give a local connection a remote connection's alias or package name. A removed connection keeps its record, marked removed, with no alias and no credentials. |
+| Connection | Stable connection ID, server profile and approved build, grant, secret handle, policy version and enabled state. An active alias names one connection in the workspace. Credential rotation preserves the connection ID. Changing reviewed connection restrictions requires a new, never-reused policy version for that connection. Retargeting points the alias at another connection ID. Retain the old connection record for referenced revisions. A remote connection holds its URL, package name and sign-in state instead of a server profile and build, and its disabled tools are its policy. Its package belongs to it alone, so its alias isn't retargeted: moving to another server means adding that server and resolving the workflow against its tools. `connections apply` refuses to give a local connection a remote connection's alias or package name. Removal deletes the connection record and tool snapshots after credential cleanup. The audit entry prevents reuse of the removed ID. |
 | Remote tool snapshot | Connection ID, never-reused snapshot ID, time and each listed tool's name, schemas, annotations and fingerprint. Immutable. The newest is the connection's generated package; retain older ones while a revision's lock refers to them. |
 | Sign-in | Connection ID, kind (OAuth or static token), encrypted tokens, expiry, OAuth client registration and authorization server, and the time of the last refresh or failure. Kept outside the fenced history and never returned by any operation. |
 | Event | Workspace ID, restore epoch, never-reused sequence number, time, kind, workflow, revision and run IDs, any trigger ID, final state or pause reason, and any failed step and safe diagnostic code. Inserted in the transaction that records the run's final state or the trigger's pause, and deleted after 30 days. |

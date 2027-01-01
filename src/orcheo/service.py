@@ -460,7 +460,17 @@ class Service:
         if name:
             return bundled.connection_for(name)
         if not row:
+            if self.connection_was_removed(conn, connection_id):
+                raise conflict("CONNECTION_REMOVED", connection=connection_id)
             raise conflict("CONNECTION_UNAVAILABLE")
+
+    def connection_was_removed(self, conn, connection_id):
+        """Keep old pins and configuration files from reusing a removed ID."""
+        return bool(conn.execute(
+            "SELECT 1 FROM audit WHERE workspace_id=%s AND record->>'action'='connection-remove' "
+            "AND record->>'connection'=%s LIMIT 1",
+            (self.workspace, connection_id),
+        ).fetchone())
 
     def aliases(self, conn):
         aliases = {
@@ -2129,6 +2139,8 @@ class Service:
                 names.add(alias)
                 if current.get(id, {}).get("removed"):
                     # A file can't bring a removed connection back.
+                    raise conflict("CONNECTION_REMOVED", connection=id)
+                if id not in current and self.connection_was_removed(conn, id):
                     raise conflict("CONNECTION_REMOVED", connection=id)
                 # The bundled server's alias: only a connection that already
                 # had it keeps it.

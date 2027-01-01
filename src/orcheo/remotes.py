@@ -732,6 +732,9 @@ class Remotes:
         }
 
     def save_snapshot(self, conn, snapshot):
+        # A listing may have completed after removal started. Never restore
+        # snapshots for a removed connection.
+        self.remote(conn, snapshot["connection"])
         conn.execute(
             """
             INSERT INTO remote_snapshots(workspace_id,connection_id,version,record)
@@ -794,7 +797,7 @@ class Remotes:
         with self.storage.transaction() as (conn, _, _):
             targets = []
             for connection_id in connection_ids:
-                record = self.service.connection(conn, connection_id)
+                record = self.remote(conn, connection_id)
                 latest = self.latest(conn, connection_id)
                 targets.append(
                     (record, self.alias(conn, connection_id), latest and latest["version"])
@@ -1797,7 +1800,12 @@ class Remotes:
         """
         with self.storage.lock():
             with self.db() as conn:
-                record = self.service.connection(conn, connection_id)
+                try:
+                    record = self.service.connection(conn, connection_id)
+                except Diagnostic as exc:
+                    if exc.data["code"] not in ("CONNECTION_REMOVED", "CONNECTION_UNAVAILABLE"):
+                        raise
+                    record = {"removed": True}
                 row = conn.execute(
                     "SELECT sealed,status FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
                     (self.workspace, connection_id),
@@ -2112,7 +2120,12 @@ class Remotes:
         with self.refresh_lock(connection_id):
             with self.storage.lock():
                 with self.db() as conn:
-                    record = self.service.connection(conn, connection_id)
+                    try:
+                        record = self.service.connection(conn, connection_id)
+                    except Diagnostic as exc:
+                        if exc.data["code"] not in ("CONNECTION_REMOVED", "CONNECTION_UNAVAILABLE"):
+                            raise
+                        record = {"removed": True}
                     row = conn.execute(
                         "SELECT sealed FROM remote_credentials WHERE workspace_id=%s AND connection_id=%s",
                         (self.workspace, connection_id),
@@ -2183,11 +2196,9 @@ class Remotes:
 
     def remove(self, token, connection_id, dry_run=False, accept=None, *, remote_only=False, host_local=False):
         """Take a remote connection or host-authorized local connection out for good:
-        free its alias and package name and delete its sign-in. Its record
-        stays, so revisions and runs that name it can still be read, but no
-        revision pinned to it runs again. The record is changed first, so
-        removing again finishes a removal that stopped before the sign-in
-        was deleted."""
+        free its alias and package name and delete its sign-in and record.
+        Mark it removed first to fence dispatch and sign-in callbacks. A retry
+        finishes a removal that stopped before credential cleanup."""
         if not isinstance(dry_run, bool):
             raise Diagnostic("INVALID_REQUEST")
         with self.storage.transaction(write=not dry_run) as (conn, _, _):
@@ -2202,8 +2213,6 @@ class Remotes:
             if not is_remote(record):
                 self.person(token)
             removed = record.get("removed")
-            if removed and not self.holds_sign_in(conn, connection_id):
-                raise conflict("CONNECTION_REMOVED", connection=connection_id)
             alias = self.alias(conn, connection_id)
             # What a removal blocks was accepted when the record changed.
             blocked = [] if removed else self.pinned(conn, connection_id)
@@ -2221,7 +2230,8 @@ class Remotes:
                 return result
             if blocked and accept != impact:
                 raise conflict("IMPACT_ACCEPTANCE_REQUIRED", **result)
-            # Changes nothing but the audit log when the removal was stored.
+            # Fence calls and callbacks before revoking credentials outside
+            # the workspace transaction. A retry can finish an interrupted removal.
             conn.execute(
                 "UPDATE connections SET record=%s WHERE workspace_id=%s AND id=%s",
                 (
@@ -2234,17 +2244,24 @@ class Remotes:
                 "DELETE FROM aliases WHERE workspace_id=%s AND connection_id=%s",
                 (self.workspace, connection_id),
             )
-            self.storage.audit(
-                conn,
-                actor,
-                "connection-remove",
-                connection=connection_id,
-                alias=alias,
-                package=record["package"],
-            )
+            if not removed:
+                self.storage.audit(
+                    conn, actor, "connection-remove", connection=connection_id,
+                    alias=alias, package=record["package"],
+                )
         if "directMailbox" in record:
             with stalwart.disconnect_fence(self, connection_id):
                 revoked = self.forget_sign_in(connection_id)
         else:
             revoked = self.forget_sign_in(connection_id)
+        with self.storage.transaction(write=True) as (conn, _, _):
+            conn.execute(
+                "DELETE FROM remote_snapshots WHERE workspace_id=%s AND connection_id=%s",
+                (self.workspace, connection_id),
+            )
+            conn.execute(
+                "DELETE FROM connections WHERE workspace_id=%s AND id=%s "
+                "AND record->>'removed'='true'",
+                (self.workspace, connection_id),
+            )
         return {**result, "removed": True, "revoked": revoked}

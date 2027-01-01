@@ -140,6 +140,12 @@ def check_context(service, conn, state):
             row["id"]: row["record"]
             for row in rows("SELECT id,record FROM connections WHERE workspace_id=%s")
         },
+        "removedConnections": {
+            row["id"] for row in rows(
+                "SELECT DISTINCT record->>'connection' AS id FROM audit "
+                "WHERE workspace_id=%s AND record->>'action'='connection-remove'"
+            )
+        },
         "revisions": {
             (row["recipe"], row["id"])
             for row in rows("SELECT recipe,id FROM revisions WHERE workspace_id=%s")
@@ -238,7 +244,8 @@ def runtime_check(
         for record in records:
             steps = flat_steps(record["lock"]["plan"])
             if any(
-                bindings.get(step["pin"]["connectionId"], {}).get("removed")
+                step["pin"]["connectionId"] in baseline["removedConnections"]
+                or bindings.get(step["pin"]["connectionId"], {}).get("removed")
                 for step in steps.values()
             ):
                 # It can never run again, so it says nothing about this runtime.

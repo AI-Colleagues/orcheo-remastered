@@ -411,7 +411,16 @@ class Storage:
                     "SELECT id FROM recipes WHERE workspace_id=%s AND deleted_at IS NOT NULL",
                     (self.workspace,),
                 ).fetchall()
-            if legacy_secrets or deleted:
+                removed_connections = conn.execute(
+                    "SELECT c.id FROM connections c WHERE c.workspace_id=%s "
+                    "AND c.record->>'removed'='true' "
+                    "AND NOT EXISTS (SELECT 1 FROM remote_credentials r "
+                    "WHERE r.workspace_id=c.workspace_id AND r.connection_id=c.id) "
+                    "AND NOT EXISTS (SELECT 1 FROM remote_sign_ins s "
+                    "WHERE s.workspace_id=c.workspace_id AND s.connection_id=c.id)",
+                    (self.workspace,),
+                ).fetchall()
+            if legacy_secrets or deleted or removed_connections:
                 # Legacy deletions were already authorized. Fence the cleanup
                 # through the same workspace history as ordinary deletions.
                 with self.transaction(write=True) as (conn, _, _):
@@ -419,6 +428,26 @@ class Storage:
                         "DELETE FROM workspace_secrets WHERE workspace_id=%s AND revoked",
                         (self.workspace,),
                     )
+                    for row in removed_connections:
+                        id = row["id"]
+                        # Recheck under the workspace lock. Never discard an
+                        # unrevoked sign-in during migration.
+                        current = conn.execute(
+                            "SELECT 1 FROM connections c WHERE c.workspace_id=%s AND c.id=%s "
+                            "AND c.record->>'removed'='true' "
+                            "AND NOT EXISTS (SELECT 1 FROM remote_credentials r "
+                            "WHERE r.workspace_id=c.workspace_id AND r.connection_id=c.id) "
+                            "AND NOT EXISTS (SELECT 1 FROM remote_sign_ins s "
+                            "WHERE s.workspace_id=c.workspace_id AND s.connection_id=c.id)",
+                            (self.workspace, id),
+                        ).fetchone()
+                        if current:
+                            conn.execute("DELETE FROM aliases WHERE workspace_id=%s AND connection_id=%s",
+                                         (self.workspace, id))
+                            conn.execute("DELETE FROM remote_snapshots WHERE workspace_id=%s AND connection_id=%s",
+                                         (self.workspace, id))
+                            conn.execute("DELETE FROM connections WHERE workspace_id=%s AND id=%s",
+                                         (self.workspace, id))
                     for row in deleted:
                         recipe = row["id"]
                         current = conn.execute(

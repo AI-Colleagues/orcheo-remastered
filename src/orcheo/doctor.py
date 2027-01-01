@@ -21,6 +21,7 @@ from urllib.request import ProxyHandler, build_opener
 
 from . import __version__, bundled
 from .core import Diagnostic, parse_json
+from .defaults import DEFAULT_API_PORT
 
 BWRAP = "/usr/bin/bwrap"
 # Kernel settings that decide whether an unprivileged user may create the
@@ -32,7 +33,7 @@ USERNS_SYSCTLS = {
         "sys/kernel/apparmor_restrict_unprivileged_userns"
     ),
 }
-SCHEMA_VERSIONS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+SCHEMA_VERSIONS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}
 MIN_POSTGRESQL = 170000
 # Repairs for the worker's own profile diagnostics, raised by launch().
 PROFILE_HINTS = {
@@ -273,7 +274,7 @@ def check_configuration(report, env):
     ]
     invalid = []
     ranges = {
-        "ORCHEO_PORT": ("8745", 1, 65535),
+        "ORCHEO_PORT": (str(DEFAULT_API_PORT), 1, 65535),
         "ORCHEO_RUN_TIMEOUT_SECONDS": ("600", 1, 3600),
         "ORCHEO_PAYLOAD_RETENTION_SECONDS": ("604800", 0, None),
     }
@@ -369,7 +370,7 @@ def check_public_access(report, env):
             f"{exc.data['setting']}: {exc.data['hint']}",
             invalid=[exc.data["setting"]],
         )
-    port = env.get("ORCHEO_PORT", "8745")
+    port = env.get("ORCHEO_PORT", str(DEFAULT_API_PORT))
     raw = env.get("ORCHEO_PUBLIC_URL", f"http://localhost:{port}")
     try:
         origin = public_origin(raw)
@@ -854,7 +855,7 @@ def check_credential_key(report, env, conn, workspace):
                 "Set ORCHEO_CREDENTIAL_KEY to the key that encrypted this "
                 "workspace's sign-ins and secrets. Restore the original key. "
                 "If it is lost, configure a new key and restart services. Revoke provider access and disconnect affected "
-                "connections, or revoke and recreate workspace secrets and rebind them.",
+                "connections, or remove and recreate workspace secrets and rebind them.",
                 signIns=len(rows),
                 workspaceSecrets=len(secret_rows),
             )
@@ -1031,6 +1032,25 @@ def check_connections(report, env, profiles, conn, workspace):
             report.add(name, "fail", "WORKSPACE_SECRET_MIGRATION_REQUIRED",
                        "Create a workspace secret and replace credentialRef with secretId.")
             continue
+        if "credentialRequirements" in profile:
+            bindings = record.get("secretBindings", {})
+            missing = []
+            for requirement in profile["credentialRequirements"]:
+                secret_id = bindings.get(requirement["env"])
+                if not secret_id and not requirement["required"]:
+                    continue
+                found = isinstance(secret_id, str) and conn.execute(
+                    "SELECT 1 FROM workspace_secrets WHERE workspace_id=%s AND id=%s "
+                    "AND NOT revoked AND sealed IS NOT NULL", (workspace, secret_id)
+                ).fetchone()
+                if not found:
+                    missing.append(requirement["env"])
+            if missing:
+                report.add(name, "fail", "WORKSPACE_SECRET_UNAVAILABLE",
+                           "Bind active workspace secrets on the Connections page.", missing=missing)
+            else:
+                report.add(name, "pass", build=installed)
+            continue
         secret_id = record.get("secretId")
         if secret_id is not None:
             if not isinstance(secret_id, str) or not re.fullmatch(r"secret_[0-9a-f]{32}", secret_id):
@@ -1093,7 +1113,7 @@ def check_recipes(report, service, conn):
 
 def check_port(report, env, timeout=2):
     try:
-        port = int(env.get("ORCHEO_PORT", "8745"))
+        port = int(env.get("ORCHEO_PORT", DEFAULT_API_PORT))
         if not 0 < port < 65536:
             raise ValueError
     except ValueError:

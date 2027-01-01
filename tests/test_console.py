@@ -27,6 +27,9 @@ class StubService:
 
     workspace = "default"
 
+    def record_key_use(self, token):
+        pass
+
     def __init__(self):
         self.calls = []
 

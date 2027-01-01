@@ -140,8 +140,9 @@ connections and zero MCP subprocesses.
       only from a published revision lock matching its exact source digest,
       workflow name and plan digest. Reject mismatched pins,
       execution plan digests and a source whose name differs from its
-      lock's workflow on publication. Require a successful fixture, with the
-      successful fixtures together reaching every write step. Validate each
+      lock's workflow on publication. Allow publication without fixtures. When
+      supplied, require a successful fixture, with the successful fixtures
+      together reaching every write step. Validate each
       submitted fixture's inputs, rerun the fixtures on the service, reject
       the publication if any fails and store each fixture with its inputs.
 - [x] Implement candidate lock resolution, including for new workflows,
@@ -233,7 +234,7 @@ connections and zero MCP subprocesses.
    cross-workspace reads, writes and job claims with colliding names and
    known foreign IDs. All must fail without exposing data.
 4. **First publication.** Reject a new workflow published without its
-   accepted candidate digest, without a fixture, with only expected-failure
+   accepted candidate digest, with only expected-failure
    fixtures, with a failing fixture or with fixture inputs that fail the
    input schema. After a successful publication, rerun its stored fixtures
    from the revision record alone and verify that they pass. Fetch the
@@ -1272,3 +1273,45 @@ notifications.
       failures. Reject expired, revoked and agent sessions at console refresh.
 - [x] Verify the session behavior with synthetic API, PostgreSQL and browser
       tests. See [acceptance](acceptance.md#orch-164--persistent-console-sign-in).
+
+## ORCH-167 · Official SDK for built-in MCP servers
+
+- [x] Pin the Python MCP SDK and migrate the three stdio servers.
+- [x] Compare advertised tools and fingerprints and verify sanitized failures
+      with the existing stdio client.
+- [x] Verify confinement, credential handling and offline runtime probes.
+      See [acceptance](acceptance.md#orch-167--built-in-mcp-sdk).
+
+## Optional publication fixtures · 2027-01-01
+
+- [x] Allow the console and MCP to publish without fixtures, preserving checks
+      for supplied fixtures and applicable contracts.
+- [ ] Verify publication and execution against disposable PostgreSQL 17.
+      The local PostgreSQL startup was blocked by shared-memory restrictions.
+
+## PR 59 review follow-up · 2027-01-01
+
+- [x] Confirm that a workspace exists before it takes room in the API's
+      cache, share one lookup between IDs that arrive together, and answer 503
+      rather than 404 when every cached workspace is busy.
+- [x] Keep the shared worker running when a workspace is paused or its history
+      state can't be read.
+- [x] Leave the shared worker's recovery retries to Beat, so that a paused
+      workspace doesn't add a retry chain at every scan.
+- [x] Let an upgrade that has switched releases resume after another workspace
+      is created.
+- [x] Bring the failing tests and R20 in line with account kinds, permanent
+      workflow deletion and workspace-key webhooks.
+
+Deferred on 2027-01-01:
+
+- [ ] Set or warn about `ORCHEO_PORT` during a managed upgrade of a site that
+      relied on port 8745. The operator guide says to set it first.
+- [ ] Ask before the migration purges previously deleted workflows. The
+      operator guide warns.
+- [ ] Create HMAC webhooks, such as GitHub's, in the console. `POST /triggers`
+      still creates them.
+- [ ] Give a token-only account an email address in the console after it has
+      become a service account. The HTTP API can.
+- [ ] Let `scripts/dev_setup.py` set up a hosted database without
+      `~/.postgresql/root.crt`.

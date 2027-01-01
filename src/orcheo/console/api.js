@@ -13,6 +13,38 @@ const INPUTS_KEY = "orcheo.console.runInputs";
 const REMEMBERED_RUNS = 20;
 const RENEW_MARGIN = 60_000;
 const API_ROOT = new URL("../", import.meta.url);
+const workspaceId = /^\/w\/([A-Za-z0-9_-]+)(?:\/|$)/.exec(API_ROOT.pathname)?.[1];
+const storagePrefix = workspaceId ? `orcheo.workspace.${workspaceId}.` : "";
+
+function scopedStorage(store) {
+  if (!store) return null;
+  return {
+    getItem: (key) => store.getItem(storagePrefix + key),
+    setItem: (key, value) => store.setItem(storagePrefix + key, value),
+    removeItem: (key) => store.removeItem(storagePrefix + key),
+  };
+}
+
+export function isSessionStorageKey(key) {
+  return key === null || [SESSION_KEY, GRANT_KEY, TOKEN_KEY].some((name) => key === storagePrefix + name);
+}
+
+export function openWorkspace(id) {
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) return;
+  // Grant tokens can be used in every workspace where they have a grant.
+  // Email sessions stay scoped to the workspace that issued them.
+  const grant = readGrant();
+  if (grant) {
+    try {
+      const prefix = `orcheo.workspace.${id}.`;
+      window.localStorage.setItem(prefix + GRANT_KEY, JSON.stringify(grant));
+      window.localStorage.setItem(prefix + MIGRATED_KEY, "2");
+      window.localStorage.removeItem(prefix + SESSION_KEY);
+      window.localStorage.removeItem(prefix + TOKEN_KEY);
+    } catch { /* The destination can ask for sign-in. */ }
+  }
+  window.location.assign(`/w/${encodeURIComponent(id)}/ui/`);
+}
 
 export class ApiError extends Error {
   constructor(code, { status = 0, details = {}, exitCode = null } = {}) {
@@ -50,7 +82,7 @@ export function encode(body) {
 
 function storage() {
   try {
-    return window.localStorage;
+    return scopedStorage(window.localStorage);
   } catch {
     return null;
   }
@@ -58,7 +90,7 @@ function storage() {
 
 function tabStorage() {
   try {
-    return window.sessionStorage;
+    return scopedStorage(window.sessionStorage);
   } catch {
     return null;
   }
@@ -181,7 +213,7 @@ function withSessionLock(action) {
   const locks = globalThis.navigator?.locks;
   // Never send a single-use refresh token without cross-tab coordination.
   if (!locks) return Promise.reject(new ApiError("SERVICE_UNAVAILABLE"));
-  return locks.request(SESSION_KEY, action);
+  return locks.request(storagePrefix + SESSION_KEY, action);
 }
 
 export function clearToken() {
@@ -392,10 +424,12 @@ export const api = {
   decide: (id, decision, options) =>
     request("POST", `/oauth/requests/${segment(id)}/decision`, { ...options, body: decision }),
   workspace: (options) => request("GET", "/workspace", options),
+  workspaces: (options) => request("GET", "/workspaces", options),
+  createWorkspace: (id, options) => request("POST", "/workspaces", { ...options, body: { id } }),
   secrets: (options) => request("GET", "/workspace/secrets", options),
   createSecret: (name, value, options) => request("POST", "/workspace/secrets", { ...options, body: { name, value } }),
   rotateWorkspaceSecret: (id, value, options) => request("PUT", `/workspace/secrets/${segment(id)}`, { ...options, body: { value } }),
-  revokeSecret: (id, options) => request("DELETE", `/workspace/secrets/${segment(id)}`, { ...options, body: {} }),
+  removeSecret: (id, options) => request("DELETE", `/workspace/secrets/${segment(id)}`, { ...options, body: {} }),
   epoch: (options) => request("GET", "/workspace/epoch", options),
   pause: (options) => request("POST", "/workspace/pause", { ...options, body: {} }),
   resume: (options) => request("POST", "/workspace/resume", { ...options, body: {} }),
@@ -417,7 +451,7 @@ export const api = {
   disconnectRemote: (id, body, options) => request("POST", `/connections/${segment(id)}/disconnect`, { ...options, body }),
   removeConnection: (id, body, options) => request("POST", `/connections/${segment(id)}/remove`, { ...options, body }),
   recipes: (options) => request("GET", "/workflows", options),
-  workflows: (includeDeleted, options) => request("GET", `/workflows${includeDeleted ? "?include_deleted=1" : ""}`, options),
+  workflows: (options) => request("GET", "/workflows", options),
   workflow: (recipe, options) => request("GET", `/workflows/${segment(recipe)}`, options),
   previewWorkflowDeletion: (recipe, options) => request("POST", `/workflows/${segment(recipe)}/delete-preview`, { ...options, body: {} }),
   deleteWorkflow: (recipe, confirmation, options) => request("DELETE", `/workflows/${segment(recipe)}`, { ...options, body: { confirmation } }),
@@ -450,18 +484,24 @@ export const api = {
   trigger: (id, options) => request("GET", `/triggers/${segment(id)}?text=1`, options),
   createTrigger: (payload, options) => request("POST", "/triggers", { ...options, body: payload }),
   updateTrigger: (id, patch, options) => request("PATCH", `/triggers/${segment(id)}`, { ...options, body: patch }),
+  promoteTrigger: (id, body, options) => request("POST", `/triggers/${segment(id)}/promote`, { ...options, body }),
   deleteTrigger: (id, options) => request("DELETE", `/triggers/${segment(id)}`, options),
   rotateTriggerSecret: (id, options) => request("POST", `/triggers/${segment(id)}/secret`, { ...options, body: {} }),
   mapDelivery: (id, delivery, options) => request("POST", `/triggers/${segment(id)}/map`, { ...options, body: { delivery } }),
   firings: (id, params, options) => request("GET", `/triggers/${segment(id)}/firings${query(params)}`, options),
   grants: (options) => request("GET", "/grants", options),
   changeGrant: (body, options) => request("POST", "/grants", { ...options, body }),
+  apiKeys: (options) => request("GET", "/api-keys", options),
+  createApiKey: (body, options) => request("POST", "/api-keys", { ...options, body }),
+  rotateApiKey: (id, options) => request("POST", "/api-keys/" + encodeURIComponent(id) + "/rotate", { ...options, body: {} }),
+  revokeApiKey: (id, options) => request("POST", "/api-keys/" + encodeURIComponent(id) + "/revoke", { ...options, body: {} }),
   audit: (params, options) => request("GET", `/audit${query(params)}`, options),
 };
 
 // The public URL a webhook sender posts to.
-export function hookUrl(id) {
-  return new URL(`hooks/${segment(id)}`, API_ROOT).href;
+export function hookUrl(id, declaration) {
+  const path = declaration ? `hooks/${segment(id)}/${segment(declaration)}` : `hooks/${segment(id)}`;
+  return new URL(path, API_ROOT).href;
 }
 
 // A request key is bound to the current restore epoch. Retrying a submission

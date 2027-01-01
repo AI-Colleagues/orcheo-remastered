@@ -39,7 +39,7 @@ const GITHUB = {
   deliveryHeader: "X-GitHub-Delivery",
 };
 
-const NEW_WEBHOOK = { scheme: "hmac", ...GITHUB, inputs: { repo: "/repository/name" }, conditions: { "/action": "published" } };
+const NEW_WEBHOOK = { scheme: "workspace", inputs: {}, conditions: {} };
 
 export function mount(root, ctx) {
   ctx.setTitle("Triggers");
@@ -142,8 +142,8 @@ export function mount(root, ctx) {
             : h(
                 "div",
                 null,
-                h("span", { class: "id-value" }, h("span", { class: "mono", title: hookUrl(t.id) }, "Webhook URL"), copyButton(hookUrl(t.id), "Copy webhook URL")),
-                h("div", { class: "hint" }, t.webhook.scheme === "hmac" ? `Signed in ${t.webhook.signatureHeader}` : "Bearer secret"),
+                h("span", { class: "id-value" }, h("span", { class: "mono", title: t.declaration ? hookUrl(t.recipe, t.declaration) : hookUrl(t.id) }, "Webhook URL"), copyButton(t.declaration ? hookUrl(t.recipe, t.declaration) : hookUrl(t.id), "Copy webhook URL")),
+                h("div", { class: "hint" }, t.webhook.scheme === "workspace" ? "Workspace API key" : t.webhook.scheme === "hmac" ? `Signed in ${t.webhook.signatureHeader}` : "Bearer secret"),
               ),
       },
       {
@@ -160,9 +160,9 @@ export function mount(root, ctx) {
                     ? button("Pause", { size: "sm", iconName: "pause", onClick: () => change(t, { paused: true }, "Paused") })
                     : button("Resume", { size: "sm", iconName: "play", onClick: () => resume(t) }),
                   t.drainRun ? button("Hold queued run", { size: "sm", iconName: "pause", onClick: () => change(t, { paused: true }, "Queued run held") }) : null,
-                  button("Edit", { size: "sm", onClick: () => form(t, editCard, saved) }),
-                  button("Re-point", { size: "sm", iconName: "commit", onClick: () => form(t, repointCard, moved) }),
-                  t.kind === "webhook" ? button("Rotate secret", { size: "sm", iconName: "key", onClick: () => rotate(t) }) : null,
+                  !t.declaration ? button("Edit", { size: "sm", onClick: () => form(t, editCard, saved) }) : null,
+                  !t.declaration ? button("Re-point", { size: "sm", iconName: "commit", onClick: () => form(t, repointCard, moved) }) : null,
+                  t.kind === "webhook" && t.webhook.scheme !== "workspace" ? button("Rotate secret", { size: "sm", iconName: "key", onClick: () => rotate(t) }) : null,
                   button("Delete", { size: "sm", kind: "danger", onClick: () => remove(t) }),
                 ]
               : null,
@@ -210,7 +210,7 @@ export function mount(root, ctx) {
   async function remove(trigger) {
     const ok = await confirmDialog({
       title: "Delete this trigger?",
-      body: h("p", null, "Its firing records are deleted too, and its queued runs are cancelled. Its other runs are kept.", trigger.kind === "webhook" ? " Its URL stops accepting deliveries." : ""),
+      body: h("p", null, "Its firing records are deleted too, and its queued runs are cancelled. Its other runs are kept.", trigger.kind === "webhook" ? " Its URL stops accepting deliveries." : "", trigger.kind === "webhook" && trigger.declaration ? " The named URL becomes available for reuse if this declaration is activated again. Update or disable the sender before reusing it." : ""),
       confirmLabel: "Delete",
       tone: "danger",
     });
@@ -326,7 +326,9 @@ function scheduleFields(current) {
 }
 
 function webhookFields(current) {
-  const scheme = h("select", { class: "select" }, h("option", { value: "hmac" }, "HMAC-SHA256 signature"), h("option", { value: "bearer" }, "Bearer secret"));
+  const scheme = h("select", { class: "select" }, h("option", { value: "workspace" }, "Workspace API key"),
+    ...(current.scheme === "workspace" ? [] : [h("option", { value: "hmac" }, "HMAC-SHA256 signature"), h("option", { value: "bearer" }, "Bearer secret")]));
+  scheme.disabled = true;
   scheme.value = current.scheme;
   const signatureHeader = h("input", { class: "input mono", value: current.signatureHeader ?? GITHUB.signatureHeader });
   const signaturePrefix = h("input", { class: "input mono", value: current.signaturePrefix ?? GITHUB.signaturePrefix });
@@ -346,7 +348,7 @@ function webhookFields(current) {
       hmacFields,
       field("Delivery ID header", deliveryHeader, "Each delivery ID starts at most one run. Leave empty to identify deliveries by the digest of their body."),
       field("Inputs from the delivery", pointers, "Input name to JSON pointer. Map only fields that select what the workflow reads; take destinations from fixed inputs."),
-      field("Conditions", conditions, "JSON pointer to the value it must equal. Other deliveries are acknowledged and recorded as not matching."),
+      current.scheme === "workspace" ? null : field("Conditions", conditions, "JSON pointer to the value it must equal. Other deliveries are acknowledged and recorded as not matching."),
       field("Queue limit", queueLimit, "Runs that may wait behind the running one. Leave empty for the most allowed."),
     ),
     [scheme, signatureHeader, signaturePrefix, deliveryHeader, pointers, conditions, queueLimit],
@@ -355,7 +357,7 @@ function webhookFields(current) {
         scheme: scheme.value,
         deliveryHeader: deliveryHeader.value.trim() || null,
         inputs: parseObject(pointers.value, "Inputs from the delivery"),
-        conditions: parseObject(conditions.value, "Conditions"),
+        conditions: current.scheme === "workspace" ? {} : parseObject(conditions.value, "Conditions"),
       };
       if (scheme.value === "hmac") Object.assign(webhook, { signatureHeader: signatureHeader.value.trim(), signaturePrefix: signaturePrefix.value });
       if (queueLimit.value.trim()) webhook.queueLimit = Number(queueLimit.value);
@@ -466,7 +468,7 @@ function pausedNote(trigger) {
 // What a trigger's approval of a previewed revision covers, and the button that
 // sends it once any write steps are authorized. `send` gets the approval field
 // of the request.
-function approvalReview(ctx, preview, label, send) {
+export function approvalReview(ctx, preview, label, send) {
   const writes = preview.writeSet;
   const box = h("input", { type: "checkbox", id: uid("authorize"), class: "checkbox" });
   const action = button(label, { kind: "primary" });

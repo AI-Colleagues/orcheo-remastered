@@ -30,7 +30,17 @@ OAUTH_REFRESH_SECONDS = 15
 MAIL_POLL_TASK = "orcheo.mail.poll"
 MAIL_POLL_SCAN_SECONDS = 60
 QUEUE = "orcheo.runs"
+SHARED_QUEUE = "orcheo.shared"
 log = logging.getLogger(__name__)
+
+
+def shared_workspaces():
+    return os.environ.get("ORCHEO_SHARED_WORKSPACES") == "1"
+
+
+def delivery_queue(workspace):
+    queue = workspace_queue(workspace)
+    return SHARED_QUEUE if shared_workspaces() else queue
 
 
 def workspace_queue(workspace):
@@ -43,10 +53,10 @@ def workspace_queue(workspace):
 def route_task(name, args, kwargs, options, **_):
     if name == TASK:
         workspace, _ = task_ids(*args, **kwargs)
-        return {"queue": workspace_queue(workspace)}
+        return {"queue": delivery_queue(workspace)}
     if name in (MAINTENANCE_TASK, RECOVER_TASK, OAUTH_REFRESH_TASK, MAIL_POLL_TASK):
         workspace, = args
-        return {"queue": workspace_queue(workspace)}
+        return {"queue": delivery_queue(workspace)}
     return None
 
 
@@ -123,7 +133,8 @@ def create_app(settings=None, *, run_handler=None, maintenance_handler=None,
         worker_enable_remote_control=False,
         worker_send_task_events=False,
         task_send_sent_event=False,
-        beat_scheduler="orcheo.celery_app:OrcheoBeat",
+        beat_scheduler=("orcheo.shared_beat:SharedBeat" if shared_workspaces()
+                        else "orcheo.celery_app:OrcheoBeat"),
         enable_utc=True,
         timezone="UTC",
     )
@@ -205,31 +216,31 @@ def create_app(settings=None, *, run_handler=None, maintenance_handler=None,
 def send_run(app, workspace, run_id):
     """Send only validated IDs. Broker I/O must happen outside storage locks."""
     workspace, run_id = task_ids(workspace, run_id)
-    app.send_task(TASK, args=[workspace, run_id], queue=workspace_queue(workspace), retry=False)
+    app.send_task(TASK, args=[workspace, run_id], queue=delivery_queue(workspace), retry=False)
 
 
 def send_maintenance(app, workspace):
     """Queue an idempotent maintenance pass without carrying data."""
     if not isinstance(workspace, str) or not WORKSPACE_ID.fullmatch(workspace):
         raise ValueError("Invalid workspace ID")
-    app.send_task(MAINTENANCE_TASK, args=[workspace], queue=workspace_queue(workspace), retry=False)
+    app.send_task(MAINTENANCE_TASK, args=[workspace], queue=delivery_queue(workspace), retry=False)
 
 
 def send_oauth_refresh(app, workspace):
     """Queue a scan using only the workspace ID."""
-    app.send_task(OAUTH_REFRESH_TASK, args=[workspace], queue=workspace_queue(workspace),
+    app.send_task(OAUTH_REFRESH_TASK, args=[workspace], queue=delivery_queue(workspace),
                   expires=OAUTH_REFRESH_SECONDS, retry=False)
 
 
 def send_mail_poll(app, workspace):
     """Queue an idempotent scan using only the workspace ID."""
-    app.send_task(MAIL_POLL_TASK, args=[workspace], queue=workspace_queue(workspace),
+    app.send_task(MAIL_POLL_TASK, args=[workspace], queue=delivery_queue(workspace),
                   expires=MAIL_POLL_SCAN_SECONDS, retry=False)
 
 
 def send_recovery(app, workspace, *, countdown=0):
     """Schedule an idempotent recovery check on the owner's solo queue."""
-    app.send_task(RECOVER_TASK, args=[workspace], queue=workspace_queue(workspace),
+    app.send_task(RECOVER_TASK, args=[workspace], queue=delivery_queue(workspace),
                   countdown=countdown, retry=False)
 
 

@@ -26,6 +26,7 @@ from dataclasses import dataclass, fields as dataclass_fields
 import anyio
 import anyio.to_thread
 import h11
+import psycopg
 import uvicorn
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -44,6 +45,7 @@ from .api import (
     dispatch,
     sign_in,
 )
+from .defaults import DEFAULT_API_PORT
 from .auth import MCP_PATH, Auth, OAuthError, form_fields
 from .core import (
     MAX_BYTES,
@@ -83,8 +85,9 @@ PUBLIC_ROUTES = {
     ("POST", "/oauth/revoke"),
     ("GET", "/oauth/client-metadata.json"),
     ("GET", "/connections/oauth/callback"),
-    # Verified by the trigger's own secret, as triggers.py describes.
+    # Verified by the trigger's configured authentication scheme.
     ("POST", "/hooks/{trigger_id}"),
+    ("POST", "/hooks/{recipe}/{declaration}"),
 }
 # Routes accept every method so that the API, not Starlette, answers the
 # ones it doesn't support.
@@ -454,18 +457,24 @@ class API:
     """The API's request handling. Operations are synchronous and run in a
     thread pool; this class only reads requests and writes replies."""
 
-    def __init__(self, service, auth, synthetic=False, limits=None):
+    def __init__(self, service, auth, synthetic=False, limits=None, dev_reload=False):
         from .mcp_http import Endpoint
 
         self.service = service
         self.auth = auth
         self.synthetic = synthetic
+        self.dev_reload = dev_reload
+        self.workspace_router = None
         self.limits = limits or Limits()
         remotes = getattr(service, "remotes", None)
         if remotes is not None and not remotes.public_url:
             # Providers return the administrator's browser to this origin.
             remotes.public_url = auth.origin
         self.assets = console_assets()
+        if dev_reload:
+            from .dev_reload import enable_browser_reload
+
+            enable_browser_reload(self.assets)
         self.mcp_endpoint = Endpoint(service, auth, dispatch, synthetic)
         self.limiter = None
         self.closing = None
@@ -503,6 +512,8 @@ class API:
     def close(self):
         if self.closing is not None:
             self.closing.set()
+        if self.workspace_router is not None:
+            self.workspace_router.close()
 
     def waits(self):
         """Limits on requests that hold a thread while they wait. Half the
@@ -517,16 +528,21 @@ class API:
         return await anyio.to_thread.run_sync(function, *args, limiter=self.limiter)
 
     def application(self):
-        return Starlette(
+        app = Starlette(
             routes=[
                 Route(MCP_PATH, self.mcp, methods=ANY_METHOD),
                 Route("/events/stream", self.event_stream, methods=["GET"]),
                 Route("/hooks/{trigger_id}", self.hook, methods=ANY_METHOD),
+                Route("/hooks/{recipe}/{declaration}", self.hook, methods=ANY_METHOD),
                 Route("/{path:path}", self.main, methods=ANY_METHOD),
             ],
             middleware=[Middleware(Linger, seconds=self.limits.keepalive_seconds)],
             lifespan=self.lifespan,
         )
+        if self.workspace_router is not None:
+            self.workspace_router.app = app
+            return self.workspace_router
+        return app
 
     # Requests
 
@@ -643,6 +659,15 @@ class API:
             ("Cache-Control", "no-cache"),
             ("ETag", tag),
         ]
+        if self.dev_reload and path in {
+            CONSOLE_PATH, CONSOLE_PATH + "index.html",
+            CONSOLE_PATH + "dev-reload.js", CONSOLE_PATH + "dev-version.json",
+        }:
+            # The document and reload version must come from the same API
+            # instance after a restart. Never revalidate them as cached assets.
+            return Reply(200, data, content_type, [
+                ("Content-Security-Policy", CONSOLE_POLICY), ("Cache-Control", "no-store"),
+            ], security_headers=security_headers)
         match = headers.get("If-None-Match", "")
         if tag in (value.strip() for value in match.split(",")):
             return Reply(304, b"", None, cached, security_headers=security_headers)
@@ -727,6 +752,24 @@ class API:
         if exc.data["code"] == "ACCESS_DENIED" and not isinstance(exc, PermissionDenied):
             self.auth.note_denial(ip)
 
+    def schema_needs_migration(self):
+        """Check the schema version after a missing table or column error."""
+        from .storage import SCHEMA_VERSION
+
+        try:
+            with self.service.storage.connect() as conn:
+                exists = conn.execute(
+                    "SELECT to_regclass('schema_migrations') IS NOT NULL AS present"
+                ).fetchone()["present"]
+                if not exists:
+                    return True
+                version = conn.execute(
+                    "SELECT max(version) AS version FROM schema_migrations"
+                ).fetchone()["version"]
+                return version is None or version < SCHEMA_VERSION
+        except Exception:
+            return False
+
     def operation(self, method, target_text, path, request, body):
         headers = []
         ip = self.ip(request)
@@ -743,6 +786,7 @@ class API:
             elif not token:
                 raise Diagnostic("ACCESS_DENIED", exit_code=3)
             else:
+                self.service.record_key_use(token)
                 data = dispatch(
                     self.service,
                     method,
@@ -778,6 +822,10 @@ class API:
                 "exitCode": 2,
             }
             status = 400
+        except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn):
+            code = "SCHEMA_MIGRATION_REQUIRED" if self.schema_needs_migration() else "OPERATIONAL_FAILURE"
+            response = {**envelope(diagnostics=[{"code": code}], ok=False), "exitCode": 1}
+            status = 500
         except Exception:
             response = {
                 **envelope(diagnostics=[{"code": "OPERATIONAL_FAILURE"}], ok=False),
@@ -787,9 +835,8 @@ class API:
         return json_reply(status, response, headers)
 
     async def hook(self, request):
-        """A webhook delivery: verified by the trigger's secret, not a
-        bearer token. Failed verifications count toward the address's
-        denial limit."""
+        """A webhook delivery. Failed authentication counts toward the
+        address's denial limit."""
         if request.method != "POST":
             return json_reply(405, {"error": "method_not_allowed"}, [("Allow", "POST")])
         ip = self.ip(request)
@@ -811,16 +858,19 @@ class API:
             )
         triggers = self.service.triggers
         try:
-            status, firing = await self.run(
-                triggers.deliver,
-                request.path_params["trigger_id"],
-                request.headers,
-                body(),
-            )
+            if "trigger_id" in request.path_params:
+                status, firing = await self.run(
+                    triggers.deliver, request.path_params["trigger_id"],
+                    request.headers, body(),
+                )
+            else:
+                status, firing = await self.run(
+                    triggers.deliver_named, request.path_params["recipe"],
+                    request.path_params["declaration"], request.headers, body(),
+                )
         except HookRefused as exc:
             self.auth.note_denial(ip)
-            error = "not_found" if exc.status == 404 else "invalid_signature"
-            return json_reply(exc.status, {"error": error})
+            return json_reply(exc.status, {"error": exc.reason})
         except Exception:
             logger.exception("Webhook delivery failed")
             return json_reply(500, {"error": "server_error"})
@@ -917,6 +967,7 @@ class API:
             after = request.headers.get("Last-Event-ID") or query.get("after")
             recipe = query.get("recipe")
             caller = await self.run(self.service.identify, token)
+            await self.run(self.service.record_key_use, token)
             # Taken before each read, so that an event committed after it
             # wakes the stream.
             seen = self.notifier.generation
@@ -1192,13 +1243,30 @@ class Server:
 
 
 def create_server(
-    service, host="127.0.0.1", port=8745, synthetic=False, auth=None, limits=None
+    service, host="127.0.0.1", port=DEFAULT_API_PORT, synthetic=False, auth=None, limits=None,
+    dev_reload=False,
 ):
+    provisional = auth is None and port == 0 and "ORCHEO_PUBLIC_URL" not in os.environ
     auth = auth or Auth.from_env(service, host, port)
-    api = API(service, auth, synthetic, limits or Limits.from_env())
-    return Server(api, host, port)
+    api = API(service, auth, synthetic, limits or Limits.from_env(), dev_reload=dev_reload)
+    if getattr(service, "shared_workspaces", False):
+        from .workspace_router import WorkspaceRouter
+        from .events import NotifierHub, SharedNotifier
+
+        api.port = port
+        hub = NotifierHub(service.storage.dsn)
+        api.notifier = SharedNotifier(service.storage, hub)
+        api.background.append(lambda _: hub.run())
+        api.workspace_router = WorkspaceRouter(None, api, hub)
+    server = Server(api, host, port)
+    if provisional:
+        auth.origin = f"http://{'localhost' if host in ('127.0.0.1', '::1') else host}:{server.server_port}"
+        auth.issuer = auth.origin + auth.base_path
+        auth.resource = auth.issuer + MCP_PATH
+    api.port = server.server_port
+    return server
 
 
-def serve(service, host="127.0.0.1", port=8745, synthetic=False):
-    with create_server(service, host, port, synthetic) as server:
+def serve(service, host="127.0.0.1", port=DEFAULT_API_PORT, synthetic=False, dev_reload=False):
+    with create_server(service, host, port, synthetic, dev_reload=dev_reload) as server:
         server.serve_forever()

@@ -26,7 +26,7 @@ from .workspace_secrets import SCHEMA as WORKSPACE_SECRETS_SCHEMA
 from .triggers import SCHEMA as TRIGGERS_SCHEMA
 from .triggers import pause_all as pause_triggers
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 14
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS recipes (
     PRIMARY KEY(workspace_id, id)
 );
 ALTER TABLE recipes ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+ALTER TABLE recipes ADD COLUMN IF NOT EXISTS generation text;
 CREATE TABLE IF NOT EXISTS revisions (
     workspace_id text, recipe text, id text, record jsonb NOT NULL,
     created timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -66,6 +67,10 @@ CREATE TABLE IF NOT EXISTS runs (
     created timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY(workspace_id, id), UNIQUE(workspace_id, actor, request_key),
     FOREIGN KEY(workspace_id, recipe, revision) REFERENCES revisions
+);
+CREATE TABLE IF NOT EXISTS retired_run_keys (
+    workspace_id text REFERENCES workspaces, actor text, request_key text,
+    PRIMARY KEY(workspace_id, actor, request_key)
 );
 CREATE TABLE IF NOT EXISTS evidence (
     workspace_id text REFERENCES workspaces, kind text, id text,
@@ -97,6 +102,30 @@ AUTH_SCHEMA = """
 ALTER TABLE grants ALTER COLUMN token_hash DROP NOT NULL;
 ALTER TABLE grants ADD COLUMN IF NOT EXISTS email text;
 CREATE UNIQUE INDEX IF NOT EXISTS grants_email ON grants(workspace_id, email);
+-- Grants are stable actors. The token column remains the legacy default key
+-- handle for host commands; authentication uses api_keys.
+ALTER TABLE grants ADD COLUMN IF NOT EXISTS kind text;
+UPDATE grants SET kind=CASE WHEN email IS NULL THEN 'service' ELSE 'user' END
+    WHERE kind IS NULL;
+ALTER TABLE grants ALTER COLUMN kind SET DEFAULT 'user';
+ALTER TABLE grants ALTER COLUMN kind SET NOT NULL;
+CREATE TABLE IF NOT EXISTS api_keys (
+    workspace_id text NOT NULL, id text NOT NULL, actor text NOT NULL,
+    name text NOT NULL, token_hash text NOT NULL, permissions jsonb,
+    created timestamptz NOT NULL DEFAULT clock_timestamp(), revoked timestamptz,
+    PRIMARY KEY(workspace_id, id), UNIQUE(workspace_id, token_hash),
+    FOREIGN KEY(workspace_id, actor) REFERENCES grants(workspace_id, actor)
+);
+-- Usage is advisory metadata, outside the fenced history like sessions.
+CREATE TABLE IF NOT EXISTS api_key_usage (
+    workspace_id text NOT NULL, key_id text NOT NULL, last_used timestamptz NOT NULL,
+    PRIMARY KEY(workspace_id, key_id)
+);
+-- Import the old token once, preserving its inherited permissions and sessions.
+INSERT INTO api_keys(workspace_id,id,actor,name,token_hash)
+    SELECT workspace_id, 'legacy:' || actor, actor, 'Default', token_hash
+    FROM grants WHERE token_hash IS NOT NULL
+    ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS auth_challenges (
     workspace_id text REFERENCES workspaces, id text, email text NOT NULL,
     code_hash text NOT NULL, attempts integer NOT NULL DEFAULT 0,
@@ -167,8 +196,8 @@ SESSION_SETTINGS = (
 # Tables created by the schemas above and by the component schemas. Restrict
 # privilege changes to Orcheo's tables in the active schema.
 TABLES = (
-    "schema_migrations", "workspaces", "grants", "connections", "aliases",
-    "recipes", "revisions", "runs", "evidence", "audit", "recommendations",
+    "schema_migrations", "workspaces", "grants", "api_keys", "api_key_usage", "connections", "aliases",
+    "recipes", "revisions", "runs", "retired_run_keys", "evidence", "audit", "recommendations",
     "package_contracts", "packages", "auth_challenges", "auth_sessions",
     "auth_used_refresh_tokens", "oauth_clients", "oauth_requests", "events",
     "triggers", "firings", "remote_snapshots", "remote_credentials",
@@ -177,6 +206,19 @@ TABLES = (
 )
 # Roles used by hosted PostgreSQL web APIs such as Supabase.
 WEB_API_ROLES = ("anon", "authenticated", "service_role")
+
+
+def purge_workflow(conn, workspace, recipe):
+    """Remove a workflow's records while retaining unlinked request-key fences."""
+    conn.execute(
+        "INSERT INTO retired_run_keys(workspace_id,actor,request_key) "
+        "SELECT workspace_id,actor,request_key FROM runs WHERE workspace_id=%s AND recipe=%s "
+        "ON CONFLICT DO NOTHING", (workspace, recipe),
+    )
+    conn.execute("DELETE FROM events WHERE workspace_id=%s AND recipe=%s", (workspace, recipe))
+    conn.execute("DELETE FROM runs WHERE workspace_id=%s AND recipe=%s", (workspace, recipe))
+    conn.execute("DELETE FROM revisions WHERE workspace_id=%s AND recipe=%s", (workspace, recipe))
+    conn.execute("DELETE FROM recipes WHERE workspace_id=%s AND id=%s", (workspace, recipe))
 
 
 def protect_tables(conn):
@@ -361,6 +403,68 @@ class Storage:
         if exists:
             with self.transaction() as (conn, _, _):
                 rows = missing_invocation_paths(conn, self.workspace)
+                legacy_secrets = conn.execute(
+                    "SELECT 1 FROM workspace_secrets WHERE workspace_id=%s AND revoked LIMIT 1",
+                    (self.workspace,),
+                ).fetchone()
+                deleted = conn.execute(
+                    "SELECT id FROM recipes WHERE workspace_id=%s AND deleted_at IS NOT NULL",
+                    (self.workspace,),
+                ).fetchall()
+                removed_connections = conn.execute(
+                    "SELECT c.id FROM connections c WHERE c.workspace_id=%s "
+                    "AND c.record->>'removed'='true' "
+                    "AND NOT EXISTS (SELECT 1 FROM remote_credentials r "
+                    "WHERE r.workspace_id=c.workspace_id AND r.connection_id=c.id) "
+                    "AND NOT EXISTS (SELECT 1 FROM remote_sign_ins s "
+                    "WHERE s.workspace_id=c.workspace_id AND s.connection_id=c.id)",
+                    (self.workspace,),
+                ).fetchall()
+            if legacy_secrets or deleted or removed_connections:
+                # Legacy deletions were already authorized. Fence the cleanup
+                # through the same workspace history as ordinary deletions.
+                with self.transaction(write=True) as (conn, _, _):
+                    conn.execute(
+                        "DELETE FROM workspace_secrets WHERE workspace_id=%s AND revoked",
+                        (self.workspace,),
+                    )
+                    for row in removed_connections:
+                        id = row["id"]
+                        # Recheck under the workspace lock. Never discard an
+                        # unrevoked sign-in during migration.
+                        current = conn.execute(
+                            "SELECT 1 FROM connections c WHERE c.workspace_id=%s AND c.id=%s "
+                            "AND c.record->>'removed'='true' "
+                            "AND NOT EXISTS (SELECT 1 FROM remote_credentials r "
+                            "WHERE r.workspace_id=c.workspace_id AND r.connection_id=c.id) "
+                            "AND NOT EXISTS (SELECT 1 FROM remote_sign_ins s "
+                            "WHERE s.workspace_id=c.workspace_id AND s.connection_id=c.id)",
+                            (self.workspace, id),
+                        ).fetchone()
+                        if current:
+                            conn.execute("DELETE FROM aliases WHERE workspace_id=%s AND connection_id=%s",
+                                         (self.workspace, id))
+                            conn.execute("DELETE FROM remote_snapshots WHERE workspace_id=%s AND connection_id=%s",
+                                         (self.workspace, id))
+                            conn.execute("DELETE FROM connections WHERE workspace_id=%s AND id=%s",
+                                         (self.workspace, id))
+                    for row in deleted:
+                        recipe = row["id"]
+                        current = conn.execute(
+                            "SELECT 1 FROM recipes WHERE workspace_id=%s AND id=%s AND deleted_at IS NOT NULL",
+                            (self.workspace, recipe),
+                        ).fetchone()
+                        if not current:
+                            continue
+                        busy = conn.execute(
+                            "SELECT 1 FROM runs WHERE workspace_id=%s AND recipe=%s "
+                            "AND record->>'state' IN ('queued','running') UNION ALL "
+                            "SELECT 1 FROM triggers WHERE workspace_id=%s AND record->>'recipe'=%s LIMIT 1",
+                            (self.workspace, recipe, self.workspace, recipe),
+                        ).fetchone()
+                        if busy:
+                            raise conflict("WORKFLOW_IN_USE")
+                        purge_workflow(conn, self.workspace, recipe)
             if rows:
                 from .compiler import invocation_path
 
@@ -371,7 +475,10 @@ class Storage:
                         current = conn.execute(
                             "SELECT record FROM runs WHERE workspace_id=%s AND id=%s",
                             (self.workspace, row["id"]),
-                        ).fetchone()["record"]
+                        ).fetchone()
+                        if current is None:
+                            continue
+                        current = current["record"]
                         for key, step in current.get("steps", {}).items():
                             step.setdefault("path", invocation_path(key))
                         conn.execute(
@@ -380,12 +487,14 @@ class Storage:
                         )
         with self.connect() as conn:
             conn.execute(
-                "INSERT INTO schema_migrations(version) VALUES (7), (9), (10), (%s) ON CONFLICT DO NOTHING",
+                "INSERT INTO schema_migrations(version) VALUES (7), (9), (10), (11), (12), (13), (%s) ON CONFLICT DO NOTHING",
                 (SCHEMA_VERSION,),
             )
 
-    def initialize(self, actor, token_hash, permissions):
-        self.migrate()
+    def initialize(self, actor, token_hash, permissions, *, email=None, migrate=True,
+                   key_permissions=None):
+        if migrate:
+            self.migrate()
         with self.lock(), self.connect() as conn:
             existing = conn.execute(
                 "SELECT 1 FROM workspaces WHERE workspace_id=%s", (self.workspace,)
@@ -403,9 +512,16 @@ class Storage:
                 "INSERT INTO workspaces VALUES (%s,%s)", (self.workspace, Jsonb(head))
             )
             conn.execute(
-                "INSERT INTO grants VALUES (%s,%s,%s,%s)",
-                (self.workspace, actor, token_hash, Jsonb(permissions)),
+                "INSERT INTO grants(workspace_id,actor,token_hash,permissions,email,kind) VALUES (%s,%s,%s,%s,%s,%s)",
+                (self.workspace, actor, token_hash, Jsonb(permissions), email, 'user' if email else 'service'),
             )
+            if token_hash:
+                conn.execute(
+                    """INSERT INTO api_keys(workspace_id,id,actor,name,token_hash,permissions)
+                       VALUES (%s,%s,%s,'Default',%s,%s)""",
+                    (self.workspace, 'legacy:' + actor, actor, token_hash,
+                     Jsonb(key_permissions) if key_permissions is not None else None),
+                )
             self.save_state(state)
             conn.commit()
             self.save_state({**state, "committed": head, "pending": None})

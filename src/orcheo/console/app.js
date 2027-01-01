@@ -1,6 +1,6 @@
 // Orcheo console: hash router, session and application shell.
 
-import { api, clearRememberedInputs, getToken, initializeSession, sessionIdentity, setToken, signOutSession } from "./api.js";
+import { api, clearRememberedInputs, getToken, initializeSession, isSessionStorageKey, sessionIdentity, setToken, signOutSession } from "./api.js";
 import { brandMark, button, callout, errorCallout, h, icon, loading, pageHeader, poll, replace, statusPill } from "./ui.js";
 import * as catalog from "./page-catalog.js";
 import * as connections from "./page-connections.js";
@@ -383,7 +383,7 @@ await initializeSession();
 let activeIdentity = sessionIdentity();
 window.addEventListener("hashchange", () => render());
 window.addEventListener("storage", (event) => {
-  if (event.key !== null && !["orcheo.console.session", "orcheo.console.grant", "orcheo.console.token"].includes(event.key)) return;
+  if (!isSessionStorageKey(event.key)) return;
   const identity = sessionIdentity();
   if (identity === activeIdentity) return;
   clearRememberedInputs();

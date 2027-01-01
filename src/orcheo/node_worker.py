@@ -30,6 +30,9 @@ def run_module(engine, linker, store, path):
 
 
 def main():
+    if sys.argv[1:] not in ([], ["--large-input"]):
+        os._exit(74)
+    large_input = bool(sys.argv[1:])
     # Apply limits before loading the WASM engine. No guest directories,
     # environment variables, host functions or inherited file descriptors.
     resource.setrlimit(resource.RLIMIT_CPU, (3, 3))
@@ -66,7 +69,7 @@ def main():
         store = Store(engine)
         store.set_limits(memory_size=16 * 1024 * 1024, instances=1, memories=1,
                          tables=8, table_elements=10_000)
-        store.set_fuel(20_000_000)
+        store.set_fuel(80_000_000 if large_input else 20_000_000)
         stdout, stderr = bytearray(), bytearray()
 
         def capture(target, data):

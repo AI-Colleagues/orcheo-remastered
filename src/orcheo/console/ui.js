@@ -490,14 +490,14 @@ export function toast(message, kind = "info", timeout = 3500) {
   }, timeout);
 }
 
-export function confirmDialog({ title, body, confirmLabel = "Confirm", cancelLabel = "Cancel", tone = "primary" }) {
+export function confirmDialog({ title, body, confirmLabel = "Confirm", cancelLabel = "Cancel", tone = "primary", wide = false }) {
   return new Promise((resolve) => {
     const titleId = uid("dialog-title");
     const cancel = h("button", { type: "button", class: "btn" }, cancelLabel);
     const confirm = h("button", { type: "button", class: ["btn", tone === "danger" ? "btn-danger" : "btn-primary"] }, confirmLabel);
     const dialog = h(
       "dialog",
-      { class: "dialog", "aria-labelledby": titleId },
+      { class: wide ? "dialog dialog-wide" : "dialog", "aria-labelledby": titleId },
       h("h2", { id: titleId, class: "dialog-title" }, title),
       h("div", { class: "dialog-body" }, body),
       h("div", { class: "dialog-actions" }, cancel, confirm),

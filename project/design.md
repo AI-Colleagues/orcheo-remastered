@@ -1,5 +1,70 @@
 # Orcheo technical design
 
+### Local development processes
+
+`scripts/dev.py` supervises the existing API, worker and Beat commands in
+separate process groups. It polls package file metadata and waits for edits
+to settle before restarting services. Console changes restart only the API.
+Other package changes restart every selected service. The launcher gives
+processes time to exit and cleans up remaining processes in their groups.
+
+On first use, the launcher can collect a PostgreSQL session URL and hidden
+password, choose a state directory, and generate private local keys and a
+token. It checks for existing workspaces before generating keys and asks
+before initializing a workspace. Existing configurations can launch without
+prompts. Unattended launches require a complete, initialized configuration.
+
+The development and production installation wizards offer optional SMTP
+configuration for email sign-in. They collect the host, TLS mode, port,
+sender and optional credentials, with password entry hidden. Interactive
+development launches offer setup when SMTP is unconfigured or credentials are
+missing. Anonymous relays can continue without authentication. Settings are saved to the same protected
+environment file used by the services. New
+workspaces configured for SMTP also collect the initial administrator's email
+and bind it to the bootstrap grant. When enabling SMTP for an existing
+development workspace, the launcher updates the configured operator's grant
+with the supplied email before saving the SMTP settings.
+
+The API's explicit `serve --dev-reload` option adds a console script and
+version asset. The script polls the version and reloads the page when a new
+API instance starts. Normal service startup does not add these assets.
+Development documents and reload assets use `no-store`. The script URL carries
+the API version, and a document URL marker prevents repeated reloads for the
+same version if a stale page is served by an intermediary cache.
+
+The launcher selects the local development runtime for the API and worker.
+This mode uses the workspace execution lock and normal build and tool
+checks, while running local stdio commands on the host without cgroups or
+filesystem sandboxing. Custom contract tests require a disposable test
+command. When no profile path is configured, the launcher creates a private
+`.orcheo-dev/profiles.json` and supplies it to the services. Development
+services also resolve that existing file when launched with an older
+environment lacking the setting. Production
+startup continues to require the confined runtime.
+
+### Shared workspaces
+
+With `ORCHEO_SHARED_WORKSPACES=1`, one API, worker and Beat serve the
+workspaces in the configured database. The root URL continues to address
+`ORCHEO_WORKSPACE`, which provides the initial sign-in and bootstrap workspace.
+Workspace URLs use `/w/{id}/`, including the console, MCP endpoint, webhooks
+and OAuth issuer. OAuth discovery uses the corresponding well-known paths
+at the public origin. Each workspace retains its own history file, lock,
+grants, sessions and execution state.
+
+The console lists workspaces matching the signed-in email or grant token.
+An email user can create a workspace and receives its administrator grant.
+A key needs administer access to create a workspace, and retains its scope
+in the new workspace. Set `ORCHEO_ALLOW_WORKSPACE_CREATION=0` to disable creation. OAuth
+agent sessions cannot create or list workspaces. Email sessions remain scoped
+to their workspace, so switching may require another sign-in.
+
+The shared Beat scans workspace hints and publishes IDs to the shared queue.
+The solo worker acquires the selected workspace's execution slot for each
+task. Existing history fences and run claims remain responsible for deciding
+whether work can proceed. Deployments without the shared setting retain the
+single workspace behavior.
+
 **Status** Private MVP in progress: M0–M4 verified; remote servers, schedules and webhooks, agent notifications and public access designed below · [Acceptance report](acceptance.md) · [Product requirements](requirements.md) · [Delivery plan](plan.md)
 
 The [legacy email inventory](legacy-email-inventory.md) records source findings
@@ -416,7 +481,10 @@ The allowed builtins include `isinstance` for checking JSON values against
 Existing nodes may bind the name `isinstance` as a function, parameter or
 local variable. A call through a shadowed name is rejected.
 
-The runner limits guest memory to 16 MiB and fuel to 20 million units.
+The runner limits guest memory to 16 MiB. It allocates 20 million fuel
+units for inputs up to 4,096 canonical JSON bytes and 80 million for
+larger inputs. The larger budget accommodates decoding and formatting
+long text fields. Both budgets retain the same time and memory limits.
 The worker has a three-second CPU limit, a five-second parent deadline,
 a 1.5-second epoch deadline and a 64 KiB combined stream budget. Start the
 epoch deadline after compiling the WASM module and before instantiation so
@@ -545,7 +613,7 @@ repeated. Tests
 inject a fixture executor with no live fallback. The same argument checks
 and result validation apply to fixture and live execution. Provider
 contract tests separately exercise raw MCP replies from local servers.
-Remote servers have no contract tests, so their fixtures are the only
+Remote servers have no contract tests. Optional fixtures provide simulated
 evidence for remote writes.
 
 The bundled catalog holds only curated packages. With a token and a
@@ -654,26 +722,37 @@ workflow** resolves it (`POST /workflows/resolve`, which reads the workflow's na
 from the source). For an existing workflow, `POST /workflows/{id}/resolve` takes
 the revision it builds on.
 
-Deleting a workflow requires publish access. The service retains the workflow
-row, revisions and runs for inspection and permanently reserves the name.
-Deleted workflows are omitted from the default list and can be included with
-`include_deleted=1`. POST `/workflows/{id}/delete-preview` returns the count
-of associated triggers and a signed confirmation. If triggers exist,
-execute access is also required. DELETE accepts the confirmation in its JSON
-body and atomically removes the triggers and marks the workflow deleted.
+Deleting a workflow requires publish access. POST
+`/workflows/{id}/delete-preview` returns the counts of revisions, runs and
+associated triggers and a signed confirmation. If triggers exist, execute
+access is also required. DELETE accepts the confirmation in its JSON body and
+atomically removes the workflow, all its revisions, runs, events and associated
+triggers. The audit entry remains. Unlinked request-key fences prevent retries
+of deleted runs from dispatching writes again. A new publication with base
+`new` can reuse the name. The legacy `include_deleted` option has no effect.
+
 Without triggers, DELETE may still be called without confirmation. A changed
-trigger set or record invalidates the confirmation; preview again before retrying.
-Queued and running runs block deletion. Managed mail schedules must first be
-closed by their creator using signed mail cancellation. The creator may then
-include them in a confirmed workflow deletion with read, execute and publish
-access. A creator without publish access can request removal through signed
-cancellation with `remove: true`, allowing a publisher to delete the workflow
-afterward. Foreign schedules block deletion without revealing private details.
-Removal retains only a private scope record for historical runs and events.
-The workspace write lock serializes deletion with publication,
-submission and trigger changes. Deletion is audited; revision and run inspection
-remain available. Publishing, submitting and activating triggers are refused
-after deletion.
+trigger set or record, revision set or run set invalidates the confirmation;
+preview again before retrying. Queued and running runs block deletion.
+Managed mail schedules must first be closed by their creator using signed mail
+cancellation. The creator may then include them in a confirmed workflow
+deletion with read, execute and publish access. A creator without publish
+access can request removal through signed cancellation with `remove: true`,
+allowing a publisher to delete the workflow afterward. Foreign schedules or
+private runs block deletion without revealing private details. Removal retains
+only a private scope record for other historical mail activity.
+
+The private scope record left by removal does not prevent a publisher from
+deleting the workflow. It continues to hide the history from other actors.
+The workspace write lock serializes deletion with publication, submission and
+trigger changes. Previously soft-deleted workflows are purged during the
+workspace migration after checking for active work. The purge doesn't ask and
+can't be undone, so the operator guide calls for a backup first.
+
+Removing a closed managed mail schedule leaves a private scope record.
+Workflow deletion may remove its runs without granting access to their
+contents. Active foreign schedules and private runs without a removed
+schedule still block deletion.
 
 Resolve returns a candidate lock, its plan digest and the pins it adds or
 changes. The versioned lock distinguishes candidate and published revision
@@ -707,8 +786,8 @@ Use each step's own reviewed ID, then publish the candidate with its fixtures
 Publication requires the exact candidate digest as `accepted` whenever it adds
 or changes pins, which includes every pin of a new workflow. The console sends
 it once the person accepts the listed pins.
-Every publication needs at least one fixture that ends successfully, and
-the successful fixtures together must reach every write step. Expected
+Fixtures are optional at publication. If supplied, at least one must end
+successfully, and the successful fixtures together must reach every write step. Expected
 failures, such as the invalid release bodies, are further evidence that
 later upgrades must preserve. The service validates each fixture's inputs
 against the workflow's input schema, reruns every fixture, rejects the
@@ -746,6 +825,13 @@ the source when present, or accepts an explicit `--defaults JSON_FILE`.
 The Python declarations remain the authority for types and constraints.
 Unknown names and invalid values are rejected during compilation and
 resolution. Inputs without defaults remain required.
+
+A direct top-level string input with a default can supply a literal-only
+tool argument, including a mail recipient. Compilation substitutes the
+default into the reviewed argument and pins the input to that value with
+an input schema constraint. A different destination requires a new
+revision. Dynamic expressions and inputs without defaults remain invalid
+for literal-only arguments.
 
 The resolve API and `resolve_workflow` accept a `defaults` object. The
 candidate lock includes it in the plan digest, and publication recompiles
@@ -1096,12 +1182,12 @@ package's schemas. The write flag and the write approval record intent and
 grant no permissions.
 
 The CLI and `orcheo mcp` call the API at `ORCHEO_URL`, or without it at the
-loopback port in `ORCHEO_PORT`, 8745 by default, which `orcheo serve` binds.
+loopback port in `ORCHEO_PORT`, 5230 by default, which `orcheo serve` binds.
 
 | API operation | Responsibility |
 | --- | --- |
 | `GET /connections` | List accessible aliases, connection IDs, package IDs, capabilities and, for a remote connection, its URL and whether it needs sign-in. Administrators with read access also see the workspace secret ID and migration status for credentialed local connections. Omit secret values, legacy references, sign-in tokens and launch settings. |
-| `POST /connections/{connection}/secret` | With administer access, bind or rebind an active workspace secret to an existing reviewed credentialed local connection. Accept `secretId`, `dryRun` and `acceptImpact`. Use the connection apply impact review and policy version rules. Other connection settings cannot be changed here. |
+| `POST /connections/{connection}/secret` | With administer access, bind or rebind active workspace secrets to a reviewed local connection. Accept `secretId` and, for declared requirements, `env`, or a `bindings` map of declared environment names to secret IDs. The map updates all supplied bindings together. Use `dryRun` and `acceptImpact` for the connection apply impact review and policy version rules. Other connection settings cannot be changed here. |
 | `GET /connections/{connection}/tools` | With read access, list a remote connection's recorded tools, their effects and pinned revisions. |
 | `POST /connections/remote/probe`, `POST /connections/remote` | With administer access, check a remote server or add it. Adding with a static token requires a person. |
 | `PATCH /connections/{connection}`, `POST /connections/{connection}/refresh`, `POST /connections/{connection}/disconnect` | With administer access, update a remote connection, refresh its tools or disconnect it. |
@@ -1109,12 +1195,12 @@ loopback port in `ORCHEO_PORT`, 8745 by default, which `orcheo serve` binds.
 | `GET /packages` | Return the workspace's catalog: the curated and registered packages, the generated package of each remote connection and the recommended versions, as `nodes search`, `nodes show` and `packages snapshot` use them. |
 | `GET /events`, `GET /events/stream` | With read access, return workspace events after a cursor, or stream them, as [notifications](#notifications) describes. |
 | `POST /workflows/{id}/resolve` | Check publish access and prepare a candidate lock and plan digest against the expected base, including `new`. Refresh every selector, named steps or only policy versions on request. Before resolving a remote step, fetch the connection's current tool list from its server, so an agent can adopt a changed tool without an administrator. Return the proposed pin changes for review. |
-| `POST /workflows/{id}/revisions` | Check base revision and that the source's name matches the workflow, recompile source, compare the resolved plan digest and verify the requested pins against current connection records. Require the accepted digest when pins are added or changed, including every pin of a new workflow. Require at least one successful fixture, with the successful fixtures together reaching every write step. Validate each fixture's inputs, run every fixture, reject the publication if any fails and store each fixture with its inputs. Return revision ID, plan digest and write set. |
+| `POST /workflows/{id}/revisions` | Check base revision and that the source's name matches the workflow, recompile source, compare the resolved plan digest and verify the requested pins against current connection records. Require the accepted digest when pins are added or changed, including every pin of a new workflow. Fixtures may be omitted or empty. If supplied, require at least one successful fixture, with the successful fixtures together reaching every write step. Validate each fixture's inputs, run every fixture, reject the publication if any fails and store each fixture with its inputs. Return revision ID, plan digest and write set. |
 | `GET /workflows/{id}/revisions` | List revision IDs, parents, timestamps and authors, newest first. |
 | `GET /workflows/{id}/revisions/{revision}` | Return source, the stored fixtures with their inputs and the pinned resolution context for offline review, including the IR and safe connection summaries. |
-| `GET /workflows` | List each active workflow with its head revision, revision count, head author and time, step count, write set and most recent run. `include_deleted=1` includes deleted workflows with `deletedAt`. |
-| `GET /workflows/{id}` | Return the workflow head and deletion time, including for deleted workflows. |
-| `DELETE /workflows/{id}` | With publish access, mark the workflow deleted after checking for active triggers and unfinished runs. Preserve history and reserve its name. The `/recipes` aliases support the same operations. |
+| `GET /workflows` | List each active workflow with its head revision, revision count, head author and time, step count, write set and most recent run. The legacy `include_deleted` option has no effect. |
+| `GET /workflows/{id}` | Return the workflow head. Removed workflows are absent. |
+| `DELETE /workflows/{id}` | With publish access, permanently remove the workflow, revisions, runs and associated triggers after checking for unfinished runs and confirming triggers. The audit entry and unlinked request-key fences remain. The `/recipes` aliases support the same operations. |
 | `POST /workflows/{id}/revisions/{revision}/preview` | Preview a published revision from its stored source and lock as `orcheo preview` would, with optional inputs. Return the calls with resolved arguments, the write set and the revision's approval, whether it is the workflow head and whether it is currently executable or what blocks it. |
 | `GET /workspace/epoch` | With execute access and verified, unpaused history, return the current restore epoch for creating request keys. |
 | `GET /workspace` | Return the caller's actor and permissions and whether execution is paused and history verified. While history is unverified, only administer access may read it, as a snapshot. |
@@ -1216,14 +1302,20 @@ can't start a second run.
 
 ### Sign-in and agent authorization
 
-A grant identifies its actor by a token, an email address, or both. People
-can sign in to the console with a one-time code sent to the grant's address,
-and agents can be authorized with OAuth 2.1 to use the MCP endpoint as a
-person. Both are implemented in the API with the standard library and the
-existing database, and follow the same rules.
+An actor has workspace permissions and is either a user or a service account.
+Users can sign in with an emailed code. Service accounts have no email address
+and use API keys for automation. An actor can own multiple keys. Agents can
+also authorize with OAuth to use the MCP endpoint as an actor.
 
-- Where email sign-in is on, the console offers only that. The API still
-  accepts grant tokens, which the CLI, `orcheo mcp` and scripts use.
+Keys have a name, an owner, a creation time and a permission scope. Each
+request uses the intersection of the key scope and the owner's current
+permissions. A key can be rotated or revoked independently. Existing grant
+tokens migrate to default keys that inherit their owner's permissions. Grants
+without an email address migrate as service accounts. Adding an email address
+to such an actor converts it to a user.
+
+- The API accepts keys for the CLI, MCP and scripts. The console offers email
+  sign-in where configured and key sign-in otherwise.
 - `ORCHEO_EMAIL_DOMAINS` lists the domains whose addresses may sign in by
   email; unset, any address on a grant may. A domain matches exactly, without
   its subdomains. Another address gets the same answers as one without a
@@ -1268,7 +1360,7 @@ existing database, and follow the same rules.
   belong to the sign-in that submitted them and are cleared on identity changes.
 - A session belongs to an actor and acts with the grant's current
   permissions. It ends when it is signed out or disconnected, when the email
-  or token it began with stops being the grant's, or when the restore epoch
+  or key it began with is no longer active, or when the restore epoch
   changes. Changing a grant's email, or setting its token with
   `orcheo grants apply`, revokes every session of its actor, and any approval
   an agent hasn't yet exchanged for tokens. Creating, replacing or removing a
@@ -1429,7 +1521,7 @@ local connections.
 | --- | --- | --- |
 | Change connections | `orcheo connections apply connections.toml --dry-run` | Create connections, change secret handles, retarget aliases, enable or disable connections and issue policy versions from a reviewed file that holds no secrets. The dry run lists each change and the workflow heads and revisions it would block, with an impact digest. Applying a change that blocks anything requires `--accept-impact` with that digest, and the service rejects it if the impact has changed since. |
 | Manage remote connections | Console Connections page or MCP | Add, refresh, rename, enable, disable or disconnect a remote connection. Sign in or replace its access token in the console. Changes that block revisions require the impact digest. Refreshing the tool list changes no pin. `connections apply` can also declare remote connections without credentials, which then need sign-in in the console: an entry with `kind = "remote"`, a new connection ID, an unused alias and package name, `url`, `auth` (`oauth`, or `token` for a static token), `enabled` and optionally `disabledTools`. Applying it contacts no server, so the connection lists no tools until someone signs in or enters its token there. An entry that matches an existing remote connection changes nothing, and any other entry for one is refused with `REMOTE_CONNECTION_IN_CONSOLE`. |
-| Remove a connection | Console Connections page or MCP for remote connections | Take a remote or local connection out of the workspace for good, as [removing a connection](#removing-a-connection) describes. The request must accept the impact on published revisions and triggers. |
+| Remove a connection | Console or MCP for remote connections, host CLI for local connections | Take a connection out of the workspace for good, as [removing a connection](#removing-a-connection) describes. The request must accept the impact on published revisions and triggers. |
 | Approve a server build | `orcheo servers approve <profile> --build <digest>` | The digest must be the one the profiles the API read when it started produce, or the approval is refused with `SERVER_BUILD_MISMATCH`, or with `SERVER_PROFILE_MISSING` for a profile it lacks. Requires passing package contract tests with the active runtime against the candidate build and, for a profile that verifies once per process, a recorded fixed-list finding for that build. Rerun affected revisions' stored fixtures and report any that would be blocked before activation. |
 | Check a runtime | `orcheo runtime check` | Run from a candidate installation. Reruns stored fixtures and package contract tests with its runtime and the selected server builds, starts the [bundled browser server](#the-bundled-browser-server) where a revision uses it, records passing evidence for that combination and lists the revisions that would be blocked. |
 | Pause or resume execution | `orcheo workspace pause`, `orcheo workspace resume` | Pause closes dispatch under the send lock and remains set across restarts. The worker keeps running while paused, without claiming runs or recovering interrupted ones, and resumes claiming when execution resumes, so neither operation needs a restart. Unverified history still stops the worker. Resuming requires the database's history head to match the external state exactly, with no pending transaction. |
@@ -1445,6 +1537,8 @@ visible. Rename, disconnect and remove are in the actions disclosure and
 retain their impact previews and confirmations. Both disclosures expose
 their expanded state and support keyboard navigation.
 
+The console groups built-in and configured local connections under **Local servers**.
+
 The connection view projects a direct Stalwart mailbox address only after a
 stored subject confirms enrollment. For legacy profiles it resolves the
 address from the validated workspace profile; a missing or changed profile
@@ -1453,22 +1547,31 @@ report pending. The private subject and credentials are never projected.
 
 #### Removing a connection
 
-Disabling or disconnecting a connection can be undone. Removing it can't, and
-nothing prevents it, so it is always preceded by a warning: published
+Workspace administrators can remove remote connections. Local connections are
+host-managed and the workspace API rejects their removal, including previews.
+Host administrators use `orcheo servers remove NAME` with direct service
+configuration and an administrator token. Built-in connections cannot be
+removed. The host command previews the impact and removes the host profile
+when no other live connections reference it. `--keep-profile` removes only the
+selected workspace connection. Restart services after deleting a profile to
+discard their startup snapshots. Server source and historical records remain.
+
+Removing a connection is irreversible and is preceded by a warning: published
 revisions that pin the connection stop working, and nothing brings them back.
 `POST /connections/{connection}/remove` previews with `dryRun`, returning the
 blocked revisions, the triggers on them and an impact digest, and applies with
 `acceptImpact` when any revision is blocked. Removing:
 
-- disables the connection and marks its record removed. The record, its tool
-  snapshots and every revision and run that names it stay readable;
-- frees its alias and package name for a new connection;
-- deletes its tokens and pending sign-ins, revoking a sign-in at the provider
-  when it supports that. The record changes first and the sign-in is deleted
-  after, so a process that stops in between leaves the sign-in stored. Removing
-  the connection again then revokes and deletes it, and `orcheo doctor` warns
-  until it has. No start-up task does this: Orcheo contacts a provider only when
-  asked to;
+- marks the connection removed to fence dispatch and callbacks, deletes its
+  aliases, then revokes and deletes stored credentials and pending sign-ins
+  outside the workspace transaction. Once cleanup finishes, it deletes the
+  connection record and its tool snapshots. Revisions and runs remain readable;
+- frees its alias and package name for a new connection. The audit entry retains
+  the removed ID and prevents reuse of that ID. A new connection gets a new ID;
+- can be retried if the process stops during credential cleanup. Migration
+  removes legacy removed records without stored sign-ins. It leaves records
+  with credentials for an administrator to finish removing. No provider is
+  contacted during migration;
 - fails every later use of a pinned step with `CONNECTION_REMOVED`, before
   anything is sent: queued runs, running runs at their next step, new runs,
   resolving from a revision that carries the pin and trigger firings, which
@@ -1485,29 +1588,31 @@ so delete the entry after removing a connection that a file declares.
 Cancelling a run needs execute access, not administer access. Listing runs and
 workflows needs read access.
 
-Administrators can also review access and past administrative actions.
-`GET /grants` (`orcheo grants list`) lists each actor's permissions, email
-address and whether it has a token, never a token or its digest.
-`POST /grants` (`orcheo grants apply`, or **Add user** and **Edit** on the
-console's Workspace page) changes them. Whatever a request leaves out keeps
-its value, so replacing a token keeps the permissions, and removing every
-permission takes `--no-permissions` or clearing every box.
+The Workspace console separates Users, Service accounts and API keys.
+`GET /grants` lists actors, their kind, permissions, email and presence of a
+legacy default key. `POST /grants` changes the actor. Omitted values retain
+their current values. Creating a service account with `kind: service` needs
+no credential. The host command `orcheo grants apply` continues to manage the
+default key using `--token-env`. The legacy `tokenAction` values `issue` and
+`remove` also operate on that default key.
 
-A token is set in one of two ways. `orcheo grants apply --token-env` takes it
-from a variable on the host, which must be set. A request with `tokenAction`
-`issue`, sent by **Create token**, **Replace token** or **Add user** on the
-Workspace page, has the server make a random one, which the reply carries that
-once; `tokenAction` `remove`, sent by **Remove token**, takes the actor's token
-away. A token doesn't expire. An account whose token was removed keeps its
-permissions, though nobody can sign in as it without an email address. A
-request that names both a token and a `tokenAction`, or another action, is
-refused with `INVALID_REQUEST`.
+Administrators can use these API operations to manage independent keys.
 
-A change that would leave no administrator with a token is refused with
-`LAST_ADMINISTRATOR`, so the host can still change grants if email sign-in
-stops working. `GET /grants` also reports whether email sign-in is on and which
-domains may use it, so the console can refuse an address that couldn't sign
-in.
+| Operation | Behavior |
+| --- | --- |
+| `GET /api-keys` | List key metadata, effective permissions, last use and revocation state. Never return a token or digest. |
+| `POST /api-keys` | Create a named key for an actor with permissions drawn from its grant. Return the new token once. |
+| `POST /api-keys/{id}/rotate` | Replace the token, preserve the key ID and scope, and return the new token once. |
+| `POST /api-keys/{id}/revoke` | Revoke the key and its associated agent sessions. |
+
+Rotation and revocation end sessions and pending approvals bound to the old
+key. Email sessions remain active. Changing an actor's email ends all its
+sessions. A change that would remove the last key with effective administer
+access is refused with `LAST_ADMINISTRATOR`. Key changes and actor changes
+are audited without recording token values. `GET /grants` also reports
+whether email sign-in is enabled and which domains may use it.
+Last use is advisory and updated at most once per minute. Rotation clears it.
+
 `GET /audit` (`orcheo audit list`) lists recorded administrative actions
 newest first with their actor, time and details, filtered by action and paged
 like `GET /runs`. Both read a marked snapshot while history is unverified.
@@ -1552,7 +1657,12 @@ dependencies and a locked Python environment. The operator supplies a
 PostgreSQL session URL and enters the password at a hidden prompt. Remote
 connections use TLS verification. The installer generates the payload key,
 credential key and operator token in the protected workspace configuration.
-It initializes the workspace and installs the systemd units.
+The installer prompts for the browser-facing public origin unless
+`--public-url` is supplied. The development launcher prompts for
+`ORCHEO_PUBLIC_URL` when it is unset in an interactive session and saves
+it to the selected environment file. Both use the API's origin validation
+and allow HTTP only on loopback.
+The installer initializes the workspace and installs the systemd units.
 Before creating configuration or state it checks database connectivity,
 the absence of an existing workspace schema. It
 records a protected journal before publishing the configuration atomically.
@@ -2314,6 +2424,52 @@ embedded in it, so build exports as plain Markdown or review them first.
 
 ## Publishing and running
 
+### Declaring triggers with workflows
+
+The workflow compiler collects standalone `schedule(name, ...)` and
+`webhook(name, ...)` calls at module scope, including after the root compile
+assignment. Names are unique within a workflow. Arguments are JSON literals.
+The compiler validates schedule settings and fixed inputs, and checks that
+webhook mappings name workflow inputs. Mapped values are checked at delivery
+time. `from_payload` maps input names to JSON pointers and cannot overlap
+with fixed inputs. Select only the fields needed by the workflow.
+An optional `delivery_header="X-Delivery-ID"` identifies a delivery. Declared
+webhooks accept only this header name to avoid recording credential headers.
+Without a header value, the raw body digest is used for deduplication. Senders
+should reuse the identifier on retries and generate a new one for each event.
+
+Declarations are included in the signed plan and its digest. Publishing
+leaves live triggers unchanged. An actor with execute access activates a
+declaration against a published revision with that revision's write approval.
+The live record retains the declaration name. Promoting it to another revision
+uses the new approval and configuration, preserves its ID and active or paused
+state, and makes the promoting actor its owner. A name cannot change kind
+during promotion. Removed declarations remain live until explicitly paused or
+deleted. A workflow can have several named declarations.
+
+An activated webhook declaration also has a predictable path
+`/hooks/<recipe>/<declaration>`, scoped to the current workspace. Shared
+workspaces prepend `/w/<workspace>`. The trigger view exposes this as
+`webhook.namedPath` and retains `webhook.path` for the ID-based URL. Both
+paths deliver to the same trigger and use the same authentication and
+deduplication records. The named path resolves only activated declarations;
+publishing alone does not make it live. Pausing retains the name and refuses
+delivery. Promotion keeps the name and ID. Deleting the trigger releases
+the name, so activating the same declaration again can route existing senders
+to the new trigger. Disable or update senders before reusing a name.
+
+Declared webhooks authenticate deliveries with a workspace API key carrying
+execute permission. The key authenticates the sender and can invoke any known
+workspace webhook URL. The run acts as the trigger owner with the stored
+revision approval. Key revocation and permission changes take effect on the
+next delivery. The raw body is not stored with the run. Existing webhooks
+using HMAC or a dedicated bearer secret remain supported.
+
+Activate with `POST /triggers` using `recipe`, `revision`, `declaration` and,
+for writes, `approval`. Promote with `POST /triggers/{id}/promote` using
+`revision`, `expectedRevision` and the target revision's `approval`.
+The expected revision guards against concurrent promotions.
+
 ### Schedules and webhooks
 
 A trigger starts runs of one revision without a person submitting them.
@@ -2377,14 +2533,16 @@ failure.
   firings are never made up. Resuming a paused schedule starts from the next
   due time after now. The UTC due time identifies each occurrence across restarts.
 - **Webhook.** `POST /hooks/{trigger_id}` accepts a JSON delivery verified
-  by the trigger's scheme: an HMAC-SHA256 of the raw body in a named header,
+  by the trigger's scheme: a workspace API key with execute permission,
+  or, for existing webhooks, an HMAC-SHA256 of the raw body in a named header,
   with an optional prefix such as GitHub's `sha256=`, or the secret as a
   bearer token. Comparison is constant-time. Inputs come from JSON pointers
   into the delivery, such as `/repository/name`, merged with the fixed
-  inputs, and must satisfy the workflow's input schema. Optional equality
-  conditions, such as `/action` equal to `"published"`, select which
-  deliveries run; others are acknowledged with `202` and recorded as not
-  matching. A delivery ID is read from a named header, such as
+  inputs, and must satisfy the workflow's input schema. An HMAC or bearer
+  webhook may set equality conditions, such as `/action` equal to
+  `"published"`, to select which deliveries run; others are acknowledged
+  with `202` and recorded as not matching. A webhook that takes a workspace
+  API key sets none. A delivery ID is read from a named header, such as
   `X-GitHub-Delivery`, or else taken as the digest of the body, and starts at
   most one run. Each accepted delivery queues its own run, up to ten
   unfinished runs per trigger, after which the API answers `429`. While
@@ -2462,7 +2620,7 @@ documents stand for actual identifiers returned by the service.
 
 | Record | Data and invariants |
 | --- | --- |
-| Connection | Stable connection ID, server profile and approved build, grant, secret handle, policy version and enabled state. An active alias names one connection in the workspace. Credential rotation preserves the connection ID. Changing reviewed connection restrictions requires a new, never-reused policy version for that connection. Retargeting points the alias at another connection ID. Retain the old connection record for referenced revisions. A remote connection holds its URL, package name and sign-in state instead of a server profile and build, and its disabled tools are its policy. Its package belongs to it alone, so its alias isn't retargeted: moving to another server means adding that server and resolving the workflow against its tools. `connections apply` refuses to give a local connection a remote connection's alias or package name. A removed connection keeps its record, marked removed, with no alias and no credentials. |
+| Connection | Stable connection ID, server profile and approved build, grant, secret handle, policy version and enabled state. An active alias names one connection in the workspace. Credential rotation preserves the connection ID. Changing reviewed connection restrictions requires a new, never-reused policy version for that connection. Retargeting points the alias at another connection ID. Retain the old connection record for referenced revisions. A remote connection holds its URL, package name and sign-in state instead of a server profile and build, and its disabled tools are its policy. Its package belongs to it alone, so its alias isn't retargeted: moving to another server means adding that server and resolving the workflow against its tools. `connections apply` refuses to give a local connection a remote connection's alias or package name. Removal deletes the connection record and tool snapshots after credential cleanup. The audit entry prevents reuse of the removed ID. |
 | Remote tool snapshot | Connection ID, never-reused snapshot ID, time and each listed tool's name, schemas, annotations and fingerprint. Immutable. The newest is the connection's generated package; retain older ones while a revision's lock refers to them. |
 | Sign-in | Connection ID, kind (OAuth or static token), encrypted tokens, expiry, OAuth client registration and authorization server, and the time of the last refresh or failure. Kept outside the fenced history and never returned by any operation. |
 | Event | Workspace ID, restore epoch, never-reused sequence number, time, kind, workflow, revision and run IDs, any trigger ID, final state or pause reason, and any failed step and safe diagnostic code. Inserted in the transaction that records the run's final state or the trigger's pause, and deleted after 30 days. |
@@ -2537,7 +2695,7 @@ every revision.
 - Rerun the stored fixtures with their stored inputs for every affected
   revision with still-valid pins and a supported IR, including disabled
   connections and revisions missing compatibility evidence.
-  Test against the stored plan and pins and record passing fixture evidence
+  For revisions with fixtures, test against the stored plan and pins and record passing fixture evidence
   for the revision, runtime ID and exact mapping of its pinned connections
   to selected server profile and build digests. A runtime change
   affects all such revisions. A server-build change affects revisions
@@ -2545,10 +2703,10 @@ every revision.
   fixtures fail stay blocked until their checks pass or they are
   republished. Activate the tested runtime and builds while execution is
   paused and the old worker group has stopped.
-- Submission and claiming both require passing fixture and contract
-  evidence for the active runtime and builds, with the two exceptions for
+- Submission and claiming both require passing contract evidence and, when
+  fixtures were supplied, passing fixture evidence for the active runtime and builds, with the two exceptions for
   remote and bundled servers below. Publication remains an
-  offline fixture check in the service and records the revision's first
+  offline fixture check when fixtures are supplied and records the revision's first
   fixture evidence for the tested combination. It can reuse passing
   package contract evidence already recorded for that combination. A
   revision without the required evidence, such as one the upgrade check
@@ -2568,8 +2726,8 @@ every revision.
 - A compatible new server build can serve the existing package version
   without changing its pins or policy version.
 - A remote server has no build, so no upgrade, approval or compatibility
-  check calls one. For steps that use remote connections, fixture evidence
-  for the active runtime is the whole requirement, and the fingerprint
+  check calls one. For steps that use remote connections, supplied fixtures
+  require evidence for the active runtime, and the fingerprint
   check before every call catches provider changes at run time. A runtime
   upgrade reruns the stored fixtures of every revision, including those
   using remote connections. Where no local contract is there to test, as in
@@ -2577,8 +2735,8 @@ every revision.
   contract tests passed; a server build is still approved only after at
   least one passed.
 - The [bundled browser server](#the-bundled-browser-server) has no build
-  either. A check starts it instead of testing one, and its steps need
-  fixture evidence alone unless a check found that it doesn't start.
+  either. A check starts it instead of testing one. Supplied fixtures need
+  evidence, and a failed browser start check blocks revisions using it.
 - Before resuming after an upgrade, `orcheo doctor` reports a connection
   whose installed server artifacts differ from its approved build as
   `SERVER_BUILD_MISMATCH`, and lists the workflow heads still missing
@@ -2994,8 +3152,9 @@ origin.
 static files, the OAuth discovery metadata at `/.well-known/`, the client
 metadata document, `/oauth/register`, `/oauth/authorize`, `/oauth/token`,
 `/oauth/revoke`, `GET /auth/options`, `/auth/email/start`, `/auth/email/verify`,
-`/auth/refresh`, `/connections/oauth/callback` and `POST /hooks/{trigger_id}`,
-which verifies its own secret. `/mcp` answers a request
+`/auth/refresh`, `/connections/oauth/callback`, `POST /hooks/{trigger_id}`
+and `POST /hooks/{recipe}/{declaration}`, which verify webhook credentials.
+`/mcp` answers a request
 without a token with `401` and its resource metadata. Every other route
 requires a token and checks its permissions. Requests for codes, code
 checks, client registrations, authorization requests, token exchanges,
@@ -3116,48 +3275,20 @@ with the other services during profile updates and restoration.
 
 ## Scoped event listing adapter
 
-The optional event store adapter exposes a single MCP write,
-`upsert_listing`, over stateless Streamable HTTP. It calls
-`orcheo_event_store.upsert_listing(jsonb)` using a dedicated database login.
-The function derives the platform scope from `session_user`, checks an
-operator-managed category allowlist and publication permission, and accepts
-only the fixed listing fields. It cannot execute caller supplied SQL. The
-adapter validates and bounds requests before dispatch; the database enforces
-scope independently. A private SQL validator rejects unknown fields, wrong types,
-out-of-range values, duplicate categories, unsafe URLs and excessive nested
-JSON before locking or mutation. URLs use HTTPS with an ASCII host, no
-credentials, and an optional valid port. Nullable fields accept JSON null only
-where declared; omitted and null numeric values remain SQL NULL. The returned
-record is restricted to public listing
-fields and includes the insertion status.
-Timestamps require valid calendar dates, hours 00–23, seconds 00–59 and
-offsets through 15:59 in either direction. The 64 KiB record limit uses
-PostgreSQL's UTF-8 JSONB text representation, including expanded numeric
-exponents. Both validators count the surrounding `record` object for the
-depth and node limits.
+The optional `upsert_listing` adapter is maintained independently in
+`orcheo-gathereasy-mcp`. Orcheo launches it as a local stdio MCP server
+and applies the usual write review and unknown-outcome rules. The standalone
+server uses the official MCP SDK and a separate offline contract entry point.
+The worker injects the scoped DSN from a workspace secret as `EVENT_STORE_DSN`.
 
-The function serializes writes per platform with a transaction advisory lock.
-It locks and checks the existing target's categories against the caller's
-allowlist before mutation. A conflicting row appearing during insertion must
-pass the same checks. The source platform and event ID are the conflict key.
-Different IDs remain distinct even when their URLs match. Pending review rows
-are unchanged. Published rows retain their lifecycle and can only be updated
-by a login with publication permission. Unknown prices and attendance remain
-SQL NULL where supplied as null.
-
-The version 2 tool rejects cross-ID replacement requests. Provider-specific
-identity changes and reconciliation belong in a separately authorized integration.
-Orcheo's source allowlist controls database access and does not establish
-collection or redistribution rights. Operators must verify those rights before
-enabling a connection. Provider-specific connectors and private workflows stay
-outside this repository.
-
-The SQL installation targets the existing `public.external_events` contract
-and requires its unique platform and ID constraint. Installation, role grants,
-category configuration and schema compatibility checks are operator actions.
-No live installation or provider certification is implied by the synthetic
-PostgreSQL tests. A dispatched write that loses its reply remains unknown;
-inspect the authoritative listing before retrying.
+The adapter calls `orcheo_event_store.upsert_listing(jsonb)` with a
+dedicated database login. The SQL derives scope from `session_user`, checks
+operator-managed categories and publication permission, and validates the
+fixed listing fields before mutation. Source and event ID identify a listing.
+Provider-specific reconciliation belongs in a separately authorized
+integration. The standalone project owns the SQL, installation guide and
+disposable PostgreSQL checks. Operators must verify content rights before
+enabling a connection.
 
 ## Built-in filesystem and inference MCP servers
 
@@ -3169,6 +3300,16 @@ through the local connection configuration. Their code and contracts ship with
 the runtime. A runtime check starts each server used by a revision with
 synthetic inputs and a disposable export directory. It records the result for
 the runtime without contacting OpenAI or writing to a workspace export.
+
+The browser, filesystem and inference stdio servers use the official Python
+MCP SDK 1.26.0 low-level server and stdio transport. Explicit tool definitions
+retain the shipped schemas, annotations and fingerprints. Each server
+validates its own arguments and returns sanitized application errors. The
+SDK supplies initialization, protocol dispatch and ping. Successful results
+may include the standard `isError: false` field. The transport limits input
+lines to the existing message limit and suppresses SDK logs that could contain
+request values. Calls are serialized per server process. Orcheo's stdio client
+and agent-facing MCP endpoint use their existing implementations.
 
 Legacy local connections use their workspace recommendation or explicitly
 selected version. Colliding stored and shipped manifests remain addressable by
@@ -3295,9 +3436,9 @@ that introduces it.
 | --- | --- |
 | `STALE_BASE` | A newer revision was published since the base given. |
 | `WORKFLOW_NOT_FOUND` | The workspace has no workflow with that name. |
-| `WORKFLOW_DELETED` | The workflow was deleted and cannot be published or run again. |
+| `WORKFLOW_DELETED` | The revision belongs to an earlier workflow generation and cannot run. |
 | `WORKFLOW_DELETE_CONFIRMATION` | Preview and confirm deletion of associated triggers. |
-| `WORKFLOW_DELETE_CHANGED` | Preview again and confirm the changed trigger set. |
+| `WORKFLOW_DELETE_CHANGED` | Preview again and confirm the changed workflow records and triggers. |
 | `WORKFLOW_TRIGGERS_ACTIVE` | Legacy diagnostic for active triggers. |
 | `WORKFLOW_RUNS_ACTIVE` | Finish or cancel queued and running runs before deleting the workflow. |
 | `WORKFLOW_IN_USE` | Wait for active work to finish or ask the workflow owner for help before deleting the workflow. No private blocker details are returned. |
@@ -3323,7 +3464,7 @@ that introduces it.
 
 | Code | Meaning |
 | --- | --- |
-| `FIXTURES_REQUIRED` | No fixtures were given. |
+| `FIXTURES_REQUIRED` | A fixture collection was required for the operation or the publication fixture collection was invalid. |
 | `INVALID_FIXTURE` | A fixture doesn't have the required shape. |
 | `INVALID_FIXTURE_NAME` | A fixture's name isn't a plain `.json` file name. |
 | `DUPLICATE_FIXTURE_NAME` | Two fixture files have the same name. |
@@ -3335,6 +3476,47 @@ that introduces it.
 | `FIXTURE_OUTPUT_MISMATCH` | The outputs differ from `expectOutputs`, or the run didn't succeed. |
 
 ### Packages and connections
+
+Host registration looks for `orcheo-server.toml` beside the executable or
+at the project root for `.venv/bin` executables. Version 1 declares secret
+environment names, build artifacts, requested sandbox mounts and network
+access, and optional offline verification paths. The operator reviews the
+definition before registration. Network access requires an explicit grant.
+A source directory may declare its server and installation argument arrays.
+After host authorization and explicit operator approval, a missing executable
+can be installed in that directory with a restricted environment. Installation
+runs with the operator's host permissions. Existing executables are reused.
+The profile registry is generated on the host. Workspace administrators
+bind secret IDs after registration, and execution requires all required
+bindings. Without a reviewed offline fixture, registration verifies schemas
+and classifies tools as writes. It does not invoke tools for verification.
+
+Host administrators can use `orcheo servers add NAME -- COMMAND [ARG ...]` to
+discover a stdio server, review its tools and contract cases, and generate its
+profile, manifest and connection. The command uses the existing package and
+connection APIs and the paused runtime check. The console prepares this host
+command for copying. It never launches host commands through the API.
+With no explicit host configuration, a checkout with the development registry
+and `.env` selects development discovery for a loopback API. The CLI warns
+that discovery runs without Linux confinement. Other configurations retain
+confined discovery by default.
+Running services load new profile names from the trusted host file on first
+use and retain their startup or first use snapshot for existing names until
+restart. Registration preserves recovery files beside the profile file.
+The host command pauses dispatch, waits for running jobs, and stops the
+workspace's systemd worker when active so the runtime check can acquire the
+execution slot. It starts the worker after a successful check and resumes
+dispatch if it paused it. Administrators can read the active run count in
+workspace status.
+
+| Code | Meaning |
+| --- | --- |
+| `SERVER_REGISTRATION_INVALID` | Host registration needs a valid command, profile or review. |
+| `REGISTRATION_CANCELLED` | The operator declined registration. |
+| `SERVER_REGISTRATION_INCOMPLETE` | Registration stopped at the reported stage. Inspect the recovery files and workspace pause state. |
+| `WORKER_CONTROL_FAILED` | The host command could not stop or start the worker unit. |
+| `WORKER_ACTIVE_RUNS` | Running jobs did not finish within the registration wait. |
+| `SERVER_REGISTRATION_CHECK_FAILED` | The runtime check did not pass after registration. |
 
 | Code | Meaning |
 | --- | --- |
@@ -3364,6 +3546,7 @@ that introduces it.
 | `REMOTE_CONNECTION_IN_CONSOLE` | `connections apply` can't change a remote connection. |
 | `REMOTE_CONNECTION_REQUIRED` | The operation applies only to a remote connection. |
 | `BUILTIN_CONNECTION` | A built-in connection can't be removed or edited through local connection configuration. |
+| `LOCAL_CONNECTION_HOST_MANAGED` | Remove a local server through the host CLI. Workspace requests cannot remove it. |
 
 ### Local servers
 
@@ -3494,7 +3677,7 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | `PUBLIC_URL_REQUIRED` | OAuth needs `ORCHEO_PUBLIC_URL`. |
 | `CREDENTIAL_KEY_REQUIRED` | Storing or reading a sign-in needs `ORCHEO_CREDENTIAL_KEY`. |
 | `CREDENTIAL_KEY_MISMATCH` | The credential key isn't the one the sign-ins were stored with. |
-| `REMOTE_REQUIRES_CONSOLE` | Sign-in, token entry or removal of a local connection requires a person. |
+| `REMOTE_REQUIRES_CONSOLE` | Sign-in or token entry requires a person. |
 
 ### Tool sessions and calls
 
@@ -3544,6 +3727,7 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | Code | Meaning |
 | --- | --- |
 | `INVALID_INPUT` | The inputs don't fit the workflow's input schema. |
+| `INVALID_WORKSPACE_ID` | A workspace ID must contain 1 to 64 letters, digits, underscores or hyphens. |
 | `INVALID_REQUEST_KEY` | The request key doesn't have the required form. |
 | `REQUEST_KEY_CONFLICT` | The request key was used for a different request. |
 | `REQUEST_EPOCH_LOST` | The request key is from an earlier restore epoch. |
@@ -3595,6 +3779,7 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | Code | Meaning |
 | --- | --- |
 | `ACCESS_DENIED` | The token or session is missing, invalid or lacks the permission. |
+| `API_KEY_NOT_FOUND` | The key does not exist or has already been revoked. |
 | `INVALID_PERMISSIONS` | A grant names an actor or permission that isn't valid. |
 | `CREDENTIAL_REQUIRED` | A needed token or secret wasn't given, or a grant has neither a token nor an email. |
 | `INVALID_GRANT_TOKEN` | A newly supplied grant token is outside the permitted length or contains whitespace. |
@@ -3613,7 +3798,7 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | `UNKNOWN_API_OPERATION` | The API has no such operation. |
 | `NOT_FOUND` | The server has no such file. |
 | `REQUEST_TIMEOUT` | A request arrived too slowly, or the console stopped waiting for its reply. |
-| `SERVICE_BUSY` | The server is at its connection limit, or is running as many schema checks as it allows at once. |
+| `SERVICE_BUSY` | The server is at its connection limit, is running as many schema checks as it allows at once, or is serving as many workspaces as it caches. |
 | `STREAM_LIMIT` | Too many event streams are open, or too many requests are waiting. |
 | `OPERATIONAL_FAILURE` | Something failed unexpectedly, or a run ended without a safe code. |
 
@@ -3622,6 +3807,7 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | Code | Meaning |
 | --- | --- |
 | `WORKSPACE_NOT_INITIALIZED` | The workspace hasn't been initialized. |
+| `WORKSPACE_UNAVAILABLE` | The API could not start the workspace. Check the service and database, then retry. |
 | `WORKSPACE_ALREADY_INITIALIZED` | The workspace or its state file already exists. |
 | `WORKSPACE_PAUSED` | Execution is paused. |
 | `WORKSPACE_PAUSE_REQUIRED` | The operation needs execution to be paused first. |
@@ -3729,14 +3915,17 @@ without installing packages on shard zero.
 Administrators manage encrypted workspace secrets through GET and POST
 `/workspace/secrets`, and PUT or DELETE `/workspace/secrets/{secret}`.
 Responses contain only ID, name, status and timestamps. POST accepts name and
-value, PUT accepts a replacement value, and DELETE revokes the value permanently.
+value and PUT accepts a replacement value. DELETE permanently removes the
+record. The name can be reused with a new ID. Existing bindings to the removed
+ID fail closed until rebound. Legacy revoked records are removed during
+workspace migration. The audit entry remains.
 The operator-managed ORCHEO_CREDENTIAL_KEY encrypts these records using Fernet,
 separately from the payload key. Ciphertext binds the workspace and secret ID.
 
 A local connection names a workspace `secretId`. The worker resolves it in
 the connection's workspace and passes it only as the trusted profile's
 `credentialEnv` in the subprocess environment. Rotation preserves the ID and
-connection policy. Revocation prevents new launches. Changing the binding
+connection policy. Removal prevents new launches. Changing the binding
 changes the policy version and follows the existing impact review and pin
 refresh process. Legacy `credentialRef` bindings cannot launch and must be
 replaced by an administrator. Offline discovery and compatibility use
@@ -3754,10 +3943,48 @@ Stale heads remain blocked until a replacement is published. Historical
 revisions with current pins still receive the full compatibility checks.
 Triggers and explicit runs continue to enforce the original pins.
 
-Applying a local binding checks the secret ID and its active workspace record
-against the profile's `credentialEnv` before changing the policy version.
+The Connections **Bind secrets** dialog displays declared requirements beside
+workspace-secret selectors. Applying multiple selections validates their active
+workspace records and updates the connection in one operation, with a single
+policy impact review. Legacy single-credential profiles and the built-in
+inference connection use the same dialog with one selector.
+For administrators, connection cards show the number of active required
+bindings and emphasize **Bind secrets** when any are missing or revoked.
+The count describes bindings only and does not verify the credential with
+its provider.
 The worker holds the workspace lock through subprocess creation, with the
 handshake outside the lock and transaction. It checks the current credential
 again at dispatch and replaces a cached process when the credential changes.
-Revocation and rotation use the same lock as launch and dispatch. Profile-only
+Removal and rotation use the same lock as launch and dispatch. Profile-only
 doctor checks validate launch configuration without resolving a secret.
+
+### Shared workspace operations
+
+The API caches up to 128 workspace applications and shares concurrent loads
+for the same workspace. An ID takes room in the cache only once the database
+confirms the workspace exists, so made-up IDs can't push workspaces out. IDs
+that arrive together share one lookup query. Loading a workspace drops the
+least recently used one that isn't serving a request; if every cached
+workspace is, the request fails with `SERVICE_BUSY`, `503` and `Retry-After`.
+Database lookup and application startup occur outside the router lock. An
+unavailable workspace returns a 503 diagnostic envelope. Webhook paths
+returned by shared deployments include the workspace prefix.
+
+Background refresh, mail polling and maintenance failures are contained to
+the selected workspace. The shared worker also keeps running when a workspace
+is paused, its history is unverified or its history state can't be read; the
+run stays queued and is published again. Beat asks for a workspace's recovery
+every 30 seconds while it has a running run, so the shared worker queues no
+retry of its own; one would start another chain at every scan. Other failures
+of run dispatch or recovery stop the worker, as for a single workspace.
+API key usage is throttled in a bounded process-local cache before opening
+a database connection; the database also retains its one-minute limit.
+
+Managed upgrades refuse databases with additional workspaces before switching
+releases. One created after the switch doesn't stop `upgrade --resume`, which
+then finishes the default workspace. Operators coordinate upgrades with
+additional workspaces manually as described in the operator guide.
+Server registration in shared mode drains the selected workspace without
+stopping the shared worker. The runtime check still acquires its execution
+slot. Local development may reclaim a worker marker after confirming the
+recorded process has exited. Production continues to require cgroup cleanup.

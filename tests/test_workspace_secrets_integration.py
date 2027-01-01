@@ -45,6 +45,62 @@ def bind(service, records, secret_id):
     return [{**records[0], "secretId": secret_id}]
 
 
+def test_migration_removes_legacy_revoked_secrets(tmp_path):
+    service, _, _ = setup(tmp_path)
+    secret = api(service, "POST", "/workspace/secrets", {"name": "legacy", "value": VALUE})
+    with service.storage.transaction(write=True) as (conn, _, _):
+        conn.execute("UPDATE workspace_secrets SET revoked=true,sealed=NULL "
+                     "WHERE workspace_id=%s AND id=%s", (service.workspace, secret["id"]))
+    service.storage.migrate()
+    with service.storage.transaction() as (conn, _, _):
+        assert conn.execute("SELECT 1 FROM workspace_secrets WHERE workspace_id=%s AND id=%s",
+                            (service.workspace, secret["id"])).fetchone() is None
+    replacement = api(service, "POST", "/workspace/secrets", {"name": "legacy", "value": ROTATED})
+    assert replacement["id"] != secret["id"]
+
+
+def test_multiple_bindings_are_validated_and_applied_together(tmp_path):
+    service, records, _ = setup(tmp_path)
+    profile = service.profiles["sample"]
+    profile.pop("credentialEnv")
+    profile["credentialRequirements"] = [
+        {"env": name, "description": "", "required": True} for name in ("API_KEY", "API_TOKEN")
+    ]
+    key = api(service, "POST", "/workspace/secrets", {"name": "key", "value": VALUE})["id"]
+    token = api(service, "POST", "/workspace/secrets", {"name": "token", "value": ROTATED})["id"]
+    path = "/connections/" + records[0]["id"] + "/secret"
+    bindings = {"API_KEY": key, "API_TOKEN": token}
+    with service.storage.transaction() as (conn, _, _):
+        before = service.connection(conn, records[0]["id"])["policyVersion"]
+    def status(token=TOKEN):
+        return next(v for v in api(service, "GET", "/connections", token=token)
+                    if v["id"] == records[0]["id"])
+    assert status()["secretBindingStatus"] == {"required": 2, "bound": 0}
+    assert "secretBindingStatus" not in status(READER)
+    for body, code in [
+        ({"bindings": {}}, "INVALID_CONNECTION_CONFIG"),
+        ({"bindings": {"OTHER": key}}, "INVALID_CONNECTION_CONFIG"),
+        ({"bindings": bindings, "secretId": key}, "INVALID_CONNECTION_CONFIG"),
+        ({"bindings": {"API_KEY": key, "API_TOKEN": "invalid"}}, "WORKSPACE_SECRET_UNAVAILABLE"),
+    ]:
+        with pytest.raises(Diagnostic, match=code):
+            api(service, "POST", path, {**body, "dryRun": True})
+    with pytest.raises(Diagnostic, match="ACCESS_DENIED"):
+        api(service, "POST", path, {"bindings": bindings, "dryRun": True}, READER)
+    preview = api(service, "POST", path, {"bindings": bindings, "dryRun": True})
+    with service.storage.transaction() as (conn, _, _):
+        record = service.connection(conn, records[0]["id"])
+        assert record["policyVersion"] == before and not record.get("secretBindings")
+    api(service, "POST", path, {"bindings": bindings, "acceptImpact": preview["impactDigest"]})
+    with service.storage.transaction() as (conn, _, _):
+        record = service.connection(conn, records[0]["id"])
+        assert record["secretBindings"] == bindings and record["policyVersion"] != before
+        assert service.workspace_secrets.resolve(conn, record) == {"API_KEY": VALUE, "API_TOKEN": ROTATED}
+    assert status()["secretBindingStatus"] == {"required": 2, "bound": 2}
+    api(service, "DELETE", "/workspace/secrets/" + token)
+    assert status()["secretBindingStatus"] == {"required": 2, "bound": 1}
+
+
 def test_invalid_local_profiles_are_rejected_and_legacy_rows_remain_listable(tmp_path):
     from orcheo.doctor import Report, check_connections
     from orcheo.compatibility import check_contract
@@ -147,25 +203,30 @@ def test_admin_scoping_encryption_and_binding_validation(tmp_path):
     with service.storage.transaction() as (conn, _, _):
         assert service.workspace_secrets.resolve(conn, {"secretId": sid}) == ROTATED
         assert service.connection(conn, records[0]["id"])["policyVersion"] == version
-    revoked = api(service, "DELETE", "/workspace/secrets/" + sid)
-    assert revoked["revoked"]
+    removed = api(service, "DELETE", "/workspace/secrets/" + sid)
+    assert removed == {"id": sid, "removed": True}
     with service.storage.transaction() as (conn, _, _):
         with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNAVAILABLE"):
             service.workspace_secrets.resolve(conn, {"secretId": sid})
-        row = conn.execute("SELECT sealed FROM workspace_secrets WHERE workspace_id=%s AND id=%s",
-                           (service.workspace, sid)).fetchone()
-        assert row["sealed"] is None
+        assert conn.execute("SELECT 1 FROM workspace_secrets WHERE workspace_id=%s AND id=%s",
+                            (service.workspace, sid)).fetchone() is None
         audit = conn.execute("SELECT record FROM audit WHERE workspace_id=%s",
                              (service.workspace,)).fetchall()
     with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNAVAILABLE"):
         service.connections_apply(TOKEN, changes, True)
     with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNAVAILABLE"):
         api(service, "PUT", "/workspace/secrets/" + sid, {"value": VALUE})
-    visible = json.dumps([created, rotated, revoked, audit, connections,
+    assert api(service, "GET", "/workspace/secrets")["secrets"] == []
+    replacement = api(service, "POST", "/workspace/secrets", {"name": "sample", "value": VALUE})
+    assert replacement["id"] != sid
+    with service.storage.transaction() as (conn, _, _):
+        with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNAVAILABLE"):
+            service.workspace_secrets.resolve(conn, {"secretId": sid})
+    visible = json.dumps([created, rotated, removed, audit, connections,
                           service.connections(TOKEN), api(service, "GET", "/workspace/secrets")])
     assert VALUE not in visible and ROTATED not in visible
     assert {r["record"]["action"] for r in audit} >= {
-        "workspace-secret-create", "workspace-secret-rotate", "workspace-secret-revoke"}
+        "workspace-secret-create", "workspace-secret-rotate", "workspace-secret-remove"}
 
 
 def test_migration_pin_refresh_and_offline_compatibility(tmp_path):
@@ -216,7 +277,9 @@ def test_migration_pin_refresh_and_offline_compatibility(tmp_path):
 
 
 def test_current_pins_on_historical_revisions_are_still_checked(tmp_path):
-    service, _, _ = setup(tmp_path)
+    service, records, _ = setup(tmp_path)
+    sid = api(service, "POST", "/workspace/secrets", {"name": "sample", "value": VALUE})["id"]
+    service.connections_apply(TOKEN, bind(service, records, sid), False)
     first = publish(service)
     second = publish(service, source=SOURCE + "\n# Updated documentation\n", base=first["revision"])
     admin = lambda conn: service.authorize(conn, TOKEN, "administer")  # noqa: E731

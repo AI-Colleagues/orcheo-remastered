@@ -1,4 +1,4 @@
-"""Workflow deletion preserves history and fences all ways to start work."""
+"""Workflow deletion removes records and fences all ways to start work."""
 
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +12,7 @@ from orcheo import mail_tools
 from orcheo.compiler import approval
 from orcheo.core import Diagnostic
 from orcheo.mcp_server import TOOLS, listing
-from test_service import INPUTS, RECIPE, SOURCE, TOKEN, compatibility, environment, publish, submit
+from test_service import RECIPE, SOURCE, TOKEN, compatibility, environment, publish, submit
 from test_triggers import schedule
 
 needs_database = pytest.mark.skipif(
@@ -35,11 +35,11 @@ def test_delete_tool_is_destructive_and_requires_publish():
 
 
 @needs_database
-def test_delete_preserves_history_and_blocks_new_work(tmp_path):
+def test_delete_removes_history_and_blocks_old_work(tmp_path):
     service, _, _ = environment(tmp_path)
     first = publish(service)
     compatibility(service)
-    second = publish(service, SOURCE + "\n# second revision\n", first["revision"], first["lock"])
+    publish(service, SOURCE + "\n# second revision\n", first["revision"], first["lock"])
     reviewed = approval(service.workspace, RECIPE, first["revision"], first["planDigest"])
     trigger = schedule(service, first, reviewed)
     with pytest.raises(Diagnostic, match="WORKFLOW_DELETE_CONFIRMATION"):
@@ -50,10 +50,14 @@ def test_delete_preserves_history_and_blocks_new_work(tmp_path):
     with pytest.raises(Diagnostic, match="WORKFLOW_DELETE_CHANGED"):
         service.delete_workflow(TOKEN, RECIPE, preview["confirmation"])
     preview = service.preview_workflow_deletion(TOKEN, RECIPE)
-    run, _, _ = submit(service, first)
+    run, key, _ = submit(service, first)
     with pytest.raises(Diagnostic, match="WORKFLOW_RUNS_ACTIVE"):
         service.delete_workflow(TOKEN, RECIPE)
     service.cancel(TOKEN, run["id"])
+    with pytest.raises(Diagnostic, match="WORKFLOW_DELETE_CHANGED"):
+        service.delete_workflow(TOKEN, RECIPE, preview["confirmation"])
+    preview = service.preview_workflow_deletion(TOKEN, RECIPE)
+    assert (preview["revisionCount"], preview["runCount"]) == (2, 1)
     service.change_grant(TOKEN, "reader", ["read"], "reader-token-deletion-test-secret")
     reader = "reader-token-deletion-test-secret"
     for path in (f"/workflows/{RECIPE}", f"/recipes/{RECIPE}"):
@@ -61,27 +65,78 @@ def test_delete_preserves_history_and_blocks_new_work(tmp_path):
             dispatch(service, "DELETE", path, {}, reader)
     result = dispatch(service, "DELETE", f"/workflows/{RECIPE}",
                       {"confirmation": preview["confirmation"]}, TOKEN)
-    assert result["recipe"] == RECIPE and result["deletedAt"]
+    assert result == {"recipe": RECIPE, "deleted": True}
     assert dispatch(service, "GET", "/workflows", {}, reader) == []
-    listed = dispatch(service, "GET", "/recipes?include_deleted=1", {}, reader)
-    assert listed[0]["deletedAt"] == result["deletedAt"]
-    assert dispatch(service, "GET", f"/workflows/{RECIPE}", {}, reader)["head"] == second["revision"]
-    assert len(service.history(reader, RECIPE)) == 2
-    assert service.get_revision(reader, RECIPE, first["revision"])["revision"] == first["revision"]
-    assert service.get_run(reader, run["id"])["state"] == "cancelled"
-    assert not service.preview_revision(reader, RECIPE, first["revision"], INPUTS)["readiness"]["executable"]
-    with pytest.raises(Diagnostic, match="WORKFLOW_DELETED"):
+    assert dispatch(service, "GET", "/recipes?include_deleted=1", {}, reader) == []
+    with pytest.raises(Diagnostic, match="WORKFLOW_NOT_FOUND"):
+        service.workflow_status(reader, RECIPE)
+    assert service.history(reader, RECIPE) == []
+    with pytest.raises(Diagnostic, match="REVISION_NOT_FOUND"):
+        service.get_revision(reader, RECIPE, first["revision"])
+    with pytest.raises(Diagnostic, match="RUN_NOT_FOUND"):
+        service.get_run(reader, run["id"])
+    with pytest.raises(Diagnostic, match="REVISION_NOT_FOUND"):
         submit(service, first)
-    with pytest.raises(Diagnostic, match="WORKFLOW_DELETED"):
-        service.resolve(TOKEN, RECIPE, SOURCE, "new")
-    with pytest.raises(Diagnostic, match="WORKFLOW_DELETED"):
+    assert service.resolve(TOKEN, RECIPE, SOURCE, "new")["lock"]["base"] == "new"
+    with pytest.raises(Diagnostic, match="STALE_BASE"):
         publish(service, SOURCE, first["revision"], first["lock"])
     with pytest.raises(Diagnostic, match="TRIGGER_NOT_FOUND"):
         service.triggers.update(TOKEN, trigger["id"], {"paused": False})
-    with pytest.raises(Diagnostic, match="WORKFLOW_DELETED"):
+    with pytest.raises(Diagnostic, match="WORKFLOW_NOT_FOUND"):
         schedule(service, first, reviewed)
     assert service.triggers.list(TOKEN)["triggers"] == []
     assert any(row["action"] == "workflow-delete" for row in service.list_audit(TOKEN)["events"])
+    with service.storage.transaction() as (conn, _, _):
+        for table, column in (("recipes", "id"), ("revisions", "recipe"), ("runs", "recipe"),
+                              ("events", "recipe")):
+            assert conn.execute(
+                f"SELECT 1 FROM {table} WHERE workspace_id=%s AND {column}=%s",
+                (service.workspace, RECIPE),
+            ).fetchone() is None
+    replacement = publish(service)
+    with pytest.raises(Diagnostic, match="REQUEST_KEY_CONFLICT"):
+        submit(service, replacement, key=key)
+
+
+@needs_database
+def test_deleted_name_can_be_reused_without_reactivating_old_revisions(tmp_path):
+    service, _, _ = environment(tmp_path)
+    old = publish(service)
+    compatibility(service)
+    service.delete_workflow(TOKEN, RECIPE)
+    replacement = publish(service)
+    assert replacement["revision"] != old["revision"]
+    assert service.workflow_status(TOKEN, RECIPE)["deletedAt"] is None
+    with pytest.raises(Diagnostic, match="REVISION_NOT_FOUND"):
+        service.get_revision(TOKEN, RECIPE, old["revision"])
+    with pytest.raises(Diagnostic, match="REVISION_NOT_FOUND"):
+        submit(service, old)
+    reviewed = approval(service.workspace, RECIPE, old["revision"], old["planDigest"])
+    with pytest.raises(Diagnostic, match="REVISION_NOT_FOUND"):
+        schedule(service, old, reviewed)
+    with pytest.raises(Diagnostic, match="STALE_BASE"):
+        service.resolve(TOKEN, RECIPE, SOURCE, old["revision"])
+    assert submit(service, replacement)[0]["state"] == "queued"
+
+
+@needs_database
+def test_migration_purges_legacy_deleted_workflow(tmp_path):
+    service, _, _ = environment(tmp_path)
+    first = publish(service)
+    compatibility(service)
+    run, key, _ = submit(service, first)
+    service.cancel(TOKEN, run["id"])
+    with service.storage.transaction(write=True) as (conn, _, _):
+        conn.execute("UPDATE recipes SET deleted_at=clock_timestamp() WHERE workspace_id=%s AND id=%s",
+                     (service.workspace, RECIPE))
+    service.storage.migrate()
+    with pytest.raises(Diagnostic, match="WORKFLOW_NOT_FOUND"):
+        service.workflow_status(TOKEN, RECIPE)
+    with pytest.raises(Diagnostic, match="RUN_NOT_FOUND"):
+        service.get_run(TOKEN, run["id"])
+    replacement = publish(service)
+    with pytest.raises(Diagnostic, match="REQUEST_KEY_CONFLICT"):
+        submit(service, replacement, key=key)
 
 
 @needs_database
@@ -156,7 +211,10 @@ def test_delete_fences_private_mail_without_exposing_blockers(tmp_path, monkeypa
     service.cancel(TOKEN, active["id"])
     with pytest.raises(Diagnostic, match="WORKFLOW_IN_USE"):
         service.delete_workflow(other, RECIPE)
-    assert service.delete_workflow(TOKEN, RECIPE, preview["confirmation"])["deletedAt"]
+    with pytest.raises(Diagnostic, match="WORKFLOW_DELETE_CHANGED"):
+        service.delete_workflow(TOKEN, RECIPE, preview["confirmation"])
+    preview = service.preview_workflow_deletion(TOKEN, RECIPE)
+    assert service.delete_workflow(TOKEN, RECIPE, preview["confirmation"])["deleted"]
     assert service.triggers.list(TOKEN)["triggers"] == []
     assert mail_tools.list_scheduled(service, TOKEN)["scheduled"] == []
     assert run["id"] not in {r["id"] for r in service.list_runs(other)["runs"]}
@@ -164,7 +222,8 @@ def test_delete_fences_private_mail_without_exposing_blockers(tmp_path, monkeypa
         service.get_run(other, run["id"])
     with pytest.raises(Diagnostic, match="TRIGGER_NOT_FOUND"):
         service.triggers.get(TOKEN, private["id"])
-    assert service.get_run(TOKEN, run["id"])["state"] == "cancelled"
+    with pytest.raises(Diagnostic, match="RUN_NOT_FOUND"):
+        service.get_run(TOKEN, run["id"])
 
 
 @needs_database
@@ -223,4 +282,4 @@ def test_delete_serializes_with_new_work(tmp_path, operation):
         creation = pool.submit(attempt, start)
         results = deletion.result(), creation.result()
     blocked = "WORKFLOW_RUNS_ACTIVE" if operation == "submit" else "WORKFLOW_DELETE_CONFIRMATION"
-    assert results in (("ok", "WORKFLOW_DELETED"), (blocked, "ok"))
+    assert results in (("ok", "REVISION_NOT_FOUND" if operation == "submit" else "WORKFLOW_NOT_FOUND"), (blocked, "ok"))

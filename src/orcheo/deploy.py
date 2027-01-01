@@ -20,6 +20,9 @@ import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .core import Diagnostic, envelope
+from .defaults import DEFAULT_API_PORT
+from .public_url import prompt_public_url, public_origin
+from .smtp_setup import prompt_admin_email, prompt_smtp
 
 
 RELEASES = Path("/opt")
@@ -66,7 +69,7 @@ def add_arguments(commands):
         "--state-dir", default=DEFAULT_STATE,
         help=f"State directory (default {DEFAULT_STATE})",
     )
-    install.add_argument("--public-url", default="http://localhost:8745")
+    install.add_argument("--public-url", help="Browser-facing origin (prompted if omitted)")
     upgrade = commands.add_parser("upgrade", help="Deploy the latest main revision")
     upgrade.add_argument("--source", help="Git checkout, needed when adopting an installation")
     upgrade.add_argument("--resume", action="store_true", help="Continue the recorded upgrade after operator recovery")
@@ -923,6 +926,24 @@ def workspace_ready():
         systemctl("is-active", f"orcheo-{unit}@default")
 
 
+def require_single_workspace(release):
+    """The managed upgrade controls the default units only."""
+    code = (
+        "import json; from orcheo.cli import local_service; "
+        "from orcheo.workspaces import all_ids; s=local_service(); "
+        "print(json.dumps(all_ids(s.storage)))"
+    )
+    output = run("list workspaces", service_command(
+        [release / ".venv/bin/python", "-c", code], release=release,
+    ))
+    try:
+        ids = json.loads(output)
+    except ValueError:
+        failed("list workspaces")
+    if ids != ["default"]:
+        failed("shared-workspace-upgrade-requires-manual-coordination")
+
+
 def check_state_filesystem(release):
     # Check with the staged build and service account before changing history.
     code = """
@@ -995,6 +1016,9 @@ def continue_upgrade(journal):
         failed("unsafe-upgrade-release")
     check_units(release)
     check_state_filesystem(release)
+    # Refusing once the release has switched would strand the upgrade.
+    if ROOT.resolve() != release:
+        require_single_workspace(release)
 
     def checkpoint(phase):
         journal["phase"] = phase
@@ -1011,6 +1035,9 @@ def continue_upgrade(journal):
         stop_background_services()
         systemctl("stop", "orcheo-api@default")
         if ROOT.resolve() != release:
+            # Recheck after the API stops so workspace creation cannot race
+            # the release switch.
+            require_single_workspace(release)
             switch_release(release)
         checkpoint("switched")
     if ROOT.resolve() != release:
@@ -1099,21 +1126,24 @@ def execute_locked(args):
         password = getpass.getpass("Database password: ")
         if not password:
             failed("database-password-required")
-        public = urlsplit(args.public_url)
-        if (not public.hostname or public.username or public.password or public.query
-                or public.fragment or public.path not in ("", "/")
-                or (public.scheme != "https" and not (
-                    public.scheme == "http" and public.hostname in ("localhost", "127.0.0.1")
-                ))):
+        try:
+            public_url = (public_origin(args.public_url) if args.public_url else
+                          prompt_public_url(f"http://localhost:{DEFAULT_API_PORT}"))
+        except ValueError:
             failed("invalid-public-url")
         values = {
             "ORCHEO_DSN": url, "PGPASSWORD": password,
-            "ORCHEO_STATE_DIR": str(state), "ORCHEO_PUBLIC_URL": args.public_url.rstrip("/"),
+            "ORCHEO_STATE_DIR": str(state), "ORCHEO_PUBLIC_URL": public_url,
+            "ORCHEO_PORT": str(DEFAULT_API_PORT),
+            "ORCHEO_SHARED_WORKSPACES": "1",
             "ORCHEO_PAYLOAD_KEY": base64.urlsafe_b64encode(os.urandom(32)).decode(),
             "ORCHEO_CREDENTIAL_KEY": base64.urlsafe_b64encode(os.urandom(32)).decode(),
             "ORCHEO_TOKEN": secrets.token_urlsafe(32),
             "ORCHEO_BROKER_URL": "redis://127.0.0.1:6379/0",
         }
+        values.update(prompt_smtp())
+        if values.get("ORCHEO_SMTP_HOST"):
+            values["ORCHEO_BOOTSTRAP_EMAIL"] = prompt_admin_email()
     if (installing and not journal) or not uv_binary() or not (PG_BIN / "pg_dump").exists():
         prerequisites(installing and not journal)
     if journal:
@@ -1130,6 +1160,7 @@ def execute_locked(args):
     check_units(release)
     if not installing:
         check_state_filesystem(release)
+        require_single_workspace(release)
         workspace_ready()
     if not installing and ROOT.resolve() == release:
         for unit in UNITS:
@@ -1205,7 +1236,8 @@ def execute_locked(args):
         sync_directory(INSTALL_JOURNAL.parent)
     return {"release": revision, "changed": True, **(
         {"backup": backup_path} if not installing else {"nextSteps": [
-            "For local access: ssh -L 8745:127.0.0.1:8745 USER@HOST, then open http://localhost:8745/ui/",
+            f"For local access: ssh -L {DEFAULT_API_PORT}:127.0.0.1:{DEFAULT_API_PORT} USER@HOST, "
+            f"then open http://localhost:{DEFAULT_API_PORT}/ui/",
             "For public access: open the configured HTTPS public URL followed by /ui/.",
             "Retrieve ORCHEO_TOKEN from the protected configuration using your privileged "
             "secret management process; enter it in the console sign-in form.",
@@ -1222,6 +1254,8 @@ def standalone_main():
         result = envelope(data, diagnostics, ok=code == 0)
     except Diagnostic as exc:
         result, code = envelope(diagnostics=[exc.data], ok=False), exc.exit_code
+    except (EOFError, KeyboardInterrupt):
+        result, code = envelope(diagnostics=[{"code": "DEPLOY_FAILED", "step": "setup-cancelled"}], ok=False), 1
     except (OSError, ValueError, KeyError):
         result, code = envelope(diagnostics=[{"code": "DEPLOY_FAILED", "step": "host-operation"}], ok=False), 1
     print(json.dumps(result))

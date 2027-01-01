@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import hashlib
 import hmac
 import importlib.metadata
@@ -10,6 +11,7 @@ import platform
 import re
 import secrets
 import time
+import threading
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -64,7 +66,7 @@ from .mcp import get_profile
 from .remotes import Remotes, is_remote, safe_remote
 from .runtime import test_fixtures
 from .schemas import caller_checks
-from .storage import Storage
+from .storage import Storage, purge_workflow
 from .mail_scope import managed_trigger, visible as mail_visible, visible_reference
 from .triggers import Triggers, clear_drain, pause_for_run
 from .triggers import expired as firings_expired
@@ -155,6 +157,11 @@ class Service:
         oauth_clients=(),
     ):
         self.storage = storage
+        # Set only by the explicit local development entry points.
+        self.development = False
+        self.shared_workspaces = False
+        self.key_usage_seen = OrderedDict()
+        self.key_usage_lock = threading.Lock()
         self.workspace = storage.workspace
         self.cipher = Fernet(encryption_key)
         key = (
@@ -163,7 +170,7 @@ class Service:
             else encryption_key
         )
         self.lock_key = hashlib.sha256(b"orcheo-lock-v1:" + key).digest()
-        self.profiles = profiles or {}
+        self.profiles = profiles if profiles is not None else {}
         self.runtime = runtime or runtime_id()
         self.retention_seconds = retention_seconds
         # The API replaces this with its notifier, which wakes waiters as
@@ -184,41 +191,77 @@ class Service:
             raise ValueError("Invalid retention period or run deadline")
 
     def caller(self, conn, token):
-        """Return the actor and permissions behind a grant or session token.
-
-        A session acts with its grant's current permissions, narrowed to the
-        scopes an OAuth client was granted. It ends when the grant's email
-        or token changes, when the restore epoch changes, or when it expires
-        or is revoked.
-        """
+        """Resolve a key or session against the actor's current permissions."""
         hashed = token_hash(token)
         row = conn.execute(
-            "SELECT actor,permissions FROM grants WHERE workspace_id=%s AND token_hash=%s",
+            """SELECT g.actor, g.permissions, k.permissions AS key_permissions
+               FROM api_keys k JOIN grants g USING (workspace_id, actor)
+               WHERE k.workspace_id=%s AND k.token_hash=%s AND k.revoked IS NULL""",
             (self.workspace, hashed),
         ).fetchone()
         if row:
-            return row
+            return {"actor": row["actor"], "permissions": self.key_permissions(row)}
         session = conn.execute(
             """
             SELECT g.actor, g.permissions, s.client_id,
-                COALESCE(s.access_scopes, s.scopes) AS scopes
+                k.permissions AS key_permissions, COALESCE(s.access_scopes, s.scopes) AS scopes
             FROM auth_sessions s
             JOIN grants g ON g.workspace_id=s.workspace_id AND g.actor=s.actor
             JOIN workspaces w ON w.workspace_id=s.workspace_id
+            LEFT JOIN api_keys k ON k.workspace_id=s.workspace_id AND k.actor=s.actor
+                AND k.token_hash=s.token_hash AND k.revoked IS NULL
             WHERE s.workspace_id=%s AND s.access_hash=%s AND s.revoked IS NULL
               AND s.access_expires > clock_timestamp()
               AND s.expires > clock_timestamp()
               AND s.epoch = w.head->>'epoch'
-              AND (g.email = s.email OR g.token_hash = s.token_hash)
+              AND (g.email = s.email OR k.id IS NOT NULL)
             """,
             (self.workspace, hashed),
         ).fetchone()
         if not session or (session["client_id"] and not isinstance(token, MCPToken)):
             raise conflict("ACCESS_DENIED")
-        permissions = session["permissions"]
+        permissions = self.key_permissions(session)
         if session["scopes"] is not None:
             permissions = [p for p in permissions if p in session["scopes"]]
         return {"actor": session["actor"], "permissions": permissions}
+
+    @staticmethod
+    def key_permissions(row):
+        """A key can only use permissions its owner still has."""
+        scopes = row["key_permissions"]
+        return [p for p in row["permissions"] if scopes is None or p in scopes]
+
+    def record_key_use(self, token):
+        """Record advisory usage outside the workspace history transaction."""
+        hashed = token_hash(token)
+        now = time.monotonic()
+        with self.key_usage_lock:
+            if now - self.key_usage_seen.get(hashed, float("-inf")) < 60:
+                return
+            self.key_usage_seen[hashed] = now
+            self.key_usage_seen.move_to_end(hashed)
+            if len(self.key_usage_seen) > 4096:
+                self.key_usage_seen.popitem(last=False)
+        try:
+            with self.storage.connect() as conn:
+                conn.execute(
+                    """INSERT INTO api_key_usage(workspace_id,key_id,last_used)
+                       SELECT k.workspace_id,k.id,clock_timestamp() FROM api_keys k
+                       WHERE k.workspace_id=%s AND k.revoked IS NULL AND
+                         (k.token_hash=%s OR EXISTS (
+                           SELECT 1 FROM auth_sessions s JOIN workspaces w USING (workspace_id)
+                           WHERE s.workspace_id=k.workspace_id AND s.actor=k.actor
+                             AND s.token_hash=k.token_hash AND s.access_hash=%s
+                             AND s.revoked IS NULL AND s.access_expires > clock_timestamp()
+                             AND s.expires > clock_timestamp() AND s.epoch=w.head->>'epoch'))
+                       ON CONFLICT(workspace_id,key_id) DO UPDATE SET last_used=excluded.last_used
+                       WHERE api_key_usage.last_used < excluded.last_used - interval '1 minute'""",
+                    (self.workspace, hashed, hashed),
+                )
+        except psycopg.Error:
+            # Usage is advisory and must not interrupt an operation.
+            with self.key_usage_lock:
+                self.key_usage_seen.pop(hashed, None)
 
     def identify(self, token):
         """Return the caller's actor and permissions, even while history is
@@ -430,7 +473,17 @@ class Service:
         if name:
             return bundled.connection_for(name)
         if not row:
+            if self.connection_was_removed(conn, connection_id):
+                raise conflict("CONNECTION_REMOVED", connection=connection_id)
             raise conflict("CONNECTION_UNAVAILABLE")
+
+    def connection_was_removed(self, conn, connection_id):
+        """Keep old pins and configuration files from reusing a removed ID."""
+        return bool(conn.execute(
+            "SELECT 1 FROM audit WHERE workspace_id=%s AND record->>'action'='connection-remove' "
+            "AND record->>'connection'=%s LIMIT 1",
+            (self.workspace, connection_id),
+        ).fetchone())
 
     def aliases(self, conn):
         aliases = {
@@ -452,6 +505,15 @@ class Service:
                 raise PermissionDenied
             admin = "administer" in grant["permissions"]
             statuses = self.remotes.statuses(conn)
+            active_secrets = {
+                row["id"] for row in conn.execute(
+                    "SELECT id FROM workspace_secrets WHERE workspace_id=%s "
+                    "AND NOT revoked AND sealed IS NOT NULL", (self.workspace,)
+                )
+            } if admin else set()
+            def bound_secret(value):
+                return isinstance(value, str) and value in active_secrets
+
             result = []
             for alias, id in sorted(self.aliases(conn).items()):
                 record = self.connection(conn, id)
@@ -462,10 +524,24 @@ class Service:
                     name = record.get("profile")
                     profile = self.profiles.get(name, {}) if isinstance(name, str) else {}
                     if admin and bundled.is_builtin(record) and record["package"] == "inference":
-                        view.update(secretBindable=True, secretId=record.get("secretId"))
+                        view.update(secretBindable=True, secretId=record.get("secretId"),
+                                    secretBindingStatus={"required": 1, "bound": int(
+                                        bound_secret(record.get("secretId")))})
+                    elif admin and not bundled.is_builtin(record) and "credentialRequirements" in profile:
+                        bindings = record.get("secretBindings", {})
+                        required = [item["env"] for item in profile["credentialRequirements"]
+                                    if item["required"]]
+                        view.update(secretBindable=True, secretRequirements=[
+                            {**item, "secretId": bindings.get(item["env"])}
+                            for item in profile["credentialRequirements"]
+                        ], secretBindingStatus={"required": len(required), "bound": sum(
+                            bound_secret(bindings.get(env)) for env in required)})
                     elif admin and not bundled.is_builtin(record) and profile.get("credentialEnv"):
                         view.update(secretBindable=True, secretId=record.get("secretId"),
-                                    secretMigrationRequired=bool(record.get("credentialRef")))
+                                    secretMigrationRequired=bool(record.get("credentialRef")),
+                                    secretBindingStatus={"required": 1, "bound": int(
+                                        not record.get("credentialRef")
+                                        and bound_secret(record.get("secretId")))})
                     result.append(view)
             return result
 
@@ -478,7 +554,7 @@ class Service:
 
     def workflow(self, conn, recipe):
         row = conn.execute(
-            "SELECT head, deleted_at FROM recipes WHERE workspace_id=%s AND id=%s",
+            "SELECT head, deleted_at, generation FROM recipes WHERE workspace_id=%s AND id=%s",
             (self.workspace, recipe),
         ).fetchone()
         if not row:
@@ -486,8 +562,10 @@ class Service:
         return row
 
     def require_workflow(self, conn, recipe):
-        if self.workflow(conn, recipe)["deleted_at"] is not None:
+        row = self.workflow(conn, recipe)
+        if row["deleted_at"] is not None:
             raise conflict("WORKFLOW_DELETED")
+        return row
 
     def workflow_status(self, token, recipe):
         with self.storage.transaction() as (conn, _, _):
@@ -523,26 +601,50 @@ class Service:
             raise conflict("WORKFLOW_RUNS_ACTIVE", count=running["visible"])
         if running["total"]:
             raise conflict("WORKFLOW_IN_USE")
-        return triggers
+        private = conn.execute(
+            "SELECT count(*) FILTER (WHERE NOT " + visible_reference("r.workspace_id", "r.record->>'trigger'") +
+            " AND NOT EXISTS (SELECT 1 FROM triggers t WHERE t.workspace_id=r.workspace_id "
+            "AND t.id=r.record->>'trigger' AND t.record->>'deleted'='true')) AS hidden, "
+            "count(*) FILTER (WHERE EXISTS (SELECT 1 FROM triggers t WHERE t.workspace_id=r.workspace_id "
+            "AND t.id=r.record->>'trigger' AND t.record ? 'mailConnection' "
+            "AND NOT (t.record ? 'deleted'))) AS managed "
+            "FROM runs r WHERE r.workspace_id=%s AND r.recipe=%s",
+            (actor, self.workspace, recipe),
+        ).fetchone()
+        if private["hidden"]:
+            raise conflict("WORKFLOW_IN_USE")
+        if private["managed"]:
+            self.authorize(conn, token, "read")
+        revisions = [r["id"] for r in conn.execute(
+            "SELECT id FROM revisions WHERE workspace_id=%s AND recipe=%s ORDER BY id",
+            (self.workspace, recipe),
+        )]
+        runs = [r["id"] for r in conn.execute(
+            "SELECT id FROM runs WHERE workspace_id=%s AND recipe=%s ORDER BY id",
+            (self.workspace, recipe),
+        )]
+        return triggers, revisions, runs
 
-    def _deletion_signature(self, actor, recipe, triggers):
-        content = ["workflow-delete-v1", self.workspace, actor, recipe, triggers]
+    def _deletion_signature(self, actor, recipe, records):
+        content = ["workflow-delete-v2", self.workspace, actor, recipe, records]
         return hmac.new(self.lock_key, canonical(content), hashlib.sha256).hexdigest()
 
     def preview_workflow_deletion(self, token, recipe):
         with self.storage.transaction() as (conn, _, _):
             actor = self.authorize(conn, token, "publish")
-            triggers = self._workflow_deletion(conn, actor, recipe, token)
-            return {"triggerCount": len(triggers),
-                    "confirmation": self._deletion_signature(actor, recipe, triggers)}
+            records = self._workflow_deletion(conn, actor, recipe, token)
+            triggers, revisions, runs = records
+            return {"triggerCount": len(triggers), "revisionCount": len(revisions), "runCount": len(runs),
+                    "confirmation": self._deletion_signature(actor, recipe, records)}
 
     def delete_workflow(self, token, recipe, confirmation=None):
         # The workspace lock serializes this with submissions and trigger changes.
         with self.storage.transaction(write=True) as (conn, _, _):
             actor = self.authorize(conn, token, "publish")
-            triggers = self._workflow_deletion(conn, actor, recipe, token)
+            records = self._workflow_deletion(conn, actor, recipe, token)
+            triggers, _, _ = records
             if confirmation is not None:
-                expected = self._deletion_signature(actor, recipe, triggers)
+                expected = self._deletion_signature(actor, recipe, records)
                 if not isinstance(confirmation, str) or not hmac.compare_digest(confirmation, expected):
                     raise conflict("WORKFLOW_DELETE_CHANGED")
             elif triggers:
@@ -552,13 +654,9 @@ class Service:
                     self.triggers.delete_managed_record(conn, actor, trigger)
                 else:
                     self.triggers.delete_record(conn, actor, trigger["id"])
-            row = conn.execute(
-                "UPDATE recipes SET deleted_at=clock_timestamp() "
-                "WHERE workspace_id=%s AND id=%s RETURNING deleted_at",
-                (self.workspace, recipe),
-            ).fetchone()
+            purge_workflow(conn, self.workspace, recipe)
             self.storage.audit(conn, actor, "workflow-delete", recipe=recipe)
-            return {"recipe": recipe, "deletedAt": row["deleted_at"].isoformat()}
+            return {"recipe": recipe, "deleted": True}
 
     def revision(self, conn, recipe, revision):
         row = conn.execute(
@@ -615,9 +713,9 @@ class Service:
                         ORDER BY u.created DESC, u.id DESC LIMIT 1) AS last_run
                 FROM recipes r JOIN revisions h
                     ON h.workspace_id=r.workspace_id AND h.recipe=r.id AND h.id=r.head
-                WHERE r.workspace_id=%s AND (%s OR r.deleted_at IS NULL) ORDER BY r.id
+                WHERE r.workspace_id=%s AND r.deleted_at IS NULL ORDER BY r.id
                 """,
-                (actor, self.workspace, include_deleted),
+                (actor, self.workspace),
             ).fetchall()
             return [
                 {
@@ -667,6 +765,10 @@ class Service:
             (self.workspace, recipe),
         ).fetchone()
         if row and row["deleted_at"] is not None:
+            # A new publication may reuse the name. Historical revisions
+            # remain readable and belong to the previous generation.
+            if base == "new":
+                return
             raise conflict("WORKFLOW_DELETED")
         head = self.head(conn, recipe)
         if base != head:
@@ -976,7 +1078,7 @@ class Service:
             )
             if authoritative.digest != result.digest or authoritative.recipe != recipe:
                 raise conflict("PLAN_DIGEST_MISMATCH")
-        if not isinstance(fixtures, dict) or not fixtures:
+        if not isinstance(fixtures, dict):
             raise Diagnostic("FIXTURES_REQUIRED")
         for name in fixtures:
             if not re.fullmatch(r"[a-zA-Z0-9_.-]+\.json", name) or name in (".", ".."):
@@ -990,7 +1092,7 @@ class Service:
             if item["ok"] and item["workflowOutcome"] == "succeeded"
         ]
         covered = {step for item in successful for step in item["observedCalls"]}
-        if (
+        if fixtures and (
             not all(item["ok"] for item in results)
             or not successful
             or set(write_limits(write_set(authoritative.plan))) - {
@@ -1032,10 +1134,15 @@ class Service:
                 if frozen["fingerprint"] != pin["contractFingerprint"]:
                     raise conflict("CONTRACT_PACKAGE_MISMATCH")
             revision = "r_" + new_id()
+            if base == "new":
+                generation = revision
+            else:
+                generation = self.workflow(conn, recipe)["generation"]
             published_lock = self.lock_for(conn, authoritative, base, revision)
             record = {
                 "recipe": recipe,
                 "revision": revision,
+                "generation": generation,
                 "parent": base,
                 "source": source,
                 "lock": published_lock,
@@ -1045,8 +1152,10 @@ class Service:
             }
             if base == "new":
                 conn.execute(
-                    "INSERT INTO recipes(workspace_id,id,head) VALUES (%s,%s,%s)",
-                    (self.workspace, recipe, revision),
+                    "INSERT INTO recipes(workspace_id,id,head,generation) VALUES (%s,%s,%s,%s) "
+                    "ON CONFLICT(workspace_id,id) DO UPDATE SET head=EXCLUDED.head, "
+                    "generation=EXCLUDED.generation, deleted_at=NULL",
+                    (self.workspace, recipe, revision, generation),
                 )
             else:
                 conn.execute(
@@ -1071,7 +1180,8 @@ class Service:
                     "INSERT INTO packages VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
                     (manifest["package"], manifest["version"], Jsonb(manifest)),
                 )
-            self.record_fixture_evidence(conn, record)
+            if fixtures:
+                self.record_fixture_evidence(conn, record)
             return {
                 "recipe": recipe,
                 "revision": revision,
@@ -1145,10 +1255,17 @@ class Service:
         builds = self.build_map(conn, record, allow_disabled=True)
         self.set_evidence(conn, "fixture", self.evidence_key(record, builds), passed)
 
+    def require_current_revision(self, conn, record):
+        workflow = self.require_workflow(conn, record["recipe"])
+        if record.get("generation") != workflow["generation"]:
+            raise conflict("WORKFLOW_DELETED")
+
     def executable(self, conn, record):
-        self.require_workflow(conn, record["recipe"])
+        self.require_current_revision(conn, record)
         builds = self.build_map(conn, record)
-        if not self.evidence(conn, "fixture", self.evidence_key(record, builds)):
+        if record["fixtures"] and not self.evidence(
+            conn, "fixture", self.evidence_key(record, builds)
+        ):
             raise conflict("FIXTURE_EVIDENCE_REQUIRED")
         for step in flat_steps(record["lock"]["plan"]).values():
             if "custom" in step:
@@ -1166,6 +1283,10 @@ class Service:
                         "CONTRACT_EVIDENCE_REQUIRED", connection=binding["package"]
                     )
                 continue
+            profile = get_profile(self.profiles, binding.get("profile"))
+            if not profile:
+                raise conflict("SERVER_PROFILE_UNAVAILABLE")
+            self.workspace_secrets.validate_bindings(conn, binding, profile)
             if not self.evidence(conn, "contract", self.contract_key(binding, step)):
                 raise conflict("CONTRACT_EVIDENCE_REQUIRED")
         return builds
@@ -1192,6 +1313,13 @@ class Service:
                 "paused": state["paused"],
                 "verified": verified,
             }
+            if self.shared_workspaces:
+                result["sharedWorkspaces"] = True
+            if "administer" in grant["permissions"]:
+                result["activeRuns"] = conn.execute(
+                    "SELECT count(*) AS n FROM runs WHERE workspace_id=%s "
+                    "AND record->>'state'='running'", (self.workspace,)
+                ).fetchone()["n"]
             if not verified:
                 result["recoveryStatus"] = "unverified_snapshot"
             return result
@@ -1273,6 +1401,11 @@ class Service:
             if old["record"]["payloadDigest"] != payload:
                 raise conflict("REQUEST_KEY_CONFLICT")
             return self.safe_run(old["record"], include_outputs=True)
+        if conn.execute(
+            "SELECT 1 FROM retired_run_keys WHERE workspace_id=%s AND actor=%s AND request_key=%s",
+            (self.workspace, actor, key),
+        ).fetchone():
+            raise conflict("REQUEST_KEY_CONFLICT")
         if key.split(":")[0] != state["committed"]["epoch"]:
             raise conflict("REQUEST_EPOCH_LOST")
         builds = self.executable(conn, record)
@@ -1560,7 +1693,7 @@ class Service:
         with self.storage.transaction(snapshot=True) as (conn, _, verified):
             self.authorize(conn, token, "administer")
             rows = conn.execute(
-                "SELECT actor, permissions, email, token_hash IS NOT NULL AS token FROM grants WHERE workspace_id=%s ORDER BY actor",
+                "SELECT actor, permissions, email, kind, token_hash IS NOT NULL AS token FROM grants WHERE workspace_id=%s ORDER BY actor",
                 (self.workspace,),
             ).fetchall()
             result = {
@@ -1571,6 +1704,7 @@ class Service:
                             name for name in PERMISSIONS if name in row["permissions"]
                         ],
                         "email": row["email"],
+                        "kind": row["kind"],
                         "token": row["token"],
                     }
                     for row in rows
@@ -1642,6 +1776,7 @@ class Service:
         credential=None,
         email=None,
         token_action=None,
+        kind=None,
     ):
         """Create or change an actor's grant.
 
@@ -1670,6 +1805,8 @@ class Service:
             token_action and credential
         ):
             raise Diagnostic("INVALID_REQUEST")
+        if kind not in (None, "user", "service"):
+            raise Diagnostic("INVALID_REQUEST")
         if credential is not None:
             check_grant_token(credential)
         if email is not None:
@@ -1684,47 +1821,67 @@ class Service:
         ) as (conn, _, _):
             admin = self.authorize(conn, token, "administer")
             row = conn.execute(
-                "SELECT token_hash, email, permissions FROM grants WHERE workspace_id=%s AND actor=%s",
+                "SELECT token_hash, email, permissions, kind FROM grants WHERE workspace_id=%s AND actor=%s",
                 (self.workspace, actor),
             ).fetchone()
             current = row["permissions"] if row else []
             if permissions is None:
                 permissions = current
             old = row["token_hash"] if row else None
-            if "administer" in current and (
-                "administer" not in permissions or token_action == "remove" and old
+            had_admin_key = self.has_admin_key(conn)
+            if row and kind and kind != row["kind"] and not (
+                row["kind"] == "service" and kind == "user" and email
             ):
-                # Keep a token able to administer, so the host CLI can still change
-                # grants if email sign-in stops working.
-                if not conn.execute(
-                    "SELECT 1 FROM grants WHERE workspace_id=%s AND actor<>%s AND token_hash IS NOT NULL AND permissions @> %s",
-                    (self.workspace, actor, Jsonb(["administer"])),
-                ).fetchone():
-                    raise conflict("LAST_ADMINISTRATOR")
+                raise Diagnostic("INVALID_REQUEST")
+            explicit_service = kind == "service"
+            kind = ("user" if email else row["kind"]) if row else kind or ("user" if email else "service")
+            if kind == "service" and email:
+                raise Diagnostic("INVALID_REQUEST")
             secret = issued or credential
             hashed = token_hash(secret) if secret else old
             if token_action == "remove":
                 hashed = None
             email = email or (row and row["email"])
             # An account whose token was removed may have neither.
-            if not row and not hashed and not email:
+            if not row and not hashed and not email and not explicit_service:
                 raise Diagnostic("CREDENTIAL_REQUIRED")
             taken = conn.execute(
-                "SELECT 1 FROM grants WHERE workspace_id=%s AND actor<>%s AND (token_hash=%s OR email=%s)",
-                (self.workspace, actor, hashed, email),
+                """SELECT 1 FROM grants WHERE workspace_id=%s AND actor<>%s AND email=%s
+                   UNION ALL SELECT 1 FROM api_keys WHERE workspace_id=%s AND token_hash=%s
+                     AND id<>%s LIMIT 1""",
+                (self.workspace, actor, email, self.workspace, hashed, 'legacy:' + actor),
             ).fetchone()
             if taken:
                 raise conflict("CREDENTIAL_IN_USE")
             conn.execute(
                 """
-                INSERT INTO grants(workspace_id, actor, token_hash, permissions, email)
-                VALUES (%s,%s,%s,%s,%s)
+                INSERT INTO grants(workspace_id, actor, token_hash, permissions, email, kind)
+                VALUES (%s,%s,%s,%s,%s,%s)
                 ON CONFLICT(workspace_id,actor) DO UPDATE SET
                     token_hash=excluded.token_hash,
-                    permissions=excluded.permissions, email=excluded.email
+                    permissions=excluded.permissions, email=excluded.email, kind=excluded.kind
                 """,
-                (self.workspace, actor, hashed, Jsonb(permissions), email),
+                (self.workspace, actor, hashed, Jsonb(permissions), email, kind),
             )
+            if hashed and hashed != old:
+                conn.execute(
+                    """INSERT INTO api_keys(workspace_id,id,actor,name,token_hash)
+                       VALUES (%s,%s,%s,'Default',%s)
+                       ON CONFLICT(workspace_id,id) DO UPDATE SET
+                         token_hash=excluded.token_hash, permissions=NULL, revoked=NULL""",
+                    (self.workspace, 'legacy:' + actor, actor, hashed),
+                )
+                conn.execute(
+                    "DELETE FROM api_key_usage WHERE workspace_id=%s AND key_id=%s",
+                    (self.workspace, 'legacy:' + actor),
+                )
+            elif old and not hashed:
+                conn.execute(
+                    "UPDATE api_keys SET revoked=clock_timestamp() WHERE workspace_id=%s AND id=%s",
+                    (self.workspace, 'legacy:' + actor),
+                )
+            if had_admin_key and not self.has_admin_key(conn):
+                raise conflict("LAST_ADMINISTRATOR")
             if row and (email != row["email"] or credential and hashed != old):
                 self.end_sign_ins(conn, actor)
             elif old and hashed != old:
@@ -1733,7 +1890,7 @@ class Service:
             if token_action and hashed != old:
                 details["token"] = "issued" if issued else "removed"
             self.storage.audit(conn, admin, "grant", target=actor, **details)
-            result = {"actor": actor, "permissions": permissions, "email": email}
+            result = {"actor": actor, "permissions": permissions, "email": email, "kind": kind}
             if issued:
                 result["token"] = issued
             return result
@@ -1764,9 +1921,115 @@ class Service:
             (self.workspace, actor, grant_token, grant_token),
         )
 
-    def bind_connection_secret(self, token, id, secret_id, dry_run, impact=None):
-        """Change only the credential binding of an already reviewed local connection."""
+    def has_admin_key(self, conn):
+        """Keep a working administrator credential for host recovery."""
+        return bool(conn.execute(
+            """SELECT 1 FROM api_keys k JOIN grants g USING (workspace_id, actor)
+               WHERE k.workspace_id=%s AND k.revoked IS NULL
+                 AND g.permissions @> %s
+                 AND (k.permissions IS NULL OR k.permissions @> %s) LIMIT 1""",
+            (self.workspace, Jsonb(["administer"]), Jsonb(["administer"])),
+        ).fetchone())
+
+    def list_api_keys(self, token):
+        with self.storage.transaction(snapshot=True) as (conn, _, verified):
+            self.authorize(conn, token, "administer")
+            rows = conn.execute(
+                """SELECT k.id,k.actor,k.name,k.token_hash,k.permissions,k.created,k.revoked,u.last_used,
+                          g.permissions AS owner_permissions
+                   FROM api_keys k JOIN grants g USING (workspace_id, actor)
+                   LEFT JOIN api_key_usage u ON u.workspace_id=k.workspace_id AND u.key_id=k.id
+                   WHERE k.workspace_id=%s ORDER BY k.created DESC,k.id""",
+                (self.workspace,),
+            ).fetchall()
+            result = {"keys": [
+                {"id": r["id"], "actor": r["actor"], "name": r["name"],
+                 "permissions": [p for p in r["owner_permissions"]
+                                 if r["permissions"] is None or p in r["permissions"]],
+                 "current": r["token_hash"] == token_hash(token) and not r["revoked"],
+                 "created": r["created"].isoformat(),
+                 "lastUsed": r["last_used"].isoformat() if r["last_used"] else None,
+                 "revoked": r["revoked"].isoformat() if r["revoked"] else None}
+                for r in rows
+            ]}
+            if not verified:
+                result["recoveryStatus"] = "unverified_snapshot"
+            return result
+
+    def create_api_key(self, token, actor, name, permissions):
+        if (not isinstance(actor, str) or not actor or not isinstance(name, str)
+                or not name.strip() or len(name.strip()) > 100
+                or not isinstance(permissions, list) or not permissions
+                or any(not isinstance(p, str) or p not in PERMISSIONS for p in permissions)):
+            raise Diagnostic("INVALID_REQUEST")
+        secret, key_id = secrets.token_urlsafe(32), new_id()
+        with self.storage.transaction(write=True) as (conn, _, _):
+            admin = self.authorize(conn, token, "administer")
+            owner = conn.execute(
+                "SELECT permissions FROM grants WHERE workspace_id=%s AND actor=%s",
+                (self.workspace, actor),
+            ).fetchone()
+            if not owner or not set(permissions) <= set(owner["permissions"]):
+                raise conflict("SCOPE_NOT_GRANTABLE")
+            conn.execute(
+                """INSERT INTO api_keys(workspace_id,id,actor,name,token_hash,permissions)
+                   VALUES (%s,%s,%s,%s,%s,%s)""",
+                (self.workspace, key_id, actor, name.strip(), token_hash(secret),
+                 Jsonb(sorted(set(permissions)))),
+            )
+            self.storage.audit(conn, admin, "api_key_created", target=actor,
+                               keyId=key_id, name=name.strip(), permissions=sorted(set(permissions)))
+        return {"id": key_id, "actor": actor, "name": name.strip(), "token": secret}
+
+    def change_api_key(self, token, key_id, *, revoke=False):
+        if not isinstance(key_id, str) or not key_id:
+            raise Diagnostic("INVALID_REQUEST")
+        secret = None if revoke else secrets.token_urlsafe(32)
+        session = self.storage.connect()
+        session.isolation_level = psycopg.IsolationLevel.READ_COMMITTED
+        with closing(session), self.storage.transaction(write=True, session=session) as (conn, _, _):
+            admin = self.authorize(conn, token, "administer")
+            row = conn.execute(
+                """SELECT actor,token_hash FROM api_keys
+                   WHERE workspace_id=%s AND id=%s AND revoked IS NULL""",
+                (self.workspace, key_id),
+            ).fetchone()
+            if not row:
+                raise conflict("API_KEY_NOT_FOUND")
+            had_admin_key = self.has_admin_key(conn)
+            if revoke:
+                conn.execute(
+                    "UPDATE api_keys SET revoked=clock_timestamp() WHERE workspace_id=%s AND id=%s",
+                    (self.workspace, key_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE api_keys SET token_hash=%s WHERE workspace_id=%s AND id=%s",
+                    (token_hash(secret), self.workspace, key_id),
+                )
+                conn.execute(
+                    "DELETE FROM api_key_usage WHERE workspace_id=%s AND key_id=%s",
+                    (self.workspace, key_id),
+                )
+            # Keep the host command's default key in sync.
+            if key_id == 'legacy:' + row["actor"]:
+                conn.execute(
+                    "UPDATE grants SET token_hash=%s WHERE workspace_id=%s AND actor=%s",
+                    (None if revoke else token_hash(secret), self.workspace, row["actor"]),
+                )
+            self.end_sign_ins(conn, row["actor"], row["token_hash"])
+            if had_admin_key and not self.has_admin_key(conn):
+                raise conflict("LAST_ADMINISTRATOR")
+            self.storage.audit(conn, admin, "api_key_revoked" if revoke else "api_key_rotated",
+                               target=row["actor"], keyId=key_id)
+        return {"id": key_id, **({"token": secret} if secret else {})}
+
+    def bind_connection_secret(self, token, id, secret_id, dry_run, impact=None, env=None,
+                               bindings=None):
+        """Change credential bindings of an already reviewed local connection."""
         if id == bundled.connection_id("inference"):
+            if env is not None or bindings is not None:
+                raise Diagnostic("INVALID_CONNECTION_CONFIG")
             return self.bind_builtin_secret(token, id, secret_id, dry_run, impact)
         with self.storage.transaction(snapshot=True) as (conn, _, _):
             self.authorize(conn, token, "administer")
@@ -1775,15 +2038,37 @@ class Service:
             alias = next((name for name, value in aliases.items() if value == id), None)
             name = record.get("profile")
             profile = self.profiles.get(name, {}) if isinstance(name, str) else {}
+            requirements = profile.get("credentialRequirements")
             if (is_remote(record) or bundled.is_builtin(record) or record.get("removed")
-                    or not alias or not profile.get("credentialEnv")):
+                    or not alias or not (profile.get("credentialEnv") or requirements)):
                 raise Diagnostic("INVALID_CONNECTION_CONFIG")
-            self.workspace_secrets.validate(conn, secret_id)
+            if bindings is not None:
+                names = {item["env"] for item in requirements or []}
+                if (secret_id is not None or env is not None or not isinstance(bindings, dict)
+                        or not bindings or not set(bindings) <= names):
+                    raise Diagnostic("INVALID_CONNECTION_CONFIG")
+                for value in bindings.values():
+                    self.workspace_secrets.validate(conn, value)
+                updates = bindings
+            elif env is not None:
+                if requirements is None or env not in {item["env"] for item in requirements}:
+                    raise Diagnostic("INVALID_CONNECTION_CONFIG")
+                self.workspace_secrets.validate(conn, secret_id)
+                updates = {env: secret_id}
+            else:
+                if requirements is not None:
+                    raise Diagnostic("INVALID_CONNECTION_CONFIG")
+                self.workspace_secrets.validate(conn, secret_id)
+                updates = None
             item = {key: record[key] for key in (
                 "id", "package", "profile", "build", "allowedTools", "contracts",
                 "policy", "enabled"
             )}
-            item.update(alias=alias, secretId=secret_id)
+            item.update(alias=alias)
+            if requirements is not None:
+                item["secretBindings"] = {**record.get("secretBindings", {}), **updates}
+            else:
+                item["secretId"] = secret_id
         # Recheck the snapshot under the write lock so a concurrent configuration
         # change cannot be overwritten by this binding-only operation.
         return self.connections_apply(token, [item], dry_run, impact,
@@ -1855,7 +2140,7 @@ class Service:
                 }
                 if not remote and (
                     not isinstance(item, dict)
-                    or set(item) - (required | {"secretId"})
+                    or set(item) - (required | {"secretId", "secretBindings"})
                     or not required <= item.keys()
                 ):
                     raise Diagnostic("INVALID_CONNECTION_CONFIG")
@@ -1875,6 +2160,8 @@ class Service:
                 names.add(alias)
                 if current.get(id, {}).get("removed"):
                     # A file can't bring a removed connection back.
+                    raise conflict("CONNECTION_REMOVED", connection=id)
+                if id not in current and self.connection_was_removed(conn, id):
                     raise conflict("CONNECTION_REMOVED", connection=id)
                 # The bundled server's alias: only a connection that already
                 # had it keeps it.
@@ -1911,12 +2198,15 @@ class Service:
                 if profile and profile.get("package", item["package"]) != item["package"]:
                     raise Diagnostic("INVALID_CONNECTION_CONFIG")
                 secret_id = item.get("secretId")
-                if secret_id is not None:
-                    self.workspace_secrets.validate(conn, secret_id)
-                    if not profile or not profile.get("credentialEnv"):
+                if profile and "credentialRequirements" in profile:
+                    self.workspace_secrets.validate_bindings(conn, item, profile, allow_pending=True)
+                else:
+                    if "secretBindings" in item:
                         raise Diagnostic("INVALID_CONNECTION_CONFIG")
-                elif profile and profile.get("credentialEnv"):
-                    raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE", exit_code=3)
+                    if secret_id is not None:
+                        self.workspace_secrets.validate(conn, secret_id)
+                        if not profile or not profile.get("credentialEnv"):
+                            raise Diagnostic("INVALID_CONNECTION_CONFIG")
                 if item["package"] == "filesystem":
                     if (
                         item.get("secretId")
@@ -1952,6 +2242,7 @@ class Service:
                     "contracts",
                     "policy",
                     "secretId",
+                    "secretBindings",
                     "credentialRef",
                 )
                 policy_changed = old is None or any(

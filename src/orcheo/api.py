@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .compatibility import runtime_check
 from .compiler import declared_name
 from .core import Diagnostic, canonical, digest, parse_json
+from .defaults import DEFAULT_API_PORT
 from .worker import execution_slot
 
 CONSOLE_PATH = "/ui/"
@@ -326,12 +327,17 @@ def _remove_connection(call):
 
 @API("POST", "/connections/{connection}/secret")
 def _bind_connection_secret(call):
-    body = only(call.body, {"secretId", "dryRun", "acceptImpact"})
+    body = only(call.body, {"secretId", "env", "bindings", "dryRun", "acceptImpact"})
     if not isinstance(body.get("dryRun", False), bool):
         raise ValueError("Invalid dryRun")
+    if "bindings" in body and (
+        not isinstance(body["bindings"], dict) or "secretId" in body or "env" in body
+    ):
+        raise Diagnostic("INVALID_CONNECTION_CONFIG")
     return call.service.bind_connection_secret(
         call.token, call["connection"], body.get("secretId"),
-        body.get("dryRun", False), body.get("acceptImpact"),
+        body.get("dryRun", False), body.get("acceptImpact"), env=body.get("env"),
+        bindings=body.get("bindings"),
     )
 
 
@@ -458,7 +464,7 @@ def _publish(call):
         body["base"],
         parse_json(lock) if isinstance(lock, str) else lock,
         body.get("accepted"),
-        fixture_values(body["fixtures"]),
+        fixture_values(body.get("fixtures", {})),
         body["planDigest"],
     )
 
@@ -493,6 +499,20 @@ def _workspace(call):
     return call.service.workspace_status(call.token)
 
 
+@API("GET", "/workspaces")
+def _workspaces(call):
+    from .workspaces import list_for
+
+    return list_for(call.service, call.token)
+
+
+@API("POST", "/workspaces")
+def _create_workspace(call):
+    from .workspaces import create
+
+    return create(call.service, call.token, fields(call.body).get("id"))
+
+
 @API("GET", "/workspace/epoch")
 def _epoch(call):
     return call.service.epoch(call.token)
@@ -519,7 +539,8 @@ def _acknowledge_loss(call):
     # callers without administer access.
     with service.storage.transaction(snapshot=True) as (conn, _, _):
         service.authorize(conn, call.token, "administer")
-    with execution_slot(service.storage, synthetic=call.synthetic):
+    with execution_slot(service.storage, synthetic=call.synthetic,
+                        development=getattr(service, "development", False)):
         return service.storage.acknowledge_loss(
             lambda conn: service.authorize(conn, call.token, "administer"),
             call.body["reason"],
@@ -560,9 +581,9 @@ def _rotate_workspace_secret(call):
 
 
 @API("DELETE", "/workspace/secrets/{secret}")
-def _revoke_workspace_secret(call):
+def _remove_workspace_secret(call):
     only(call.body, set())
-    return call.service.workspace_secrets.change(call.token, id=call["secret"], revoke=True)
+    return call.service.workspace_secrets.remove(call.token, call["secret"])
 
 
 @API("GET", "/grants")
@@ -584,7 +605,29 @@ def _change_grant(call):
         body.get("credential"),
         body.get("email"),
         body.get("tokenAction"),
+        body.get("kind"),
     )
+
+
+@API("GET", "/api-keys")
+def _api_keys(call):
+    return call.service.list_api_keys(call.token)
+
+
+@API("POST", "/api-keys")
+def _create_api_key(call):
+    body = only(call.body, {"actor", "name", "permissions"})
+    return call.service.create_api_key(call.token, body["actor"], body["name"], body["permissions"])
+
+
+@API("POST", "/api-keys/{id}/rotate")
+def _rotate_api_key(call):
+    return call.service.change_api_key(call.token, call.params["id"])
+
+
+@API("POST", "/api-keys/{id}/revoke")
+def _revoke_api_key(call):
+    return call.service.change_api_key(call.token, call.params["id"], revoke=True)
 
 
 @API("GET", "/audit")
@@ -720,6 +763,11 @@ def _update_trigger(call):
     return call.service.triggers.update(call.token, call["trigger"], fields(call.body))
 
 
+@API("POST", "/triggers/{trigger}/promote")
+def _promote_trigger(call):
+    return call.service.triggers.promote(call.token, call["trigger"], fields(call.body))
+
+
 @API("DELETE", "/triggers/{trigger}")
 def _delete_trigger(call):
     return call.service.triggers.delete(call.token, call["trigger"])
@@ -836,13 +884,13 @@ def sign_in(auth, method, path, body, token, ip):
     return function(SignInCall(auth, token, body, params, ip))
 
 
-def create_server(service, host="127.0.0.1", port=8745, synthetic=False, auth=None):
+def create_server(service, host="127.0.0.1", port=DEFAULT_API_PORT, synthetic=False, auth=None):
     from .web import create_server
 
     return create_server(service, host, port, synthetic, auth)
 
 
-def serve(service, host="127.0.0.1", port=8745, synthetic=False):
+def serve(service, host="127.0.0.1", port=DEFAULT_API_PORT, synthetic=False, dev_reload=False):
     from .web import serve
 
-    serve(service, host, port, synthetic)
+    serve(service, host, port, synthetic, dev_reload=dev_reload)

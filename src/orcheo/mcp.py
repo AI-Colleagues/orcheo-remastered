@@ -128,8 +128,8 @@ def sandbox(read_only_paths, *, network=False):
     return command
 
 
-def launch(profile, binding, *, testing=False, synthetic=False, production_inspection=False,
-           profile_inspection=False):
+def launch(profile, binding, *, testing=False, synthetic=False, development=False,
+           production_inspection=False, profile_inspection=False):
     if build_digest(profile) != binding["build"]:
         raise Diagnostic("SERVER_BUILD_MISMATCH", exit_code=3)
     # An offline test command is explicit and runs without network access.
@@ -138,6 +138,8 @@ def launch(profile, binding, *, testing=False, synthetic=False, production_inspe
     offline_test = testing and not production_inspection and bool(profile.get("offlineTestCommand"))
     if offline_test:
         command = profile["offlineTestCommand"]
+    elif testing and development and not production_inspection:
+        command = profile.get("testCommand") or command
     elif testing and synthetic and not production_inspection:
         command = profile.get("testCommand")
     if (
@@ -146,19 +148,32 @@ def launch(profile, binding, *, testing=False, synthetic=False, production_inspe
         or not Path(command[0]).is_absolute()
     ):
         raise Diagnostic("INVALID_SERVER_PROFILE", exit_code=3)
-    env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "HOME": "/tmp"}
+    # Keep approved artifacts stable when Python-based servers are discovered or run.
+    env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "HOME": "/tmp",
+           "PYTHONDONTWRITEBYTECODE": "1"}
     if not testing and not production_inspection and not profile_inspection:
         if binding.get("credentialRef"):
             raise Diagnostic("WORKSPACE_SECRET_MIGRATION_REQUIRED", exit_code=3)
         credential = binding.get("_resolvedSecret")
+        if "credentialRequirements" in profile:
+            if not isinstance(credential, dict):
+                raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE", exit_code=3)
+            for item in profile["credentialRequirements"]:
+                value = credential.get(item["env"])
+                if item["required"] and not value:
+                    raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE", exit_code=3)
+                if value:
+                    env[item["env"]] = value
         name = profile.get("credentialEnv")
-        if (credential and not name) or (name and not credential):
+        if "credentialRequirements" not in profile and ((credential and not name) or (name and not credential)):
             raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE", exit_code=3)
-        if credential:
+        if name and credential:
             env[name] = credential
     if synthetic:
         if not profile.get("synthetic"):
             raise Diagnostic("SYNTHETIC_PROFILE_REQUIRED", exit_code=3)
+        return command, env
+    if development:
         return command, env
     if os.uname().sysname != "Linux" or profile.get("synthetic"):
         raise Diagnostic("LINUX_SANDBOX_REQUIRED", exit_code=3)
@@ -180,11 +195,12 @@ def launch(profile, binding, *, testing=False, synthetic=False, production_inspe
     return confined + ["--"] + command, env
 
 
-def verify_production_tools(profile, binding, test_tools, *, synthetic=False):
+def verify_production_tools(profile, binding, test_tools, *, synthetic=False, development=False):
     """Check that an offline test command describes the actual server."""
-    if not profile.get("offlineTestCommand"):
+    if not (profile.get("offlineTestCommand") or (development and profile.get("testCommand"))):
         return
     command, env = launch(profile, binding, testing=True, synthetic=synthetic,
+                          development=development,
                           production_inspection=True)
     session = StdioSession(command, env, profile.get("timeout", 30))
     try:

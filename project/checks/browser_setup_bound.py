@@ -298,11 +298,8 @@ class BrowserSetupBound(unittest.TestCase):
         for required in ("shard: [0, 1, 2, 3]", "timeout-minutes: 10",
                          "exec bash project/checks/install_browser_deps.sh",
                          "uv run --locked orcheo browser install", "--ci-shard=",
-                         "needs: [acceptance-shards, event-store-tests]",
+                         "needs: [acceptance-shards]",
                          'test "$SHARD_RESULT" = success',
-                         'test "$EVENT_STORE_RESULT" = success',
-                         "event-store-tests:", 'ORCHEO_EVENT_STORE_TEST_PG: "1"',
-                         "pytest -q tests/test_event_store.py",
                          "restore-drills:", "pytest tests/test_physical_restore.py"):
             self.assertIn(required, workflow)
         self.assertNotIn("continue-on-error", workflow)

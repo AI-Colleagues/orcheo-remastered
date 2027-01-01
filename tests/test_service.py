@@ -55,7 +55,7 @@ def tool_schema(package):
     }
 
 
-def environment(tmp_path, *, mode="normal", external_dir=None, key=None):
+def environment(tmp_path, *, mode="normal", external_dir=None, key=None, sample_profile="sample"):
     tmp_path.mkdir(parents=True, exist_ok=True)
     storage = Storage(
         os.environ["ORCHEO_TEST_DSN"],
@@ -109,13 +109,14 @@ def environment(tmp_path, *, mode="normal", external_dir=None, key=None):
                 ]
             },
         }
-        profiles[package] = profile
+        profile_name = sample_profile if package == "sample" else package
+        profiles[profile_name] = profile
         connections.append(
             {
                 "id": "conn_" + epoch + "_" + new_id(),
                 "alias": alias,
                 "package": package,
-                "profile": package,
+                "profile": profile_name,
                 "build": build_digest(profile),
                 "allowedTools": [qualified],
                 "contracts": {qualified: fingerprint(schema)},
@@ -237,6 +238,17 @@ def test_synthetic_filenames_and_legacy_signed_lock(tmp_path):
     assert compiled.source_map == lock["sourceMap"]
     published = publish(service, lock=lock)
     assert published["lock"]["planDigest"] == candidate["planDigest"]
+
+
+def test_publish_without_fixtures_and_run_after_runtime_check(tmp_path):
+    service, _, _ = environment(tmp_path)
+    published = publish(service, data={})
+    record = service.get_revision(TOKEN, RECIPE, published["revision"])
+    assert record["fixtures"] == {}
+    compatibility(service)
+    run, _, _ = submit(service, published)
+    work(service)
+    assert service.get_run(TOKEN, run["id"])["state"] == "succeeded"
 
 
 def test_publish_edit_run_and_deduplication(tmp_path):
@@ -853,6 +865,7 @@ def test_http_end_to_end(tmp_path, monkeypatch):
         assert grants == [
             {
                 "actor": "operator",
+                "kind": "service",
                 "permissions": ["read", "publish", "execute", "administer"],
                 "email": None,
                 "token": True,
@@ -1277,6 +1290,7 @@ def test_console_inspection_operations(tmp_path):
         "permissions": ["administer", "execute", "publish", "read"],
         "paused": False,
         "verified": True,
+        "activeRuns": 0,
     }
     assert service.recipes(TOKEN) == []
     assert service.list_runs(TOKEN) == {"runs": [], "next": None}
@@ -1404,6 +1418,7 @@ def test_grants_and_audit_are_visible_only_to_administrators(tmp_path):
     assert [grant["actor"] for grant in grants] == ["mailer", "operator", "viewer"]
     assert grants[0] == {
         "actor": "mailer",
+        "kind": "user",
         "permissions": ["read", "execute"],
         "email": "mail@example.test",
         "token": False,
@@ -1537,9 +1552,13 @@ def test_a_removed_local_connection_stays_out_of_checks_and_the_file(tmp_path):
     published = publish(service)
     compatibility(service)
     source = connections[0]
-    preview = service.remotes.remove(TOKEN, source["id"], dry_run=True)
+    with pytest.raises(Diagnostic, match="LOCAL_CONNECTION_HOST_MANAGED"):
+        service.remotes.remove(TOKEN, source["id"], dry_run=True)
+    with pytest.raises(Diagnostic, match="LOCAL_CONNECTION_HOST_MANAGED"):
+        service.remotes.remove(TOKEN, source["id"])
+    preview = service.remotes.remove(TOKEN, source["id"], dry_run=True, host_local=True)
     assert [item["revision"] for item in preview["blocked"]] == [published["revision"]]
-    service.remotes.remove(TOKEN, source["id"], accept=preview["impactDigest"])
+    service.remotes.remove(TOKEN, source["id"], accept=preview["impactDigest"], host_local=True)
     assert [item["alias"] for item in service.connections(TOKEN)] == [
         "browser", "docs", "filesystem", "inference"
     ]
@@ -1560,3 +1579,28 @@ def test_a_removed_local_connection_stays_out_of_checks_and_the_file(tmp_path):
         record = service.revision(conn, RECIPE, published["revision"])
         with pytest.raises(Diagnostic, match="CONNECTION_REMOVED"):
             service.executable(conn, record)
+
+
+def test_host_removes_profile_and_connection(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from orcheo.server_registration import remove_server
+
+    profile = "sample_" + new_id()
+    service, connections, _ = environment(tmp_path, sample_profile=profile)
+    profile_file = tmp_path / "profiles.json"
+    profile_file.write_text(json.dumps({"profiles": service.profiles}))
+    monkeypatch.setenv("ORCHEO_PROFILES", str(profile_file))
+    monkeypatch.setenv("ORCHEO_TOKEN", TOKEN)
+    monkeypatch.setattr("orcheo.cli.local_service", lambda *a, **kw: service)
+    args = SimpleNamespace(name=profile, workspace=service.workspace, connection_id=None,
+                           keep_profile=False, development=True, dry_run=True, yes=True,
+                           accept_impact=None)
+    preview = remove_server(args)
+    assert preview["connectionId"] == connections[0]["id"]
+    assert profile in json.loads(profile_file.read_text())["profiles"]
+    args.dry_run = False
+    result = remove_server(args)
+    assert result["removed"] and result["restartServices"]
+    assert profile not in json.loads(profile_file.read_text())["profiles"]
+    assert "sample" not in [item["package"] for item in service.connections(TOKEN)]

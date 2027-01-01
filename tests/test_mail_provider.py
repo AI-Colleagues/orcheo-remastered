@@ -196,6 +196,34 @@ def test_published_mail_recipient_must_be_literal():
     assert exc.value.data["code"] == "LITERAL_ARGUMENT_REQUIRED"
 
 
+def test_mail_recipient_default_is_pinned_to_the_reviewed_plan():
+    from pathlib import Path
+
+    from orcheo.catalog import Catalog
+    from orcheo.compiler import compile_source, effective_inputs
+    from orcheo.core import Diagnostic
+    from orcheo.mail_contracts import catalog
+    from orcheo.remote import manifest
+    from orcheo.stalwart import DirectSession
+
+    package = manifest("mail_ops", "ops-mail", {t["name"]: t for t in catalog()})
+    catalogs = Catalog([package])
+    source = (Path(__file__).resolve().parents[1] / "project/examples/mail_report.py").read_text()
+    source = source.replace('to=["reports@example.invalid"]', 'to=[state.recipient]')
+    source = source.replace('inputs={', 'inputs={"recipient": str, ')
+    with pytest.raises(Diagnostic, match="LITERAL_ARGUMENT_REQUIRED"):
+        compile_source(source, catalog=catalogs)
+    first = compile_source(source, catalog=catalogs, defaults={"recipient": "first@example.invalid"})
+    second = compile_source(source, catalog=catalogs, defaults={"recipient": "second@example.invalid"})
+    args = first.plan["steps"]["notify"]["args"]
+    assert args["to"] == ["first@example.invalid"]
+    assert first.digest != second.digest
+    effective_inputs(first.plan, {"summary": "Report"})
+    with pytest.raises(Diagnostic, match="INVALID_INPUT"):
+        effective_inputs(first.plan, {"summary": "Report", "recipient": "second@example.invalid"})
+    assert DirectSession.workflow_recipients(first.plan["steps"]["notify"], args) == ["first@example.invalid"]
+
+
 @pytest.mark.parametrize("command,action", [("STORE", "flag"), ("MOVE", "delete"),
                                             ("EXPUNGE", "delete")])
 def test_uncertain_mutations_are_mcp_errors(mail_grants, command, action):

@@ -111,3 +111,52 @@ def test_cards_fit_narrow_and_wide_viewports(monkeypatch):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+
+def test_secret_binding_dialog_has_two_columns_at_narrow_and_wide_widths(monkeypatch):
+    shell = use_installed_shell(monkeypatch)
+    with sync_playwright() as playwright:
+        options = browser_launch_options(playwright, shell)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietConsole, directory=str(CONSOLE)))
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            browser = playwright.chromium.launch(**options)
+            try:
+                page = browser.new_page()
+                page.route("**/bindings-test.html", lambda route: route.fulfill(
+                    content_type="text/html",
+                    body='<!doctype html><link rel="stylesheet" href="/app.css"><main id="root"></main>',
+                ))
+                page.goto(f"http://127.0.0.1:{server.server_port}/bindings-test.html")
+                page.evaluate("""async () => {
+                  const { api } = await import("/api.js");
+                  const page = await import("/page-connections.js");
+                  api.connections = async () => [{ id: "local", alias: "demo", package: "demo",
+                    enabled: true, policy: {}, allowedTools: [], secretBindable: true,
+                    secretRequirements: ["API_KEY", "API_TOKEN"].map(env => ({ env, required: true })) }];
+                  api.secrets = async () => ({ secrets: [{ id: "secret_1", name: "test" }] });
+                  page.mount(document.querySelector("#root"), { setTitle() {}, can: () => true,
+                    alive: () => true, signal: new AbortController().signal });
+                }""")
+                for width in (360, 1280):
+                    page.set_viewport_size({"width": width, "height": 900})
+                    assert page.get_by_role("button", name="Bind secrets").count() == 1
+                    page.get_by_role("button", name="Bind secrets").click()
+                    dialog = page.get_by_role("dialog")
+                    assert dialog.get_by_role("columnheader").count() == 2
+                    assert dialog.get_by_role("combobox").count() == 2
+                    assert dialog.evaluate("""el => {
+                      const r = el.getBoundingClientRect();
+                      const cells = [...el.querySelectorAll("tbody tr")].map(tr =>
+                        [...tr.children].map(c => c.getBoundingClientRect()));
+                      return r.left >= 0 && r.right <= innerWidth &&
+                        cells.every(([a, b]) => a.right <= b.left + 1);
+                    }""")
+                    dialog.get_by_role("button", name="Cancel").click()
+            finally:
+                browser.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)

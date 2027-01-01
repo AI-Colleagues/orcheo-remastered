@@ -409,6 +409,7 @@ def api(tmp_path):
     instance = create_server(service, port=0, synthetic=True, auth=auth)
     # The origin names the port the server bound.
     auth.origin = f"http://127.0.0.1:{instance.server_port}"
+    auth.issuer = auth.origin + auth.base_path
     auth.resource = auth.origin + "/mcp"
     thread = threading.Thread(target=instance.serve_forever, daemon=True)
     thread.start()
@@ -470,7 +471,7 @@ def test_console_session_lifetime_setting():
 def test_serve_names_the_setting_it_cannot_use(monkeypatch, capsys, settings, named):
     from orcheo import cli
 
-    monkeypatch.setattr(cli, "local_service", lambda: None)
+    monkeypatch.setattr(cli, "local_service", lambda **kwargs: SimpleNamespace())
     monkeypatch.setattr(sys, "argv", ["orcheo", "serve"])
     for name, value in settings.items():
         monkeypatch.setenv(name, value)

@@ -357,3 +357,65 @@ class Notifier:
                 self.signal()
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 30)
+
+
+class SharedNotifier(Notifier):
+    """A workspace waiter registered with the deployment's shared listener."""
+
+    def __init__(self, storage, hub):
+        super().__init__(storage)
+        self.hub = hub
+
+    async def run(self):
+        self.loop = asyncio.get_running_loop()
+        self.changed = asyncio.Event()
+        self.hub.waiters.add(self)
+        try:
+            await asyncio.Future()
+        finally:
+            self.hub.waiters.discard(self)
+
+
+class NotifierHub:
+    """Listen once for all active workspaces, with periodic marker checks."""
+
+    def __init__(self, dsn):
+        self.dsn = dsn
+        self.waiters = set()
+
+    async def check(self, conn, workspace=None):
+        for waiter in tuple(self.waiters):
+            if workspace is None or waiter.storage.workspace == workspace:
+                await waiter.check(conn)
+                waiter.connected.set()
+
+    async def run(self):
+        backoff = 1
+        while True:
+            try:
+                conn = await psycopg.AsyncConnection.connect(
+                    self.dsn, autocommit=True, connect_timeout=5
+                )
+                async with conn:
+                    await conn.execute(f"LISTEN {CHANNEL}")
+                    await conn.execute("LISTEN orcheo_mail_arrivals")
+                    backoff = 1
+                    await self.check(conn)
+                    loop = asyncio.get_running_loop()
+                    next_scan = loop.time() + 2
+                    while True:
+                        timeout = max(0, next_scan - loop.time())
+                        async for notice in conn.notifies(timeout=timeout, stop_after=1):
+                            await self.check(conn, notice.payload if notice.channel == CHANNEL else None)
+                        if loop.time() >= next_scan:
+                            # Recover notifications missed during startup or reconnect.
+                            await self.check(conn)
+                            next_scan = loop.time() + 2
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                for waiter in tuple(self.waiters):
+                    waiter.connected.clear()
+                    waiter.signal()
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 30)

@@ -82,8 +82,11 @@ def test_stdio_client_authors_and_edits_from_discovered_guide(tmp_path):
         content = client.request("resources/read", {"uri": listed[0]["uri"]})["contents"][0]
         assert content["mimeType"] == "text/markdown"
         examples = re.findall(r"```(python|json)\n(.*?)\n```", content["text"], re.S)
-        assert [kind for kind, _ in examples] == ["python", "json", "python", "json"]
-        source, fixture, batch, batch_fixture = [value for _, value in examples]
+        assert [kind for kind, _ in examples] == ["python", "python", "json", "python", "json"]
+        declarations, source, fixture, batch, batch_fixture = [value for _, value in examples]
+        # The trigger example is a module-level fragment appended to a workflow.
+        with_triggers = "from orcheo import schedule, webhook\n" + source + "\n" + declarations
+        assert client.call("validate_recipe", source=with_triggers)["recipe"] == "release-notes"
         fixture, batch_fixture = json.loads(fixture), json.loads(batch_fixture)
 
         # Check the documented tool versions against the server's own catalog.

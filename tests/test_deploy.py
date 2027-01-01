@@ -596,7 +596,8 @@ def test_privileged_helper_requires_trusted_isolated_code_and_cleans_environment
     assert deploy.os.environ["SUDO_USER"] == "builder"
 
 
-def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_path, monkeypatch):
+@pytest.mark.parametrize("public_url", [None, "http://localhost:8745"])
+def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_path, monkeypatch, public_url):
     import pwd
 
     source = tmp_path / "source"
@@ -633,6 +634,9 @@ def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_pat
     monkeypatch.setattr(deploy.sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr("builtins.input", lambda: "postgresql://user@db.example/db")
     monkeypatch.setattr(deploy.getpass, "getpass", lambda _: "synthetic-password")
+    prompts = []
+    monkeypatch.setattr(deploy, "prompt_public_url",
+                        lambda default: prompts.append(default) or "http://localhost:8745")
     monkeypatch.setattr(deploy, "write_config", lambda values, _: config.write_text(json.dumps(values)))
     monkeypatch.setattr(deploy, "switch_release", lambda _: root.symlink_to(release))
     original_stat, original_lstat = Path.stat, Path.lstat
@@ -656,7 +660,7 @@ def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_pat
     monkeypatch.setattr(Path, "stat", fake_stat)
     monkeypatch.setattr(Path, "lstat", fake_lstat)
     args = SimpleNamespace(operation="install", source=str(source), deploy_user=None,
-                           state_dir=str(state), public_url="http://localhost:8745")
+                           state_dir=str(state), public_url=public_url)
 
     args.state_dir = "relative/state"
     with pytest.raises(Diagnostic) as exc:
@@ -698,6 +702,9 @@ def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_pat
     with pytest.raises(Diagnostic):
         deploy.execute_locked(args)
     original_config = config.read_bytes()
+    assert json.loads(original_config)["ORCHEO_PUBLIC_URL"] == "http://localhost:8745"
+    # A failed preflight has not saved the configuration yet.
+    assert prompts == ([f"http://localhost:{deploy.DEFAULT_API_PORT}"] * 2 if public_url is None else [])
     assert json.loads(journal.read_text())["phase"] == "initializing"
     assert "synthetic-password" not in journal.read_text()
     config.unlink()

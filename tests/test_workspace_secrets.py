@@ -29,6 +29,13 @@ def test_resolve_is_scoped_and_rejects_revocation():
         store.resolve(Connection(), {"credentialRef": "OLD_ENV"})
     assert contains_credential({"result": ["prefix synthetic suffix"]}, "synthetic")
     assert not contains_credential({"result": "safe"}, "synthetic")
+    secrets = {"FIRST": "synthetic-one", "SECOND": "synthetic-two"}
+    assert contains_credential({"result": ["prefix synthetic-two suffix"]}, secrets)
+    assert contains_credential({"synthetic-one": "safe"}, secrets)
+    assert not contains_credential({"result": ["safe"]}, secrets)
+    assert not contains_credential("safe", {})
+    with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNAVAILABLE"):
+        contains_credential("safe", {"INVALID": 123})
 
 
 def test_launch_uses_only_resolved_secret_and_offline_is_credential_free(tmp_path, monkeypatch):

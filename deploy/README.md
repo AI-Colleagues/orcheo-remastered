@@ -1,5 +1,175 @@
 # Private MVP operator guide
 
+The default API port is 5230. Existing workspaces with an explicit
+`ORCHEO_PORT` retain that setting. Before upgrading a workspace that relied
+on the old implicit port 8745, set `ORCHEO_PORT=8745` in its environment
+file if you need to keep its existing listener and proxy configuration.
+
+Upgrading to schema 14 permanently deletes what earlier releases only hid:
+the revisions, runs and events of deleted workflows, revoked workspace
+secrets, and removed connections that hold no sign-in. Request keys of the
+deleted runs are kept, so they can't be used again. The migration doesn't ask
+first, and only a backup brings this data back. The managed upgrade takes a
+verified backup before it migrates; before a manual upgrade, take your own.
+
+## Shared workspaces
+
+New installations use `ORCHEO_SHARED_WORKSPACES=1`. One API, worker and
+Beat serve all workspaces in the configured database using one environment
+file, state directory, encryption key and public URL. The root console opens
+the bootstrap workspace. After signing in, use the Workspace page to create
+or switch workspaces. Each workspace has its own grants and history files.
+Email users may need to sign in again after switching.
+
+Any person signed in by email can create a workspace and becomes its administrator.
+An API key needs administer access to create a workspace. Its permissions
+remain limited to the key's scope in the new workspace.
+Set `ORCHEO_ALLOW_WORKSPACE_CREATION=0` to restrict the deployment to
+existing workspaces. Agents using OAuth cannot create workspaces.
+
+Workspace URLs use `https://YOUR-PUBLIC-HOST/w/WORKSPACE/ui/` and
+`https://YOUR-PUBLIC-HOST/w/WORKSPACE/mcp`. CLI clients can select a workspace
+with `ORCHEO_URL=https://YOUR-PUBLIC-HOST/w/WORKSPACE` and a token granted
+in that workspace. For a local API, setting `ORCHEO_SHARED_WORKSPACES=1` and
+`ORCHEO_WORKSPACE=WORKSPACE` also selects the workspace unless `ORCHEO_URL`
+is set. Configure reverse proxies to forward the full path,
+including the OAuth well-known endpoints. Remote providers may require
+registration of each workspace's callback URL.
+
+Existing installations retain their current mode until configured. To switch
+an installation to shared mode, stop the old workspace workers and Beats
+before enabling the setting. The shared deployment must have access to the
+same database, state files and encryption keys used by the workspaces it
+serves. Workspaces in separate databases or using different keys require a
+separate migration. Back up the database and state first, then set
+`ORCHEO_SHARED_WORKSPACES=1` in the environment for the one API, worker and
+Beat instance. Stop the other workspace API units and route clients to
+`/w/WORKSPACE/`. Resume execution only after checking workspace access and
+runtime compatibility. Do not run legacy and shared workers against the
+same workspaces.
+
+The API keeps 128 workspaces loaded. While all of them are serving requests, a
+request for another gets `503` with `SERVICE_BUSY`; the sender can retry.
+
+The managed upgrade controls the default workspace only. If the database
+contains additional workspaces, it stops before switching releases. One
+created while the upgrade is starting can stop it with the release unchanged,
+the default workspace paused, the services stopped and the upgrade journal
+kept, so that `upgrade --resume` keeps refusing; start the API again and
+upgrade manually.
+
+To upgrade more than one workspace, coordinate all of them by hand. Back up
+the database and state, prevent new workspace creation, pause each workspace
+using its administrator grant, and wait for every running operation to
+finish. Stop the shared Beat, worker and API before switching the release.
+Run `orcheo migrate` with
+`ORCHEO_WORKSPACE` set to each workspace in turn. Start the API, run
+`orcheo runtime check` for each paused workspace using its administrator
+token and workspace URL, and resume only the workspaces that were previously
+active. Start the shared worker and Beat after the checks pass. Keep failed
+workspaces paused for recovery.
+
+In shared mode, server registration pauses and drains the selected workspace
+while leaving the shared worker running. Runtime verification still requires
+the workspace's execution slot.
+
+## Local development launcher
+
+The launcher runs the API, worker and Beat from the checkout and watches
+`src/orcheo`. Console edits restart the API and refresh open console tabs.
+Other package changes restart all selected services. The browser refresh
+reloads the page, so unsaved form edits can be lost.
+
+Use a disposable development database and Redis instance. Start the launcher
+in a terminal with `uv run --locked scripts/dev.py`. On first use it prompts
+for the PostgreSQL session URL, a hidden password and the state directory.
+It also prompts for the browser-facing public URL if
+`ORCHEO_PUBLIC_URL` is unset, and saves it to the selected environment file.
+Use the origin where the console is opened, such as
+`http://localhost:5230` for local development. HTTPS is required off loopback.
+It generates keys and an operator token for a new database, saves settings
+to a private `.env`, and asks before migrating and initializing the workspace.
+For an existing database it requests the existing payload key and, when
+applicable, workspace token. Preserve the existing state directory and keys.
+The launcher does not provision PostgreSQL or Redis.
+
+Alternatively, copy `.env.example` to `.env`, run `chmod 600 .env`, and
+configure `ORCHEO_DSN`, `ORCHEO_STATE_DIR`, `ORCHEO_PAYLOAD_KEY` and
+`ORCHEO_TOKEN` yourself. Generate a Fernet key and a random token of at least
+32 characters for a new workspace. See
+[`workspace.env.example`](workspace.env.example) for additional settings. Set
+`ORCHEO_BROKER_URL` if Redis is not at the default
+`redis://127.0.0.1:6379/0`. Use a private state directory. Keep alternate
+environment files outside the checkout with restricted permissions.
+
+The launcher reads `.env` from the repository root when present. Use
+`--env-file /path/to/dev.env` to select another file. Shell environment
+variables take precedence. The file accepts assignments, comments and quoted
+values without shell expansion. Keep it private and out of Git. For unattended
+launches, provide a complete configuration and an initialized workspace.
+Restart the launcher after changing the file to apply its new settings.
+
+Interactive launches offer SMTP configuration when it is not already set or
+when its credentials are incomplete. Anonymous relays can skip credentials.
+The wizard saves settings to the selected environment file and hides the
+password during entry. Complete SMTP settings are reused on subsequent
+launches. Edit the environment file to change them. For an existing
+workspace, enabling SMTP also asks for the operator's email and adds it to
+the grant associated with `ORCHEO_TOKEN`.
+
+From the repository root, load the same environment for CLI commands and
+initialize the database once for the bootstrap workspace.
+
+```sh
+uv sync --locked
+set -a
+. ./.env
+set +a
+uv run --locked orcheo migrate
+uv run --locked orcheo init --actor operator
+```
+
+When `ORCHEO_PROFILES` is unset, the launcher creates a private
+`.orcheo-dev/profiles.json` and passes it to the API and worker. Local
+server registration must use the same file. An explicitly configured path
+is retained. Restart the launcher to apply a changed path.
+
+The launcher selects the local development runtime on macOS and Linux.
+It enables shared workspaces by default. Set `ORCHEO_SHARED_WORKSPACES=0`
+to use the single workspace mode.
+It runs local stdio servers directly on the host and skips cgroup enforcement
+and filesystem sandboxing. Use trusted commands and a disposable workspace.
+Remote calls remain enabled. Run the runtime check with execution paused
+and the worker stopped if the workspace needs it.
+
+```sh
+uv run --locked scripts/dev.py
+```
+
+Open `http://localhost:5230/ui/` or the port configured by `ORCHEO_PORT`.
+Sign in with `ORCHEO_TOKEN` from the private environment file. To launch only selected services, pass
+`--services api`, or for example `--services api worker`. Press Ctrl-C to
+stop the launcher. For a confined worker, run the
+[systemd worker unit](orcheo-worker@.service) separately and exclude the
+worker from the launcher.
+
+Development profiles use the normal `command`, artifact digests and tool
+contracts. They do not need `synthetic = true`. Commands must use paths
+available on the host, since sandbox mounts such as `/exports` are absent.
+For discovery on macOS, use `orcheo servers discover PROFILE --development`.
+Custom profile contract tests require a disposable `offlineTestCommand` or
+`testCommand` in development. These commands run without a sandbox, so point
+them at disposable resources. The launcher retains build checks, tool
+fingerprints, permissions and write approvals. The legacy `--synthetic`
+launcher option remains available for controlled test profiles.
+
+Restarts can interrupt active runs. Review run outcomes using the
+[interrupted run guidance](#interrupted-runs-backups-and-restoration).
+The launcher allows up to 30 seconds for shutdown before killing remaining
+processes in the service groups. If a service exits, the launcher reports
+it and tries again on the next relevant source change. Restart the launcher
+after changing environment variables or dependencies.
+
 ## Quick deployment
 
 The deployment helper manages one default workspace on Ubuntu 24.04 with
@@ -109,7 +279,13 @@ and lock files. Keep it on persistent storage. The parent directory must be
 owned by root and unwritable by other users. Protect state and database backups
 against shared disk or host failure and verify consistency during restoration.
 
-The installer asks for a PostgreSQL session URL and password. For Supabase,
+The installer asks for a PostgreSQL session URL and password, then offers
+SMTP configuration for email sign-in. If enabled, enter the SMTP host,
+TLS mode, port, sender and optional username and password. The password
+is entered without echo. The installer also asks for the initial
+administrator's email address so they can sign in. Skipping SMTP leaves
+token sign-in available.
+For Supabase,
 use the direct or session pooler URL on port 5432, for example
 `postgresql://postgres.PROJECT_REF@REGION.pooler.supabase.com:5432/postgres`.
 Enter the password at the hidden prompt. The helper adds TLS verification
@@ -117,8 +293,10 @@ for remote connections. See [Hosted databases](#hosted-databases) for role
 permissions and API access restrictions. The installer does not create a
 Supabase project or configure its permissions.
 
-Use `--public-url https://orcheo.example.com` when a TLS reverse proxy is
-configured. The default is `http://localhost:8745` for an SSH tunnel. The
+The installer prompts for the browser-facing public URL, defaulting to
+`http://localhost:5230` for an SSH tunnel. Use
+`--public-url https://orcheo.example.com` to supply it without a prompt when
+a TLS reverse proxy is configured. The
 helper generates the operator token and encryption keys in
 `/etc/orcheo/default.env`. Keep that file and the keys secure. Configure
 email sign-in or the reverse proxy using the sections below when needed.
@@ -127,10 +305,10 @@ The helper does not configure a public proxy.
 After installation, open the console through a tunnel:
 
 ```sh
-ssh -L 8745:127.0.0.1:8745 USER@HOST
+ssh -L 5230:127.0.0.1:5230 USER@HOST
 ```
 
-Open `http://localhost:8745/ui/`, or open `https://YOUR-PUBLIC-HOST/ui/` if
+Open `http://localhost:5230/ui/`, or open `https://YOUR-PUBLIC-HOST/ui/` if
 you configured the public URL and proxy. Retrieve only `ORCHEO_TOKEN` from
 the protected configuration through your privileged secret management process
 and enter it in the console sign-in form. Keep tokens out of shell commands,
@@ -422,12 +600,12 @@ nothing, so it is safe beside running services. A failed check names its
 diagnostic code with a hint, and any failure exits with code `1`. Run it again
 after every upgrade or restore.
 
-The API listens on the loopback port in `ORCHEO_PORT`, 8745 by default, and
+The API listens on the loopback port in `ORCHEO_PORT`, 5230 by default, and
 the CLI and `orcheo mcp` call it there unless `ORCHEO_URL` is set. To rotate a
 provider token later, change it at its credential handle, then pause execution,
 confirm the worker has stopped and restart the API, worker and Beat.
 
-To serve several workspaces from one host, give each a name, such as `acme`,
+For legacy single-workspace deployments, to serve several workspaces from one host, give each a name, such as `acme`,
 for its `orcheo-api@acme`, `orcheo-worker@acme` and `orcheo-beat@acme` units and its
 `/etc/orcheo/acme.env`. In that file set:
 
@@ -512,7 +690,7 @@ orcheo.example.com {
 	request_body {
 		max_size 5MB
 	}
-	reverse_proxy 127.0.0.1:8745 {
+	reverse_proxy 127.0.0.1:5230 {
 		# Send event streams to the client as they are written.
 		flush_interval -1
 		transport http {
@@ -541,7 +719,7 @@ server {
     limit_conn orcheo_clients 20;
 
     location / {
-        proxy_pass http://127.0.0.1:8745;
+        proxy_pass http://127.0.0.1:5230;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $host;
@@ -637,19 +815,22 @@ Revocation uses the same command with the permissions that remain, or
 `orcheo grants apply editor --token-env EDITOR_TOKEN` replaces only the token.
 A variable that is unset or empty is an error (`CREDENTIAL_REQUIRED`), and the
 last administrator with a token keeps `administer` (`LAST_ADMINISTRATOR`).
-Administrators also add and change users on the console's Workspace page, and
-create, replace and remove their access tokens there. **Add user** takes an
-email address, **Create an access token**, or both; a script's or agent's
-account needs no email address. Orcheo makes the token and shows it once. It
-doesn't expire, so remove it when its job ends. Replacing or removing one there
-stops it at once and disconnects the agents approved with it; email sign-ins
-stay. Removing the last administrator token is refused
-(`LAST_ADMINISTRATOR`). Setting a token with `orcheo grants apply` ends every
-session and agent connection of that actor.
+In **Workspace**, administrators can add users with email addresses and
+service accounts for scripts and integrations. Under **API keys**, create a
+named key for either kind of actor and select permissions from its grant.
+An actor can own multiple keys. Copy the token when it is shown and store it
+securely. Keys do not expire automatically.
 
-Review who has access there or with `orcheo grants list --json`, which shows each
-actor's permissions, email address and whether it has a token, never the
-token itself. Administrative actions, including grant and connection
+Rotate or revoke a key from its row. The old token and agent sessions approved
+with it stop working immediately. Email sign-ins stay active. Rotating a key
+used by the console updates that console's sign-in. Revoking the last key with
+effective administrator access is refused (`LAST_ADMINISTRATOR`).
+
+The host command `orcheo grants apply --token-env` replaces the actor's default
+key and ends all its sessions. Existing tokens migrate to default keys with
+their owner's permissions. Actors without email addresses migrate as service
+accounts. Review actors with `orcheo grants list --json` or in Workspace.
+Administrative actions, including grant and connection
 changes, package registration, pauses, compatibility checks and loss
 acknowledgments, are recorded with their actor and time. Read them with
 `orcheo audit list --json`, newest first, filtered by `--action` and paged
@@ -658,6 +839,173 @@ Connection restrictions, cancellation, revocation and execution pause share the
 dispatch lock.
 
 ## Curate server builds
+
+### Add a local server with the CLI
+
+On the service host, load the workspace environment and use an administrator
+token in `ORCHEO_TOKEN`. The operator needs write access to the existing
+`ORCHEO_PROFILES` file and its directory. To register an installed executable, run
+
+```sh
+orcheo servers add myserver -- /opt/myserver/bin/server
+```
+
+For a source checkout, pass the directory after `--` instead. Its
+`orcheo-server.toml` must declare a server command and may declare an
+installation command. If the executable is missing, Orcheo asks before
+running the installation on the host. For approved unattended installs, use
+`--trust-definition --install`. Installation can download dependencies and
+run package build code with the operator's permissions. It receives a
+restricted environment without Orcheo tokens. Existing executables are reused.
+
+```sh
+orcheo servers add myserver --network -- /absolute/path/to/source
+```
+
+A source definition can include
+
+```toml
+[server]
+command = [".venv/bin/myserver"]
+
+[install]
+command = ["uv", "sync", "--locked", "--python", "3.12"]
+```
+
+These tables go alongside the version and other settings shown below. The
+installation runs in the source directory. Use a trusted checkout and review
+the command before approving it. The `--network` flag controls server
+execution access, and installation may independently need network access.
+
+The command looks for `orcheo-server.toml` beside the executable. For an
+executable in `.venv/bin`, it also checks the project root. If no definition
+exists, registration uses the command and discovered tools directly. The
+development CLI finds the launcher's private profile file and reads the
+checkout's `.env` for API settings when `ORCHEO_PROFILES` is unset.
+For a local development checkout, `servers add` automatically uses development
+discovery when the registry and `.env` are present and the API is on loopback.
+This runs the server on the host without Linux confinement. Production uses
+the configured service profile file and confined discovery.
+
+### Remove a local server
+
+Run the host command with the service environment and an administrator
+token. For a development checkout, use
+
+```sh
+orcheo servers remove gathereasy --dry-run
+orcheo servers remove gathereasy
+```
+
+The command detects the checkout's `.orcheo-dev/profiles.json` and loads its
+`.env` when no host configuration is set in the environment.
+
+In production, pass `--env-file /path/to/service.env` or export the service's
+`ORCHEO_DSN`, `ORCHEO_STATE_DIR`, `ORCHEO_PAYLOAD_KEY` and
+`ORCHEO_PROFILES` alongside `ORCHEO_TOKEN`. Use `--workspace ID` to select
+a workspace. Review affected revisions and triggers at the prompt. For
+unattended removal, supply `--yes` and the preview's `--accept-impact` digest
+when revisions are affected.
+
+The command removes the workspace connection and its host profile. If other
+connections use the profile, remove them first with `--keep-profile`, then
+remove the final connection without it. Restart the API, worker and scheduler
+after deleting the profile to clear cached profiles. The source checkout,
+virtual environment, package history and run history remain. Workspace users
+cannot remove local servers from the console or API. Built-in servers cannot
+be removed.
+
+A server can provide a definition such as
+
+```toml
+version = 1
+name = "myserver"
+
+[[secrets]]
+env = "API_TOKEN"
+description = "Service API token"
+required = true
+
+[build]
+artifacts = ["../lib"]
+
+[sandbox]
+network = true
+read_only_paths = []
+
+[verification]
+command = ["offline-server"]
+review = "review.json"
+```
+
+Paths are relative to the definition file. Review the definition and its
+artifact and mount paths when prompted. Use `--trust-definition` only after
+reviewing them for unattended registration. Network access still requires
+`--network`. Secret values are created on the Workspace page and bound to
+each declared variable on the Connections page. Required secrets must be
+bound before execution.
+
+By default, registration discovers schemas, classifies tools as writes and
+checks the advertised contracts without calling tools. This is schema-only
+verification. Use `--use-definition-verification` to opt into the definition's
+offline command and reviewed cases. Explicit `--test-command-json` and
+`--review` remain available. Review the command, tool policies and test cases
+before using them.
+
+The command adds the profile, registers the manifest and connection, and runs
+the compatibility check. It pauses dispatch if the workspace was running and
+resumes it after a successful check. A workspace already paused stays paused.
+On a systemd host, it stops the active `orcheo-worker@WORKSPACE.service`
+after running jobs finish, then starts it after verification. The operator
+needs permission to control the unit. Use `--worker-unit UNIT.service` for
+a different unit. Stop any manually managed worker before registration so
+the compatibility check can acquire the execution slot.
+The **Add local server** button on the Connections page prepares the host
+command for copying.
+
+Use `--artifact /absolute/path` for additional dependencies or directories
+that must be included in the build. Repeat `--read-only-path /absolute/path`
+for additional mounts. Executables and absolute paths in their arguments are
+included automatically. Do not put credentials in command arguments.
+Development mode runs without confinement and requires the API and worker
+to use their development mode too.
+
+For unattended use, supply a reviewed JSON file with `--review review.json`.
+Use `--preview` before the command separator to inspect the discovered schemas
+and fingerprints without registering.
+This authorizes registration and the pause and resume described above. Keys
+are the upstream tool names, without the package prefix. For example
+
+```json
+{
+  "lookup": {
+    "effect": "write",
+    "decoder": "text",
+    "summary": "Look up a record.",
+    "success": {"args": {"id": "sample"}, "expect": "Sample record"},
+    "failure": {"args": {"id": "missing"}, "expectError": "MCP_TOOL_ERROR"}
+  }
+}
+```
+
+Only select `read` after reviewing the server's behavior. For JSON results,
+the discovered output schema is used when available. Supply a `result`
+schema in the review when a more specific schema is needed. The command
+stores the generated manifest and connection file in a private directory
+beside the profile file. Its JSON result includes that directory. If a
+registration stops partway through, the diagnostic identifies the stage,
+connection ID and recovery directory. Inspect the saved files and current
+workspace state before completing registration with `packages apply`,
+`connections apply` and `runtime check`. A failed check can leave dispatch
+paused and the worker stopped. Start the worker after a successful check and
+resume only when the workspace is ready.
+
+Running services admit newly added profile names from the trusted profile
+file. Changes to an existing profile still require restarting the API and
+worker. Keep the profile file and its directory writable only by trusted
+host administrators.
+
+### Manual server curation
 
 The bundled Filesystem package defines a normalized contract for
 [Filesystem MCP Server 2.5.0](https://www.npmjs.com/package/@modelcontextprotocol/server-filesystem/v/2.5.0).
@@ -710,9 +1058,9 @@ Manifest descriptions also contribute to the pinned digest. Catalog displays
 may use newer wording while the published manifest keeps its original text;
 existing browser 1.1.0 pins need no refresh for the terminology change.
 
-The API and Beat read the profile file only when they start. Restart them once the file
-is filled in, and again after any later change to it, before the commands
-below.
+For manual changes to existing profiles, restart the API and worker after
+editing the file. New profile names are loaded when first used. Before the
+commands below, restart services that still hold an older profile.
 
 ```sh
 systemctl restart orcheo-api@default
@@ -786,8 +1134,9 @@ required upstream tools have a true read-only hint and the required schema.
    new revision and review its inputs and new write approval. Re-pointing
    resumes a paused trigger and makes the caller its owner, so keep workspace
    execution paused until the migration is reviewed. Resume execution when safe.
-   Remove the old local connection after reviewing its impact, and remove
-   the retired profile and credential reference from the operator's configuration.
+   Have the host administrator remove the old local connection and profile
+   with `orcheo servers remove` after reviewing the impact. Remove the retired
+   credential reference from the operator's configuration.
    Old revisions and run records remain readable.
 
 The former local profile used `GITHUB_PERSONAL_ACCESS_TOKEN` and
@@ -814,6 +1163,12 @@ with the [MCP tools](#ai-agents); the CLI only checks workflows offline. Copy th
 [example workflow](../project/examples/release.py) and its
 [fixtures](../project/examples/fixtures) to the computer you use the console
 from. Retain the example fixture inputs as synthetic data.
+
+Fixtures are optional in both publishing paths. Without fixtures, publication
+skips simulated execution and write coverage checks. With fixtures, all must
+pass, at least one must succeed, and successful fixtures must cover every
+write step. In MCP, omit `fixtures` or send `{}`. Pin approval and applicable
+runtime contract checks still apply.
 
 1. Signed in with publish access, open **Workflows** and choose **New workflow**.
    Open `release.py`, choose **Check workflow**, review the plan and the pins it
@@ -855,8 +1210,8 @@ validate`, `preview` or `test` on it.
 
 With publish access, open the workflow in **Workflows** and choose **Delete
 workflow**, or use the `delete_workflow` MCP tool. The console shows the
-number of associated triggers and asks you to confirm or cancel their deletion
-with the workflow. Execute access is also required when triggers exist.
+number of revisions, runs and associated triggers and asks you to confirm their
+permanent deletion with the workflow. Execute access is also required when triggers exist.
 Finish or cancel queued and running runs first. Creators must close managed mail
 schedules through `cancel_scheduled_email` before deleting their workflow.
 The creator can include the closed schedule in the workflow confirmation if
@@ -864,11 +1219,11 @@ they have read, execute and publish access. Otherwise, the creator can preview
 and submit cancellation with `remove: true` in both calls; a publisher can then
 delete the workflow. A running send cannot be removed until it finishes. If triggers
 change while the confirmation is open, review the new preview and confirm again.
-For MCP, call `delete_workflow` with `preview: true`, review the count with
-the user, then pass the returned confirmation to delete. Deletion prevents
-future runs, revisions and trigger activation. Existing revisions and
-run records remain readable. Choose **Show deleted** on the Workflows page to
-find them. The name remains reserved; use a new name for a replacement.
+For MCP, call `delete_workflow` with `preview: true`, review the counts with
+the user, then pass the returned confirmation to delete. Deletion removes the
+workflow, revisions, runs and associated triggers. The audit entry and
+unlinked request-key fences remain. The name can be reused for a new workflow.
+If records change while the confirmation is open, preview and confirm again.
 If the console reports that the workflow is in use without listing a blocker,
 wait for active work to finish or ask the workflow owner for help.
 
@@ -877,10 +1232,10 @@ wait for active work to finish or ask the workflow owner for help.
 The API serves an operations console at `/ui/`, at
 `https://orcheo.example.com/ui/` behind the [reverse proxy](#public-access-through-a-reverse-proxy).
 Without a proxy, forward the port over SSH and open
-<http://127.0.0.1:8745/ui/> locally.
+<http://127.0.0.1:5230/ui/> locally.
 
 ```sh
-ssh -N -L 8745:127.0.0.1:8745 orcheo-host
+ssh -N -L 5230:127.0.0.1:5230 orcheo-host
 ```
 
 The console addresses the API with relative URLs, but email sign-in, agent
@@ -956,7 +1311,9 @@ orcheo grants apply ada --permission read --permission publish --permission exec
 Once an administrator can sign in, they add everyone else on the Workspace
 page.
 
-Set the `ORCHEO_SMTP_*` variables and `ORCHEO_PUBLIC_URL` in the workspace's
+The production install wizard and development launcher can configure SMTP
+interactively. For an existing production installation, set the
+`ORCHEO_SMTP_*` variables and `ORCHEO_PUBLIC_URL` in the workspace's
 environment file (see `workspace.env.example`) and restart the API. With
 `ORCHEO_SMTP_HOST` set, the console offers only email sign-in, so give each
 person's grant an address first. Grant tokens still work for the CLI,
@@ -1106,11 +1463,12 @@ run the check again.
 
 The name `browser` is now Orcheo's. A connection of yours that already has the
 alias keeps it, and workflows can't call the bundled server while it does. To
-free the name, rename a remote connection in the console, or remove a local
-one. Workflows then reach a renamed connection by naming its new alias with
+free the name, rename a remote connection in the console, or have a host
+administrator remove a local one. Workflows then reach a renamed connection by naming its new alias with
 `connection=`. If its package is `browser` too, `orcheo nodes search` and
 offline validation list Orcheo's tools under that package and not the
-connection's own; remove it and add it again to give it another package name.
+connection's own. Have a host administrator remove it and add it again to give
+it another package name.
 
 Existing local connections retain their registered contracts even when the
 version matches a bundled one. `orcheo doctor` warns with
@@ -1165,8 +1523,15 @@ records a successful isolated cgroup OOM drill.
 
 ## Built-in filesystem and inference servers
 
-Every workspace includes `filesystem` and `inference` under **Built into
-Orcheo**. They need no server profile, package registration or connection file.
+The built-in browser, filesystem and inference processes use the pinned
+official Python MCP SDK. Install the runtime with its committed lock file.
+After upgrading, run the usual runtime check before resuming execution.
+The advertised tool schemas and fingerprints are unchanged, so this migration
+alone does not require workflow pin refreshes. Successful replies may include
+the standard `isError: false` field.
+
+Every workspace includes `filesystem` and `inference` under **Local servers**.
+They need no server profile, package registration or connection file.
 The worker starts a server only when a run calls it. Both expose write tools
 that require revision-specific approval.
 
@@ -1178,7 +1543,7 @@ is mounted writable. Existing local filesystem connections remain available
 under their existing aliases for custom export directories or policies.
 
 For inference, create an OpenAI API key under **Workspace → Secrets**, then
-choose **Bind secret** on the built-in inference connection in **Connections**.
+choose **Bind secrets** on the built-in inference connection in **Connections**.
 The key is passed only to that workspace's server process. The default uses
 Decisions with a Responses fallback for unavailable models or endpoints. See
 the [inference guide](inference.md) for tool limits and data handling.
@@ -1199,64 +1564,17 @@ to restore built-in tool discovery; search hides the shadowed tools until then.
 
 ## Scoped event listing adapter
 
-The optional adapter writes to an existing `public.external_events` table.
-Before installation, verify its columns and types against
-[`event_store.sql`](sql/event_store.sql), including the unique constraint on
-`(source_platform, source_event_id)`, ID generation and any triggers. Review
-the lifecycle rules and backups with the database owner. Verify permission
-to collect, store and redistribute listing content and images before enabling
-a source.
-Installation is a separate operator change; workflows cannot install it. The SQL function
-validates direct calls as well as MCP requests. Supply HTTPS URLs with an
-ASCII host and no credentials, and use the documented field types and bounds.
-Invalid records are rejected before any changes. Reinstall the reviewed SQL
-when upgrading the validator, retaining the restricted grants.
-The 64 KiB limit counts the PostgreSQL JSONB text representation, including
-expanded numbers. Timestamps require offsets no greater than 15:59 and
-seconds from 00 to 59.
-Version 2 identifies listings by source and event ID. Different IDs remain
-distinct even when URLs match. The adapter rejects cross-ID replacement fields.
-Handle any authorized provider-specific reconciliation in an independently
-maintained integration. The source allowlist does not establish content rights.
+The `upsert_listing` server is maintained in the standalone
+`orcheo-gathereasy-mcp` project. It uses local stdio. Follow its README to
+install the SQL and restricted database login, create a local connection
+secret on the Workspace page, and register the server with its saved
+registration script. The secret value is the PostgreSQL DSN; the worker
+receives it as `EVENT_STORE_DSN`.
 
-For an existing installation, pause affected workflows, review the changed tool
-schema and remove replacement fields from callers before upgrading the adapter
-and reinstalling the reviewed SQL. Refresh the MCP tool contract and review
-affected workflow revisions and write approvals before resuming execution.
-
-Install the SQL as a trusted owner in a reviewed change. Give the function a
-non-superuser owner with only the required table privileges and appropriate
-row policies. Verify the owner cannot bypass the intended scope. Create a
-dedicated database login for the adapter, grant it only `USAGE` on
-`orcheo_event_store` and `EXECUTE` on
-`orcheo_event_store.upsert_listing(jsonb)`, and add its permitted platforms
-to `writer_scope` and categories to `allowed_category`. Set
-`allow_published` only for a login authorized to update published listings.
-Verify that PUBLIC grants, role memberships and default privileges do not
-permit direct table access or schema changes. The login must be the actual
-PostgreSQL `session_user`; a pooler that replaces the login is unsuitable.
-
-Supply `ORCHEO_EVENT_STORE_DSN` and a random ASCII bearer token of at least
-32 characters in `ORCHEO_EVENT_STORE_TOKEN` through the service manager's
-secret configuration. Start `python -I -m orcheo.event_store` in the installed
-environment. It listens on loopback port 8746. Expose `/mcp` only through a
-TLS reverse proxy with request logging disabled or suitably redacted. Keep
-database parameter logging disabled. Enrol the endpoint as a token
-authenticated remote MCP connection using the console; verify the tool is
-classified as a write and review the revision before execution. Use separate
-logins and endpoints when scopes or publication authority differ.
-
-Verify with a disposable PostgreSQL 17 cluster:
-
-```sh
-ORCHEO_EVENT_STORE_TEST_PG=1 uv run --locked pytest -q tests/test_event_store.py
-```
-
-The test starts and removes its own Unix socket cluster using `initdb` and
-`pg_ctl` on PATH. It checks grants, reconciliation, protected states,
-concurrent writes and the Orcheo HTTP client. If a dispatched write loses its
-reply, inspect the authoritative row and reconcile before any new attempt.
-The adapter does not provide external delivery guarantees.
+For an existing installation, pause affected workflows, review the new
+contract and refresh the tool listing before resuming. If a dispatched
+write loses its reply, inspect the authoritative row and reconcile before
+retrying. The database allowlist does not establish content rights.
 
 ## Integrated mailbox tools
 
@@ -1531,12 +1849,14 @@ prepared before the connection was re-enabled.
 Disabling a tool, disabling the connection or disconnecting it blocks the
 published revisions that use it, and asks you to accept that first.
 
-**Remove** takes a connection out of the workspace for good, whether it's
-remote or local. It is always allowed and can't be undone. First it lists the
+**Remove** takes a remote connection out of the workspace for good. Local
+servers are removed by host administrators using `orcheo servers remove`.
+Removal can't be undone. First it lists the
 published revisions that will never run again and the triggers on them, which
 pause when they next fire. It then deletes the connection's sign-in or token,
 after revoking a sign-in at the provider, and frees its alias and package
-name. Past runs and revisions stay readable. To run an affected workflow again,
+name. The connection record and tool snapshots are deleted after cleanup.
+Past runs and revisions stay readable. To run an affected workflow again,
 resolve it with `refresh_steps` against another connection and publish.
 `orcheo doctor` warns while a workflow's head revision still uses a removed
 connection. For a connection that a connections file declares, delete its
@@ -1549,7 +1869,7 @@ with an administrator's token:
 
 ```sh
 curl -X POST -d '{}' -H "Authorization: Bearer $ORCHEO_TOKEN" \
-  http://127.0.0.1:8745/connections/<id>/remove
+  http://127.0.0.1:5230/connections/<id>/remove
 ```
 
 Adding, signing in, listing again, changing, disconnecting and removing are
@@ -1600,10 +1920,15 @@ with revision read access.
 The CLI reads the companion automatically for offline validation, preview and
 tests. Use `--defaults /path/to/inputs.json` to select another file. In the
 console, enter the object under **Input defaults** on the publish page, then
-check the workflow and publish with passing fixtures. Agents supply the
+check the workflow and optionally publish with passing fixtures. Agents supply the
 `defaults` object to `resolve_workflow` before publishing its lock. Include
 the desired defaults when resolving a new revision, even if they are unchanged.
 Download the defaults with the source and lock from the revision page.
+
+For literal-only tool arguments such as mail recipients, a direct string
+input with a default is bound to the reviewed value at publication. It cannot
+be overridden at run time. Edit the companion defaults and publish a new
+revision to change the destination, then update the trigger.
 
 The run form starts with the published defaults. Edit any value for that run
 or choose **Reset to defaults**. Unchanged defaults retain their original JSON
@@ -1616,6 +1941,45 @@ defaults file requires publishing a new revision and updating triggers to use
 it. Existing revisions and runs retain their original values.
 
 ## Schedules and webhooks
+
+Workflow source can declare several named triggers with `schedule()` and
+`webhook()`. Import the names from `orcheo`. Calls may appear anywhere at
+module scope, including after `workflow = graph.compile(...)`. For example,
+given a workflow with `owner` and `repo` inputs
+
+```python
+schedule("daily", cron="0 9 * * *", timezone="UTC",
+         inputs={"owner": "acme", "repo": "product"})
+webhook("releases", inputs={"owner": "acme"},
+        from_payload={"repo": "/repository/name"})
+```
+
+Calendar schedules also accept `dtstart`, `timezone` and an optional
+`rrule`. Trigger names must be unique. Fixed and mapped inputs cannot share
+a name. The compiler checks fixed values and input names, and the service
+checks mapped values when a delivery arrives.
+
+Open the published revision's **Triggers** tab and choose **Review activation**
+or **Review promotion**. Authorize the revision's write steps to activate or
+promote it. Publishing alone leaves live triggers on their existing revisions.
+Promotion keeps the trigger ID, URL and active or paused state. If a
+declaration is removed, manage its live trigger on the Triggers page. To
+change a trigger's kind, delete the old trigger and activate the new one.
+
+Declared webhooks accept a workspace API key with execute permission in the
+`Authorization: Bearer <key>` header. Copy the URL from the trigger list and
+configure the sender to send that header with its JSON body. The sender's key
+can also access other workspace operations allowed by its permissions. The
+run acts as the trigger owner with the stored revision approval. Revoked keys
+and keys that lose execute permission cannot deliver. Only mapped fields enter
+the workflow, so select fields carefully and keep credentials out of them.
+Declared webhooks do not support delivery conditions. Use workflow logic for
+business decisions.
+
+Existing webhooks using HMAC or a dedicated bearer secret continue to work.
+Their settings and secret rotation are available on the Triggers page.
+Agents with execute access can use `activate_trigger` and `promote_trigger`
+for declarations after reviewing the revision's write approval.
 
 A trigger runs one published revision on a calendar or legacy cron schedule or on each verified
 webhook delivery, acting as the person who created it. It stores that
@@ -1668,17 +2032,35 @@ To convert a stored cron, PATCH `{"schedule":{"migrateCron":true}}` to
 `rrule` with `create_schedule`, or `migrate_cron` with `update_trigger`.
 Legacy clients can continue to send `cron` and `timezone`.
 
-A webhook verifies each delivery with an HMAC-SHA256 signature of the body,
-as GitHub sends, or with the secret as a bearer token. The console generates
-the secret and shows it once, with the payload URL
-`https://orcheo.example.com/hooks/<trigger>`.
+An existing webhook using a dedicated secret verifies each delivery with an HMAC-SHA256 signature of the body,
+as GitHub sends, or with the secret as a bearer token. The console can't create
+one; an API client can, with `POST /triggers`. **Rotate secret** shows a new
+secret once, with the payload URL
+`https://orcheo.example.com/hooks/<trigger>`. A webhook created with **New
+trigger** takes a workspace API key instead, as declared webhooks do.
 
 A webhook takes workflow inputs from JSON pointers into each delivery, merged
 with its fixed inputs; take destinations and other consequential values from
 fixed inputs, since anyone who can make the sender emit a delivery chooses
-the mapped values. Conditions select which deliveries run. **Preview
+the mapped values. On a webhook with its own secret, conditions select which
+deliveries run; one that takes a workspace API key has none. **Preview
 delivery** shows what a sample delivery would produce without starting a run.
 Each delivery ID starts at most one run, so a sender's retries are safe.
+
+Workflow declarations can set `delivery_header="X-Delivery-ID"`. Send a
+fresh ID for each new event and reuse it for retries of that event. Without
+the header, Orcheo identifies deliveries by their body digest. Declared
+webhooks use workspace API keys with execute permission. Activate or promote
+the declaration from the workflow's Triggers tab after reviewing the revision.
+
+The console copies a named URL for declared webhooks, such as
+`https://orcheo.example.com/w/acme/hooks/homepage-mailer/forms`. Omit
+`/w/acme` for a single-workspace deployment. The URL is predictable from the
+workflow and declaration names and starts accepting deliveries only after
+activation. Promotion preserves it, and pausing blocks deliveries. Deleting
+the trigger releases the name. A later activation can reuse it, so disable
+the sender before deleting or reusing the name. The ID-based URL remains
+available for existing integrations.
 
 A trigger pauses itself, and records a `trigger.paused` event, when one of
 its runs fails or ends with an unknown outcome, when its revision can no
@@ -1705,6 +2087,9 @@ run reports `NODE_OUTPUT_LIMIT`, reduce the result size and publish a tested
 revision. The 64 KiB limit includes JSON escapes and the result envelope.
 `NODE_LIMIT` indicates an input, time, memory or computation limit; costly
 computation or traversal can reach it before the output size is known.
+The runner allows 80 million fuel units for inputs above 4,096 canonical JSON
+bytes and 20 million for smaller inputs. The time and memory limits remain
+the same for both.
 Invalid JSON results are reported as `NODE_INVALID_RESULT`; check the node's
 return value and annotation with a synthetic fixture.
 
@@ -1747,7 +2132,7 @@ Run local `orcheo` commands as in [Installation](#installation).
 
    For a patched server build, install its reviewed artifacts and profile.
 4. **Restart the API** after a new Orcheo build, migrating first, and after
-   any change to the profile file, which it reads only when it starts.
+   changes to existing profiles, which the API and worker read at startup.
    Execution stays paused. Skip the API restart only for a server build that
    leaves the profile file as it was.
 
@@ -1943,11 +2328,16 @@ worker, using the same key as remote sign-ins when those are enabled. Keep
 the key separate from the payload key and back it up securely. Restart the
 services after configuration changes.
 
-On the Workspace page, administrators can create, rotate and revoke a
-local connection secret. Values are never returned. On Connections, open the
-credentialed local connection's details to inspect its binding. Choose
-**Bind secret**, select an active workspace secret and review the impact before
-applying. Administrators can also use `secretId` in the connection configuration.
+On the Workspace page, administrators can create, rotate and remove a
+local connection secret. Removal is permanent and frees the name for reuse.
+Existing bindings to the removed ID fail until rebound to a replacement.
+Values are never returned. On Connections, open the
+credentialed local connection's details to inspect its binding. A
+**Needs secrets** badge shows how many required bindings are active.
+Choose
+**Bind secrets**, select an active workspace secret beside each required
+variable, and review the impact before applying. All changed selections are
+applied together. Administrators can also use `secretId` in the connection configuration.
 The reviewed server profile's
 `credentialEnv` names the environment variable supplied to the subprocess.
 Do not place values in connection files or profiles.
@@ -1957,7 +2347,7 @@ after starting the API with `WORKSPACE_SECRET_MIGRATION_REQUIRED`. Execution
 remains paused and the worker and Beat are stopped. Keep the new API running
 and sign in to its console as an administrator. Create the secret by entering
 the credential from your approved secret management process, then use
-**Bind secret** on the connection to replace the legacy reference. Do not
+**Bind secrets** on the connection to replace the legacy reference. Do not
 resume execution in the console during the managed upgrade.
 Do not copy environment files into the database. Review the connection dry
 run and accept its impact, refresh affected workflow policy pins, review and
@@ -1994,14 +2384,14 @@ new upgrade, use the reviewed bootstrap or helper that supports `--resume`;
 the installed helper snapshot does not update itself.
 Rotation in the console preserves the binding and policy version. Revocation
 blocks new launches and calls. The worker replaces a cached process before
-its next call after rotation. Replace a revoked binding with a new secret to
+its next call after rotation. Replace a removed binding with a new secret to
 recover. Doctor checks each profile and its connection binding separately.
 
 If the credential key is missing or mismatched, restore the original
 ORCHEO_CREDENTIAL_KEY from its secure backup and restart the API and worker.
 If the key is lost, configure a new credential key on the API and worker and
 restart them. Revoke affected remote access at the provider and reconnect
-the remote connections. For affected workspace secrets, revoke the old secrets,
+the remote connections. For affected workspace secrets, remove the old secrets,
 create replacements from the approved credential source, and bind them to their
 local connections. Review affected policy pins and publish replacements as
 described above before resuming execution. Doctor lists remote connection IDs

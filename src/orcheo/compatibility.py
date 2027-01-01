@@ -13,8 +13,7 @@ from .worker import execution_slot
 
 
 def check_candidate(service, profile_name, candidate_build):
-    """Refuse a build that this process's profiles don't make. They are the
-    ones it read when it started, so every contract test would fail."""
+    """Refuse a build that this process's loaded profile doesn't produce."""
     profile = get_profile(service.profiles, profile_name)
     if not profile:
         code = "SERVER_PROFILE_MISSING"
@@ -25,8 +24,8 @@ def check_candidate(service, profile_name, candidate_build):
     raise conflict(
         code,
         profile=profile_name,
-        hint="The API reads the profile file when it starts. Restart it after "
-        "changing the file, and take the digest from orcheo build-digest.",
+        hint="Restart the API after changing an existing profile, and take "
+        "the digest from orcheo build-digest.",
     )
 
 
@@ -60,6 +59,21 @@ def check_contract(service, binding, step, contract, *, synthetic=False):
     profile = get_profile(service.profiles, binding.get("profile"))
     if not profile:
         return False
+    if profile.get("schemaOnly"):
+        # Check the advertised contract without invoking a tool or loading secrets.
+        session = None
+        try:
+            binding_build = {**binding, "build": binding["build"]}
+            command, env = launch(profile, binding_build, testing=True,
+                                  synthetic=synthetic, development=getattr(service, "development", False))
+            session = StdioSession(command, env, profile.get("timeout", 30))
+            session.prepare({step["tool"]: step["pin"]["contractFingerprint"]})
+            return True
+        except (Diagnostic, OSError, KeyError, TypeError, ValueError):
+            return False
+        finally:
+            if session:
+                session.close()
     cases = profile.get("contractTests", {}).get(step["tool"], [])
     if (
         not cases
@@ -67,13 +81,20 @@ def check_contract(service, binding, step, contract, *, synthetic=False):
         or not any("expectError" in case for case in cases)
     ):
         return False
+    development = getattr(service, "development", False)
+    if development and not (profile.get("offlineTestCommand") or profile.get("testCommand")):
+        # Contract cases can write. Require a disposable command when there is
+        # no sandbox to constrain the production server.
+        return False
     session = None
     try:
-        command, env = launch(profile, binding, testing=True, synthetic=synthetic)
+        command, env = launch(profile, binding, testing=True, synthetic=synthetic,
+                              development=development)
         session = StdioSession(command, env, profile.get("timeout", 30))
         expected = {step["tool"]: step["pin"]["contractFingerprint"]}
         session.prepare(expected)
-        verify_production_tools(profile, binding, session.schemas, synthetic=synthetic)
+        verify_production_tools(profile, binding, session.schemas, synthetic=synthetic,
+                                development=development)
         for case in cases:
             args = case["args"]
             check_arguments(contract, args, "contract")
@@ -119,6 +140,12 @@ def check_context(service, conn, state):
             row["id"]: row["record"]
             for row in rows("SELECT id,record FROM connections WHERE workspace_id=%s")
         },
+        "removedConnections": {
+            row["id"] for row in rows(
+                "SELECT DISTINCT record->>'connection' AS id FROM audit "
+                "WHERE workspace_id=%s AND record->>'action'='connection-remove'"
+            )
+        },
         "revisions": {
             (row["recipe"], row["id"])
             for row in rows("SELECT recipe,id FROM revisions WHERE workspace_id=%s")
@@ -152,7 +179,8 @@ def runtime_check(
         service.authorize(conn, token, "administer")
     if candidate_build is not None:
         check_candidate(service, profile_name, candidate_build)
-    with execution_slot(storage, synthetic=synthetic):
+    development = getattr(service, "development", False)
+    with execution_slot(storage, synthetic=synthetic, development=development):
         with storage.transaction() as (conn, state, _):
             actor = service.authorize(conn, token, "administer")
             if not state["paused"]:
@@ -216,7 +244,8 @@ def runtime_check(
         for record in records:
             steps = flat_steps(record["lock"]["plan"])
             if any(
-                bindings.get(step["pin"]["connectionId"], {}).get("removed")
+                step["pin"]["connectionId"] in baseline["removedConnections"]
+                or bindings.get(step["pin"]["connectionId"], {}).get("removed")
                 for step in steps.values()
             ):
                 # It can never run again, so it says nothing about this runtime.
@@ -274,13 +303,13 @@ def runtime_check(
                     keys.append(key)
                     if key not in contract_results:
                         if name == bundled.NAME:
-                            problem = bundled.probe(synthetic=synthetic)
+                            problem = bundled.probe(synthetic=synthetic, development=development)
                             if problem != "BROWSER_SANDBOX_UNAVAILABLE":
                                 browser = problem
                             contract_results[key] = browser is None
                         else:
                             contract_results[key] = bundled.probe_server(
-                                binding, storage, synthetic=synthetic
+                                binding, storage, synthetic=synthetic, development=development
                             )
                     continue
                 key = service.contract_key(binding, step)
@@ -293,22 +322,23 @@ def runtime_check(
             if not valid:
                 blocked.append(record["revision"])
                 continue
-            try:
-                results = asyncio.run(
-                    test_fixtures(
-                        record["lock"]["plan"],
-                        record["lock"]["manifests"],
-                        record["fixtures"],
+            passed = True
+            if record["fixtures"]:
+                try:
+                    results = asyncio.run(
+                        test_fixtures(
+                            record["lock"]["plan"],
+                            record["lock"]["manifests"],
+                            record["fixtures"],
+                        )
                     )
-                )
-                passed = bool(results) and all(item["ok"] for item in results)
-            except Diagnostic as exc:
-                # A busy host says nothing about the fixtures, so the check
-                # fails and the evidence already recorded stands.
-                if exc.data["code"] == "SERVICE_BUSY":
-                    raise
-                passed = False
-            fixture_results[service.evidence_key(record, builds)] = passed
+                    passed = bool(results) and all(item["ok"] for item in results)
+                except Diagnostic as exc:
+                    # A busy host leaves previously recorded evidence intact.
+                    if exc.data["code"] == "SERVICE_BUSY":
+                        raise
+                    passed = False
+                fixture_results[service.evidence_key(record, builds)] = passed
             if not passed or not all(contract_results[key] for key in keys):
                 blocked.append(record["revision"])
         with storage.transaction(write=True) as (conn, state, _):

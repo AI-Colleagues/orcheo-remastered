@@ -18,7 +18,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import ipaddress
 import os
 import re
 import secrets
@@ -36,6 +35,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from .core import Diagnostic, conflict
+from .public_url import is_loopback, public_origin
 from .service import PERMISSIONS, MCPToken, token_hash
 
 CODE_SECONDS = 15 * 60
@@ -118,33 +118,6 @@ def challenge_hash(challenge, code):
     # Binding the code to its challenge keeps equal codes from matching
     # across challenges.
     return digest(f"{challenge}:{code}")
-
-
-def is_loopback(host):
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host.strip("[]")).is_loopback
-    except ValueError:
-        return False
-
-
-def public_origin(url):
-    """Validate the origin the API is reached at. Plain HTTP is loopback only."""
-    parts = urlsplit(url)
-    if (
-        parts.scheme not in ("http", "https")
-        or not parts.hostname
-        or parts.path not in ("", "/")
-        or parts.query
-        or parts.fragment
-        or parts.username
-        or parts.password
-    ):
-        raise ValueError("ORCHEO_PUBLIC_URL must be an origin such as https://host")
-    if parts.scheme == "http" and not is_loopback(parts.hostname):
-        raise ValueError("ORCHEO_PUBLIC_URL must use https unless it is loopback")
-    return f"{parts.scheme}://{parts.netloc}".lower()
 
 
 class RateLimited(Exception):
@@ -378,25 +351,29 @@ class Auth:
         trust_forwarded=False,
         domains=(),
         console_lifetime=CONSOLE_SESSION_DAYS * 86400,
+        base_path="",
+        provisional=False,
     ):
         self.service = service
         self.domains = frozenset(domains)
         self.console_lifetime = console_lifetime
         self.workspace = service.workspace
-        self.origin = public_origin(origin)
-        self.resource = self.origin + MCP_PATH
+        self.origin = public_origin(origin, provisional=provisional)
+        self.issuer = self.origin + base_path
+        self.base_path = base_path
+        self.resource = self.issuer + MCP_PATH
         self.mailer = mailer
         self.trust_forwarded = trust_forwarded
         self.limits = RateLimiter()
 
     @classmethod
-    def from_env(cls, service, host, port, environ=os.environ):
+    def from_env(cls, service, host, port, environ=os.environ, *, base_path=""):
         default = (
             f"http://{'localhost' if host in ('127.0.0.1', '::1') else host}:{port}"
         )
         url = environ.get("ORCHEO_PUBLIC_URL", default)
         try:
-            public_origin(url)
+            public_origin(url, provisional="ORCHEO_PUBLIC_URL" not in environ and port == 0)
         except ValueError as exc:
             raise invalid_setting("ORCHEO_PUBLIC_URL", str(exc)) from None
         return cls(
@@ -408,6 +385,8 @@ class Auth:
             console_lifetime=console_session_seconds(
                 environ.get("ORCHEO_CONSOLE_SESSION_DAYS")
             ),
+            base_path=base_path,
+            provisional="ORCHEO_PUBLIC_URL" not in environ and port == 0,
         )
 
     def domain_allowed(self, email):
@@ -544,7 +523,10 @@ class Auth:
                 OR split_part(email, '@', 2) = ANY(%s::text[]))
               AND EXISTS (SELECT 1 FROM grants g WHERE g.workspace_id=auth_sessions.workspace_id
                 AND g.actor=auth_sessions.actor
-                AND (g.email=auth_sessions.email OR g.token_hash=auth_sessions.token_hash))
+                AND (g.email=auth_sessions.email OR EXISTS (
+                    SELECT 1 FROM api_keys k WHERE k.workspace_id=g.workspace_id
+                      AND k.actor=g.actor AND k.token_hash=auth_sessions.token_hash
+                      AND k.revoked IS NULL)))
               AND epoch=(SELECT head->>'epoch' FROM workspaces WHERE workspace_id=%s)
             RETURNING id, COALESCE(access_scopes, scopes) AS scopes,
                 GREATEST(0, CEIL(EXTRACT(EPOCH FROM access_expires - clock_timestamp())))::int
@@ -585,7 +567,10 @@ class Auth:
                       AND s.epoch=w.head->>'epoch'
                       AND s.access_hash=%s AND s.refresh_hash=%s
                       AND EXISTS (SELECT 1 FROM grants g WHERE g.workspace_id=s.workspace_id
-                        AND g.actor=s.actor AND (g.email=s.email OR g.token_hash=s.token_hash))
+                        AND g.actor=s.actor AND (g.email=s.email OR EXISTS (
+                            SELECT 1 FROM api_keys k WHERE k.workspace_id=g.workspace_id
+                              AND k.actor=g.actor AND k.token_hash=s.token_hash
+                              AND k.revoked IS NULL)))
                       AND (s.email IS NULL OR %s::text[] IS NULL
                         OR split_part(s.email, '@', 2) = ANY(%s::text[]))
                     """,
@@ -915,7 +900,7 @@ class Auth:
         return {
             "redirect": with_query(
                 record["redirectUri"],
-                {"code": code, **self.state(record), "iss": self.origin},
+                {"code": code, **self.state(record), "iss": self.issuer},
             )
         }
 
@@ -980,7 +965,7 @@ class Auth:
     def protected_resource(self):
         return {
             "resource": self.resource,
-            "authorization_servers": [self.origin],
+            "authorization_servers": [self.issuer],
             "scopes_supported": list(SCOPES),
             "bearer_methods_supported": ["header"],
             "resource_name": f"Orcheo workspace {self.workspace}",
@@ -988,11 +973,11 @@ class Auth:
 
     def authorization_server(self):
         return {
-            "issuer": self.origin,
-            "authorization_endpoint": self.origin + "/oauth/authorize",
-            "token_endpoint": self.origin + "/oauth/token",
-            "registration_endpoint": self.origin + "/oauth/register",
-            "revocation_endpoint": self.origin + "/oauth/revoke",
+            "issuer": self.issuer,
+            "authorization_endpoint": self.issuer + "/oauth/authorize",
+            "token_endpoint": self.issuer + "/oauth/token",
+            "registration_endpoint": self.issuer + "/oauth/register",
+            "revocation_endpoint": self.issuer + "/oauth/revoke",
             "scopes_supported": list(SCOPES),
             "response_types_supported": ["code"],
             "response_modes_supported": ["query"],
@@ -1004,7 +989,8 @@ class Auth:
         }
 
     def challenge_header(self, error=None):
-        value = f'Bearer resource_metadata="{self.origin}/.well-known/oauth-protected-resource{MCP_PATH}"'
+        value = (f'Bearer resource_metadata="{self.origin}/.well-known/'
+                 f'oauth-protected-resource{self.base_path}{MCP_PATH}"')
         if error:
             value += f', error="{error}"'
         return value
@@ -1153,7 +1139,7 @@ class Auth:
                 values = {
                     "error": error,
                     "error_description": description,
-                    "iss": self.origin,
+                    "iss": self.issuer,
                 }
                 if params.get("state") is not None:
                     values["state"] = params["state"]
@@ -1218,7 +1204,7 @@ class Auth:
                     REQUEST_SECONDS,
                 ),
             )
-        return f"{self.origin}{CONSENT_PATH}?{urlencode({'request': request_id})}", None
+        return f"{self.issuer}{CONSENT_PATH}?{urlencode({'request': request_id})}", None
 
     def authenticate_client(self, conn, form, authorization):
         client_id, secret = form.get("client_id"), form.get("client_secret")

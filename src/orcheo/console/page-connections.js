@@ -46,13 +46,14 @@ export function mount(root, ctx) {
       actions: [
         button("Refresh", { size: "sm", iconName: "refresh", onClick: () => load() }),
         admin ? button("Connect Stalwart", { size: "sm", onClick: () => openStalwart() }) : null,
+        admin ? button("Add local server", { size: "sm", onClick: () => openLocalAdder() }) : null,
         admin ? button("Add remote server", { size: "sm", kind: "primary", iconName: "connections", onClick: () => openAdder() }) : null,
       ],
     }),
     callout(
       "info",
       null,
-      h("p", null, "Remote servers are added and signed in to here; a tool is a write unless the server marks it read-only. Local servers are set up from a reviewed file with ", h("code", null, "orcheo connections apply"), ". Administrators can bind workspace secrets to credentialed local connections here. A change that blocks published revisions needs its impact accepted."),
+      h("p", null, "Remote servers are added and signed in to here; a tool is a write unless the server marks it read-only. Local servers are registered on the host. Administrators can bind workspace secrets to credentialed local connections here. A change that blocks published revisions needs its impact accepted."),
     ),
     adder,
     body,
@@ -69,12 +70,11 @@ export function mount(root, ctx) {
         body,
         connections.length
           ? [
-              builtin.length ? h("h2", { class: "section-title" }, "Built into Orcheo") : null,
+              builtin.length || local.length ? h("h2", { class: "section-title" }, "Local servers") : null,
               builtin.length ? h("div", { class: "connection-grid" }, builtin.map((c) => localCard(c))) : null,
+              local.length ? h("div", { class: "connection-grid" }, local.map((c) => localCard(c))) : null,
               remote.length ? h("h2", { class: "section-title" }, "Remote servers") : null,
               remote.length ? h("div", { class: "connection-grid" }, remote.map((c) => remoteCard(c))) : null,
-              local.length ? h("h2", { class: "section-title" }, "Local servers") : null,
-              local.length ? h("div", { class: "connection-grid" }, local.map((c) => localCard(c))) : null,
             ]
           : card({ body: emptyState({ icon: "connections", title: "No connections yet", body: admin ? "Add a remote server, or apply reviewed local connections on the host." : "An administrator adds connections." }) }),
       );
@@ -103,6 +103,36 @@ export function mount(root, ctx) {
       actions: button("Cancel", { size: "sm", onClick: () => replace(adder) }),
       body: [field("Stalwart URL", issuer), submit, status],
     }));
+    adder.scrollIntoView({ block: "nearest" });
+  }
+
+  function openLocalAdder() {
+    const name = h("input", { class: "input mono", placeholder: "myserver" });
+    const executable = h("input", { class: "input mono", placeholder: "/opt/myserver/bin/server" });
+    const argumentsInput = h("textarea", { class: "input mono", rows: 3, placeholder: "One argument per line" });
+    const preview = h("div", { "aria-live": "polite" });
+    const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
+    function updatePreview() {
+      const packageName = name.value.trim();
+      const path = executable.value.trim();
+      if (!/^[a-z][a-z0-9_-]*$/.test(packageName) || !path.startsWith("/")) {
+        replace(preview, h("p", { class: "hint" }, "Enter a package name and an absolute executable path."));
+        return;
+      }
+      const argv = argumentsInput.value.split("\n").filter((part) => part.length);
+      const command = ["orcheo servers add", packageName, "--", quote(path), ...argv.map(quote)].join(" ");
+      replace(preview, h("code", null, command), copyButton(command, "Copy host command"));
+    }
+    for (const input of [name, executable, argumentsInput]) input.addEventListener("input", updatePreview);
+    replace(adder, card({
+      title: "Add a local server",
+      subtitle: "Run the command on the Orcheo host to discover and review tools. The host command requires an administrator grant and access to the profile file.",
+      actions: button("Cancel", { size: "sm", onClick: () => replace(adder) }),
+      body: [field("Package name", name), field("Executable path", executable),
+        field("Arguments", argumentsInput), preview,
+        h("p", { class: "hint" }, "Use the host CLI options for network access, credentials or additional artifacts. Refresh this page after registration.")],
+    }));
+    updatePreview();
     adder.scrollIntoView({ block: "nearest" });
   }
 
@@ -176,14 +206,20 @@ export function mount(root, ctx) {
     const tools = h("div", { class: "connection-panel" });
     const allowed = connection.allowedTools ?? [];
     const links = allowed.map((tool) => h("a", { class: "plain-link", href: href.tool(tool) }, h("code", null, tool)));
+    const secretStatus = connection.secretBindingStatus;
+    const needsSecrets = secretStatus && secretStatus.bound < secretStatus.required;
     return connectionCard(connection, {
       provider: `${connection.kind === "builtin" ? "Built in" : "Local"} · ${connection.package}`,
       count: allowed.length,
       expanded,
+      secretStatus,
       details: kv([
         ["Connection ID", idValue(connection.id, { full: true })],
         ["Policy version", idValue(connection.policyVersion, { full: true })],
-        ...(admin && connection.secretBindable ? [
+        ...(admin && connection.secretRequirements ? connection.secretRequirements.map((item) => [
+          item.env + (item.required ? "" : " (optional)"),
+          item.secretId ? idValue(item.secretId, { full: true }) : "Not bound",
+        ]) : admin && connection.secretBindable ? [
           ["Workspace secret", connection.secretId
             ? idValue(connection.secretId, { full: true })
             : connection.secretMigrationRequired ? "Legacy binding needs replacement" : "Not bound"],
@@ -191,51 +227,71 @@ export function mount(root, ctx) {
         ["Allowed tools", links.length ? links : "None"],
         ["Restrictions", policySummary(connection.policy)],
       ]),
-      actions: [admin && connection.secretBindable ? button("Bind secret", { size: "sm", onClick: () => bindSecret(connection) }) : null,
+      actions: [admin && connection.secretBindable ? button("Bind secrets", {
+        size: "sm", kind: needsSecrets ? "primary" : "default", onClick: () => bindSecrets(connection),
+      }) : null,
         button("Tools", { size: "sm", onClick: () => replace(tools,
         links.length ? h("ul", null, allowed.map((tool) => h("li", null, h("a", { href: href.tool(tool) }, h("code", null, tool)))))
           : h("p", { class: "hint" }, "No tools listed.")) })],
-      more: admin && connection.kind !== "builtin" ? [["Remove", () => remove(connection), "danger"]] : [],
+      more: [],
       after: tools,
     });
   }
 
-  async function bindSecret(connection) {
+  async function bindSecrets(connection) {
     try {
       const { secrets } = await api.secrets({ signal: ctx.signal });
       if (!ctx.alive()) return;
       const active = secrets.filter((secret) => !secret.revoked);
-      if (!active.length) {
-        await confirmDialog({
-          title: "No active workspace secrets",
-          body: h("p", null, "Create a secret on the Workspace page, then return to this connection."),
-          confirmLabel: "Close",
-        });
-        return;
-      }
-      const select = h("select", { class: "input", id: uid("workspace-secret") },
-        h("option", { value: "" }, "Select a secret"),
-        active.map((secret) => h("option", { value: secret.id }, secret.name + " · " + secret.id)));
-      select.value = active.some((secret) => secret.id === connection.secretId) ? connection.secretId : "";
-      const chosen = await confirmDialog({
-        title: `Bind a secret to ${connection.alias}`,
-        body: field("Workspace secret", select, "Only the secret ID is used. Values stay in the workspace secret store."),
-        confirmLabel: "Review binding",
+      const requirements = connection.secretRequirements ?? [
+        { env: null, description: "Connection credential", secretId: connection.secretId },
+      ];
+      const rows = requirements.map((requirement) => {
+        const label = requirement.env || "Connection secret";
+        const select = h("select", { class: "input", id: uid("workspace-secret"),
+          "aria-label": "Workspace secret for " + label, disabled: !active.length },
+          h("option", { value: "", disabled: true }, "Select a workspace secret"),
+          active.map((secret) => h("option", { value: secret.id }, secret.name + " · " + secret.id)));
+        select.value = active.some((secret) => secret.id === requirement.secretId) ? requirement.secretId : "";
+        return { requirement, select, row: h("tr", null,
+          h("th", { scope: "row" }, h("span", { class: "mono" }, label),
+            requirement.description ? h("p", { class: "hint" }, requirement.description) : null,
+            requirement.env && !requirement.required ? h("p", { class: "hint" }, "Optional") : null),
+          h("td", null, select)) };
       });
-      if (!chosen || !select.value || select.value === connection.secretId && !connection.secretMigrationRequired) return;
-      const secretId = select.value;
-      const preview = await api.bindConnectionSecret(connection.id, { secretId, dryRun: true }, { signal: ctx.signal });
+      const chosen = await confirmDialog({
+        title: "Bind secrets to " + connection.alias,
+        wide: true,
+        body: [
+          h("p", { class: "hint" }, active.length
+            ? "Choose a workspace secret for each variable. Values remain in the workspace secret store."
+            : "Create a secret on the Workspace page to make it available here."),
+          h("table", { class: "secret-bindings" },
+            h("thead", null, h("tr", null, h("th", { scope: "col" }, "Required secrets"),
+              h("th", { scope: "col" }, "Workspace secrets"))),
+            h("tbody", null, rows.map((row) => row.row))),
+        ],
+        confirmLabel: "Review bindings",
+      });
+      if (!chosen) return;
+      const changed = rows.filter(({ requirement, select }) => select.value &&
+        (select.value !== requirement.secretId || connection.secretMigrationRequired));
+      if (!changed.length) return;
+      const binding = connection.secretRequirements
+        ? { bindings: Object.fromEntries(changed.map(({ requirement, select }) => [requirement.env, select.value])) }
+        : { secretId: changed[0].select.value };
+      const preview = await api.bindConnectionSecret(connection.id, { ...binding, dryRun: true }, { signal: ctx.signal });
       const accepted = await confirmDialog({
-        title: `Apply the binding to ${connection.alias}?`,
+        title: "Apply bindings to " + connection.alias + "?",
         body: preview.blocked.length
           ? impactBody(preview.blocked, "These revisions need refreshed policy pins before they can run.")
           : h("p", null, "No published revisions are blocked by this change."),
-        confirmLabel: "Apply binding",
+        confirmLabel: "Apply bindings",
         tone: preview.blocked.length ? "danger" : "primary",
       });
       if (!accepted) return;
-      await api.bindConnectionSecret(connection.id, { secretId, acceptImpact: preview.impactDigest }, { signal: ctx.signal });
-      toast("Secret binding updated", "success");
+      await api.bindConnectionSecret(connection.id, { ...binding, acceptImpact: preview.impactDigest }, { signal: ctx.signal });
+      toast("Secret bindings updated", "success");
       load();
     } catch (error) {
       if (ctx.alive()) toast(error.code, "danger");
@@ -419,7 +475,7 @@ export function mount(root, ctx) {
         body: h(
           "div",
           null,
-          h("p", null, `This can't be undone. Its alias and package name become free${remote ? ", and any sign-in or access token is deleted" : ""}.`),
+          h("p", null, `This can't be undone. The connection record is deleted. Its alias and package name become free${remote ? ", and any sign-in or access token is deleted" : ""}.`),
           preview.blocked.length
             ? impactBody(preview.blocked, "Existing workflows stop working: these published revisions can never run again. Publish a new revision against another connection to run them. Run history stays.")
             : h("p", null, "No published revision uses it."),
@@ -431,7 +487,6 @@ export function mount(root, ctx) {
                 h("ul", null, preview.triggers.map((item) => h("li", null, `${item.kind} trigger on `, h("code", null, `${item.recipe}@${item.revision.slice(0, 8)}`)))),
               )
             : null,
-          remote ? null : h("p", null, "Then delete its entry from the connections file, or the next ", h("code", null, "orcheo connections apply"), " is refused."),
         ),
         confirmLabel: "Remove",
         tone: "danger",
@@ -625,7 +680,7 @@ async function callback(root, ctx) {
 
 // All connection types share the same summary and disclosure. Actions stay
 // outside the details so a collapsed card remains useful.
-function connectionCard(connection, { provider, count, expanded, details, actions, more, after }) {
+function connectionCard(connection, { provider, count, expanded, details, actions, more, after, secretStatus }) {
   const detailsId = uid("connection-details");
   const panel = h("div", { id: detailsId, class: "connection-details", hidden: !expanded.has(connection.id) }, details);
   const disclosure = h("button", {
@@ -682,6 +737,11 @@ function connectionCard(connection, { provider, count, expanded, details, action
         h("p", { class: "card-subtitle" }, provider)),
       h("div", { class: "connection-status" },
         badge(connection.enabled ? "enabled" : "disabled", connection.enabled ? "success" : "danger"),
+        secretStatus?.bound < secretStatus?.required ? badge(
+          "Needs secrets · " + secretStatus.bound + "/" + secretStatus.required,
+          "warning",
+          "Required workspace secrets bound"
+        ) : null,
         connection.signIn === "required" ? badge("sign-in required", "warning") : null,
         mailbox?.pending || connection.mailboxPending ? badge("mailbox pending", "warning") : null)),
     mailbox?.email ? h("p", { class: "connection-mailbox" }, "Mailbox: ", mailbox.email) : null,

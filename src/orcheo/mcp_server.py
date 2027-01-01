@@ -180,13 +180,14 @@ connection that list_connections shows for that alias, never from the lock
 under test."""
 
 HINTS = {
+    "WORKSPACE_UNAVAILABLE": "Ask an administrator to check the API service and database, then retry.",
     "WORKSPACE_SECRET_UNAVAILABLE": "Ask an administrator to check the workspace secret binding.",
     "WORKSPACE_SECRET_MIGRATION_REQUIRED": "An administrator must migrate the local connection to a workspace secret.",
 
     "WORKFLOW_NOT_FOUND": "Use list_workflows to find the workflow in this workspace.",
-    "WORKFLOW_DELETED": "The history remains readable. Publish under a new name to run a replacement.",
+    "WORKFLOW_DELETED": "This revision is no longer current. Publish with base new to reuse a deleted name.",
     "WORKFLOW_DELETE_CONFIRMATION": "Preview deletion and confirm the associated triggers first.",
-    "WORKFLOW_DELETE_CHANGED": "Preview deletion again and review the current triggers.",
+    "WORKFLOW_DELETE_CHANGED": "Preview deletion again and review the current workflow records and triggers.",
     "WORKFLOW_TRIGGERS_ACTIVE": "Pause or delete the workflow's active triggers before deleting it.",
     "WORKFLOW_RUNS_ACTIVE": "Wait for or cancel queued and running runs before deleting the workflow.",
     "WORKFLOW_IN_USE": "Wait for active work to finish or ask the workflow owner for help before deleting it.",
@@ -210,6 +211,7 @@ HINTS = {
     "BROWSER_NOT_INSTALLED": "Ask the operator to run orcheo browser install on the service host, then run again.",
     "BROWSER_START_FAILED": "Chromium can't be started on the service host. Ask the operator to run orcheo doctor there and fix what it says of the browser, then run again.",
     "BUILTIN_CONNECTION": "This connection ships with Orcheo and can't be removed or renamed.",
+    "LOCAL_CONNECTION_HOST_MANAGED": "Ask a host administrator to remove the local server with orcheo servers remove.",
     "CONNECTION_REMOVED": "A connection this revision uses was removed, for good. Resolve again with refresh_steps against a current connection from list_connections, then review and publish a new revision.",
     "MAIL_APPROVAL_INVALID": "Preview the exact mailbox request and review its recipients again.",
     "MAIL_REQUEST_CONFLICT": "Retry with the original arguments or use a new key for a new request.",
@@ -538,8 +540,8 @@ def preview_workflow(server, args, cancelled):
     "Test workflow",
     None,
     "Run fixtures against a workflow offline. No servers start and no live calls "
-    "occur. Publishing requires every fixture to pass, at least one successful "
-    "fixture, and successful fixtures that together reach every write step.\n\n"
+    "occur. Publication can omit fixtures. If supplied, every fixture must pass, "
+    "at least one must succeed, and successful fixtures must reach every write step.\n\n"
     + FIXTURE_GUIDE,
     {"source": SOURCE, "fixtures": FIXTURES, "lock": LOCK, "defaults": INPUTS},
     ["source", "fixtures"],
@@ -568,8 +570,8 @@ def workspace_status(server, args, cancelled):
     "List workflows",
     "read",
     "List the workspace's workflows with their head revision, revision count, "
-    "step count, write steps and most recent run. Deleted workflows are hidden "
-    "unless include_deleted is true.",
+    "step count, write steps and most recent run. Deleted workflows are removed. "
+    "The legacy include_deleted option has no effect.",
     {"include_deleted": {"type": "boolean"}},
 )
 def list_workflows(server, args, cancelled):
@@ -581,9 +583,9 @@ def list_workflows(server, args, cancelled):
     "delete_workflow",
     "Delete workflow",
     "publish",
-    "Delete a workflow and its associated triggers. Preview first, review the "
-    "trigger count with the user, then supply the confirmation. Finish or cancel "
-    "queued and running runs first. History remains readable.",
+    "Permanently delete a workflow, its revisions, runs and associated triggers. "
+    "Preview first, review the counts with the user, then supply the confirmation. "
+    "Finish or cancel queued and running runs first. The audit entry remains.",
     {"recipe": RECIPE, "preview": {"type": "boolean"}, "confirmation": {"type": "string"}},
     ["recipe"],
     changes(destructive=True, idempotent=False),
@@ -1077,8 +1079,9 @@ def resolve_workflow(server, args, cancelled):
     "Publish revision",
     "publish",
     "Publish the workflow as a new immutable revision. The server recompiles it, "
-    "checks that base is still the head, verifies the lock's pins and runs "
-    "every fixture. When pins are added or changed, as for every new workflow, "
+    "checks that base is still the head and verifies the lock's pins. If supplied, "
+    "every fixture must pass, with a successful run and coverage of all write steps. "
+    "When pins are added or changed, as for every new workflow, "
     "pass the plan digest you reviewed from resolve_workflow as "
     "accept_plan_digest. Returns the revision, plan digest, write set and the "
     "published lock's handle.",
@@ -1086,14 +1089,14 @@ def resolve_workflow(server, args, cancelled):
         "source": SOURCE,
         "base": BASE,
         "lock": LOCK,
-        "fixtures": FIXTURES,
+        "fixtures": {key: value for key, value in FIXTURES.items() if key != "minProperties"},
         "accept_plan_digest": {
             "type": "string",
             "pattern": "^[0-9a-f]{64}$",
             "description": "The reviewed plan digest from resolve_workflow.",
         },
     },
-    ["source", "base", "lock", "fixtures"],
+    ["source", "base", "lock"],
     changes(destructive=False, idempotent=False),
 )
 def publish_workflow(server, args, cancelled):
@@ -1107,7 +1110,7 @@ def publish_workflow(server, args, cancelled):
             "base": args["base"],
             "lock": lock,
             "accepted": args.get("accept_plan_digest"),
-            "fixtures": args["fixtures"],
+            "fixtures": args.get("fixtures", {}),
             "planDigest": compiled.digest,
         },
     )
@@ -1256,6 +1259,49 @@ def list_triggers(server, args, cancelled):
 
 
 @tool(
+    "activate_trigger",
+    "Activate declared trigger",
+    "execute",
+    "Activate a named schedule or webhook from a published revision. Review the "
+    "declaration and the revision's write steps first. Pass the approval from "
+    "preview_revision when the revision writes. The trigger runs as you.",
+    {
+        "recipe": RECIPE,
+        "revision": REVISION,
+        "declaration": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+        "approval": APPROVAL,
+    },
+    ["recipe", "revision", "declaration"],
+    changes(destructive=True, idempotent=False),
+)
+def activate_trigger(server, args, cancelled):
+    return server.api("POST", "/triggers", args)
+
+
+@tool(
+    "promote_trigger",
+    "Promote declared trigger",
+    "execute",
+    "Move a declared trigger to the named revision with its reviewed write "
+    "approval. Pass the trigger's current revision as expected_revision. "
+    "The trigger keeps its active or paused state and becomes yours.",
+    {
+        "trigger_id": TRIGGER,
+        "revision": REVISION,
+        "expected_revision": REVISION,
+        "approval": APPROVAL,
+    },
+    ["trigger_id", "revision", "expected_revision"],
+    changes(destructive=True, idempotent=False),
+)
+def promote_trigger(server, args, cancelled):
+    body = {"revision": args["revision"], "expectedRevision": args["expected_revision"]}
+    if "approval" in args:
+        body["approval"] = args["approval"]
+    return server.api("POST", f"/triggers/{segment(args['trigger_id'])}/promote", body)
+
+
+@tool(
     "create_schedule",
     "Create schedule",
     "execute",
@@ -1265,7 +1311,7 @@ def list_triggers(server, args, cancelled):
     "never moves the schedule. A firing is skipped while the previous run "
     "is unfinished or execution is paused, and missed firings are never "
     "made up. The schedule pauses itself when a run fails or ends unknown. "
-    "Webhooks are created in the console, which shows their secret.",
+    "Use activate_trigger for a schedule declared in workflow source.",
     {
         "recipe": RECIPE,
         "revision": REVISION,

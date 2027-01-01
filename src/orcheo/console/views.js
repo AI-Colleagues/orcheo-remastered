@@ -20,6 +20,21 @@ import {
 
 const enc = encodeURIComponent;
 
+// The standard delivery header is implicit in the review. Keep the stored
+// declaration intact for compilation, activation and promotion.
+export function triggerReview(declaration) {
+  if (!declaration || declaration.kind !== "webhook") return declaration ?? {};
+  const review = { ...declaration };
+  if (typeof review.delivery_header === "string" && review.delivery_header.toLowerCase() === "x-delivery-id") {
+    delete review.delivery_header;
+  }
+  return review;
+}
+
+export function triggerReviews(declarations) {
+  return Object.fromEntries(Object.entries(declarations ?? {}).map(([name, declaration]) => [name, triggerReview(declaration)]));
+}
+
 export const href = {
   recipe: (recipe) => `#/workflows/${enc(recipe)}`,
   revision: (recipe, revision, tab) => `#/workflows/${enc(recipe)}/revisions/${enc(revision)}${tab ? `?tab=${enc(tab)}` : ""}`,

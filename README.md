@@ -42,6 +42,15 @@ Use `orcheo <command> --help` for options. Exit codes are 0 for success, 1
 for an operational failure, 2 for invalid input or a failed fixture assertion
 and 3 for an access or version conflict.
 
+## Local development
+
+Run `uv run --locked scripts/dev.py` to configure a development workspace
+interactively on first use, watch the package, restart services and refresh
+open console tabs. See the
+[development launcher guide](deploy/README.md#local-development-launcher)
+for setup and process options. The launcher reads a private `.env` in the
+repository root when present and enables shared workspaces by default.
+
 ## Who uses what
 
 People publish workflows, run them and manage triggers and users in the web
@@ -73,8 +82,8 @@ Every workspace includes a `browser` server for reading public web pages. Run
 Both browser tools require revision-specific write approval because requests
 can carry run data to public hosts.
 
-Every workspace also includes `filesystem` and `inference` under **Built into
-Orcheo**. Filesystem writes approved text files to a private workspace export
+Every workspace also includes `filesystem` and `inference` under **Local servers**.
+Filesystem writes approved text files to a private workspace export
 directory. Inference provides classification and structured extraction through
 OpenAI. An administrator must [bind a workspace secret](deploy/inference.md)
 before inference calls can run. Both servers require revision-specific write
@@ -82,9 +91,9 @@ approval.
 
 ## Web console
 
-The API serves an operations console at <http://127.0.0.1:8745/ui/>. Sign in
+The API serves an operations console at <http://127.0.0.1:5230/ui/>. Sign in
 with a 6-digit code emailed to the address on your grant, or with an access
-token. An administrator adds people and creates tokens on the Workspace page.
+token. An administrator manages users, service accounts and API keys on the Workspace page.
 The first administrator's address is added on the host:
 
 ```sh
@@ -109,11 +118,11 @@ tools, so an agent can work without the CLI. Agents connect in one of two
 ways.
 
 **Over HTTP with OAuth.** The API serves MCP at `/mcp`, for example
-<http://127.0.0.1:8745/mcp>. Add that URL to an MCP client that supports
+<http://127.0.0.1:5230/mcp>. Add that URL to an MCP client that supports
 OAuth, such as Claude Code:
 
 ```sh
-claude mcp add --transport http orcheo http://127.0.0.1:8745/mcp
+claude mcp add --transport http orcheo http://127.0.0.1:5230/mcp
 ```
 
 The client registers itself and opens the console in a browser. There you
@@ -132,7 +141,7 @@ that the client starts. Register it, for example in a project's `.mcp.json`:
       "command": "uv",
       "args": ["run", "--directory", "/path/to/orcheo", "orcheo", "mcp"],
       "env": {
-        "ORCHEO_URL": "http://127.0.0.1:8745",
+        "ORCHEO_URL": "http://127.0.0.1:5230",
         "ORCHEO_TOKEN": "${ORCHEO_AGENT_TOKEN}"
       }
     }
@@ -153,7 +162,7 @@ checks every call:
 | Any grant | `workspace_status` |
 | read | `list_workflows`, `list_revisions`, `get_revision`, `preview_revision`, `list_runs`, `get_run`, `list_connections`, `list_connection_tools`, `list_reminders`, `get_reminder`, `list_due_reminders`, `list_mail_arrivals`, `list_scheduled_emails` |
 | publish | `resolve_workflow`, `publish_workflow`, `delete_workflow` |
-| execute | `new_request_key`, `submit_run`, `cancel_run` |
+| execute | `new_request_key`, `submit_run`, `cancel_run`, `activate_trigger`, `promote_trigger`, `create_schedule`, `update_trigger`, `delete_trigger` |
 | read and execute | `create_reminder`, `update_reminder`, `cancel_reminder` |
 | read | Enabled Stalwart mailbox reads |
 | read and execute | Enabled Stalwart mailbox writes, `cancel_scheduled_email` |
@@ -176,6 +185,9 @@ request format and recovery guidance.
 
 Read the `orcheo://dialect` MCP resource for the workflow language, graph rules
 and runnable examples. It is available without workspace permissions.
+The resource also describes named `schedule()` and `webhook()` declarations.
+Use `activate_trigger` or `promote_trigger` with the reviewed revision's
+approval to activate or move a live trigger.
 
 Tools take workflow source and fixtures as arguments and never read or write
 files. A lock comes back as a handle such as `lock_3f2a9c0d1e4b5a67`, which

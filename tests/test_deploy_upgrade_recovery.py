@@ -23,7 +23,8 @@ def upgrade(tmp_path, monkeypatch):
     for key, value in {"ROOT": root, "RELEASES": tmp_path, "UPGRADE_JOURNAL": journal_path}.items():
         monkeypatch.setattr(deploy, key, value)
     monkeypatch.setattr(deploy, "protected_release", lambda p: p == new)
-    for name in ("check_units", "check_state_filesystem", "wait_for_api", "stop_background_services"):
+    for name in ("check_units", "check_state_filesystem", "wait_for_api", "stop_background_services",
+                 "require_single_workspace"):
         monkeypatch.setattr(deploy, name, lambda *a: None)
     events = []
     state = {"legacy": True, "paused": False}
@@ -89,6 +90,29 @@ def test_wrong_release_is_never_resumed(upgrade):
     with pytest.raises(Diagnostic):
         deploy.continue_upgrade(journal)
     assert path.exists() and ("workspace", "resume") not in events
+
+
+def another_workspace(release):
+    raise Diagnostic("DEPLOY_FAILED")
+
+
+def test_a_workspace_created_after_the_switch_does_not_strand_the_upgrade(upgrade, monkeypatch):
+    journal, path, events, state, root, new = upgrade
+    with pytest.raises(Diagnostic):
+        deploy.continue_upgrade(journal)
+    assert root.resolve() == new
+    monkeypatch.setattr(deploy, "require_single_workspace", another_workspace)
+    state["legacy"] = False
+    deploy.continue_upgrade(json.loads(path.read_text()))
+    assert not path.exists() and not state["paused"]
+
+
+def test_another_workspace_stops_the_upgrade_before_the_switch(upgrade, monkeypatch):
+    journal, path, events, state, root, new = upgrade
+    monkeypatch.setattr(deploy, "require_single_workspace", another_workspace)
+    with pytest.raises(Diagnostic):
+        deploy.continue_upgrade(journal)
+    assert "switch" not in events and root.resolve() != new and path.exists()
 
 
 @pytest.mark.skipif(not os.environ.get("ORCHEO_TEST_DSN"), reason="requires disposable PostgreSQL")

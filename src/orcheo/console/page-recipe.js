@@ -1,6 +1,7 @@
-import { api } from "./api.js";
+import { api, hookUrl } from "./api.js";
 import { diagramView } from "./diagram-view.js";
 import { describe } from "./messages.js";
+import { approvalReview } from "./page-triggers.js";
 import {
   badge,
   button,
@@ -32,9 +33,9 @@ import {
   timeAgo,
   toast,
 } from "./ui.js";
-import { flatSteps, href, policySummary, routeFlow, signInKind, writeSet, writeSetChips } from "./views.js";
+import { flatSteps, href, policySummary, routeFlow, signInKind, triggerReview, writeSet, writeSetChips } from "./views.js";
 
-const TABS = ["plan", "source", "changes", "fixtures", "pins"];
+const TABS = ["plan", "source", "changes", "fixtures", "pins", "triggers"];
 const PIN_FIELDS = [
   ["version", "Package version"],
   ["connection", "Connection alias"],
@@ -95,11 +96,8 @@ export function mount(root, ctx) {
         try {
           const preview = await api.previewWorkflowDeletion(recipe, { signal: ctx.signal });
           if (!ctx.alive()) return;
-          const count = preview.triggerCount;
           const ok = await confirmDialog({ title: `Delete ${recipe}?`, tone: "danger", confirmLabel: "Delete workflow",
-            body: h("p", null, count
-              ? `This will delete the workflow and its ${count} associated trigger(s). Revision and run history will remain readable. This workflow name cannot be reused.`
-              : "Revision and run history will remain readable. This workflow name cannot be reused.") });
+            body: h("p", null, `This permanently deletes the workflow, its ${preview.revisionCount} revision(s), ${preview.runCount} run(s) and ${preview.triggerCount} trigger(s). This cannot be undone. The name can be reused.`) });
           if (!ok || !ctx.alive()) return;
           await api.deleteWorkflow(recipe, preview.confirmation, { signal: ctx.signal });
           if (ctx.alive()) { toast("Workflow deleted", "success"); location.hash = "#/workflows"; }
@@ -126,6 +124,7 @@ export function mount(root, ctx) {
         { id: "changes", label: "Changes" },
         { id: "fixtures", label: "Fixtures", count: Object.keys(record.fixtures ?? {}).length },
         { id: "pins", label: "Pins" },
+        { id: "triggers", label: "Triggers", count: Object.keys(record.lock?.plan?.triggers ?? {}).length },
       ],
       active,
       select,
@@ -140,7 +139,84 @@ export function mount(root, ctx) {
       else if (active === "source") replace(panel, sourceTab(record));
       else if (active === "changes") changesTab(record);
       else if (active === "fixtures") replace(panel, fixturesTab(record));
+      else if (active === "triggers") triggersTab(record);
       else replace(panel, pinsTab(record));
+    }
+
+    async function triggersTab(current) {
+      const declarations = current.lock?.plan?.triggers ?? {};
+      replace(panel, loading("Loading triggers…"));
+      try {
+        const { triggers } = await api.triggers({ signal: ctx.signal });
+        if (!ctx.alive() || active !== "triggers") return;
+        const live = triggers.filter((t) => t.recipe === recipe && t.declaration);
+        const review = h("div", { "aria-live": "polite" });
+        async function reviewTrigger(name, existing) {
+          replace(review, loading("Reviewing revision…"));
+          try {
+            const [preview, previous] = await Promise.all([
+              api.preview(recipe, current.revision, undefined, { signal: ctx.signal }),
+              existing ? revision(existing.revision) : null,
+            ]);
+            if (!ctx.alive() || active !== "triggers") return;
+            replace(review, card({
+              title: existing ? `Promote ${name}` : `Activate ${name}`,
+              subtitle: existing ? "The trigger keeps its current active or paused state." : "This creates an active trigger.",
+              body: [
+                existing
+                  ? diffView(JSON.stringify(triggerReview(previous.lock?.plan?.triggers?.[name]), null, 2),
+                      JSON.stringify(triggerReview(declarationFor(current, name)), null, 2))
+                  : jsonView(triggerReview(declarationFor(current, name))),
+                approvalReview(ctx, preview, existing ? "Promote trigger" : "Activate trigger", async (approval) => {
+                  if (existing) {
+                    await api.promoteTrigger(existing.id, {
+                      revision: current.revision, expectedRevision: existing.revision, ...approval,
+                    }, { signal: ctx.signal });
+                  } else {
+                    await api.createTrigger({
+                      recipe, revision: current.revision, declaration: name, ...approval,
+                    }, { signal: ctx.signal });
+                  }
+                  if (ctx.alive()) {
+                    toast(existing ? "Trigger promoted" : "Trigger activated", "success");
+                    triggersTab(current);
+                  }
+                }),
+              ],
+            }));
+          } catch (error) {
+            if (ctx.alive()) replace(review, errorCallout(error));
+          }
+        }
+        function declarationFor(record, name) {
+          return record.lock?.plan?.triggers?.[name];
+        }
+        const cards = Object.entries(declarations).map(([name, declaration]) => {
+          const existing = live.find((t) => t.declaration === name);
+          const same = existing?.revision === current.revision;
+          const kindChanged = existing && existing.kind !== declaration.kind;
+          return card({
+            title: name,
+            subtitle: existing ? `${existing.state} · revision ${shortId(existing.revision)}` : "Not activated",
+            body: [
+              jsonView(triggerReview(declaration)),
+              kindChanged ? callout("warning", "Trigger kind changed", "Delete the existing trigger before activating this declaration.") : null,
+              !workflow.deletedAt && ctx.can("execute") && !same && !kindChanged
+                ? button(existing ? "Review promotion" : "Review activation", { onClick: () => reviewTrigger(name, existing) })
+                : null,
+              existing?.kind === "webhook" ? h("p", null, "Webhook: ", h("code", null, hookUrl(existing.recipe, existing.declaration)), " ", copyButton(hookUrl(existing.recipe, existing.declaration), "Copy webhook URL")) : null,
+            ],
+          });
+        });
+        const removed = live.filter((t) => !Object.hasOwn(declarations, t.declaration));
+        replace(panel, cards.length ? cards : card({ body: emptyState({ title: "No trigger declarations", body: "Add schedule() or webhook() to the workflow source." }) }),
+          removed.length ? card({ title: "Live triggers absent from this revision", body: [
+            h("p", null, removed.map((t) => `${t.declaration} (${t.state})`).join(", ")),
+            h("a", { href: "#/triggers" }, "Manage triggers"),
+          ] }) : null, review);
+      } catch (error) {
+        if (ctx.alive() && active === "triggers") replace(panel, errorCallout(error, { retry: () => triggersTab(current) }));
+      }
     }
 
     async function changesTab(current) {
@@ -327,7 +403,8 @@ export function mount(root, ctx) {
   }
 
   function pinsTab(record) {
-    const lock = record.lock;
+    const lock = record.lock ?? {};
+    if (!lock.plan) return callout("warning", "Plan unavailable", "The source remains available in the Source tab.");
     const steps = flatSteps(lock.plan);
     return [
       card({
@@ -392,6 +469,7 @@ function remoteTools(item) {
 }
 
 function planChanges(before, after) {
+  if (!before.lock?.plan || !after.lock?.plan) return callout("warning", "Plan comparison unavailable");
   const a = Object.fromEntries(flatSteps(before.lock.plan).map((step) => [step.name, step]));
   const b = Object.fromEntries(flatSteps(after.lock.plan).map((step) => [step.name, step]));
   const names = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();

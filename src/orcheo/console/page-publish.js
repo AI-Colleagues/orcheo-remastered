@@ -27,7 +27,7 @@ import {
   toast,
   uid,
 } from "./ui.js";
-import { href, routeFlow, writePath, writeSet, writeSetChips } from "./views.js";
+import { href, routeFlow, triggerReviews, writePath, writeSet, writeSetChips } from "./views.js";
 
 // Unpublished work, so that looking something up in the catalog doesn't lose
 // it. Held in this page's memory only, for the actor who wrote it. A draft
@@ -64,7 +64,7 @@ export function mount(root, ctx) {
     eyebrow: recipe ? "Workflow" : null,
     title: recipe ? `New revision of ${recipe}` : "New workflow",
     back: recipe ? { href: href.recipe(recipe), label: recipe } : { href: "#/workflows", label: "Workflows" },
-    subtitle: "Check the plan the workflow compiles to, then publish it with fixtures that show what it does. Neither step calls a tool.",
+    subtitle: "Check the plan the workflow compiles to, then publish it with optional fixtures. Neither step calls a tool.",
   });
   if (!ctx.can("publish")) {
     root.append(header, callout("warning", "Publishing needs the publish permission", h("p", null, "Ask an administrator of this workspace.")));
@@ -301,6 +301,10 @@ export function mount(root, ctx) {
             h("h3", { class: "section-title" }, "Inputs"),
             schemaTable(plan.inputs, { empty: "This workflow takes no inputs." }),
             Object.keys(plan.defaults ?? {}).length ? [h("h3", { class: "section-title" }, "Input defaults"), h("pre", { class: "mono" }, draft.defaults)] : null,
+            Object.keys(plan.triggers ?? {}).length
+              ? [h("h3", { class: "section-title" }, "Trigger declarations"), jsonView(triggerReviews(plan.triggers)),
+                  h("p", { class: "hint" }, "Publishing leaves live triggers unchanged. Activate or promote them from the revision's Triggers tab.")]
+              : null,
             h("h3", { class: "section-title" }, "Route"),
             routeFlow(plan),
           ],
@@ -343,7 +347,7 @@ export function mount(root, ctx) {
         fixtureList,
         draft.fixtures.length
           ? draft.fixtures.map(fixtureEditor)
-          : h("p", { class: "muted" }, "No fixtures yet. Check the workflow, then add a starting fixture and correct it."),
+          : h("p", { class: "muted" }, "Fixtures are optional. Without them, the workflow is published without simulated execution checks."),
       );
     }
 
@@ -411,7 +415,6 @@ export function mount(root, ctx) {
 
     // What is wrong with the fixtures before they are sent, or null.
     function fixtureProblem() {
-      if (!draft.fixtures.length) return "Publication needs at least one fixture that succeeds.";
       const names = new Set();
       for (const { name, text } of draft.fixtures) {
         if (!/^[a-zA-Z0-9_.-]+\.json$/.test(name)) return `Name each fixture like success.json, not “${name}”.`;
@@ -557,7 +560,7 @@ export function mount(root, ctx) {
       }),
       card({
         title: "Fixtures",
-        subtitle: "Publication runs each against the plan without calling a server. A fixture asserts every call's target and arguments, supplies its result and states the output. Successful ones must reach every write step.",
+        subtitle: "Fixtures are optional. When supplied, publication runs each against the plan without calling a server. All must pass, and successful fixtures must reach every write step.",
         body: h(
           "div",
           { class: "input-form input-form-wide" },

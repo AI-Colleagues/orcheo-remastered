@@ -46,6 +46,46 @@ def test_cards_share_summary_and_disclose_full_values(tmp_path):
     }
 
 
+def test_local_servers_have_no_remove_action(tmp_path):
+    result = run_page(tmp_path, SETUP + """
+      api.connections = async () => [local, builtin, remote];
+      dom.mount(page);
+      await dom.settle();
+      const localActions = dom.all((n) => n.getAttribute("aria-label") === "More actions for files");
+      const builtinActions = dom.all((n) => n.getAttribute("aria-label") === "More actions for browser");
+      const remoteActions = byLabel("More actions for tracker");
+      remoteActions.click();
+      report({ localActions: localActions.length, builtinActions: builtinActions.length,
+        remoteRemove: dom.buttons("Remove").length });
+    """)
+    assert result == {"localActions": 0, "builtinActions": 0, "remoteRemove": 1}
+
+
+def test_secret_status_and_primary_action_are_visible_without_expanding(tmp_path):
+    result = run_page(tmp_path, SETUP + """
+      api.connections = async () => [
+        { ...local, secretBindable: true, secretBindingStatus: { required: 2, bound: 0 } },
+        { ...local, id: "local_2", alias: "ready", secretBindable: true,
+          secretBindingStatus: { required: 2, bound: 2 } },
+        builtin,
+      ];
+      dom.mount(page);
+      await dom.settle();
+      const cards = dom.all((n) => n.classList.contains("connection-card"));
+      const pending = cards[1];
+      const ready = cards[2];
+      report({
+        pending: pending.textContent.includes("Needs secrets · 0/2"),
+        ready: !ready.textContent.includes("Secrets bound") && !ready.textContent.includes("Needs secrets"),
+        primary: dom.buttons("Bind secrets", pending)[0].classList.contains("btn-primary"),
+        readyPrimary: dom.buttons("Bind secrets", ready)[0].classList.contains("btn-primary"),
+        detailsClosed: dom.one((n) => n.classList.contains("connection-details"), "details", pending).hidden,
+      });
+    """)
+    assert result == {"pending": True, "ready": True, "primary": True,
+                      "readyPrimary": False, "detailsClosed": True}
+
+
 def test_menu_is_keyboard_disclosable_and_remove_reviews_impact(tmp_path):
     result = run_page(tmp_path, SETUP + """
       const calls = [];

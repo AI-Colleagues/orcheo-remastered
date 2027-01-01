@@ -2170,9 +2170,8 @@ def test_a_call_that_cannot_be_made_fails_without_saying_why(name, arguments):
             called.append(tool)
             raise RuntimeError("/srv/secret/chromium")
 
-    params = {"name": name, "arguments": arguments}
     result = asyncio.run(
-        browser.answer(Browser(), browser.manifest(), "tools/call", params)
+        browser.call_tool(Browser(), browser.manifest(), name, arguments)
     )
     assert result == {"content": [{"type": "text", "text": "Failed."}], "isError": True}
     fits = name == "read_pages" and arguments == {"urls": ["https://events.example/"]}
@@ -2349,14 +2348,11 @@ def test_a_value_too_deep_to_send_does_not_stop_the_server():
         server, package = stubbed(visit), browser.manifest()
         errors = []
         for depth in range(low - 40, low + 2):
-            result = await browser.answer(
+            result = await browser.call_tool(
                 server,
                 package,
-                "tools/call",
-                {
-                    "name": "run_script",
-                    "arguments": {"urls": ["https://events.example/"], "script": "1"},
-                },
+                "run_script",
+                {"urls": ["https://events.example/"], "script": "1"},
             )
             # As the server writes it out.
             json.dumps({"jsonrpc": "2.0", "id": 1, "result": result}).encode()
@@ -2731,7 +2727,7 @@ def test_a_connection_that_already_had_the_alias_keeps_it(tmp_path):
     listed = {item["alias"]: item for item in service.connections(TOKEN)}
     assert listed["browser"]["id"] == connections[0]["id"]
     # Removing it gives the name back.
-    service.remotes.remove(TOKEN, connections[0]["id"])
+    service.remotes.remove(TOKEN, connections[0]["id"], host_local=True)
     listed = {item["alias"]: item for item in service.connections(TOKEN)}
     assert listed["browser"]["id"] == bundled.CONNECTION_ID
 
@@ -3431,7 +3427,7 @@ def test_the_runtime_check_confines_the_browser_it_starts(
         lambda conn: service.authorize(conn, TOKEN, "administer"), True
     )
     runtime_check(service, TOKEN, synthetic=synthetic)
-    assert probed == [{"synthetic": synthetic}]
+    assert probed == [{"synthetic": synthetic, "development": False}]
 
 
 @database
@@ -3489,7 +3485,7 @@ def test_the_worker_confines_the_browser_it_starts(monkeypatch, synthetic):
         run_record=lambda conn, run_id: None,
         check_pin=lambda conn, definition: bundled.connection(),
     )
-    running = SimpleNamespace(service=service, session=None, synthetic=synthetic)
+    running = SimpleNamespace(service=service, session=None, synthetic=synthetic, development=False)
     record = {"lock": {"plan": {"steps": {}}}}
     executor = worker.LiveExecutor(running, {"id": "run"}, record)
     executor.gate = lambda conn, run: None
@@ -3499,7 +3495,7 @@ def test_the_worker_confines_the_browser_it_starts(monkeypatch, synthetic):
     }
     with pytest.raises(Diagnostic, match="LINUX_SANDBOX_REQUIRED"):
         executor.prepare(definition, {})
-    assert launched == [{"synthetic": synthetic}]
+    assert launched == [{"synthetic": synthetic, "development": False}]
 
 
 @database

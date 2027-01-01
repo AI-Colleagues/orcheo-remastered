@@ -675,3 +675,30 @@ Run `uv run --locked pytest -q tests/test_console_session.py
 tests/test_console_session_browser.py tests/test_auth.py` with Chromium
 installed and `ORCHEO_TEST_DSN` pointing at a disposable PostgreSQL 17 database.
 The seven-day absolute default remains configurable for new sessions.
+
+## ORCH-167 · Built-in MCP SDK
+
+The pinned MCP SDK 1.26.0 serves browser, filesystem and inference over
+stdio. Wire tests compare the complete advertised tool definitions and
+fingerprints with the shipped contracts, initialize through `StdioSession`,
+and exercise safe failure results. Filesystem tests check traversal and
+symlink confinement. Successful SDK replies can include `isError: false`.
+
+On macOS with Python 3.12, the offline built-in probes and LangGraph semantics
+check passed. The browser runtime probe passed with Chromium installed in a
+temporary directory. Local browser fixtures passed for page reads, failed
+pages, blocked posting, service workers, WebRTC and downloads.
+The extended Chromium suite was stopped after 194 passes and one skip.
+
+The full suite initially reported 11 failures in stale development-mode test
+doubles. After updating those doubles, all 11 cases passed on rerun. The
+initial suite also reported 1,323 passes and 398 skips. Database and physical
+restore tests require their documented environments.
+
+## Optional publication fixtures · 2027-01-01
+
+Nine focused tests passed for optional fixtures, including console, MCP, HTTP
+and execution evidence behavior. The LangGraph semantics checks and Ruff
+checks passed. The PostgreSQL integration test was added but could not be
+run locally because PostgreSQL startup was blocked by shared-memory restrictions.
+The broader suite encountered environment failures and has not been verified.

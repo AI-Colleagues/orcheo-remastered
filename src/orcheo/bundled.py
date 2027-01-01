@@ -100,11 +100,11 @@ def export_directory(storage):
     return storage.directory / name
 
 
-def launch_server(binding, storage, *, synthetic=False, testing=False, credential=None,
+def launch_server(binding, storage, *, synthetic=False, development=False, testing=False, credential=None,
                   export=None):
     name = binding["package"]
     if name == NAME:
-        return launch(synthetic=synthetic)
+        return launch(synthetic=synthetic, development=development)
     env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "HOME": "/tmp"}
     if name == "inference":
         command = [sys.executable, "-I", "-m", "orcheo.inference_mcp",
@@ -118,11 +118,11 @@ def launch_server(binding, storage, *, synthetic=False, testing=False, credentia
     elif name == "filesystem":
         export = export or export_directory(storage)
         command = [sys.executable, "-I", "-m", "orcheo.builtin_filesystem"]
-        if synthetic:
+        if synthetic or development:
             command += ["--root", str(export)]
     else:
         raise ValueError("Unknown built-in server")
-    if synthetic:
+    if synthetic or development:
         return command, env
     if os.uname().sysname != "Linux":
         raise Diagnostic("LINUX_SANDBOX_REQUIRED", exit_code=3)
@@ -132,11 +132,12 @@ def launch_server(binding, storage, *, synthetic=False, testing=False, credentia
     return confined + ["--"] + command, env
 
 
-def probe_server(binding, storage, *, synthetic=False):
+def probe_server(binding, storage, *, synthetic=False, development=False):
     """Verify shipped tool schemas using disposable, offline resources."""
     try:
         with tempfile.TemporaryDirectory(prefix="orcheo-builtin-check-") as temporary:
-            command, env = launch_server(binding, storage, synthetic=synthetic, testing=True,
+            command, env = launch_server(binding, storage, synthetic=synthetic,
+                                        development=development, testing=True,
                                         export=Path(temporary))
             session = StdioSession(command, env)
             try:
@@ -263,7 +264,7 @@ def mounts(configured):
     return [path for path in dict.fromkeys(paths) if Path(path).exists()]
 
 
-def launch(*, synthetic=False, environment=None):
+def launch(*, synthetic=False, development=False, environment=None):
     environment = os.environ if environment is None else environment
     configured, _ = locations(environment)
     try:
@@ -279,7 +280,7 @@ def launch(*, synthetic=False, environment=None):
         "HOME": "/tmp",
         "PLAYWRIGHT_BROWSERS_PATH": configured,
     }
-    if synthetic:
+    if synthetic or development:
         return command, env
     if os.uname().sysname != "Linux":
         raise Diagnostic("LINUX_SANDBOX_REQUIRED", exit_code=3)
@@ -287,12 +288,12 @@ def launch(*, synthetic=False, environment=None):
     return sandbox(mounts(configured), network=True) + ["--"] + command, env
 
 
-def probe(*, synthetic=False, environment=None, run=subprocess.run):
+def probe(*, synthetic=False, development=False, environment=None, run=subprocess.run):
     """Start Chromium as a run would, for `doctor` and the runtime check.
     Returns None, or the diagnostic code of what is wrong. The tools still work
     with BROWSER_SANDBOX_UNAVAILABLE."""
     try:
-        command, env = launch(synthetic=synthetic, environment=environment)
+        command, env = launch(synthetic=synthetic, development=development, environment=environment)
         status = run(
             command + ["--probe"], env=env, capture_output=True, timeout=PROBE_SECONDS
         ).returncode

@@ -12,7 +12,16 @@ authorization code and refresh token grants, S256 PKCE, and the
 callback URI formed from the Orcheo public URL and
 `/connections/oauth/callback`. A public client is the default. New enrollments use a public client.
 
-See the Stalwart guides for [client registration](https://stalw.art/docs/auth/oauth/register-client/),
+For a local console using `http://localhost:5230`, register
+`http://localhost:5230/connections/oauth/callback` for client `orcheo`.
+The hostname, scheme, port and path must match the authorization request.
+If the registration requires a loopback IP, set `ORCHEO_PUBLIC_URL` to
+`http://127.0.0.1:5230`, register the callback with that address, restart
+the API and worker with the updated environment, and open the console at
+that address. Register the actual public HTTPS callback for production.
+Stalwart must have the client registered before starting a new sign-in.
+
+See the Stalwart guides for [client registration](https://stalw.art/docs/auth/oauth/clients/),
 [authorization](https://stalw.art/docs/auth/oauth/authorization/) and
 [mail protocols](https://stalw.art/docs/auth/oauth/mail-clients/).
 

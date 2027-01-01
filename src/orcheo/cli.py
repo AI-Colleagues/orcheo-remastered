@@ -16,6 +16,7 @@ from urllib.request import Request, urlopen
 from . import __version__
 from .catalog import Catalog
 from .compiler import compile_locked, compile_source, preview
+from .defaults import DEFAULT_API_PORT
 from .core import (
     Diagnostic,
     MAX_BYTES,
@@ -178,10 +179,44 @@ AI agents can use the same authoring and operating steps as MCP tools:
         "Inspect upstream tool schemas using a disposable test connection",
     )
     discover.add_argument("profile")
-    discover.add_argument("--synthetic", action="store_true")
+    discover_mode = discover.add_mutually_exclusive_group()
+    discover_mode.add_argument("--synthetic", action="store_true")
+    discover_mode.add_argument("--development", action="store_true",
+                               help="Inspect a local server without Linux confinement")
     approve = sub(servers, "approve", "Test and approve a candidate server build")
     approve.add_argument("profile")
     approve.add_argument("--build", required=True)
+    remove = sub(servers, "remove", "Remove a host-managed local server")
+    remove.add_argument("name", help="Host profile name")
+    remove.add_argument("--workspace", help="Workspace to remove the connection from")
+    remove.add_argument("--connection-id", help="Select a connection if the profile is used more than once")
+    remove.add_argument("--env-file", help="Service environment file for direct host access")
+    remove.add_argument("--development", action="store_true", help=argparse.SUPPRESS)
+    remove.add_argument("--keep-profile", action="store_true", help="Keep the host profile for other workspaces")
+    remove.add_argument("--dry-run", action="store_true", help="Preview removal and affected revisions")
+    remove.add_argument("--accept-impact", help="Impact digest from the preview")
+    remove.add_argument("--yes", action="store_true", help="Confirm removal without prompting")
+    add = sub(servers, "add", "Discover, review and register a host stdio server")
+    add.add_argument("name")
+    add.add_argument("--artifact", action="append", default=[],
+                     help="Absolute file or directory to include in the build (repeatable)")
+    add.add_argument("--read-only-path", action="append", default=[],
+                     help="Additional absolute sandbox mount (repeatable)")
+    add.add_argument("--network", action="store_true", help="Allow the server host network")
+    add.add_argument("--test-command-json", help="JSON argv for a disposable offline test server")
+    add.add_argument("--credential-env", help="Environment variable used by the server for its secret")
+    add.add_argument("--secret-id", help="Existing workspace secret ID")
+    add.add_argument("--worker-unit", help="Systemd worker unit to stop and start for verification")
+    add.add_argument("--development", action="store_true", help=argparse.SUPPRESS)
+    add.add_argument("--install", action="store_true",
+                     help="Approve running the source definition's installation command if needed")
+    add.add_argument("--trust-definition", action="store_true",
+                     help="Approve the discovered definition's artifact and mount paths")
+    add.add_argument("--use-definition-verification", action="store_true",
+                     help="Trust and use the server definition's verification command and review")
+    add_review = add.add_mutually_exclusive_group()
+    add_review.add_argument("--review", help="Read reviewed tool selections and cases from a JSON file")
+    add_review.add_argument("--preview", action="store_true", help="Show discovered tools without registering")
     workspace = sub(
         commands, "workspace", "Execution history administration"
     ).add_subparsers(dest="operation", required=True)
@@ -259,20 +294,34 @@ AI agents can use the same authoring and operating steps as MCP tools:
     )
     bootstrap = sub(commands, "init", "Initialize a new empty workspace")
     bootstrap.add_argument("--actor", default="operator")
+    bootstrap.add_argument("--email", default=os.environ.get("ORCHEO_BOOTSTRAP_EMAIL"),
+                           help="Email address for the initial administrator")
     server = sub(commands, "serve", "Start the private API")
     server.add_argument(
         "--port",
         type=int,
-        help="Loopback port (default ORCHEO_PORT, else 8745). Give each "
+        help=f"Loopback port (default ORCHEO_PORT, else {DEFAULT_API_PORT}). Give each "
         "workspace on a host its own port.",
     )
-    server.add_argument(
+    server_mode = server.add_mutually_exclusive_group()
+    server_mode.add_argument(
         "--synthetic", action="store_true", help="Controlled test processes only"
+    )
+    server_mode.add_argument(
+        "--development", action="store_true", help="Use the unconfined local development runtime"
+    )
+    server.add_argument(
+        "--dev-reload", action="store_true",
+        help="Enable browser refresh when the development launcher restarts the API",
     )
     worker = sub(commands, "worker", "Start the designated host worker")
     worker.add_argument("--once", action="store_true")
-    worker.add_argument(
+    worker_mode = worker.add_mutually_exclusive_group()
+    worker_mode.add_argument(
         "--synthetic", action="store_true", help="Controlled test processes only"
+    )
+    worker_mode.add_argument(
+        "--development", action="store_true", help="Use the unconfined local development runtime"
     )
     sub(commands, "beat", "Publish queued runs and fire due schedules")
     build = sub(commands, "build-digest", "Hash reviewed server build artifacts")
@@ -370,7 +419,7 @@ def secret_from(variable):
 def api_port():
     """The workspace's loopback port, which `serve` binds and clients call."""
     try:
-        port = int(os.environ.get("ORCHEO_PORT", "8745"))
+        port = int(os.environ.get("ORCHEO_PORT", DEFAULT_API_PORT))
     except ValueError:
         raise Diagnostic("SERVICE_CONFIGURATION_REQUIRED", exit_code=1) from None
     if not 0 < port < 65536:
@@ -379,8 +428,17 @@ def api_port():
 
 
 def api_url():
-    """ORCHEO_URL, or else this host's API at the workspace's port."""
-    url = os.environ.get("ORCHEO_URL") or f"http://127.0.0.1:{api_port()}"
+    """Resolve an explicit URL or the local API for the selected workspace."""
+    url = os.environ.get("ORCHEO_URL")
+    if not url:
+        url = f"http://127.0.0.1:{api_port()}"
+        workspace = os.environ.get("ORCHEO_WORKSPACE")
+        if os.environ.get("ORCHEO_SHARED_WORKSPACES") == "1" and workspace:
+            from .workspaces import valid_id
+
+            if not valid_id(workspace):
+                raise Diagnostic("INVALID_INPUT", exit_code=2)
+            url += "/w/" + workspace
     return url.rstrip("/")
 
 
@@ -432,23 +490,24 @@ def load_config(path):
         raise Diagnostic("INVALID_CONFIG") from None
 
 
-def local_service():
+def local_service(workspace=None, *, development=False):
     from .remotes import configured_clients
     from .service import Service
     from .storage import Storage
 
     try:
-        profiles = (
-            load_config(os.environ["ORCHEO_PROFILES"])["profiles"]
-            if "ORCHEO_PROFILES" in os.environ
-            else {}
-        )
+        from .profile_store import ProfileStore, development_profile_path, read_profiles
+
+        profile_path = os.environ.get("ORCHEO_PROFILES")
+        if not profile_path and development:
+            profile_path = development_profile_path()
+        profiles = ProfileStore(profile_path, read_profiles(profile_path)) if profile_path else {}
         storage = Storage(
             os.environ["ORCHEO_DSN"],
-            os.environ.get("ORCHEO_WORKSPACE", "default"),
+            workspace or os.environ.get("ORCHEO_WORKSPACE", "default"),
             os.environ["ORCHEO_STATE_DIR"],
         )
-        return Service(
+        service = Service(
             storage,
             os.environ["ORCHEO_PAYLOAD_KEY"],
             profiles,
@@ -461,6 +520,8 @@ def local_service():
             public_url=os.environ.get("ORCHEO_PUBLIC_URL") or None,
             oauth_clients=configured_clients(os.environ),
         )
+        service.shared_workspaces = os.environ.get("ORCHEO_SHARED_WORKSPACES") == "1"
+        return service
     except (KeyError, ValueError):
         raise Diagnostic("SERVICE_CONFIGURATION_REQUIRED", exit_code=1) from None
 
@@ -540,6 +601,14 @@ def command(args):
             0 if result["contractTestsPassed"] and not result["blocked"] else 3,
         )
     if name == "servers":
+        if args.operation == "remove":
+            from .server_registration import remove_server
+
+            return remove_server(args), [], 0
+        if args.operation == "add":
+            from .server_registration import add_server
+
+            return add_server(args, api), [], 0
         if args.operation == "discover":
             from .mcp import (StdioSession, build_digest, fingerprint, launch, PROTOCOL,
                               verify_production_tools)
@@ -553,13 +622,14 @@ def command(args):
                 {"package": profile["package"], "build": build},
                 testing=True,
                 synthetic=args.synthetic,
+                development=args.development,
             )
             session = StdioSession(command, env, profile.get("timeout", 30))
             try:
                 session.verify({})
                 production_notifications = verify_production_tools(
                     profile, {"package": profile["package"], "build": build},
-                    session.schemas, synthetic=args.synthetic,
+                    session.schemas, synthetic=args.synthetic, development=args.development,
                 )
                 return (
                     {
@@ -650,7 +720,9 @@ def command(args):
 
         data, diagnostics, code = diagnose()
         return data, diagnostics, code
-    service = local_service()
+    service = local_service(development=getattr(args, "development", False))
+    if name in ("serve", "worker"):
+        service.development = args.development
     if name == "migrate":
         from .storage import SCHEMA_VERSION
 
@@ -663,8 +735,13 @@ def command(args):
         if not token:
             raise Diagnostic("CREDENTIAL_REQUIRED", exit_code=3)
         check_grant_token(token)
+        email = None
+        if args.email:
+            from .auth import normalize_email
+
+            email = normalize_email(args.email)
         service.storage.initialize(
-            args.actor, token_hash(token), ["read", "publish", "execute", "administer"]
+            args.actor, token_hash(token), ["read", "publish", "execute", "administer"], email=email
         )
         return {"workspace": service.workspace}, [], 0
     if name == "serve":
@@ -673,7 +750,7 @@ def command(args):
         port = api_port() if args.port is None else args.port
         if not 0 < port < 65536:
             raise Diagnostic("INVALID_PORT", exit_code=2)
-        serve(service, port=port, synthetic=args.synthetic)
+        serve(service, port=port, synthetic=args.synthetic, dev_reload=args.dev_reload)
     if name == "worker":
         from .workflow_tasks import serve_worker
 
@@ -686,9 +763,23 @@ def command(args):
 
 
 def main():
-    argv = [arg for arg in sys.argv[1:] if arg != "--json"]
+    raw = sys.argv[1:]
+    server_command = []
+    if "servers" in raw and "add" in raw and "--" in raw:
+        split = raw.index("--")
+        raw, server_command = raw[:split], raw[split + 1:]
+    argv = [arg for arg in raw if arg != "--json"]
     try:
         args = parser().parse_args(argv)
+        if args.command == "servers" and args.operation == "remove":
+            from .server_registration import load_host_environment
+
+            load_host_environment(args)
+        if args.command == "servers" and args.operation == "add":
+            from .server_registration import configure_add_environment
+
+            configure_add_environment(args)
+            args.server_command = server_command
         if args.command == "mcp":
             # The protocol owns stdout, so no result envelope follows.
             from .mcp_server import serve_stdio

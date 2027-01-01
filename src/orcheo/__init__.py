@@ -20,6 +20,8 @@ StateGraph = _declaration
 node = _declaration
 each = _declaration
 item = _declaration
+schedule = _declaration
+webhook = _declaration
 
 
 class _State:

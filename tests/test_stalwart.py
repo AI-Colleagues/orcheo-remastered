@@ -616,6 +616,7 @@ workflow = graph.compile(name="scheduled-mail", output={})
     scheduled["approval"] = preview["approval"]
     created = mail_tools.call(service, TOKEN, "send_email", scheduled)
     assert mail_tools.call(service, TOKEN, "send_email", scheduled) == created
+    first_id = created["id"]
     assert mail_tools.list_scheduled(service, TOKEN)["scheduled"][0]["status"] == "pending"
     assert mail_tools.list_scheduled(service, OTHER)["scheduled"] == []
     with pytest.raises(Diagnostic, match="TRIGGER_NOT_FOUND"):
@@ -795,13 +796,17 @@ workflow = graph.compile(name="scheduled-mail", output={})
     assert preview["triggerCount"] == 2
     # A publisher can delete the workflow after its creator removes the
     # schedules, without acquiring access to their private history.
-    removal = mail_tools.cancel_scheduled(service, TOKEN, created["id"], preview=True, remove=True)
-    assert mail_tools.cancel_scheduled(service, TOKEN, created["id"],
-                                       approval=removal["approval"], remove=True)["removed"]
     publisher = "publisher-token-for-isolated-tests-test-secret"
     service.change_grant(TOKEN, "publisher", ["read", "publish"], credential=publisher)
     with pytest.raises(Diagnostic, match="RUN_NOT_FOUND"):
         service.get_run(publisher, run_id)
+    for id in (created["id"], first_id):
+        # A closed schedule still blocks deletion until it's removed.
+        with pytest.raises(Diagnostic, match="WORKFLOW_IN_USE"):
+            service.preview_workflow_deletion(publisher, "scheduled-mail")
+        removal = mail_tools.cancel_scheduled(service, TOKEN, id, preview=True, remove=True)
+        assert mail_tools.cancel_scheduled(service, TOKEN, id,
+                                           approval=removal["approval"], remove=True)["removed"]
     preview = service.preview_workflow_deletion(publisher, "scheduled-mail")
     assert service.delete_workflow(publisher, "scheduled-mail", preview["confirmation"])["deleted"]
     with pytest.raises(Diagnostic, match="RUN_NOT_FOUND"):

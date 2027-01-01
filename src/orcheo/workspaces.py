@@ -28,6 +28,14 @@ def exists(storage):
         ).fetchone())
 
 
+def existing(storage, ids):
+    """Which of these workspaces the database holds."""
+    with storage.connect() as conn:
+        return {row["workspace_id"] for row in conn.execute(
+            "SELECT workspace_id FROM workspaces WHERE workspace_id = ANY(%s)", (list(ids),)
+        )}
+
+
 def all_ids(storage):
     with storage.connect() as conn:
         return [row["workspace_id"] for row in conn.execute(

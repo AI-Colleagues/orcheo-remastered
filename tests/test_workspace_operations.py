@@ -3,37 +3,43 @@
 import asyncio
 from contextlib import asynccontextmanager, nullcontext
 import os
+import threading
 from types import SimpleNamespace
 
 import pytest
 
 from orcheo.core import Diagnostic
-from orcheo.workspace_router import WorkspaceRouter
+from orcheo.workspace_router import NoRoom, WorkspaceRouter
 from orcheo.worker import execution_slot
 from orcheo.triggers import view
 
 
+def fake_router(existing, built):
+    """A router whose lookups and workspace APIs need no database."""
+    @asynccontextmanager
+    async def lifespan(app):
+        yield
+
+    def build(workspace):
+        built.append(workspace)
+        return SimpleNamespace(application=lambda: object(), lifespan=lifespan, close=lambda: None)
+
+    router = WorkspaceRouter(None, None, None)
+    router.existing, router.build = existing, build
+    return router
+
+
 def test_slow_unknown_workspace_does_not_block_cached_workspace():
     async def scenario():
-        router = WorkspaceRouter(None, None, None)
-        import threading
-
         started, release = threading.Event(), threading.Event()
 
-        @asynccontextmanager
-        async def lifespan(app):
-            yield
-
-        api = SimpleNamespace(application=lambda: object(), lifespan=lifespan, close=lambda: None)
-
-        def build(workspace):
-            if workspace == "missing":
+        def existing(ids):
+            if "missing" in ids:
                 started.set()
                 release.wait(5)
-                return None
-            return api
+            return {id for id in ids if id != "missing"}
 
-        router.build = build
+        router = fake_router(existing, [])
         entry = await router.acquire("known")
         entry.users -= 1
         pending = asyncio.create_task(router.acquire("missing"))
@@ -46,6 +52,93 @@ def test_slow_unknown_workspace_does_not_block_cached_workspace():
             release.set()
             assert await pending is None
             await router.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_unknown_workspaces_never_take_room_in_the_cache(monkeypatch):
+    monkeypatch.setattr("orcheo.workspace_router.MAX_CACHED", 2)
+
+    async def scenario():
+        started, release = threading.Event(), threading.Event()
+        lookups, built = [], []
+
+        def existing(ids):
+            lookups.append(len(ids))
+            if any(id.startswith("fake") for id in ids):
+                started.set()
+                release.wait(5)
+            return {id for id in ids if id.startswith("real")}
+
+        router = fake_router(existing, built)
+        cached = await router.acquire("real0")
+        cached.users -= 1
+        flood = [asyncio.create_task(router.acquire(f"fake{i}")) for i in range(50)]
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            assert list(router.entries) == ["real0"] and not router.pending
+            # A workspace that isn't cached waits for its turn, and is found.
+            late = asyncio.create_task(router.acquire("real1"))
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+        assert await asyncio.gather(*flood) == [None] * 50
+        assert await asyncio.wait_for(late, 2) is not None
+        assert built == ["real0", "real1"] and list(router.entries) == ["real0", "real1"]
+        # One lookup at a time, however many IDs arrived.
+        assert lookups == [1, 50, 1]
+        await router.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_a_cache_of_busy_workspaces_is_refused_as_busy(monkeypatch):
+    monkeypatch.setattr("orcheo.workspace_router.MAX_CACHED", 1)
+
+    async def scenario():
+        router = fake_router(set, [])
+        busy = await router.acquire("first")
+        sent = []
+
+        async def receive():
+            return {"type": "http.request", "body": b""}
+
+        async def send(message):
+            sent.append(message)
+
+        path = "/w/second/workspace"
+        await router({"type": "http", "method": "GET", "path": path,
+                      "raw_path": path.encode()}, receive, send)
+        assert sent[0]["status"] == 503
+        assert b"SERVICE_BUSY" in sent[1]["body"]
+        with pytest.raises(NoRoom):
+            await router.acquire("second")
+        # Once the first is idle, the second takes its place.
+        busy.users -= 1
+        assert await router.acquire("second") is not None
+        assert list(router.entries) == ["second"]
+        await router.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_a_failed_lookup_reaches_every_caller_and_is_retried():
+    async def scenario():
+        failing = True
+
+        def existing(ids):
+            if failing:
+                raise OSError("database unavailable")
+            return set(ids)
+
+        router = fake_router(existing, [])
+        results = await asyncio.gather(
+            router.acquire("one"), router.acquire("two"), return_exceptions=True
+        )
+        assert [type(result) for result in results] == [OSError, OSError]
+        failing = False
+        assert await router.acquire("one") is not None
+        await router.shutdown()
 
     asyncio.run(scenario())
 
@@ -67,7 +160,8 @@ def test_local_worker_reclaims_only_a_dead_process_marker(tmp_path, monkeypatch)
     assert not marker.exists()
 
 
-def test_shared_background_failure_does_not_exit_worker(monkeypatch):
+def shared_handlers(monkeypatch, **worker):
+    """The shared worker's task handlers, with no database or execution slot."""
     from orcheo import workflow_tasks
 
     handlers = {}
@@ -77,11 +171,41 @@ def test_shared_background_failure_does_not_exit_worker(monkeypatch):
         refresh_background=lambda: (_ for _ in ()).throw(ValueError())
     ))
     monkeypatch.setattr("orcheo.workspaces.service_for", lambda *a, **kw: selected)
-    monkeypatch.setattr("orcheo.worker.Worker", lambda *a, **kw: SimpleNamespace(
-        ownership=lambda: nullcontext()
-    ))
+    stub = SimpleNamespace(**{"ownership": nullcontext, "recovered": True, **worker})
+    monkeypatch.setattr("orcheo.worker.Worker", lambda *a, **kw: stub)
     workflow_tasks.shared_worker_app(SimpleNamespace(development=True))
-    assert handlers["oauth_refresh_handler"]("test") is False
+    return handlers
+
+
+def failing(code):
+    def fail(*args):
+        raise Diagnostic(code)
+
+    return fail
+
+
+def test_shared_background_failure_does_not_exit_worker(monkeypatch):
+    assert shared_handlers(monkeypatch)["oauth_refresh_handler"]("test") is False
+
+
+@pytest.mark.parametrize("code", ["WORKSPACE_PAUSED", "HISTORY_STATE_UNREADABLE"])
+def test_a_workspace_that_cannot_run_does_not_stop_the_shared_worker(monkeypatch, code):
+    handlers = shared_handlers(monkeypatch, run_once=failing(code))
+    assert handlers["run_handler"]("test", "run") is True
+
+
+@pytest.mark.parametrize("worker", [
+    {"recovered": False},  # Paused: ownership succeeds, but recovery waits.
+    {"ownership": failing("HISTORY_STATE_UNREADABLE")},
+])
+def test_shared_recovery_is_retried_until_the_workspace_can_recover(monkeypatch, worker):
+    assert shared_handlers(monkeypatch, **worker)["recovery_handler"]("test") is False
+
+
+def test_other_run_failures_still_stop_the_shared_worker(monkeypatch):
+    handlers = shared_handlers(monkeypatch, run_once=failing("WORKER_OPERATIONAL_FAILURE"))
+    with pytest.raises(SystemExit):
+        handlers["run_handler"]("test", "run")
 
 
 def test_shared_webhook_paths_include_workspace():

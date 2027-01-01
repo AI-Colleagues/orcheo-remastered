@@ -5,6 +5,13 @@ The default API port is 5230. Existing workspaces with an explicit
 on the old implicit port 8745, set `ORCHEO_PORT=8745` in its environment
 file if you need to keep its existing listener and proxy configuration.
 
+Upgrading to schema 14 permanently deletes what earlier releases only hid:
+the revisions, runs and events of deleted workflows, revoked workspace
+secrets, and removed connections that hold no sign-in. Request keys of the
+deleted runs are kept, so they can't be used again. The migration doesn't ask
+first, and only a backup brings this data back. The managed upgrade takes a
+verified backup before it migrates; before a manual upgrade, take your own.
+
 ## Shared workspaces
 
 New installations use `ORCHEO_SHARED_WORKSPACES=1`. One API, worker and
@@ -41,12 +48,21 @@ Beat instance. Stop the other workspace API units and route clients to
 runtime compatibility. Do not run legacy and shared workers against the
 same workspaces.
 
+The API keeps 128 workspaces loaded. While all of them are serving requests, a
+request for another gets `503` with `SERVICE_BUSY`; the sender can retry.
+
 The managed upgrade controls the default workspace only. If the database
-contains additional workspaces, it stops before switching releases. Coordinate
-the upgrade manually for all workspaces. Back up the database and state,
-prevent new workspace creation, pause each workspace using its administrator
-grant, and wait for every running operation to finish. Stop the shared Beat,
-worker and API before switching the release. Run `orcheo migrate` with
+contains additional workspaces, it stops before switching releases. One
+created while the upgrade is starting can stop it with the release unchanged,
+the default workspace paused, the services stopped and the upgrade journal
+kept, so that `upgrade --resume` keeps refusing; start the API again and
+upgrade manually.
+
+To upgrade more than one workspace, coordinate all of them by hand. Back up
+the database and state, prevent new workspace creation, pause each workspace
+using its administrator grant, and wait for every running operation to
+finish. Stop the shared Beat, worker and API before switching the release.
+Run `orcheo migrate` with
 `ORCHEO_WORKSPACE` set to each workspace in turn. Start the API, run
 `orcheo runtime check` for each paused workspace using its administrator
 token and workspace URL, and resume only the workspaces that were previously
@@ -2017,14 +2033,17 @@ To convert a stored cron, PATCH `{"schedule":{"migrateCron":true}}` to
 Legacy clients can continue to send `cron` and `timezone`.
 
 An existing webhook using a dedicated secret verifies each delivery with an HMAC-SHA256 signature of the body,
-as GitHub sends, or with the secret as a bearer token. The console generates
-the secret and shows it once, with the payload URL
-`https://orcheo.example.com/hooks/<trigger>`.
+as GitHub sends, or with the secret as a bearer token. The console can't create
+one; an API client can, with `POST /triggers`. **Rotate secret** shows a new
+secret once, with the payload URL
+`https://orcheo.example.com/hooks/<trigger>`. A webhook created with **New
+trigger** takes a workspace API key instead, as declared webhooks do.
 
 A webhook takes workflow inputs from JSON pointers into each delivery, merged
 with its fixed inputs; take destinations and other consequential values from
 fixed inputs, since anyone who can make the sender emit a delivery chooses
-the mapped values. Conditions select which deliveries run. **Preview
+the mapped values. On a webhook with its own secret, conditions select which
+deliveries run; one that takes a workspace API key has none. **Preview
 delivery** shows what a sample delivery would produce without starting a run.
 Each delivery ID starts at most one run, so a sender's retries are safe.
 

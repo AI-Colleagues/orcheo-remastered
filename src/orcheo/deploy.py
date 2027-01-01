@@ -1016,7 +1016,9 @@ def continue_upgrade(journal):
         failed("unsafe-upgrade-release")
     check_units(release)
     check_state_filesystem(release)
-    require_single_workspace(release)
+    # Refusing once the release has switched would strand the upgrade.
+    if ROOT.resolve() != release:
+        require_single_workspace(release)
 
     def checkpoint(phase):
         journal["phase"] = phase
@@ -1032,10 +1034,10 @@ def continue_upgrade(journal):
             failed("upgrade-release-mismatch")
         stop_background_services()
         systemctl("stop", "orcheo-api@default")
-        # Recheck after the API stops so workspace creation cannot race
-        # the release switch.
-        require_single_workspace(release)
         if ROOT.resolve() != release:
+            # Recheck after the API stops so workspace creation cannot race
+            # the release switch.
+            require_single_workspace(release)
             switch_release(release)
         checkpoint("switched")
     if ROOT.resolve() != release:

@@ -1242,18 +1242,23 @@ def test_the_console_keeps_the_numbers_of_a_webhook(hooks, tmp_path):
         await dom.waitFor(() => !dom.labelled("Revision").disabled && dom.labelled("Revision").value, "the revision list");
         enter("Kind", "webhook");
         enter("Fixed inputs", '{"owner": "acme"}');
-        enter("Conditions", '{"/version": 2.0}');
+        enter("Inputs from the delivery", '{"repo": "/repository/name"}');
+        // A new webhook is authenticated by a workspace API key, which takes
+        // no conditions.
+        let offered = true;
+        try { dom.labelled("Conditions"); } catch { offered = false; }
         await dom.press("Review approval");
         await dom.waitFor(() => dom.buttons("Create webhook")[0], "the approval review");
         authorize();
         await dom.press("Create webhook");
-        await dom.waitFor(() => dom.text().includes("Copy this webhook secret now"), "the created webhook");
-        report({ shown, matches, replaced });
+        await dom.waitFor(() => !dom.buttons("Create webhook")[0] && dom.buttons("Edit").length === 2, "the created webhook");
+        report({ shown, matches, replaced, offered });
         """,
         sample=json.dumps(delivery),
         recipe=RECIPE,
     )
     assert '"/version": 1.0' in result["shown"] and result["matches"] and result["replaced"]
+    assert not result["offered"]
     changed = service.triggers.get(TOKEN, trigger["id"])["webhook"]
     assert changed["queueLimit"] == 3
     # 1.0 sent back as 1 would no longer match a delivery that carries 1.0.
@@ -1264,7 +1269,7 @@ def test_the_console_keeps_the_numbers_of_a_webhook(hooks, tmp_path):
         item for item in service.triggers.list(TOKEN)["triggers"]
         if item["id"] != trigger["id"]
     ]
-    assert type(created["webhook"]["conditions"]["/version"]) is float
+    assert created["webhook"]["scheme"] == "workspace" and not created["webhook"]["conditions"]
 
 
 @needs_node

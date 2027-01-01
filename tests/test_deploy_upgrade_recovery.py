@@ -92,6 +92,29 @@ def test_wrong_release_is_never_resumed(upgrade):
     assert path.exists() and ("workspace", "resume") not in events
 
 
+def another_workspace(release):
+    raise Diagnostic("DEPLOY_FAILED")
+
+
+def test_a_workspace_created_after_the_switch_does_not_strand_the_upgrade(upgrade, monkeypatch):
+    journal, path, events, state, root, new = upgrade
+    with pytest.raises(Diagnostic):
+        deploy.continue_upgrade(journal)
+    assert root.resolve() == new
+    monkeypatch.setattr(deploy, "require_single_workspace", another_workspace)
+    state["legacy"] = False
+    deploy.continue_upgrade(json.loads(path.read_text()))
+    assert not path.exists() and not state["paused"]
+
+
+def test_another_workspace_stops_the_upgrade_before_the_switch(upgrade, monkeypatch):
+    journal, path, events, state, root, new = upgrade
+    monkeypatch.setattr(deploy, "require_single_workspace", another_workspace)
+    with pytest.raises(Diagnostic):
+        deploy.continue_upgrade(journal)
+    assert "switch" not in events and root.resolve() != new and path.exists()
+
+
 @pytest.mark.skipif(not os.environ.get("ORCHEO_TEST_DSN"), reason="requires disposable PostgreSQL")
 def test_upgrade_resume_after_real_policy_refresh(upgrade, tmp_path, monkeypatch):
     from orcheo import cli

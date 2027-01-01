@@ -1288,3 +1288,28 @@ notifications.
       for supplied fixtures and applicable contracts.
 - [ ] Verify publication and execution against disposable PostgreSQL 17.
       The local PostgreSQL startup was blocked by shared-memory restrictions.
+
+## PR 59 review follow-up · 2027-01-01
+
+- [x] Confirm that a workspace exists before it takes room in the API's
+      cache, share one lookup between IDs that arrive together, and answer 503
+      rather than 404 when every cached workspace is busy.
+- [x] Keep the shared worker running when a workspace is paused or its history
+      state can't be read.
+- [x] Let an upgrade that has switched releases resume after another workspace
+      is created.
+- [x] Bring the failing tests and R20 in line with account kinds, permanent
+      workflow deletion and workspace-key webhooks.
+
+Deferred on 2027-01-01:
+
+- [ ] Set or warn about `ORCHEO_PORT` during a managed upgrade of a site that
+      relied on port 8745. The operator guide says to set it first.
+- [ ] Ask before the migration purges previously deleted workflows. The
+      operator guide warns.
+- [ ] Create HMAC webhooks, such as GitHub's, in the console. `POST /triggers`
+      still creates them.
+- [ ] Give a token-only account an email address in the console after it has
+      become a service account. The HTTP API can.
+- [ ] Let `scripts/dev_setup.py` set up a hosted database without
+      `~/.postgresql/root.crt`.

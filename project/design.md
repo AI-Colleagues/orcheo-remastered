@@ -746,7 +746,8 @@ The private scope record left by removal does not prevent a publisher from
 deleting the workflow. It continues to hide the history from other actors.
 The workspace write lock serializes deletion with publication, submission and
 trigger changes. Previously soft-deleted workflows are purged during the
-workspace migration after checking for active work.
+workspace migration after checking for active work. The purge doesn't ask and
+can't be undone, so the operator guide calls for a backup first.
 
 Removing a closed managed mail schedule leaves a private scope record.
 Workflow deletion may remove its runs without granting access to their
@@ -2537,10 +2538,11 @@ failure.
   with an optional prefix such as GitHub's `sha256=`, or the secret as a
   bearer token. Comparison is constant-time. Inputs come from JSON pointers
   into the delivery, such as `/repository/name`, merged with the fixed
-  inputs, and must satisfy the workflow's input schema. Optional equality
-  conditions, such as `/action` equal to `"published"`, select which
-  deliveries run; others are acknowledged with `202` and recorded as not
-  matching. A delivery ID is read from a named header, such as
+  inputs, and must satisfy the workflow's input schema. An HMAC or bearer
+  webhook may set equality conditions, such as `/action` equal to
+  `"published"`, to select which deliveries run; others are acknowledged
+  with `202` and recorded as not matching. A webhook that takes a workspace
+  API key sets none. A delivery ID is read from a named header, such as
   `X-GitHub-Delivery`, or else taken as the digest of the body, and starts at
   most one run. Each accepted delivery queues its own run, up to ten
   unfinished runs per trigger, after which the API answers `429`. While
@@ -3796,7 +3798,7 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | `UNKNOWN_API_OPERATION` | The API has no such operation. |
 | `NOT_FOUND` | The server has no such file. |
 | `REQUEST_TIMEOUT` | A request arrived too slowly, or the console stopped waiting for its reply. |
-| `SERVICE_BUSY` | The server is at its connection limit, or is running as many schema checks as it allows at once. |
+| `SERVICE_BUSY` | The server is at its connection limit, is running as many schema checks as it allows at once, or is serving as many workspaces as it caches. |
 | `STREAM_LIMIT` | Too many event streams are open, or too many requests are waiting. |
 | `OPERATIONAL_FAILURE` | Something failed unexpectedly, or a run ended without a safe code. |
 
@@ -3958,18 +3960,29 @@ doctor checks validate launch configuration without resolving a secret.
 
 ### Shared workspace operations
 
-The API caches workspace applications and shares concurrent loads for the
-same workspace. Database lookup and application startup occur outside the
-router lock. An unavailable workspace returns a 503 diagnostic envelope.
-Webhook paths returned by shared deployments include the workspace prefix.
+The API caches up to 128 workspace applications and shares concurrent loads
+for the same workspace. An ID takes room in the cache only once the database
+confirms the workspace exists, so made-up IDs can't push workspaces out. IDs
+that arrive together share one lookup query. Loading a workspace drops the
+least recently used one that isn't serving a request; if every cached
+workspace is, the request fails with `SERVICE_BUSY`, `503` and `Retry-After`.
+Database lookup and application startup occur outside the router lock. An
+unavailable workspace returns a 503 diagnostic envelope. Webhook paths
+returned by shared deployments include the workspace prefix.
 
 Background refresh, mail polling and maintenance failures are contained to
-the selected workspace. Run dispatch retains its fail-closed worker behavior.
+the selected workspace. The shared worker also keeps running when a workspace
+is paused, its history is unverified or its history state can't be read; the
+run stays queued and is published again, and recovery of such a workspace is
+tried again every 30 seconds. Other failures of run dispatch or recovery stop
+the worker, as for a single workspace.
 API key usage is throttled in a bounded process-local cache before opening
 a database connection; the database also retains its one-minute limit.
 
-Managed upgrades refuse databases with additional workspaces. Operators
-coordinate those upgrades manually as described in the operator guide.
+Managed upgrades refuse databases with additional workspaces before switching
+releases. One created after the switch doesn't stop `upgrade --resume`, which
+then finishes the default workspace. Operators coordinate upgrades with
+additional workspaces manually as described in the operator guide.
 Server registration in shared mode drains the selected workspace without
 stopping the shared worker. The runtime check still acquires its execution
 slot. Local development may reclaim a worker marker after confirming the

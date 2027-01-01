@@ -865,6 +865,7 @@ def test_http_end_to_end(tmp_path, monkeypatch):
         assert grants == [
             {
                 "actor": "operator",
+                "kind": "service",
                 "permissions": ["read", "publish", "execute", "administer"],
                 "email": None,
                 "token": True,

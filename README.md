@@ -162,7 +162,7 @@ checks every call:
 | Any grant | `workspace_status` |
 | read | `list_workflows`, `list_revisions`, `get_revision`, `preview_revision`, `list_runs`, `get_run`, `list_connections`, `list_connection_tools`, `list_reminders`, `get_reminder`, `list_due_reminders`, `list_mail_arrivals`, `list_scheduled_emails` |
 | publish | `resolve_workflow`, `publish_workflow`, `delete_workflow` |
-| execute | `new_request_key`, `submit_run`, `cancel_run` |
+| execute | `new_request_key`, `submit_run`, `cancel_run`, `activate_trigger`, `promote_trigger`, `create_schedule`, `update_trigger`, `delete_trigger` |
 | read and execute | `create_reminder`, `update_reminder`, `cancel_reminder` |
 | read | Enabled Stalwart mailbox reads |
 | read and execute | Enabled Stalwart mailbox writes, `cancel_scheduled_email` |
@@ -185,6 +185,9 @@ request format and recovery guidance.
 
 Read the `orcheo://dialect` MCP resource for the workflow language, graph rules
 and runnable examples. It is available without workspace permissions.
+The resource also describes named `schedule()` and `webhook()` declarations.
+Use `activate_trigger` or `promote_trigger` with the reviewed revision's
+approval to activate or move a live trigger.
 
 Tools take workflow source and fixtures as arguments and never read or write
 files. A lock comes back as a handle such as `lock_3f2a9c0d1e4b5a67`, which

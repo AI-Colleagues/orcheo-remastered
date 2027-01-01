@@ -56,6 +56,8 @@ RETENTION_DAYS = 30
 GRACE = timedelta(seconds=60)
 UNFINISHED = ("queued", "running")
 TRIGGER_ID = re.compile(r"trg_[0-9a-f]{32}")
+RECIPE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+DECLARATION_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 HEADER = re.compile(r"[A-Za-z0-9-]{1,64}")
 PREFIX = re.compile(r"[ -~]{0,32}")
 INPUT_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
@@ -287,7 +289,7 @@ def check_webhook(config):
     if set(config) - allowed:
         raise Diagnostic("INVALID_WEBHOOK", path="/webhook")
     scheme = config.get("scheme")
-    if scheme not in ("hmac", "bearer"):
+    if scheme not in ("hmac", "bearer", "workspace"):
         raise Diagnostic("INVALID_WEBHOOK", path="/webhook/scheme")
     result = {"scheme": scheme}
     if scheme == "hmac":
@@ -315,6 +317,7 @@ def check_webhook(config):
     conditions = config.get("conditions", {})
     if (
         not isinstance(conditions, dict)
+        or (scheme == "workspace" and conditions)
         or len(conditions) > MAX_CONDITIONS
         or not all(valid_pointer(pointer) for pointer in conditions)
     ):
@@ -501,6 +504,7 @@ def view(trigger):
             "drainRun",
             "created",
             "updated",
+            "declaration",
         )
         if key in trigger
     }
@@ -513,6 +517,10 @@ def view(trigger):
             if key != "secret"
         }
         result["webhook"]["path"] = f"/hooks/{trigger['id']}"
+        if trigger.get("declaration"):
+            result["webhook"]["namedPath"] = (
+                f"/hooks/{trigger['recipe']}/{trigger['declaration']}"
+            )
     if "sealedInputs" in trigger:
         result["inputsProtected"] = True
     return result
@@ -664,14 +672,41 @@ class Triggers:
         with self.storage.connect() as conn:
             return load(conn, self.workspace, trigger_id)
 
-    def create(self, token, body, *, mail_connection=None):
+    def declaration_body(self, token, recipe, revision, name):
+        if not isinstance(name, str):
+            raise Diagnostic("INVALID_TRIGGER")
+        with self.storage.transaction(snapshot=True) as (conn, _, _):
+            self.service.authorize(conn, token, "execute")
+            record = self.service.revision(conn, recipe, revision)
+            declaration = record["lock"]["plan"].get("triggers", {}).get(name)
+        if not declaration:
+            raise Diagnostic("INVALID_TRIGGER", path="/declaration")
+        body = {"recipe": recipe, "revision": revision, "inputs": declaration["inputs"]}
+        if declaration["kind"] == "schedule":
+            body["schedule"] = declaration["schedule"]
+        else:
+            body["webhook"] = {"scheme": "workspace", "inputs": declaration["from_payload"]}
+            if "delivery_header" in declaration:
+                body["webhook"]["deliveryHeader"] = declaration["delivery_header"]
+        return body
+
+    def create(self, token, body, *, mail_connection=None, _declaration=None):
         if not isinstance(body, dict):
             raise Diagnostic("INVALID_REQUEST")
+        if "declaration" in body:
+            if set(body) - {"recipe", "revision", "approval", "declaration"}:
+                raise Diagnostic("INVALID_TRIGGER")
+            name = body["declaration"]
+            config = self.declaration_body(token, body.get("recipe"), body.get("revision"), name)
+            config["approval"] = body.get("approval")
+            return self.create(token, config, _declaration=name)
         kind = "webhook" if "webhook" in body else "schedule"
         allowed = {"recipe", "revision", "approval", "inputs", kind, "secret"}
         if set(body) - allowed or ("schedule" in body and "webhook" in body):
             raise Diagnostic("INVALID_TRIGGER")
-        if kind == "webhook" and self.mcp_caller(token):
+        if (kind == "webhook" and self.mcp_caller(token)
+                and (not isinstance(body["webhook"], dict)
+                     or body["webhook"].get("scheme") != "workspace")):
             # A webhook's secret is shown once to a person; agents never see one.
             raise conflict("WEBHOOK_REQUIRES_CONSOLE")
         if "secret" in body and (
@@ -704,6 +739,15 @@ class Triggers:
                 "lastRun": None,
                 "created": iso(self.clock()),
             }
+            if _declaration is not None:
+                duplicate = conn.execute(
+                    "SELECT 1 FROM triggers WHERE workspace_id=%s AND record->>'recipe'=%s "
+                    "AND record->>'declaration'=%s AND NOT (record ? 'deleted') LIMIT 1",
+                    (self.workspace, body["recipe"], _declaration),
+                ).fetchone()
+                if duplicate:
+                    raise conflict("INVALID_TRIGGER")
+                trigger["declaration"] = _declaration
             if mail_connection is not None:
                 trigger["mailConnection"] = mail_connection
             secret = None
@@ -721,8 +765,12 @@ class Triggers:
             else:
                 webhook = check_webhook(body["webhook"])
                 self.check_inputs(plan, kind, inputs, webhook)
-                secret = body.get("secret") or secrets.token_urlsafe(32)
-                webhook["secret"] = self.service.encrypt(secret)
+                if webhook["scheme"] == "workspace":
+                    if "secret" in body:
+                        raise Diagnostic("INVALID_WEBHOOK", path="/secret")
+                else:
+                    secret = body.get("secret") or secrets.token_urlsafe(32)
+                    webhook["secret"] = self.service.encrypt(secret)
                 trigger["webhook"] = webhook
             if mailbox_plan(plan):
                 protect_inputs(self.service, trigger)
@@ -739,7 +787,20 @@ class Triggers:
                 result["secret"] = secret
             return result
 
-    def update(self, token, trigger_id, body):
+    def promote(self, token, trigger_id, body):
+        if (not isinstance(body, dict) or set(body) - {"revision", "expectedRevision", "approval"}
+                or not isinstance(body.get("revision"), str)
+                or not isinstance(body.get("expectedRevision"), str)):
+            raise Diagnostic("INVALID_REQUEST")
+        current = self.unlocked(trigger_id)
+        if current is None or not current.get("declaration"):
+            raise conflict("TRIGGER_NOT_FOUND")
+        config = self.declaration_body(token, current["recipe"], body["revision"], current["declaration"])
+        config.pop("recipe")
+        config["approval"] = body.get("approval")
+        return self.update(token, trigger_id, config, _promotion=body["expectedRevision"])
+
+    def update(self, token, trigger_id, body, *, _promotion=None):
         if not isinstance(body, dict) or not body or set(body) - {
             "paused",
             "revision",
@@ -775,6 +836,9 @@ class Triggers:
                 raise conflict("TRIGGER_NOT_FOUND")
             if "mailConnection" in trigger:
                 raise conflict("ACCESS_DENIED")
+            if trigger.get("declaration") and {"revision", "inputs", "schedule", "webhook"} & body.keys():
+                if _promotion is None or trigger["revision"] != _promotion:
+                    raise conflict("INVALID_TRIGGER")
             if body.get("paused") is False:
                 self.service.require_workflow(conn, trigger["recipe"])
             if "revision" in body and "sealedInputs" in trigger and "inputs" not in body:
@@ -801,17 +865,24 @@ class Triggers:
                 record = self.service.revision(conn, trigger["recipe"], revision)
             plan = record["lock"]["plan"]
             if "webhook" in body:
-                if trigger["kind"] != "webhook":
+                if trigger["kind"] != "webhook" or not isinstance(body["webhook"], dict):
                     raise Diagnostic("INVALID_TRIGGER")
-                secret = trigger["webhook"]["secret"]
-                trigger["webhook"] = {**check_webhook(body["webhook"]), "secret": secret}
+                if ((trigger["webhook"]["scheme"] == "workspace")
+                        != (body["webhook"].get("scheme") == "workspace")):
+                    raise Diagnostic("INVALID_TRIGGER")
+                secret = trigger["webhook"].get("secret")
+                trigger["webhook"] = check_webhook(body["webhook"])
+                if secret is not None:
+                    trigger["webhook"]["secret"] = secret
             if "schedule" in body:
                 if trigger["kind"] != "schedule":
                     raise Diagnostic("INVALID_TRIGGER")
                 if body["schedule"] == {"migrateCron": True}:
                     trigger["schedule"] = migrate_cron(trigger["schedule"])
                 else:
-                    trigger["schedule"] = self.schedule(body["schedule"], self.clock())
+                    updated = self.schedule(body["schedule"], self.clock())
+                    if self.schedule_config(updated) != self.schedule_config(trigger["schedule"]):
+                        trigger["schedule"] = updated
             fixed_inputs = body["inputs"] if "inputs" in body else trigger_inputs(self.service, trigger)
             protected = "sealedInputs" in trigger or mailbox_plan(plan)
             if protected:
@@ -832,7 +903,7 @@ class Triggers:
                     if protected and "inputs" not in body:
                         raise Diagnostic(exc.data["code"], exit_code=exc.exit_code) from None
                     raise
-            resume = repoint or body.get("paused") is False
+            resume = (repoint and _promotion is None) or body.get("paused") is False
             if body.get("paused") is True:
                 pause(conn, self.workspace, trigger, "PAUSED_BY_CALLER", event=False)
             elif resume and trigger["state"] == "paused":
@@ -908,7 +979,7 @@ class Triggers:
             trigger = load(conn, self.workspace, trigger_id, lock=True)
             if trigger is None or not mail_visible(trigger, actor):
                 raise conflict("TRIGGER_NOT_FOUND")
-            if trigger["kind"] != "webhook":
+            if trigger["kind"] != "webhook" or trigger["webhook"]["scheme"] == "workspace":
                 raise Diagnostic("INVALID_TRIGGER")
             chosen = secret or secrets.token_urlsafe(32)
             trigger["webhook"]["secret"] = self.service.encrypt(chosen)
@@ -1213,6 +1284,41 @@ class Triggers:
             save(conn, self.workspace, trigger)
             return firing
 
+    def verify_delivery(self, conn, webhook, headers, body):
+        if webhook["scheme"] != "workspace":
+            return verified(webhook, self.service.decrypt(webhook["secret"]), headers, body)
+        from .service import token_hash
+
+        authorization = header(headers, "Authorization") or ""
+        if not authorization.startswith("Bearer ") or not authorization[7:]:
+            return False
+        row = conn.execute(
+            """SELECT g.permissions, k.permissions AS key_permissions
+               FROM api_keys k JOIN grants g USING (workspace_id, actor)
+               WHERE k.workspace_id=%s AND k.token_hash=%s AND k.revoked IS NULL""",
+            (self.workspace, token_hash(authorization[7:])),
+        ).fetchone()
+        return bool(row and "execute" in self.service.key_permissions(row))
+
+    def deliver_named(self, recipe, declaration, headers, body):
+        """Resolve a declared webhook in this workspace, then use normal delivery."""
+        if (not isinstance(recipe, str) or not RECIPE_NAME.fullmatch(recipe)
+                or not isinstance(declaration, str)
+                or not DECLARATION_NAME.fullmatch(declaration)):
+            raise HookRefused(404)
+        with self.storage.connect() as conn:
+            rows = conn.execute(
+                "SELECT id FROM triggers WHERE workspace_id=%s "
+                "AND record->>'recipe'=%s AND record->>'declaration'=%s "
+                "AND record->>'kind'='webhook' AND NOT (record ? 'deleted') LIMIT 2",
+                (self.workspace, recipe, declaration),
+            ).fetchall()
+        # A concurrent deletion cannot redirect this delivery to a replacement:
+        # deliver() checks the resolved ID again before accepting the request.
+        if len(rows) != 1:
+            raise HookRefused(404)
+        return self.deliver(rows[0]["id"], headers, body)
+
     def deliver(self, trigger_id, headers, body):
         """Handle POST /hooks/{trigger_id}. Returns (status, data). Raises
         HookRefused when the delivery isn't verified."""
@@ -1223,12 +1329,11 @@ class Triggers:
                 "SELECT record FROM triggers WHERE workspace_id=%s AND id=%s",
                 (self.workspace, trigger_id),
             ).fetchone()
-        if row is None or row["record"].get("kind") != "webhook":
-            raise HookRefused(404)
-        webhook = row["record"]["webhook"]
-        secret = self.service.decrypt(webhook["secret"])
-        if not verified(webhook, secret, headers, body):
-            raise HookRefused(401)
+            if row is None or row["record"].get("kind") != "webhook":
+                raise HookRefused(404)
+            webhook = row["record"]["webhook"]
+            if not self.verify_delivery(conn, webhook, headers, body):
+                raise HookRefused(401, "invalid_token" if webhook["scheme"] == "workspace" else "invalid_signature")
         try:
             delivery = parse_json(body)
         except ValueError:
@@ -1250,6 +1355,8 @@ class Triggers:
                 trigger = load(conn, self.workspace, trigger_id, lock=True)
                 if trigger is None:
                     raise HookRefused(404)
+                if not self.verify_delivery(conn, trigger["webhook"], headers, body):
+                    raise HookRefused(401, "invalid_token" if trigger["webhook"]["scheme"] == "workspace" else "invalid_signature")
                 existing = self.existing(conn, trigger, key)
                 if existing:
                     return 200, existing
@@ -1301,9 +1408,10 @@ class Triggers:
 
 
 class HookRefused(Exception):
-    def __init__(self, status):
+    def __init__(self, status, reason=None):
         super().__init__(status)
         self.status = status
+        self.reason = reason or ("not_found" if status == 404 else "invalid_signature")
 
 
 class ScheduleOwner:

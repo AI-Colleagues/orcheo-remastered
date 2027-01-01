@@ -1904,6 +1904,45 @@ it. Existing revisions and runs retain their original values.
 
 ## Schedules and webhooks
 
+Workflow source can declare several named triggers with `schedule()` and
+`webhook()`. Import the names from `orcheo`. Calls may appear anywhere at
+module scope, including after `workflow = graph.compile(...)`. For example,
+given a workflow with `owner` and `repo` inputs
+
+```python
+schedule("daily", cron="0 9 * * *", timezone="UTC",
+         inputs={"owner": "acme", "repo": "product"})
+webhook("releases", inputs={"owner": "acme"},
+        from_payload={"repo": "/repository/name"})
+```
+
+Calendar schedules also accept `dtstart`, `timezone` and an optional
+`rrule`. Trigger names must be unique. Fixed and mapped inputs cannot share
+a name. The compiler checks fixed values and input names, and the service
+checks mapped values when a delivery arrives.
+
+Open the published revision's **Triggers** tab and choose **Review activation**
+or **Review promotion**. Authorize the revision's write steps to activate or
+promote it. Publishing alone leaves live triggers on their existing revisions.
+Promotion keeps the trigger ID, URL and active or paused state. If a
+declaration is removed, manage its live trigger on the Triggers page. To
+change a trigger's kind, delete the old trigger and activate the new one.
+
+Declared webhooks accept a workspace API key with execute permission in the
+`Authorization: Bearer <key>` header. Copy the URL from the trigger list and
+configure the sender to send that header with its JSON body. The sender's key
+can also access other workspace operations allowed by its permissions. The
+run acts as the trigger owner with the stored revision approval. Revoked keys
+and keys that lose execute permission cannot deliver. Only mapped fields enter
+the workflow, so select fields carefully and keep credentials out of them.
+Declared webhooks do not support delivery conditions. Use workflow logic for
+business decisions.
+
+Existing webhooks using HMAC or a dedicated bearer secret continue to work.
+Their settings and secret rotation are available on the Triggers page.
+Agents with execute access can use `activate_trigger` and `promote_trigger`
+for declarations after reviewing the revision's write approval.
+
 A trigger runs one published revision on a calendar or legacy cron schedule or on each verified
 webhook delivery, acting as the person who created it. It stores that
 revision's write approval, so creating one needs execute access; publishing a
@@ -1955,7 +1994,7 @@ To convert a stored cron, PATCH `{"schedule":{"migrateCron":true}}` to
 `rrule` with `create_schedule`, or `migrate_cron` with `update_trigger`.
 Legacy clients can continue to send `cron` and `timezone`.
 
-A webhook verifies each delivery with an HMAC-SHA256 signature of the body,
+An existing webhook using a dedicated secret verifies each delivery with an HMAC-SHA256 signature of the body,
 as GitHub sends, or with the secret as a bearer token. The console generates
 the secret and shows it once, with the payload URL
 `https://orcheo.example.com/hooks/<trigger>`.
@@ -1966,6 +2005,21 @@ fixed inputs, since anyone who can make the sender emit a delivery chooses
 the mapped values. Conditions select which deliveries run. **Preview
 delivery** shows what a sample delivery would produce without starting a run.
 Each delivery ID starts at most one run, so a sender's retries are safe.
+
+Workflow declarations can set `delivery_header="X-Delivery-ID"`. Send a
+fresh ID for each new event and reuse it for retries of that event. Without
+the header, Orcheo identifies deliveries by their body digest. Declared
+webhooks use workspace API keys with execute permission. Activate or promote
+the declaration from the workflow's Triggers tab after reviewing the revision.
+
+The console copies a named URL for declared webhooks, such as
+`https://orcheo.example.com/w/acme/hooks/homepage-mailer/forms`. Omit
+`/w/acme` for a single-workspace deployment. The URL is predictable from the
+workflow and declaration names and starts accepting deliveries only after
+activation. Promotion preserves it, and pausing blocks deliveries. Deleting
+the trigger releases the name. A later activation can reuse it, so disable
+the sender before deleting or reusing the name. The ID-based URL remains
+available for existing integrations.
 
 A trigger pauses itself, and records a `trigger.paused` event, when one of
 its runs fails or ends with an unknown outcome, when its revision can no

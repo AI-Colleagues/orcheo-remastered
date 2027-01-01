@@ -301,6 +301,10 @@ export function mount(root, ctx) {
             h("h3", { class: "section-title" }, "Inputs"),
             schemaTable(plan.inputs, { empty: "This workflow takes no inputs." }),
             Object.keys(plan.defaults ?? {}).length ? [h("h3", { class: "section-title" }, "Input defaults"), h("pre", { class: "mono" }, draft.defaults)] : null,
+            Object.keys(plan.triggers ?? {}).length
+              ? [h("h3", { class: "section-title" }, "Trigger declarations"), jsonView(plan.triggers),
+                  h("p", { class: "hint" }, "Publishing leaves live triggers unchanged. Activate or promote them from the revision's Triggers tab.")]
+              : null,
             h("h3", { class: "section-title" }, "Route"),
             routeFlow(plan),
           ],

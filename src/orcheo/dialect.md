@@ -59,6 +59,36 @@ sandbox during fixture tests or runs.
   result must match the annotation. Fixtures cannot override custom
   results. Keep network and filesystem operations in MCP steps.
 
+## Trigger declarations
+
+Import `schedule` and `webhook` from `orcheo` and call them at module scope
+anywhere in the file, including after `workflow = graph.compile(...)`. Each
+call takes a unique name within the workflow. Arguments must be JSON literals.
+Declarations are stored with the revision and remain inactive until an
+operator activates them.
+
+```python
+schedule("daily", cron="0 9 * * *", timezone="UTC",
+         inputs={"owner": "acme", "repo": "product"})
+webhook("releases", inputs={"owner": "acme"},
+        from_payload={"repo": "/repository/name"}, delivery_header="X-Delivery-ID")
+```
+
+Schedules also accept `dtstart`, `timezone` and an optional `rrule` for
+calendar schedules. Use either `cron` or `dtstart`. Webhook `from_payload`
+maps workflow input names to JSON pointers. Fixed and mapped names cannot
+overlap. The compiler checks names and fixed values against the input schema.
+At delivery time Orcheo validates the mapped values before starting a run.
+An optional `delivery_header="X-Delivery-ID"` identifies a logical delivery for deduplication.
+Send the same value on retries and a fresh value for each new delivery. Without
+the header, Orcheo uses the request body digest.
+
+Declared webhooks accept workspace API keys with execute permission in the
+Authorization bearer header. The trigger runs as its owner with the stored
+revision approval. Activate or promote declarations from the workflow's
+Triggers tab. Promotion preserves the trigger URL and its active or paused
+state. Publishing alone leaves live triggers on their previous revisions.
+
 ## Differences from LangGraph
 
 This is a static dialect, not the LangGraph Python API. There is no

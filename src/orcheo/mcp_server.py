@@ -1257,6 +1257,49 @@ def list_triggers(server, args, cancelled):
 
 
 @tool(
+    "activate_trigger",
+    "Activate declared trigger",
+    "execute",
+    "Activate a named schedule or webhook from a published revision. Review the "
+    "declaration and the revision's write steps first. Pass the approval from "
+    "preview_revision when the revision writes. The trigger runs as you.",
+    {
+        "recipe": RECIPE,
+        "revision": REVISION,
+        "declaration": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+        "approval": APPROVAL,
+    },
+    ["recipe", "revision", "declaration"],
+    changes(destructive=True, idempotent=False),
+)
+def activate_trigger(server, args, cancelled):
+    return server.api("POST", "/triggers", args)
+
+
+@tool(
+    "promote_trigger",
+    "Promote declared trigger",
+    "execute",
+    "Move a declared trigger to the named revision with its reviewed write "
+    "approval. Pass the trigger's current revision as expected_revision. "
+    "The trigger keeps its active or paused state and becomes yours.",
+    {
+        "trigger_id": TRIGGER,
+        "revision": REVISION,
+        "expected_revision": REVISION,
+        "approval": APPROVAL,
+    },
+    ["trigger_id", "revision", "expected_revision"],
+    changes(destructive=True, idempotent=False),
+)
+def promote_trigger(server, args, cancelled):
+    body = {"revision": args["revision"], "expectedRevision": args["expected_revision"]}
+    if "approval" in args:
+        body["approval"] = args["approval"]
+    return server.api("POST", f"/triggers/{segment(args['trigger_id'])}/promote", body)
+
+
+@tool(
     "create_schedule",
     "Create schedule",
     "execute",
@@ -1266,7 +1309,7 @@ def list_triggers(server, args, cancelled):
     "never moves the schedule. A firing is skipped while the previous run "
     "is unfinished or execution is paused, and missed firings are never "
     "made up. The schedule pauses itself when a run fails or ends unknown. "
-    "Webhooks are created in the console, which shows their secret.",
+    "Use activate_trigger for a schedule declared in workflow source.",
     {
         "recipe": RECIPE,
         "revision": REVISION,

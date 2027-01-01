@@ -2415,6 +2415,52 @@ embedded in it, so build exports as plain Markdown or review them first.
 
 ## Publishing and running
 
+### Declaring triggers with workflows
+
+The workflow compiler collects standalone `schedule(name, ...)` and
+`webhook(name, ...)` calls at module scope, including after the root compile
+assignment. Names are unique within a workflow. Arguments are JSON literals.
+The compiler validates schedule settings and fixed inputs, and checks that
+webhook mappings name workflow inputs. Mapped values are checked at delivery
+time. `from_payload` maps input names to JSON pointers and cannot overlap
+with fixed inputs. Select only the fields needed by the workflow.
+An optional `delivery_header="X-Delivery-ID"` identifies a delivery. Declared
+webhooks accept only this header name to avoid recording credential headers.
+Without a header value, the raw body digest is used for deduplication. Senders
+should reuse the identifier on retries and generate a new one for each event.
+
+Declarations are included in the signed plan and its digest. Publishing
+leaves live triggers unchanged. An actor with execute access activates a
+declaration against a published revision with that revision's write approval.
+The live record retains the declaration name. Promoting it to another revision
+uses the new approval and configuration, preserves its ID and active or paused
+state, and makes the promoting actor its owner. A name cannot change kind
+during promotion. Removed declarations remain live until explicitly paused or
+deleted. A workflow can have several named declarations.
+
+An activated webhook declaration also has a predictable path
+`/hooks/<recipe>/<declaration>`, scoped to the current workspace. Shared
+workspaces prepend `/w/<workspace>`. The trigger view exposes this as
+`webhook.namedPath` and retains `webhook.path` for the ID-based URL. Both
+paths deliver to the same trigger and use the same authentication and
+deduplication records. The named path resolves only activated declarations;
+publishing alone does not make it live. Pausing retains the name and refuses
+delivery. Promotion keeps the name and ID. Deleting the trigger releases
+the name, so activating the same declaration again can route existing senders
+to the new trigger. Disable or update senders before reusing a name.
+
+Declared webhooks authenticate deliveries with a workspace API key carrying
+execute permission. The key authenticates the sender and can invoke any known
+workspace webhook URL. The run acts as the trigger owner with the stored
+revision approval. Key revocation and permission changes take effect on the
+next delivery. The raw body is not stored with the run. Existing webhooks
+using HMAC or a dedicated bearer secret remain supported.
+
+Activate with `POST /triggers` using `recipe`, `revision`, `declaration` and,
+for writes, `approval`. Promote with `POST /triggers/{id}/promote` using
+`revision`, `expectedRevision` and the target revision's `approval`.
+The expected revision guards against concurrent promotions.
+
 ### Schedules and webhooks
 
 A trigger starts runs of one revision without a person submitting them.
@@ -2478,7 +2524,8 @@ failure.
   firings are never made up. Resuming a paused schedule starts from the next
   due time after now. The UTC due time identifies each occurrence across restarts.
 - **Webhook.** `POST /hooks/{trigger_id}` accepts a JSON delivery verified
-  by the trigger's scheme: an HMAC-SHA256 of the raw body in a named header,
+  by the trigger's scheme: a workspace API key with execute permission,
+  or, for existing webhooks, an HMAC-SHA256 of the raw body in a named header,
   with an optional prefix such as GitHub's `sha256=`, or the secret as a
   bearer token. Comparison is constant-time. Inputs come from JSON pointers
   into the delivery, such as `/repository/name`, merged with the fixed
@@ -3095,8 +3142,9 @@ origin.
 static files, the OAuth discovery metadata at `/.well-known/`, the client
 metadata document, `/oauth/register`, `/oauth/authorize`, `/oauth/token`,
 `/oauth/revoke`, `GET /auth/options`, `/auth/email/start`, `/auth/email/verify`,
-`/auth/refresh`, `/connections/oauth/callback` and `POST /hooks/{trigger_id}`,
-which verifies its own secret. `/mcp` answers a request
+`/auth/refresh`, `/connections/oauth/callback`, `POST /hooks/{trigger_id}`
+and `POST /hooks/{recipe}/{declaration}`, which verify webhook credentials.
+`/mcp` answers a request
 without a token with `401` and its resource metadata. Every other route
 requires a token and checks its permissions. Requests for codes, code
 checks, client registrations, authorization requests, token exchanges,

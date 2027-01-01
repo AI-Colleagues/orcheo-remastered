@@ -85,8 +85,9 @@ PUBLIC_ROUTES = {
     ("POST", "/oauth/revoke"),
     ("GET", "/oauth/client-metadata.json"),
     ("GET", "/connections/oauth/callback"),
-    # Verified by the trigger's own secret, as triggers.py describes.
+    # Verified by the trigger's configured authentication scheme.
     ("POST", "/hooks/{trigger_id}"),
+    ("POST", "/hooks/{recipe}/{declaration}"),
 }
 # Routes accept every method so that the API, not Starlette, answers the
 # ones it doesn't support.
@@ -532,6 +533,7 @@ class API:
                 Route(MCP_PATH, self.mcp, methods=ANY_METHOD),
                 Route("/events/stream", self.event_stream, methods=["GET"]),
                 Route("/hooks/{trigger_id}", self.hook, methods=ANY_METHOD),
+                Route("/hooks/{recipe}/{declaration}", self.hook, methods=ANY_METHOD),
                 Route("/{path:path}", self.main, methods=ANY_METHOD),
             ],
             middleware=[Middleware(Linger, seconds=self.limits.keepalive_seconds)],
@@ -833,9 +835,8 @@ class API:
         return json_reply(status, response, headers)
 
     async def hook(self, request):
-        """A webhook delivery: verified by the trigger's secret, not a
-        bearer token. Failed verifications count toward the address's
-        denial limit."""
+        """A webhook delivery. Failed authentication counts toward the
+        address's denial limit."""
         if request.method != "POST":
             return json_reply(405, {"error": "method_not_allowed"}, [("Allow", "POST")])
         ip = self.ip(request)
@@ -857,16 +858,19 @@ class API:
             )
         triggers = self.service.triggers
         try:
-            status, firing = await self.run(
-                triggers.deliver,
-                request.path_params["trigger_id"],
-                request.headers,
-                body(),
-            )
+            if "trigger_id" in request.path_params:
+                status, firing = await self.run(
+                    triggers.deliver, request.path_params["trigger_id"],
+                    request.headers, body(),
+                )
+            else:
+                status, firing = await self.run(
+                    triggers.deliver_named, request.path_params["recipe"],
+                    request.path_params["declaration"], request.headers, body(),
+                )
         except HookRefused as exc:
             self.auth.note_denial(ip)
-            error = "not_found" if exc.status == 404 else "invalid_signature"
-            return json_reply(exc.status, {"error": error})
+            return json_reply(exc.status, {"error": exc.reason})
         except Exception:
             logger.exception("Webhook delivery failed")
             return json_reply(500, {"error": "server_error"})

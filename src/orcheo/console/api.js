@@ -484,6 +484,7 @@ export const api = {
   trigger: (id, options) => request("GET", `/triggers/${segment(id)}?text=1`, options),
   createTrigger: (payload, options) => request("POST", "/triggers", { ...options, body: payload }),
   updateTrigger: (id, patch, options) => request("PATCH", `/triggers/${segment(id)}`, { ...options, body: patch }),
+  promoteTrigger: (id, body, options) => request("POST", `/triggers/${segment(id)}/promote`, { ...options, body }),
   deleteTrigger: (id, options) => request("DELETE", `/triggers/${segment(id)}`, options),
   rotateTriggerSecret: (id, options) => request("POST", `/triggers/${segment(id)}/secret`, { ...options, body: {} }),
   mapDelivery: (id, delivery, options) => request("POST", `/triggers/${segment(id)}/map`, { ...options, body: { delivery } }),
@@ -498,8 +499,9 @@ export const api = {
 };
 
 // The public URL a webhook sender posts to.
-export function hookUrl(id) {
-  return new URL(`hooks/${segment(id)}`, API_ROOT).href;
+export function hookUrl(id, declaration) {
+  const path = declaration ? `hooks/${segment(id)}/${segment(declaration)}` : `hooks/${segment(id)}`;
+  return new URL(path, API_ROOT).href;
 }
 
 // A request key is bound to the current restore epoch. Retrying a submission

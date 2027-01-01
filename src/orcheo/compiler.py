@@ -51,7 +51,7 @@ CONSTRAINTS = {
     "max_items": "maxItems",
     "pattern": "pattern",
 }
-DIALECT = ["END", "Input", "START", "StateGraph", "each", "item", "node", "state", "tool"]
+DIALECT = ["END", "Input", "START", "StateGraph", "each", "item", "node", "schedule", "state", "tool", "webhook"]
 PLANNED_GRAPH = (
     "Use add_edge for forks and list-source joins, or add_conditional_edges "
     "with a state comparison using == or != and both Boolean destinations."
@@ -63,7 +63,8 @@ HINTS = {
         "A workflow holds only the orcheo import, tool(...) definitions, one "
         "StateGraph(...), graph.add_node(...), graph.add_edge(...) and "
         "graph.add_conditional_edges(...) calls, and "
-        "workflow = graph.compile(...). Run orcheo validate --help for the "
+        "workflow = graph.compile(...). Use schedule(...) and webhook(...) "
+        "for named trigger declarations. Run orcheo validate --help for the "
         "workflow shape."
     ),
     "module": (
@@ -85,8 +86,8 @@ HINTS = {
     ),
     "graph": "A workflow declares one StateGraph.",
     "after_compile": (
-        "Declare every step and edge before workflow = graph.compile(...), "
-        "which ends the workflow."
+        "Declare every step and edge before workflow = graph.compile(...). "
+        "Trigger declarations may appear anywhere at module scope."
     ),
     "custom_node": (
         "Custom @node functions are planned but not yet supported. Use a tool "
@@ -391,6 +392,8 @@ class Compiler:
         self.diagnostics = []
         self.manifests = {}
         self.source_map = {}
+        self.triggers = {}
+        self.trigger_imports = set()
         self.lines = None
         self.columns = {}
 
@@ -846,6 +849,15 @@ class Compiler:
         try:
             tree = self.tree or ast.parse(self.source, filename=self.filename)
             if self.tree is None:
+                from .declarations import collect
+                original = tree
+                tree, self.triggers = collect(self, tree)
+                self.trigger_imports = {
+                    stmt.value.func.id for stmt in original.body
+                    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+                    and isinstance(stmt.value.func, ast.Name)
+                    and stmt.value.func.id in ("schedule", "webhook")
+                }
                 tree = self.split_graphs(tree)
         except SyntaxError as exc:
             raise Diagnostic(
@@ -929,7 +941,7 @@ class Compiler:
             raise Diagnostic(
                 "INVALID_ROOT", hint=f"A workflow has at most {MAX_STEPS} steps."
             )
-        required = {"StateGraph", "START", "END"}
+        required = {"StateGraph", "START", "END"} | self.trigger_imports
         if any("tool" in selector for selector in self.definitions.values()):
             required.add("tool")
         for node in ast.walk(tree):
@@ -1322,6 +1334,8 @@ class Compiler:
         }
         if self.graph_spec is not None:
             plan["graph"] = self.graph_spec
+        if self.triggers:
+            plan["triggers"] = self.triggers
         return Compilation(
             recipe,
             self.source,
@@ -1346,6 +1360,14 @@ def compile_source(source, filename="workflow.py", catalog=None, resolve_pin=Non
         if defaults:
             result.plan["defaults"] = defaults
             result.plan["inputs"]["required"] = sorted(set(result.plan["inputs"]["required"]) - defaults.keys())
+    for name, trigger in result.plan.get("triggers", {}).items():
+        schema = result.plan["inputs"]
+        fixed = trigger["inputs"]
+        validate_defaults(fixed, schema)
+        mapped = set(trigger.get("from_payload", {}))
+        if (mapped - schema["properties"].keys()
+                or set(schema["required"]) - fixed.keys() - mapped):
+            raise Diagnostic("INVALID_INPUT", path=f"/triggers/{name}/inputs")
     return result
 
 

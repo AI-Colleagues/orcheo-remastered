@@ -763,6 +763,11 @@ def _update_trigger(call):
     return call.service.triggers.update(call.token, call["trigger"], fields(call.body))
 
 
+@API("POST", "/triggers/{trigger}/promote")
+def _promote_trigger(call):
+    return call.service.triggers.promote(call.token, call["trigger"], fields(call.body))
+
+
 @API("DELETE", "/triggers/{trigger}")
 def _delete_trigger(call):
     return call.service.triggers.delete(call.token, call["trigger"])

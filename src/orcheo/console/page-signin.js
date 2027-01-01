@@ -159,19 +159,19 @@ export function mount(root, ctx) {
       spellcheck: false,
       required: true,
       "aria-describedby": "token-help",
-      placeholder: "Paste your access token",
+      placeholder: "Paste your API key",
     });
     const feedback = h("div", { "aria-live": "polite" });
     const submit = submitButton("Sign in");
     const form = h(
       "form",
       { class: "signin-form", novalidate: true },
-      h("label", { class: "label", for: "token" }, "API token"),
+      h("label", { class: "label", for: "token" }, "API key"),
       input,
       h(
         "p",
         { id: "token-help", class: "hint" },
-        "The token stays in this browser's local storage until you sign out and is sent only to ",
+        "The key stays in this browser's local storage until you sign out and is sent only to ",
         h("code", null, location.origin),
         ". Other tabs in this browser share the sign-in.",
       ),
@@ -182,7 +182,7 @@ export function mount(root, ctx) {
       event.preventDefault();
       const token = input.value.trim();
       if (!token) {
-        replace(feedback, callout("warning", "Enter a token to continue."));
+        replace(feedback, callout("warning", "Enter an API key to continue."));
         input.focus();
         return;
       }
@@ -199,7 +199,7 @@ export function mount(root, ctx) {
     replace(slot, form);
     replace(
       footer,
-      "Ask your operator for a token with the ",
+      "Ask your operator for an API key with the ",
       h("code", null, "read"),
       " permission. Running revisions also needs ",
       h("code", null, "execute"),

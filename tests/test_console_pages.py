@@ -403,6 +403,32 @@ def test_saving_access_does_not_restore_what_was_taken_away(tmp_path):
     assert result == {"refused": True, "sent": [], "stillOpen": 0}
 
 
+def test_create_api_key_opens_a_token_grant_form(tmp_path):
+    result = run_page(
+        tmp_path,
+        """
+        const sent = [];
+        api.grants = async () => ({ grants: [], signIn: { email: true, domains: [] } });
+        api.audit = async () => ({ events: [], next: null });
+        api.agents = async () => ({ agents: [] });
+        api.changeGrant = async (body) => (sent.push(body), {});
+        dom.mount(await import("./console/page-workspace.js"));
+        await dom.settle();
+        await dom.press("Create API key");
+        const form = dom.one((node) => node.tagName === "FORM", "token form");
+        const name = dom.one((node) => node.tagName === "INPUT" && node.className.includes("mono"), "actor");
+        name.value = "integration";
+        form.dispatch("submit");
+        await dom.settle();
+        report(sent);
+        """,
+    )
+    assert result == [{
+        "actor": "integration", "permissions": ["read"], "email": None,
+        "tokenAction": "issue",
+    }]
+
+
 def test_the_built_in_server_is_listed_locally_and_cannot_be_removed(tmp_path):
     result = run_page(
         tmp_path,

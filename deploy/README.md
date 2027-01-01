@@ -775,9 +775,11 @@ Revocation uses the same command with the permissions that remain, or
 `orcheo grants apply editor --token-env EDITOR_TOKEN` replaces only the token.
 A variable that is unset or empty is an error (`CREDENTIAL_REQUIRED`), and the
 last administrator with a token keeps `administer` (`LAST_ADMINISTRATOR`).
-Administrators also add and change users on the console's Workspace page, and
-create, replace and remove their access tokens there. **Add user** takes an
-email address, **Create an access token**, or both; a script's or agent's
+Administrators can choose **Workspace → Access → Create API key** for a
+script or integration. Name the actor and select its permissions. Orcheo shows
+the token once after saving. Existing actors also have token controls on their
+row. **Add user** takes an
+email address, **Create an API key**, or both; a script's or agent's
 account needs no email address. Orcheo makes the token and shows it once. It
 doesn't expire, so remove it when its job ends. Replacing or removing one there
 stops it at once and disconnects the agents approved with it; email sign-ins

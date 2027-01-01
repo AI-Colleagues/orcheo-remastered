@@ -33,7 +33,7 @@ const MESSAGES = {
   DESTINATION_DENIED: ["Destination not permitted", "The connection policy doesn't allow writing to this destination."],
   DISPATCH_NOT_AUTHORIZED: ["Call not authorized", "The step wasn't part of the run's authorized write set, or it already ran."],
   DISPATCH_WITHHELD: ["Call withheld", "Orcheo stopped before sending this call, so it had no effect."],
-  EMAIL_SIGN_IN_DISABLED: ["Email sign-in isn't set up", "The API has no mail server configured. Sign in with an API token instead."],
+  EMAIL_SIGN_IN_DISABLED: ["Email sign-in isn't set up", "The API has no mail server configured. Sign in with an API key instead."],
   FIRING_NOT_FOUND: ["Firing not found", "The page anchor no longer exists. Reload the firings."],
   FIXTURES_REQUIRED: ["Publication needs a fixture"],
   FIXTURE_ASSERTION: ["A step didn't match the fixture", "Its fixture data is missing, or its target or arguments differ from what the fixture expects."],

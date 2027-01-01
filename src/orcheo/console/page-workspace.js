@@ -179,14 +179,17 @@ export function mount(root, ctx) {
 
   function grantsCard(grants, signIn) {
     const form = h("div");
-    const open = (row) => {
-      replace(form, grantForm(row, grants, signIn, () => replace(form)));
+    const open = (row, tokenOnly = false) => {
+      replace(form, grantForm(row, grants, signIn, () => replace(form), tokenOnly));
       form.scrollIntoView({ block: "nearest" });
     };
     return card({
       title: "Access",
-      subtitle: "Everyone with access to this workspace.",
-      actions: button("Add user", { size: "sm", onClick: () => open(null) }),
+      subtitle: "Manage people and API keys for scripts and integrations.",
+      actions: [
+        button("Create API key", { size: "sm", iconName: "key", onClick: () => open(null, true) }),
+        button("Add user", { size: "sm", onClick: () => open(null) }),
+      ],
       body: [
         table({
           caption: "Grants",
@@ -201,7 +204,7 @@ export function mount(root, ctx) {
                   "span",
                   { class: "cell-stack" },
                   row.email ? h("span", null, "Email ", h("code", null, row.email)) : null,
-                  row.token ? h("span", null, "API token") : null,
+                  row.token ? h("span", null, "API key") : null,
                   row.email || row.token ? null : h("span", { class: "muted" }, "Nothing"),
                 ),
             },
@@ -212,8 +215,8 @@ export function mount(root, ctx) {
                   "div",
                   { class: "row-actions" },
                   button("Edit", { size: "sm", title: `Edit ${row.actor}`, onClick: () => open(row) }),
-                  button(row.token ? "Replace token" : "Create token", { size: "sm", iconName: "key", title: `${row.token ? "Replace" : "Create"} the access token for ${row.actor}`, onClick: () => changeToken(row, "issue") }),
-                  row.token ? button("Remove token", { size: "sm", title: `Remove the access token for ${row.actor}`, onClick: () => changeToken(row, "remove") }) : null,
+                  button(row.token ? "Replace API key" : "Create API key", { size: "sm", iconName: "key", title: `${row.token ? "Replace" : "Create"} the API key for ${row.actor}`, onClick: () => changeToken(row, "issue") }),
+                  row.token ? button("Remove API key", { size: "sm", title: `Remove the API key for ${row.actor}`, onClick: () => changeToken(row, "remove") }) : null,
                 ),
             },
           ],
@@ -230,9 +233,9 @@ export function mount(root, ctx) {
       tokenSlot,
       callout(
         "warning",
-        `Copy the access token for ${actor} now`,
+        `Copy the API key for ${actor} now`,
         h("p", null, "Orcheo shows it only once. Scripts and ", h("code", null, "orcheo mcp"), " expect it in ", h("code", null, "ORCHEO_TOKEN"), ". It doesn't expire, so remove it here when it's no longer needed."),
-        kv([["Token", h("span", { class: "id-value" }, h("code", { class: "secret" }, token), copyButton(token, "Copy token"))]]),
+        kv([["API key", h("span", { class: "id-value" }, h("code", { class: "secret" }, token), copyButton(token, "Copy API key"))]]),
         button("I've stored it", { size: "sm", onClick: () => replace(tokenSlot) }),
       ),
     );
@@ -245,13 +248,13 @@ export function mount(root, ctx) {
     // This tab may have signed in with the very token being changed.
     const ownSignIn = row.actor === ctx.status.actor && !isSession();
     if (row.token) {
-      const body = [h("p", null, "The current token stops working at once, for scripts, the command line and agents approved with it.")];
+      const body = [h("p", null, "The current API key stops working at once, for scripts, the command line and agents approved with it.")];
       if (remove && !row.email) body.push(h("p", null, `${row.actor} has no email address, so nobody can sign in as them until you create a new token.`));
       if (remove && ownSignIn) body.push(h("p", null, "This tab signed in with it, so you'll be signed out."));
       const confirmed = await confirmDialog({
-        title: `${remove ? "Remove" : "Replace"} the access token for ${row.actor}?`,
+        title: `${remove ? "Remove" : "Replace"} the API key for ${row.actor}?`,
         body,
-        confirmLabel: remove ? "Remove token" : "Replace token",
+        confirmLabel: remove ? "Remove API key" : "Replace API key",
         tone: "danger",
       });
       if (!confirmed || !ctx.alive()) return;
@@ -286,14 +289,14 @@ export function mount(root, ctx) {
 
   // Adds a user, or changes an actor's permissions and address. An existing
   // actor's token is changed from their row.
-  function grantForm(row, grants, signIn, close) {
+  function grantForm(row, grants, signIn, close, tokenOnly = false) {
     const actor = h("input", { class: "input mono", id: uid("actor"), value: row?.actor ?? "", readonly: Boolean(row), spellcheck: "false" });
     const email = h("input", { class: "input", id: uid("email"), type: "email", value: row?.email ?? "", autocomplete: "off", spellcheck: "false" });
     const boxes = Object.entries(PERMISSIONS).map(([name, description]) => {
       const box = h("input", { type: "checkbox", id: uid(name), class: "checkbox", value: name, checked: row ? row.permissions.includes(name) : name === "read" });
       return { name, box, element: h("label", { class: "checkbox-line", for: box.id }, box, h("span", null, h("code", null, name), " ", h("span", { class: "muted" }, description))) };
     });
-    const create = h("input", { type: "checkbox", id: uid("token"), class: "checkbox", checked: Boolean(signIn && !signIn.email) });
+    const create = h("input", { type: "checkbox", id: uid("token"), class: "checkbox", checked: tokenOnly || Boolean(signIn && !signIn.email) });
     const outcome = h("div", { "aria-live": "polite" });
     const save = button("Save", { kind: "primary", type: "submit" });
     const domains = signIn?.domains ?? [];
@@ -308,7 +311,7 @@ export function mount(root, ctx) {
       let wrong = null;
       if (!name) wrong = "Give the user a name. It appears on their runs and in the audit log.";
       else if (!row && grants.some((grant) => grant.actor === name)) wrong = `${name} already has access. Choose Edit on that row instead.`;
-      else if (!row && !address && !create.checked) wrong = "Give the email address their sign-in codes go to, create an access token, or both.";
+      else if (!row && !address && !create.checked) wrong = "Give the email address their sign-in codes go to, create an API key, or both.";
       else if (row?.email && !address) wrong = "An address can't be removed, only changed. To end this person's access, clear every permission.";
       else if (!row && !permissions.length) wrong = "Choose at least one permission.";
       else if (address && moved && domains.length && !domains.includes(address.slice(address.lastIndexOf("@") + 1))) wrong = `Only addresses at ${domains.join(", ")} can sign in here.`;
@@ -360,9 +363,9 @@ export function mount(root, ctx) {
     return h(
       "form",
       { class: "input-form grant-form", novalidate: true, on: { submit } },
-      h("h3", { class: "section-title" }, row ? `Edit ${row.actor}` : "Add user"),
+      h("h3", { class: "section-title" }, row ? `Edit ${row.actor}` : tokenOnly ? "Create API key" : "Add user"),
       signIn && !signIn.email
-        ? callout("warning", "Email sign-in isn't set up on this server", h("p", null, "Someone added here needs an access token to sign in."))
+        ? callout("warning", "Email sign-in isn't set up on this server", h("p", null, "Someone added here needs an API key to sign in."))
         : null,
       h("div", { class: "field" }, h("label", { class: "label", for: actor.id }, "Name"), actor),
       h(
@@ -374,7 +377,7 @@ export function mount(root, ctx) {
       ),
       row
         ? null
-        : h("label", { class: "checkbox-line", for: create.id }, create, h("span", null, "Create an access token ", h("span", { class: "muted" }, "for scripts, or agents that use one"))),
+        : h("label", { class: "checkbox-line", for: create.id }, create, h("span", null, "Create an API key ", h("span", { class: "muted" }, "for scripts, or agents that use one"))),
       h("fieldset", { class: "permission-set" }, h("legend", { class: "label" }, "Permissions"), boxes.map((item) => item.element)),
       outcome,
       h("div", { class: "form-actions" }, save, button("Cancel", { onClick: close })),

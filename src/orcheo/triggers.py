@@ -484,7 +484,7 @@ def expired(conn, workspace):
     )
 
 
-def view(trigger):
+def view(trigger, workspace=None):
     """A trigger as callers see it: never its secret."""
     result = {
         key: trigger[key]
@@ -516,10 +516,11 @@ def view(trigger):
             for key, value in trigger["webhook"].items()
             if key != "secret"
         }
-        result["webhook"]["path"] = f"/hooks/{trigger['id']}"
+        prefix = f"/w/{workspace}" if workspace else ""
+        result["webhook"]["path"] = f"{prefix}/hooks/{trigger['id']}"
         if trigger.get("declaration"):
             result["webhook"]["namedPath"] = (
-                f"/hooks/{trigger['recipe']}/{trigger['declaration']}"
+                f"{prefix}/hooks/{trigger['recipe']}/{trigger['declaration']}"
             )
     if "sealedInputs" in trigger:
         result["inputsProtected"] = True
@@ -551,6 +552,9 @@ class Triggers:
     @property
     def workspace(self):
         return self.service.workspace
+
+    def view(self, trigger):
+        return view(trigger, self.workspace if self.service.shared_workspaces else None)
 
     @property
     def storage(self):
@@ -652,7 +656,7 @@ class Triggers:
                 "AND NOT (record ? 'deleted') ORDER BY created, id",
                 (self.workspace,),
             ).fetchall()
-            result = {"triggers": [view(row["record"]) for row in rows
+            result = {"triggers": [self.view(row["record"]) for row in rows
                                    if mail_visible(row["record"], grant["actor"])]}
             if not verified:
                 result["recoveryStatus"] = "unverified_snapshot"
@@ -664,7 +668,7 @@ class Triggers:
             trigger = load(conn, self.workspace, trigger_id)
             if trigger is None or not mail_visible(trigger, grant["actor"]):
                 raise conflict("TRIGGER_NOT_FOUND")
-            return view(trigger)
+            return self.view(trigger)
 
     def unlocked(self, trigger_id):
         """The trigger as last committed, read without the workspace lock: only
@@ -781,7 +785,7 @@ class Triggers:
             self.storage.audit(
                 conn, actor, "trigger-create", trigger=trigger["id"], kind=kind
             )
-            result = view(trigger)
+            result = self.view(trigger)
             if secret is not None and "secret" not in body:
                 # Shown this once; only its encryption is stored.
                 result["secret"] = secret
@@ -921,7 +925,7 @@ class Triggers:
             self.storage.audit(
                 conn, actor, "trigger-update", trigger=trigger_id, changes=changes
             )
-            return view(trigger)
+            return self.view(trigger)
 
     def delete(self, token, trigger_id):
         with self.storage.transaction(write=True) as (conn, _, _):

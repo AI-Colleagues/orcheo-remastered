@@ -23,7 +23,8 @@ def upgrade(tmp_path, monkeypatch):
     for key, value in {"ROOT": root, "RELEASES": tmp_path, "UPGRADE_JOURNAL": journal_path}.items():
         monkeypatch.setattr(deploy, key, value)
     monkeypatch.setattr(deploy, "protected_release", lambda p: p == new)
-    for name in ("check_units", "check_state_filesystem", "wait_for_api", "stop_background_services"):
+    for name in ("check_units", "check_state_filesystem", "wait_for_api", "stop_background_services",
+                 "require_single_workspace"):
         monkeypatch.setattr(deploy, name, lambda *a: None)
     events = []
     state = {"legacy": True, "paused": False}

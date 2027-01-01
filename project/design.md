@@ -741,9 +741,17 @@ access can request removal through signed cancellation with `remove: true`,
 allowing a publisher to delete the workflow afterward. Foreign schedules or
 private runs block deletion without revealing private details. Removal retains
 only a private scope record for other historical mail activity.
+
+The private scope record left by removal does not prevent a publisher from
+deleting the workflow. It continues to hide the history from other actors.
 The workspace write lock serializes deletion with publication, submission and
 trigger changes. Previously soft-deleted workflows are purged during the
 workspace migration after checking for active work.
+
+Removing a closed managed mail schedule leaves a private scope record.
+Workflow deletion may remove its runs without granting access to their
+contents. Active foreign schedules and private runs without a removed
+schedule still block deletion.
 
 Resolve returns a candidate lock, its plan digest and the pins it adds or
 changes. The versioned lock distinguishes candidate and published revision
@@ -3797,6 +3805,7 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | Code | Meaning |
 | --- | --- |
 | `WORKSPACE_NOT_INITIALIZED` | The workspace hasn't been initialized. |
+| `WORKSPACE_UNAVAILABLE` | The API could not start the workspace. Check the service and database, then retry. |
 | `WORKSPACE_ALREADY_INITIALIZED` | The workspace or its state file already exists. |
 | `WORKSPACE_PAUSED` | Execution is paused. |
 | `WORKSPACE_PAUSE_REQUIRED` | The operation needs execution to be paused first. |
@@ -3946,3 +3955,22 @@ handshake outside the lock and transaction. It checks the current credential
 again at dispatch and replaces a cached process when the credential changes.
 Removal and rotation use the same lock as launch and dispatch. Profile-only
 doctor checks validate launch configuration without resolving a secret.
+
+### Shared workspace operations
+
+The API caches workspace applications and shares concurrent loads for the
+same workspace. Database lookup and application startup occur outside the
+router lock. An unavailable workspace returns a 503 diagnostic envelope.
+Webhook paths returned by shared deployments include the workspace prefix.
+
+Background refresh, mail polling and maintenance failures are contained to
+the selected workspace. Run dispatch retains its fail-closed worker behavior.
+API key usage is throttled in a bounded process-local cache before opening
+a database connection; the database also retains its one-minute limit.
+
+Managed upgrades refuse databases with additional workspaces. Operators
+coordinate those upgrades manually as described in the operator guide.
+Server registration in shared mode drains the selected workspace without
+stopping the shared worker. The runtime check still acquires its execution
+slot. Local development may reclaim a worker marker after confirming the
+recorded process has exited. Production continues to require cgroup cleanup.

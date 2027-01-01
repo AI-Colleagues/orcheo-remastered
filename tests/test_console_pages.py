@@ -403,9 +403,10 @@ def test_saving_access_does_not_restore_what_was_taken_away(tmp_path):
     result = run_page(
         tmp_path,
         """
-        let grant = { actor: "sam", permissions: ["read", "execute"], email: "sam@example.com", token: false };
+        let grant = { actor: "sam", kind: "user", permissions: ["read", "execute"], email: "sam@example.com", token: false };
         const sent = [];
         api.grants = async () => ({ grants: [{ ...grant }], signIn: { email: true, domains: [] } });
+        api.apiKeys = async () => ({ keys: [] });
         api.audit = async () => ({ events: [], next: null });
         api.agents = async () => ({ agents: [] });
         api.changeGrant = async (body) => (sent.push(body), {});
@@ -416,8 +417,8 @@ def test_saving_access_does_not_restore_what_was_taken_away(tmp_path):
         grant = { ...grant, permissions: [] };
         dom.one((node) => node.tagName === "FORM", "grant form").dispatch("submit");
         await dom.settle();
-        const refused = dom.text().includes("access changed since you opened this form");
-        await dom.press("Load current access");
+        const refused = dom.text().includes("Access changed. Refresh and reopen this form.");
+        await dom.press("Cancel");
         report({ refused, sent, stillOpen: dom.all((node) => node.tagName === "FORM").length });
         """,
     )
@@ -429,25 +430,48 @@ def test_create_api_key_opens_a_token_grant_form(tmp_path):
         tmp_path,
         """
         const sent = [];
-        api.grants = async () => ({ grants: [], signIn: { email: true, domains: [] } });
+        api.grants = async () => ({ grants: [{ actor: "integration", kind: "service", permissions: ["read"] }], signIn: { email: true, domains: [] } });
+        api.apiKeys = async () => ({ keys: [] });
         api.audit = async () => ({ events: [], next: null });
         api.agents = async () => ({ agents: [] });
-        api.changeGrant = async (body) => (sent.push(body), {});
+        api.createApiKey = async (body) => (sent.push(body), { name: body.name, token: "test-key" });
         dom.mount(await import("./console/page-workspace.js"));
         await dom.settle();
         await dom.press("Create API key");
         const form = dom.one((node) => node.tagName === "FORM", "token form");
-        const name = dom.one((node) => node.tagName === "INPUT" && node.className.includes("mono"), "actor");
-        name.value = "integration";
+        const name = dom.one((node) => node.tagName === "INPUT" && node.className.includes("input"), "key name");
+        name.value = "integration key";
         form.dispatch("submit");
         await dom.settle();
         report(sent);
         """,
     )
     assert result == [{
-        "actor": "integration", "permissions": ["read"], "email": None,
-        "tokenAction": "issue",
+        "actor": "integration", "permissions": ["read"], "name": "integration key",
     }]
+
+
+def test_rotating_current_key_survives_leaving_the_page(tmp_path):
+    result = run_page(tmp_path, """
+        const { getToken } = await import("./console/api.js");
+        setToken("old-key");
+        api.grants = async () => ({ grants: [], signIn: {} });
+        api.apiKeys = async () => ({ keys: [{
+          id: "key", name: "Operator", actor: "operator", permissions: ["administer"],
+          current: true, created: "2027-01-01T00:00:00Z",
+        }] });
+        let finish;
+        api.rotateApiKey = () => new Promise((resolve) => { finish = resolve; });
+        const leave = dom.mount(await import("./console/page-workspace.js"));
+        await dom.settle();
+        await dom.press("Rotate");
+        await dom.press("Rotate API key");
+        leave();
+        finish({ token: "new-key" });
+        await dom.settle();
+        report({ token: getToken(), visible: dom.text().includes("Copy the replacement API key") });
+    """)
+    assert result == {"token": "new-key", "visible": True}
 
 
 def test_the_built_in_server_is_listed_locally_and_cannot_be_removed(tmp_path):

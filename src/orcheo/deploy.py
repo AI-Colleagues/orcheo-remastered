@@ -926,6 +926,24 @@ def workspace_ready():
         systemctl("is-active", f"orcheo-{unit}@default")
 
 
+def require_single_workspace(release):
+    """The managed upgrade controls the default units only."""
+    code = (
+        "import json; from orcheo.cli import local_service; "
+        "from orcheo.workspaces import all_ids; s=local_service(); "
+        "print(json.dumps(all_ids(s.storage)))"
+    )
+    output = run("list workspaces", service_command(
+        [release / ".venv/bin/python", "-c", code], release=release,
+    ))
+    try:
+        ids = json.loads(output)
+    except ValueError:
+        failed("list workspaces")
+    if ids != ["default"]:
+        failed("shared-workspace-upgrade-requires-manual-coordination")
+
+
 def check_state_filesystem(release):
     # Check with the staged build and service account before changing history.
     code = """
@@ -998,6 +1016,7 @@ def continue_upgrade(journal):
         failed("unsafe-upgrade-release")
     check_units(release)
     check_state_filesystem(release)
+    require_single_workspace(release)
 
     def checkpoint(phase):
         journal["phase"] = phase
@@ -1013,6 +1032,9 @@ def continue_upgrade(journal):
             failed("upgrade-release-mismatch")
         stop_background_services()
         systemctl("stop", "orcheo-api@default")
+        # Recheck after the API stops so workspace creation cannot race
+        # the release switch.
+        require_single_workspace(release)
         if ROOT.resolve() != release:
             switch_release(release)
         checkpoint("switched")
@@ -1136,6 +1158,7 @@ def execute_locked(args):
     check_units(release)
     if not installing:
         check_state_filesystem(release)
+        require_single_workspace(release)
         workspace_ready()
     if not installing and ROOT.resolve() == release:
         for unit in UNITS:

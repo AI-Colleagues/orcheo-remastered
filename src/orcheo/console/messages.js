@@ -168,6 +168,7 @@ const MESSAGES = {
   WORKER_SESSION_HELD: ["Another worker holds the workspace"],
   WORKER_SLOT_HELD: ["The worker is running", "Stop the worker service before running a compatibility check."],
   WORKSPACE_NOT_INITIALIZED: ["Workspace not initialized", "Initialize it on the host with `orcheo init`."],
+  WORKSPACE_UNAVAILABLE: ["Workspace unavailable", "Check the API service and database on the host, then retry."],
   WORKSPACE_PAUSED: ["Execution is paused", "An administrator must resume execution before runs can be submitted or dispatched."],
   WORKSPACE_PAUSE_REQUIRED: ["Pause execution first", "Compatibility checks run only while execution is paused."],
   WRITE_APPROVAL_REQUIRED: ["Write approval doesn't match", "The approval must name this workspace, workflow, revision and plan digest."],

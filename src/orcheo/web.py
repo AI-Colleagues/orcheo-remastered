@@ -1246,6 +1246,7 @@ def create_server(
     service, host="127.0.0.1", port=DEFAULT_API_PORT, synthetic=False, auth=None, limits=None,
     dev_reload=False,
 ):
+    provisional = auth is None and port == 0 and "ORCHEO_PUBLIC_URL" not in os.environ
     auth = auth or Auth.from_env(service, host, port)
     api = API(service, auth, synthetic, limits or Limits.from_env(), dev_reload=dev_reload)
     if getattr(service, "shared_workspaces", False):
@@ -1257,7 +1258,13 @@ def create_server(
         api.notifier = SharedNotifier(service.storage, hub)
         api.background.append(lambda _: hub.run())
         api.workspace_router = WorkspaceRouter(None, api, hub)
-    return Server(api, host, port)
+    server = Server(api, host, port)
+    if provisional:
+        auth.origin = f"http://{'localhost' if host in ('127.0.0.1', '::1') else host}:{server.server_port}"
+        auth.issuer = auth.origin + auth.base_path
+        auth.resource = auth.issuer + MCP_PATH
+    api.port = server.server_port
+    return server
 
 
 def serve(service, host="127.0.0.1", port=DEFAULT_API_PORT, synthetic=False, dev_reload=False):

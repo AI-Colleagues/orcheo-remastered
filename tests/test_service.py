@@ -55,7 +55,7 @@ def tool_schema(package):
     }
 
 
-def environment(tmp_path, *, mode="normal", external_dir=None, key=None):
+def environment(tmp_path, *, mode="normal", external_dir=None, key=None, sample_profile="sample"):
     tmp_path.mkdir(parents=True, exist_ok=True)
     storage = Storage(
         os.environ["ORCHEO_TEST_DSN"],
@@ -109,13 +109,14 @@ def environment(tmp_path, *, mode="normal", external_dir=None, key=None):
                 ]
             },
         }
-        profiles[package] = profile
+        profile_name = sample_profile if package == "sample" else package
+        profiles[profile_name] = profile
         connections.append(
             {
                 "id": "conn_" + epoch + "_" + new_id(),
                 "alias": alias,
                 "package": package,
-                "profile": package,
+                "profile": profile_name,
                 "build": build_digest(profile),
                 "allowedTools": [qualified],
                 "contracts": {qualified: fingerprint(schema)},
@@ -1288,6 +1289,7 @@ def test_console_inspection_operations(tmp_path):
         "permissions": ["administer", "execute", "publish", "read"],
         "paused": False,
         "verified": True,
+        "activeRuns": 0,
     }
     assert service.recipes(TOKEN) == []
     assert service.list_runs(TOKEN) == {"runs": [], "next": None}
@@ -1415,6 +1417,7 @@ def test_grants_and_audit_are_visible_only_to_administrators(tmp_path):
     assert [grant["actor"] for grant in grants] == ["mailer", "operator", "viewer"]
     assert grants[0] == {
         "actor": "mailer",
+        "kind": "user",
         "permissions": ["read", "execute"],
         "email": "mail@example.test",
         "token": False,
@@ -1582,20 +1585,21 @@ def test_host_removes_profile_and_connection(tmp_path, monkeypatch):
 
     from orcheo.server_registration import remove_server
 
-    service, connections, _ = environment(tmp_path)
+    profile = "sample_" + new_id()
+    service, connections, _ = environment(tmp_path, sample_profile=profile)
     profile_file = tmp_path / "profiles.json"
     profile_file.write_text(json.dumps({"profiles": service.profiles}))
     monkeypatch.setenv("ORCHEO_PROFILES", str(profile_file))
     monkeypatch.setenv("ORCHEO_TOKEN", TOKEN)
     monkeypatch.setattr("orcheo.cli.local_service", lambda *a, **kw: service)
-    args = SimpleNamespace(name="sample", workspace=service.workspace, connection_id=None,
+    args = SimpleNamespace(name=profile, workspace=service.workspace, connection_id=None,
                            keep_profile=False, development=True, dry_run=True, yes=True,
                            accept_impact=None)
     preview = remove_server(args)
     assert preview["connectionId"] == connections[0]["id"]
-    assert "sample" in json.loads(profile_file.read_text())["profiles"]
+    assert profile in json.loads(profile_file.read_text())["profiles"]
     args.dry_run = False
     result = remove_server(args)
     assert result["removed"] and result["restartServices"]
-    assert "sample" not in json.loads(profile_file.read_text())["profiles"]
+    assert profile not in json.loads(profile_file.read_text())["profiles"]
     assert "sample" not in [item["package"] for item in service.connections(TOKEN)]

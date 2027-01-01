@@ -3427,7 +3427,7 @@ def test_the_runtime_check_confines_the_browser_it_starts(
         lambda conn: service.authorize(conn, TOKEN, "administer"), True
     )
     runtime_check(service, TOKEN, synthetic=synthetic)
-    assert probed == [{"synthetic": synthetic}]
+    assert probed == [{"synthetic": synthetic, "development": False}]
 
 
 @database

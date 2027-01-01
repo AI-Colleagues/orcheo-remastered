@@ -137,7 +137,7 @@ READ = [
 ]
 # Registered after the run tools, so listed after them.
 TRIGGERS_READ = ["list_triggers"]
-TRIGGERS_EXECUTE = ["create_schedule", "update_trigger", "delete_trigger"]
+TRIGGERS_EXECUTE = ["activate_trigger", "promote_trigger", "create_schedule", "update_trigger", "delete_trigger"]
 LEGACY_NAMES = {
     "validate_workflow": "validate_recipe",
     "preview_workflow": "preview_recipe",
@@ -388,6 +388,9 @@ class StubAPI:
     """Answers the API operations the transport checks call."""
 
     workspace = "default"
+
+    def record_key_use(self, token):
+        pass
 
     def __init__(self, permissions):
         self.permissions = permissions

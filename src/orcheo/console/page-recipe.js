@@ -124,7 +124,7 @@ export function mount(root, ctx) {
         { id: "changes", label: "Changes" },
         { id: "fixtures", label: "Fixtures", count: Object.keys(record.fixtures ?? {}).length },
         { id: "pins", label: "Pins" },
-        { id: "triggers", label: "Triggers", count: Object.keys(record.lock.plan.triggers ?? {}).length },
+        { id: "triggers", label: "Triggers", count: Object.keys(record.lock?.plan?.triggers ?? {}).length },
       ],
       active,
       select,
@@ -144,7 +144,7 @@ export function mount(root, ctx) {
     }
 
     async function triggersTab(current) {
-      const declarations = current.lock.plan.triggers ?? {};
+      const declarations = current.lock?.plan?.triggers ?? {};
       replace(panel, loading("Loading triggers…"));
       try {
         const { triggers } = await api.triggers({ signal: ctx.signal });
@@ -164,7 +164,7 @@ export function mount(root, ctx) {
               subtitle: existing ? "The trigger keeps its current active or paused state." : "This creates an active trigger.",
               body: [
                 existing
-                  ? diffView(JSON.stringify(triggerReview(previous.lock.plan.triggers?.[name]), null, 2),
+                  ? diffView(JSON.stringify(triggerReview(previous.lock?.plan?.triggers?.[name]), null, 2),
                       JSON.stringify(triggerReview(declarationFor(current, name)), null, 2))
                   : jsonView(triggerReview(declarationFor(current, name))),
                 approvalReview(ctx, preview, existing ? "Promote trigger" : "Activate trigger", async (approval) => {
@@ -189,7 +189,7 @@ export function mount(root, ctx) {
           }
         }
         function declarationFor(record, name) {
-          return record.lock.plan.triggers[name];
+          return record.lock?.plan?.triggers?.[name];
         }
         const cards = Object.entries(declarations).map(([name, declaration]) => {
           const existing = live.find((t) => t.declaration === name);
@@ -403,7 +403,8 @@ export function mount(root, ctx) {
   }
 
   function pinsTab(record) {
-    const lock = record.lock;
+    const lock = record.lock ?? {};
+    if (!lock.plan) return callout("warning", "Plan unavailable", "The source remains available in the Source tab.");
     const steps = flatSteps(lock.plan);
     return [
       card({
@@ -468,6 +469,7 @@ function remoteTools(item) {
 }
 
 function planChanges(before, after) {
+  if (!before.lock?.plan || !after.lock?.plan) return callout("warning", "Plan comparison unavailable");
   const a = Object.fromEntries(flatSteps(before.lock.plan).map((step) => [step.name, step]));
   const b = Object.fromEntries(flatSteps(after.lock.plan).map((step) => [step.name, step]));
   const names = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();

@@ -243,6 +243,18 @@ def wait_for_idle(api):
         time.sleep(2)
 
 
+def check_shared_runtime(api):
+    """Wait for a short background task to release the workspace slot."""
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            return api("POST", "/runtime/check", {}, timeout=900)
+        except Diagnostic as exc:
+            if exc.data["code"] not in ("WORKER_SLOT_HELD", "WORKER_SESSION_HELD") or time.monotonic() >= deadline:
+                raise
+            time.sleep(1)
+
+
 def interactive_review(tools):
     for name in tools:
         sys.stderr.write(f"  {name}  write (default)\n")
@@ -643,7 +655,10 @@ def add_server(args, api):
     status = api("GET", "/workspace")
     if "administer" not in status["permissions"] or not status["verified"]:
         raise Diagnostic("ACCESS_DENIED", exit_code=3)
-    unit = worker_unit(args, status["workspace"])
+    shared = status.get("sharedWorkspaces", False)
+    if shared and args.worker_unit:
+        fail("Do not stop a shared worker for workspace registration")
+    unit = None if shared else worker_unit(args, status["workspace"])
     if not args.review or args.use_definition_verification:
         sys.stderr.write(f"Server: {args.name}\nCommand: {profile['command']!r}\n"
                          f"Network: {bool(args.network)}\n"
@@ -678,9 +693,10 @@ def add_server(args, api):
         if not status["paused"]:
             paused_here = True
             api("POST", "/workspace/pause", {})
-        if unit:
+        if unit or shared:
             stage = "wait for active runs"
             wait_for_idle(api)
+        if unit:
             stage = "stop worker"
             worker_stopped = True
             control_worker("stop", unit)
@@ -693,7 +709,8 @@ def add_server(args, api):
             raise Diagnostic("IMPACT_ACCEPTANCE_REQUIRED", exit_code=3)
         api("POST", "/connections", {**body, "dryRun": False})
         stage = "verify"
-        check = api("POST", "/runtime/check", {}, timeout=900)
+        check = (check_shared_runtime(api) if shared else
+                 api("POST", "/runtime/check", {}, timeout=900))
         if not check["contractTestsPassed"] or check["blocked"]:
             raise Diagnostic("SERVER_REGISTRATION_CHECK_FAILED", exit_code=3)
         if worker_stopped:

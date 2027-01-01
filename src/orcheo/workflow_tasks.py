@@ -1,6 +1,7 @@
 """Connect Celery to the workspace's fenced workflow operations."""
 
 from functools import lru_cache
+import logging
 
 from .background import next_schedule
 from .celery_app import (
@@ -10,6 +11,8 @@ from .celery_app import (
 from .core import Diagnostic
 from .reminders import next_reminder_due
 from .triggers import ScheduleOwner
+
+log = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=1)
@@ -187,8 +190,14 @@ def shared_worker_app(base, *, synthetic=False):
                 # Isolate an unavailable workspace. Its publication remains
                 # eligible for retry while other workspaces continue.
                 return True
+            if operation in ("oauth", "mail", "maintenance"):
+                log.warning("Workspace background operation failed (%s)", operation)
+                return False
             raise SystemExit(1) from None
         except Exception:
+            if operation in ("oauth", "mail", "maintenance"):
+                log.warning("Workspace background operation failed (%s)", operation)
+                return False
             raise SystemExit(1) from None
         return True
 

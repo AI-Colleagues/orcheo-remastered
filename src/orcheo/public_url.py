@@ -14,7 +14,7 @@ def is_loopback(host):
         return False
 
 
-def public_origin(url):
+def public_origin(url, *, provisional=False):
     """Validate the origin the API is reached at. Plain HTTP is loopback only."""
     parts = urlsplit(url)
     if (
@@ -26,7 +26,7 @@ def public_origin(url):
         or parts.username is not None
         or parts.password is not None
         or any(c.isspace() or ord(c) < 32 or c == "\\" for c in url)
-        or parts.port == 0
+        or (parts.port == 0 and not (provisional and is_loopback(parts.hostname)))
     ):
         raise ValueError("ORCHEO_PUBLIC_URL must be an origin such as https://host")
     if parts.scheme == "http" and not is_loopback(parts.hostname):

@@ -180,6 +180,7 @@ connection that list_connections shows for that alias, never from the lock
 under test."""
 
 HINTS = {
+    "WORKSPACE_UNAVAILABLE": "Ask an administrator to check the API service and database, then retry.",
     "WORKSPACE_SECRET_UNAVAILABLE": "Ask an administrator to check the workspace secret binding.",
     "WORKSPACE_SECRET_MIGRATION_REQUIRED": "An administrator must migrate the local connection to a workspace secret.",
 

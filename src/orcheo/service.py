@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import hashlib
 import hmac
 import importlib.metadata
@@ -10,6 +11,7 @@ import platform
 import re
 import secrets
 import time
+import threading
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -158,6 +160,8 @@ class Service:
         # Set only by the explicit local development entry points.
         self.development = False
         self.shared_workspaces = False
+        self.key_usage_seen = OrderedDict()
+        self.key_usage_lock = threading.Lock()
         self.workspace = storage.workspace
         self.cipher = Fernet(encryption_key)
         key = (
@@ -230,6 +234,14 @@ class Service:
     def record_key_use(self, token):
         """Record advisory usage outside the workspace history transaction."""
         hashed = token_hash(token)
+        now = time.monotonic()
+        with self.key_usage_lock:
+            if now - self.key_usage_seen.get(hashed, float("-inf")) < 60:
+                return
+            self.key_usage_seen[hashed] = now
+            self.key_usage_seen.move_to_end(hashed)
+            if len(self.key_usage_seen) > 4096:
+                self.key_usage_seen.popitem(last=False)
         try:
             with self.storage.connect() as conn:
                 conn.execute(
@@ -248,7 +260,8 @@ class Service:
                 )
         except psycopg.Error:
             # Usage is advisory and must not interrupt an operation.
-            pass
+            with self.key_usage_lock:
+                self.key_usage_seen.pop(hashed, None)
 
     def identify(self, token):
         """Return the caller's actor and permissions, even while history is
@@ -589,9 +602,12 @@ class Service:
         if running["total"]:
             raise conflict("WORKFLOW_IN_USE")
         private = conn.execute(
-            "SELECT count(*) FILTER (WHERE NOT " + visible_reference("r.workspace_id", "r.record->>'trigger'") + ") AS hidden, "
+            "SELECT count(*) FILTER (WHERE NOT " + visible_reference("r.workspace_id", "r.record->>'trigger'") +
+            " AND NOT EXISTS (SELECT 1 FROM triggers t WHERE t.workspace_id=r.workspace_id "
+            "AND t.id=r.record->>'trigger' AND t.record->>'deleted'='true')) AS hidden, "
             "count(*) FILTER (WHERE EXISTS (SELECT 1 FROM triggers t WHERE t.workspace_id=r.workspace_id "
-            "AND t.id=r.record->>'trigger' AND t.record ? 'mailConnection')) AS managed "
+            "AND t.id=r.record->>'trigger' AND t.record ? 'mailConnection' "
+            "AND NOT (t.record ? 'deleted'))) AS managed "
             "FROM runs r WHERE r.workspace_id=%s AND r.recipe=%s",
             (actor, self.workspace, recipe),
         ).fetchone()
@@ -1297,6 +1313,8 @@ class Service:
                 "paused": state["paused"],
                 "verified": verified,
             }
+            if self.shared_workspaces:
+                result["sharedWorkspaces"] = True
             if "administer" in grant["permissions"]:
                 result["activeRuns"] = conn.execute(
                     "SELECT count(*) AS n FROM runs WHERE workspace_id=%s "

@@ -31,6 +31,7 @@ class WorkspaceRouter:
         self.base = base
         self.hub = hub
         self.entries = OrderedDict()
+        self.pending = {}
         self.lock = asyncio.Lock()
 
     def build(self, workspace):
@@ -51,34 +52,54 @@ class WorkspaceRouter:
         api.notifier = SharedNotifier(service.storage, self.hub)
         return api
 
-    async def acquire(self, workspace):
-        async with self.lock:
-            entry = self.entries.get(workspace)
-            if entry is None:
-                if len(self.entries) >= MAX_CACHED:
-                    victim = next((key for key, value in self.entries.items() if not value.users), None)
-                    if victim is None:
-                        return None
-                    old = self.entries.pop(victim)
-                    old.api.close()
-                    await old.lifespan.__aexit__(None, None, None)
-                api = await anyio.to_thread.run_sync(self.build, workspace)
-                if api is None:
-                    return None
-                app = api.application()
-                lifespan = api.lifespan(app)
-                await lifespan.__aenter__()
-                entry = Entry(api, app, lifespan)
+    async def load(self, workspace, old):
+        try:
+            if old:
+                old.api.close()
+                await old.lifespan.__aexit__(None, None, None)
+            api = await anyio.to_thread.run_sync(self.build, workspace)
+            if api is None:
+                return None
+            app = api.application()
+            lifespan = api.lifespan(app)
+            await lifespan.__aenter__()
+            entry = Entry(api, app, lifespan)
+            async with self.lock:
                 self.entries[workspace] = entry
-            entry.users += 1
-            self.entries.move_to_end(workspace)
             return entry
+        finally:
+            async with self.lock:
+                self.pending.pop(workspace, None)
+
+    async def acquire(self, workspace):
+        while True:
+            async with self.lock:
+                entry = self.entries.get(workspace)
+                if entry is not None:
+                    entry.users += 1
+                    self.entries.move_to_end(workspace)
+                    return entry
+                task = self.pending.get(workspace)
+                if task is None:
+                    old = None
+                    if len(self.entries) + len(self.pending) >= MAX_CACHED:
+                        victim = next((key for key, value in self.entries.items() if not value.users), None)
+                        if victim is None:
+                            return None
+                        old = self.entries.pop(victim)
+                    task = asyncio.create_task(self.load(workspace, old))
+                    self.pending[workspace] = task
+            # A disconnected requester must not cancel a load shared by others.
+            if await asyncio.shield(task) is None:
+                return None
 
     def close(self):
         for entry in self.entries.values():
             entry.api.close()
 
     async def shutdown(self):
+        if self.pending:
+            await asyncio.gather(*list(self.pending.values()), return_exceptions=True)
         self.close()
         for entry in self.entries.values():
             await entry.lifespan.__aexit__(None, None, None)
@@ -116,9 +137,9 @@ class WorkspaceRouter:
         try:
             entry = await self.acquire(workspace)
         except Exception:
-            from .web import json_reply
+            from .web import failure
 
-            return await json_reply(503, {"error": "workspace_unavailable"})(scope, receive, send)
+            return await failure("WORKSPACE_UNAVAILABLE", 1, 503)(scope, receive, send)
         if entry is None:
             return await self.not_found(scope, receive, send)
         child = dict(scope, raw_path=tail, path=tail.decode("latin-1"))

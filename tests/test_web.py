@@ -25,6 +25,9 @@ TOKEN = "web-test-token"
 class StubService:
     workspace = "default"
 
+    def record_key_use(self, token):
+        pass
+
     def workspace_status(self, token):
         if token != TOKEN:
             raise Diagnostic("ACCESS_DENIED", exit_code=3)

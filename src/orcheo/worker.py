@@ -106,9 +106,21 @@ def execution_slot(storage, *, synthetic=False, development=False):
                     old = json.loads(marker.read_text())
                 except (OSError, ValueError):
                     raise conflict("WORKER_CLEANUP_UNCONFIRMED") from None
-                if local or not cgroup_clear(
-                    old.get("group"), allow_self=old.get("group") == group
-                ):
+                if local:
+                    # Local workers have no cgroup. The dev launcher kills
+                    # their process group before restarting them.
+                    pid = old.get("pid")
+                    if type(pid) is not int or pid <= 0:
+                        raise conflict("WORKER_CLEANUP_UNCONFIRMED")
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        pass
+                    except OSError:
+                        raise conflict("WORKER_CLEANUP_UNCONFIRMED") from None
+                    else:
+                        raise conflict("WORKER_CLEANUP_UNCONFIRMED")
+                elif not cgroup_clear(old.get("group"), allow_self=old.get("group") == group):
                     raise conflict("WORKER_CLEANUP_UNCONFIRMED")
             # Mark ownership durably before children may start. A replacement
             # checks the old cgroup even when the advisory session is gone.

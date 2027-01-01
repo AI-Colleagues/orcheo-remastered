@@ -41,6 +41,22 @@ Beat instance. Stop the other workspace API units and route clients to
 runtime compatibility. Do not run legacy and shared workers against the
 same workspaces.
 
+The managed upgrade controls the default workspace only. If the database
+contains additional workspaces, it stops before switching releases. Coordinate
+the upgrade manually for all workspaces. Back up the database and state,
+prevent new workspace creation, pause each workspace using its administrator
+grant, and wait for every running operation to finish. Stop the shared Beat,
+worker and API before switching the release. Run `orcheo migrate` with
+`ORCHEO_WORKSPACE` set to each workspace in turn. Start the API, run
+`orcheo runtime check` for each paused workspace using its administrator
+token and workspace URL, and resume only the workspaces that were previously
+active. Start the shared worker and Beat after the checks pass. Keep failed
+workspaces paused for recovery.
+
+In shared mode, server registration pauses and drains the selected workspace
+while leaving the shared worker running. Runtime verification still requires
+the workspace's execution slot.
+
 ## Local development launcher
 
 The launcher runs the API, worker and Beat from the checkout and watches

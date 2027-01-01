@@ -352,12 +352,13 @@ class Auth:
         domains=(),
         console_lifetime=CONSOLE_SESSION_DAYS * 86400,
         base_path="",
+        provisional=False,
     ):
         self.service = service
         self.domains = frozenset(domains)
         self.console_lifetime = console_lifetime
         self.workspace = service.workspace
-        self.origin = public_origin(origin)
+        self.origin = public_origin(origin, provisional=provisional)
         self.issuer = self.origin + base_path
         self.base_path = base_path
         self.resource = self.issuer + MCP_PATH
@@ -372,7 +373,7 @@ class Auth:
         )
         url = environ.get("ORCHEO_PUBLIC_URL", default)
         try:
-            public_origin(url)
+            public_origin(url, provisional="ORCHEO_PUBLIC_URL" not in environ and port == 0)
         except ValueError as exc:
             raise invalid_setting("ORCHEO_PUBLIC_URL", str(exc)) from None
         return cls(
@@ -385,6 +386,7 @@ class Auth:
                 environ.get("ORCHEO_CONSOLE_SESSION_DAYS")
             ),
             base_path=base_path,
+            provisional="ORCHEO_PUBLIC_URL" not in environ and port == 0,
         )
 
     def domain_allowed(self, email):

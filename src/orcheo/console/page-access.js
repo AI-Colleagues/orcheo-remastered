@@ -1,4 +1,4 @@
-import { api, clearToken, setToken } from "./api.js";
+import { api, clearToken, sessionIdentity, setToken } from "./api.js";
 import { PERMISSIONS } from "./messages.js";
 import {
   button, callout, card, chip, confirmDialog, copyButton, errorCallout, h,
@@ -192,13 +192,24 @@ export function mountAccess(root, ctx, refresh, loadAudit) {
         row.current ? " This console is using the key." : ""),
       confirmLabel: action + " API key", tone: "danger" }) || !ctx.alive() || busy) return;
     busy = true;
+    const identity = sessionIdentity();
     try {
-      const result = await (revoke ? api.revokeApiKey(row.id, options()) : api.rotateApiKey(row.id, options()));
-      if (!ctx.alive()) return;
+      // Rotation revokes the old key immediately. Keep the request alive
+      // across navigation so the replacement can be saved.
+      const result = await (revoke ? api.revokeApiKey(row.id, options()) : api.rotateApiKey(row.id, {}));
       if (result.token) {
+        if (sessionIdentity() !== identity) return;
         if (row.current) setToken(result.token);
+        if (!ctx.alive()) {
+          await confirmDialog({ title: "Copy the replacement API key",
+            body: h("div", null, h("p", null, "Store this key securely before closing."),
+              h("code", { class: "secret" }, result.token), copyButton(result.token, "Copy API key")),
+            confirmLabel: "I've stored it" });
+          return;
+        }
         showKey(row.name, result.token);
       } else {
+        if (!ctx.alive()) return;
         toast("API key revoked", "success");
         if (row.current) { clearToken(); await refresh(); return; }
       }

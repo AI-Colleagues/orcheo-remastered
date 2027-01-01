@@ -27,7 +27,7 @@ import {
   toast,
   uid,
 } from "./ui.js";
-import { href, routeFlow, writePath, writeSet, writeSetChips } from "./views.js";
+import { href, routeFlow, triggerReviews, writePath, writeSet, writeSetChips } from "./views.js";
 
 // Unpublished work, so that looking something up in the catalog doesn't lose
 // it. Held in this page's memory only, for the actor who wrote it. A draft
@@ -302,7 +302,7 @@ export function mount(root, ctx) {
             schemaTable(plan.inputs, { empty: "This workflow takes no inputs." }),
             Object.keys(plan.defaults ?? {}).length ? [h("h3", { class: "section-title" }, "Input defaults"), h("pre", { class: "mono" }, draft.defaults)] : null,
             Object.keys(plan.triggers ?? {}).length
-              ? [h("h3", { class: "section-title" }, "Trigger declarations"), jsonView(plan.triggers),
+              ? [h("h3", { class: "section-title" }, "Trigger declarations"), jsonView(triggerReviews(plan.triggers)),
                   h("p", { class: "hint" }, "Publishing leaves live triggers unchanged. Activate or promote them from the revision's Triggers tab.")]
               : null,
             h("h3", { class: "section-title" }, "Route"),

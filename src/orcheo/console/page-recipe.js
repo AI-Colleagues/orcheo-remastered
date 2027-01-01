@@ -33,7 +33,7 @@ import {
   timeAgo,
   toast,
 } from "./ui.js";
-import { flatSteps, href, policySummary, routeFlow, signInKind, writeSet, writeSetChips } from "./views.js";
+import { flatSteps, href, policySummary, routeFlow, signInKind, triggerReview, writeSet, writeSetChips } from "./views.js";
 
 const TABS = ["plan", "source", "changes", "fixtures", "pins", "triggers"];
 const PIN_FIELDS = [
@@ -164,9 +164,9 @@ export function mount(root, ctx) {
               subtitle: existing ? "The trigger keeps its current active or paused state." : "This creates an active trigger.",
               body: [
                 existing
-                  ? diffView(JSON.stringify(previous.lock.plan.triggers?.[name] ?? {}, null, 2),
-                      JSON.stringify(declarationFor(current, name), null, 2))
-                  : jsonView(declarationFor(current, name)),
+                  ? diffView(JSON.stringify(triggerReview(previous.lock.plan.triggers?.[name]), null, 2),
+                      JSON.stringify(triggerReview(declarationFor(current, name)), null, 2))
+                  : jsonView(triggerReview(declarationFor(current, name))),
                 approvalReview(ctx, preview, existing ? "Promote trigger" : "Activate trigger", async (approval) => {
                   if (existing) {
                     await api.promoteTrigger(existing.id, {
@@ -199,7 +199,7 @@ export function mount(root, ctx) {
             title: name,
             subtitle: existing ? `${existing.state} · revision ${shortId(existing.revision)}` : "Not activated",
             body: [
-              jsonView(declaration),
+              jsonView(triggerReview(declaration)),
               kindChanged ? callout("warning", "Trigger kind changed", "Delete the existing trigger before activating this declaration.") : null,
               !workflow.deletedAt && ctx.can("execute") && !same && !kindChanged
                 ? button(existing ? "Review promotion" : "Review activation", { onClick: () => reviewTrigger(name, existing) })

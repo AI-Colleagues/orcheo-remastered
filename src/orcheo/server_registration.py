@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from contextlib import contextmanager
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
@@ -25,7 +26,7 @@ from .core import Diagnostic, parse_json
 from .deploy import UV as MANAGED_UV, seal_release
 from .mcp import (StdioSession, build_digest, discovery_identity, fingerprint, launch,
                   verify_production_tools)
-from .profile_store import read_profiles, toml_value
+from .profile_store import configured_profile_path, existing_profile_path, read_profiles, toml_value
 from .schemas import first_error
 
 
@@ -504,10 +505,20 @@ def make_schema_manifest(package, tools):
     return manifest
 
 
+@contextmanager
+def profile_lock(path):
+    """Report host permission failures before exposing a generic I/O error."""
+    try:
+        with open(str(path) + ".lock", "a", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+    except PermissionError:
+        fail("Run as a host administrator with write access to ORCHEO_PROFILES and its directory")
+
+
 def save_profile(path, name, profile):
     # Serialize writers using a separate lock so the file can be replaced atomically.
-    with open(str(path) + ".lock", "a", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with profile_lock(path):
         profiles = read_profiles(path)
         if name in profiles:
             fail("Profile already exists")
@@ -543,8 +554,7 @@ def save_profile(path, name, profile):
 
 def replace_profile(path, name, previous, profile):
     """Replace a reviewed host profile while retaining its previous definition."""
-    with open(str(path) + ".lock", "a", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with profile_lock(path):
         if read_profiles(path).get(name) != previous:
             fail("The host profile changed during review")
         original = path.read_bytes()
@@ -572,7 +582,7 @@ def replace_profile(path, name, previous, profile):
 def development_host_directory():
     """Find a checkout with a development registry and environment file."""
     for root in (Path.cwd(), Path(__file__).resolve().parents[2]):
-        if (root / ".orcheo-dev" / "profiles.toml").is_file() and (root / ".env").is_file():
+        if existing_profile_path(root / ".orcheo-dev") and (root / ".env").is_file():
             return root
     return None
 
@@ -589,7 +599,9 @@ def configure_add_environment(args):
         root = development_host_directory()
     configure_registration_environment()
     if (root and os.environ.get("ORCHEO_PROFILES")
-            and Path(os.environ["ORCHEO_PROFILES"]).resolve() == (root / ".orcheo-dev" / "profiles.toml").resolve()
+            and Path(os.environ["ORCHEO_PROFILES"]).resolve() in {
+                (root / ".orcheo-dev" / name).resolve() for name in ("profiles.toml", "profiles.json")
+            }
             and urlsplit(api_url()).hostname in ("localhost", "127.0.0.1", "::1")):
         args.development = True
 
@@ -626,11 +638,11 @@ def load_host_environment(args):
             fail("Cannot read host environment file")
     if not os.environ.get("ORCHEO_PROFILES"):
         if root:
-            os.environ["ORCHEO_PROFILES"] = str(root / ".orcheo-dev" / "profiles.toml")
+            os.environ["ORCHEO_PROFILES"] = existing_profile_path(root / ".orcheo-dev")
         else:
-            production = Path("/etc/orcheo/profiles.toml")
-            if production.is_file():
-                os.environ["ORCHEO_PROFILES"] = str(production)
+            production = configured_profile_path()
+            if production:
+                os.environ["ORCHEO_PROFILES"] = production
 
 
 def without_profile(path, name):
@@ -703,8 +715,7 @@ def remove_server(args):
     service = local_service(workspace, development=args.development)
     # The registry lock coordinates with servers add. Workspace API requests
     # cannot invoke the host-only removal path.
-    with open(str(path) + ".lock", "a", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with profile_lock(path):
         if args.name not in read_profiles(path):
             fail("Host profile does not exist")
         with service.storage.connect() as conn:

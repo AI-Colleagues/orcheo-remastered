@@ -2,10 +2,43 @@
 
 import os
 import shlex
+import stat
+import tempfile
 import tomllib
 from pathlib import Path
 
 from .core import Diagnostic, parse_json
+
+SYSTEM_PROFILE_DIRECTORY = Path("/etc/orcheo")
+SYSTEM_PROFILE_PATH = SYSTEM_PROFILE_DIRECTORY / "profiles.toml"
+
+
+def existing_profile_path(directory):
+    """Prefer the canonical TOML registry, then the legacy JSON registry."""
+    for name in ("profiles.toml", "profiles.json"):
+        path = Path(directory) / name
+        try:
+            mode = path.stat().st_mode
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            raise Diagnostic("INVALID_CONFIG", hint="Check access to the profile registry directory.") from None
+        if not stat.S_ISREG(mode):
+            raise Diagnostic("INVALID_CONFIG", hint="The profile registry must be a regular file.")
+        return str(path)
+    return None
+
+
+def configured_profile_path():
+    """An explicit path always wins, even when it does not exist."""
+    return os.environ.get("ORCHEO_PROFILES") or existing_profile_path(SYSTEM_PROFILE_DIRECTORY)
+
+
+def require_profile_path():
+    path = configured_profile_path()
+    if not path:
+        raise Diagnostic("INVALID_CONFIG", hint="Set ORCHEO_PROFILES to the service's profile registry.")
+    return path
 
 
 def toml_value(value):
@@ -43,6 +76,18 @@ def profiles_toml(profiles):
     return result
 
 
+def registry_toml(config):
+    """Convert a JSON registry without discarding other top-level settings."""
+    if not isinstance(config, dict) or not isinstance(config.get("profiles"), dict):
+        raise Diagnostic("INVALID_CONFIG")
+    extra = "".join(toml_value(k) + " = " + toml_value(v) + "\n"
+                    for k, v in config.items() if k != "profiles")
+    result = extra + profiles_toml(config["profiles"])
+    if tomllib.loads(result) != config:
+        raise Diagnostic("INVALID_CONFIG")
+    return result
+
+
 def read_profiles(path):
     try:
         data = Path(path).read_bytes()
@@ -51,8 +96,46 @@ def read_profiles(path):
         if not isinstance(profiles, dict):
             raise ValueError
         return profiles
+    except PermissionError:
+        raise Diagnostic("INVALID_CONFIG", hint="Check read access to ORCHEO_PROFILES and its directory.") from None
     except (OSError, ValueError, UnicodeError, AttributeError):
         raise Diagnostic("INVALID_CONFIG") from None
+
+
+def migrate_profiles(source, destination):
+    """Create a TOML copy without modifying the source or replacing a destination."""
+    source, destination = Path(source), Path(destination)
+    if source.suffix not in (".json", ".toml") or destination.suffix != ".toml":
+        raise Diagnostic("INVALID_CONFIG", hint="Use a JSON or TOML source and a new TOML destination.")
+    temporary = None
+    try:
+        if source.is_symlink() or not source.is_file():
+            raise Diagnostic("INVALID_CONFIG", hint="Choose a regular profile registry as the source.")
+        raw = source.read_bytes()
+        config = tomllib.loads(raw.decode()) if source.suffix == ".toml" else parse_json(raw)
+        if not isinstance(config, dict) or not isinstance(config.get("profiles"), dict):
+            raise Diagnostic("INVALID_CONFIG")
+        if source.suffix == ".toml":
+            data = raw
+        else:
+            # Retain any additional top-level settings as well as profile values.
+            data = registry_toml(config).encode()
+        with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as out:
+            temporary = out.name
+            os.fchmod(out.fileno(), 0o600)
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.link(temporary, destination)
+    except FileExistsError:
+        raise Diagnostic("INVALID_CONFIG", hint="The destination already exists; choose a new path.") from None
+    except PermissionError:
+        raise Diagnostic("INVALID_CONFIG", hint="Check read access to the source and write access to the destination directory.") from None
+    except (OSError, ValueError, UnicodeError, TypeError):
+        raise Diagnostic("INVALID_CONFIG", hint="Check the registry format and destination directory.") from None
+    finally:
+        if temporary:
+            os.unlink(temporary)
 
 
 class ProfileStore(dict):
@@ -79,15 +162,15 @@ class ProfileStore(dict):
 
 def development_profile_path():
     """Return the checkout's existing development registry, when available."""
-    path = Path(__file__).resolve().parents[2] / ".orcheo-dev" / "profiles.toml"
-    return str(path) if path.is_file() else None
+    return existing_profile_path(Path(__file__).resolve().parents[2] / ".orcheo-dev")
 
 def configure_registration_environment():
     """Find the development registry and load only CLI connection settings."""
     if os.environ.get("ORCHEO_PROFILES"):
         return
     candidates = [Path.cwd() / ".orcheo-dev", Path(__file__).resolve().parents[2] / ".orcheo-dev"]
-    directory = next((p for p in candidates if (p / "profiles.toml").is_file()), None)
+    registry = next((path for p in candidates if (path := existing_profile_path(p))), None)
+    directory = Path(registry).parent if registry else None
     if directory:
         env_file = directory.parent / ".env"
         if env_file.is_file():
@@ -105,9 +188,9 @@ def configure_registration_environment():
                         raise Diagnostic("INVALID_CONFIG")
                     os.environ[key] = parts[0] if parts else ""
         if not os.environ.get("ORCHEO_PROFILES"):
-            os.environ["ORCHEO_PROFILES"] = str(directory / "profiles.toml")
+            os.environ["ORCHEO_PROFILES"] = registry
         os.environ.setdefault("ORCHEO_SHARED_WORKSPACES", "1")
     if not os.environ.get("ORCHEO_PROFILES"):
-        production = Path("/etc/orcheo/profiles.toml")
-        if production.is_file():
-            os.environ["ORCHEO_PROFILES"] = str(production)
+        production = configured_profile_path()
+        if production:
+            os.environ["ORCHEO_PROFILES"] = production

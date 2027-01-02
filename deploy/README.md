@@ -182,7 +182,9 @@ The installer creates the state directory on the system disk by default.
 Provision the trusted bootstrap before installing or adopting an installation.
 It also creates `/etc/orcheo/profiles.toml` and sets `ORCHEO_PROFILES` in the
 service environment for local servers. Existing installations retain their
-configured registry. The managed `uv` executable is at
+configured registry, including an explicit JSON path. Host CLI discovery
+prefers `/etc/orcheo/profiles.toml` and falls back to
+`/etc/orcheo/profiles.json` when the TOML file is absent. The managed `uv` executable is at
 `/opt/orcheo-tools/uv/bin/uv`.
 
 Before starting, confirm:
@@ -907,6 +909,28 @@ profile registry automatically. For an older installation without a registry,
 create a root-owned file readable by `orcheo`, set `ORCHEO_PROFILES` in the
 service environment and restart the API, worker and Beat after pausing and
 draining the workspace. Preserve any existing profiles.
+
+### Migrate a profile registry to TOML
+
+An explicit `ORCHEO_PROFILES` path remains authoritative, including for JSON.
+To migrate, pause execution and drain active runs. As a host administrator,
+create a new private copy at a destination that does not exist:
+
+```sh
+sudo orcheo profiles migrate /etc/orcheo/profiles.json /etc/orcheo/profiles.toml
+sudo chown root:orcheo /etc/orcheo/profiles.toml
+sudo chmod 0640 /etc/orcheo/profiles.toml
+```
+
+The command leaves the source intact and refuses to replace an existing file.
+If the destination exists, review both registries and choose a new destination
+instead. Conversion fails without publishing a copy if a value cannot be
+represented in TOML. Review the copy and set `ORCHEO_PROFILES` to its path in
+the service configuration. Restart the API, worker and Beat, run the runtime
+and doctor checks, then resume execution. Keep the original until the checks
+pass. For a custom path, use the same path in the service configuration and
+ensure the service account can read it. Registration also requires host write
+access to the file and its parent directory.
 
 For a production source checkout, pass the directory after `--` instead.
 Run as root with the workspace environment loaded. The command copies the

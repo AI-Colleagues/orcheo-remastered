@@ -1666,7 +1666,16 @@ The installer initializes the workspace and installs the systemd units.
 Before staging a release, a new installation checks Bubblewrap as the service
 account. A failed check reports the host policy issue for the operator to fix.
 New installations create a protected TOML profile registry and set
-`ORCHEO_PROFILES` in the service environment. Existing configured registries
+`ORCHEO_PROFILES` to `/etc/orcheo/profiles.toml` in the service environment.
+Host CLI discovery uses the same canonical path, falling back to
+`/etc/orcheo/profiles.json` only when the TOML file is absent. An explicit
+`ORCHEO_PROFILES` always wins, including when it names a JSON file or a
+missing file. Both formats remain readable and writable for host registration.
+`orcheo profiles migrate SOURCE DESTINATION` creates a new private TOML copy
+without changing the source or replacing an existing destination. Conversion
+preserves additional top-level settings and refuses values TOML cannot represent.
+Operators must set service ownership and permissions and explicitly switch the
+service configuration after reviewing the copy. Existing configured registries
 are preserved. A legacy JSON registry can be read explicitly, and initialization
 copies its profiles into TOML when no TOML registry exists.
 The installed helper snapshot includes its standard library modules. A trusted

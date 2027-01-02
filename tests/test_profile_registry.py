@@ -1,0 +1,166 @@
+"""Profile registry discovery and migration use only synthetic files."""
+
+import json
+import os
+from pathlib import Path
+import tomllib
+
+import pytest
+
+from orcheo import deploy, profile_store, server_registration
+from orcheo.core import Diagnostic
+
+
+def test_discovery_prefers_explicit_then_canonical_then_legacy(tmp_path, monkeypatch):
+    monkeypatch.setattr(profile_store, "SYSTEM_PROFILE_DIRECTORY", tmp_path)
+    monkeypatch.delenv("ORCHEO_PROFILES", raising=False)
+    assert profile_store.configured_profile_path() is None
+    legacy = tmp_path / "profiles.json"
+    legacy.write_text('{"profiles":{"legacy":{"command":["legacy"]}}}')
+    assert profile_store.configured_profile_path() == str(legacy)
+    canonical = tmp_path / "profiles.toml"
+    canonical.write_text('[profiles.canonical]\ncommand = ["canonical"]\n')
+    assert profile_store.configured_profile_path() == str(canonical)
+    override = tmp_path / "custom.json"
+    monkeypatch.setenv("ORCHEO_PROFILES", str(override))
+    assert profile_store.require_profile_path() == str(override)
+    with pytest.raises(Diagnostic, match="INVALID_CONFIG"):
+        profile_store.read_profiles(override)
+
+
+@pytest.mark.parametrize("suffix", [".json", ".toml"])
+def test_profile_store_reads_both_formats(tmp_path, suffix):
+    source = tmp_path / ("profiles" + suffix)
+    profiles = {"one": {"command": ["/bin/example"], "timeout": 12}}
+    if suffix == ".json":
+        source.write_text(json.dumps({"profiles": profiles}))
+    else:
+        source.write_text(profile_store.profiles_toml(profiles))
+    store = profile_store.ProfileStore(source, profile_store.read_profiles(source))
+    assert store.get("one") == profiles["one"]
+    assert store.get("missing") is None
+
+
+def test_migration_preserves_profiles_and_settings(tmp_path):
+    source, destination = tmp_path / "profiles.json", tmp_path / "profiles.toml"
+    config = {"profiles": {"one": {"command": ["server", "a\nb"], "cases": [{"x": True}]}},
+              "other": {"setting": "value"}}
+    original = json.dumps(config).encode()
+    source.write_bytes(original)
+    profile_store.migrate_profiles(source, destination)
+    assert source.read_bytes() == original
+    assert tomllib.loads(destination.read_text()) == config
+    assert destination.stat().st_mode & 0o777 == 0o600
+    with pytest.raises(Diagnostic) as exc:
+        profile_store.migrate_profiles(source, destination)
+    assert "already exists" in exc.value.data["hint"]
+    assert tomllib.loads(destination.read_text()) == config
+
+
+def test_migration_copies_toml_verbatim(tmp_path):
+    source, destination = tmp_path / "source.toml", tmp_path / "copy.toml"
+    original = '# Keep comments\n[profiles.one]\ncommand = ["server"]\n'
+    source.write_text(original)
+    profile_store.migrate_profiles(source, destination)
+    assert destination.read_text() == original
+
+
+@pytest.mark.parametrize("content", [
+    '{"profiles":{"one":{"value":null}}}',
+    '{"profiles":{},"profiles":{}}',
+    '{"profiles":[]}',
+    '{',
+])
+def test_invalid_migration_does_not_publish(tmp_path, content):
+    source, destination = tmp_path / "source.json", tmp_path / "copy.toml"
+    source.write_text(content)
+    with pytest.raises(Diagnostic, match="INVALID_CONFIG"):
+        profile_store.migrate_profiles(source, destination)
+    assert source.read_text() == content
+    assert not destination.exists()
+
+
+def test_migration_rejects_non_registry_and_symlink(tmp_path):
+    source = tmp_path / "source.json"
+    source.write_text('{"profiles":{}}')
+    link = tmp_path / "link.json"
+    link.symlink_to(source)
+    for candidate in (tmp_path / "settings.env", link):
+        with pytest.raises(Diagnostic, match="INVALID_CONFIG"):
+            profile_store.migrate_profiles(candidate, tmp_path / "copy.toml")
+    assert not (tmp_path / "copy.toml").exists()
+
+
+def test_read_and_write_permission_errors_are_actionable(tmp_path, monkeypatch):
+    path = tmp_path / "profiles.toml"
+    path.write_text("[profiles]\\n")
+
+    def denied(*args, **kwargs):
+        raise PermissionError
+
+    monkeypatch.setattr(Path, "read_bytes", denied)
+    with pytest.raises(Diagnostic) as exc:
+        profile_store.read_profiles(path)
+    assert "read access" in exc.value.data["hint"]
+    monkeypatch.setattr("builtins.open", denied)
+    with pytest.raises(Diagnostic) as exc:
+        server_registration.save_profile(path, "one", {})
+    assert "write access" in exc.value.data["reason"]
+
+
+def test_migration_permission_failure_does_not_publish(tmp_path, monkeypatch):
+    source, destination = tmp_path / "source.json", tmp_path / "copy.toml"
+    source.write_text('{"profiles":{}}')
+
+    def denied(*args, **kwargs):
+        raise PermissionError
+
+    monkeypatch.setattr(profile_store.os, "link", denied)
+    with pytest.raises(Diagnostic) as exc:
+        profile_store.migrate_profiles(source, destination)
+    assert "write access" in exc.value.data["hint"]
+    assert not destination.exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["source.json"]
+
+
+def test_installer_fresh_and_existing_registry(tmp_path, monkeypatch):
+    registry = tmp_path / "profiles.toml"
+    monkeypatch.setattr(deploy, "PROFILES", registry)
+    monkeypatch.setattr(deploy, "root_controlled_directory", lambda _: True)
+    monkeypatch.setattr(deploy.os, "fchown", lambda *args: None)
+    original_lstat = Path.lstat
+
+    def root_owned(path):
+        fields = list(original_lstat(path))
+        fields[4] = 0
+        fields[5] = os.getgid()
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "lstat", root_owned)
+    deploy.initialize_profiles(os.getgid())
+    assert tomllib.loads(registry.read_text()) == {"profiles": {}}
+    registry.write_text('[profiles.kept]\ncommand = ["kept"]\n')
+    registry.with_suffix(".json").write_text('{"profiles":{"other":{}}}')
+    deploy.initialize_profiles(os.getgid())
+    assert profile_store.read_profiles(registry)["kept"]["command"] == ["kept"]
+
+
+def test_installer_preserves_legacy_registry_settings(tmp_path, monkeypatch):
+    registry = tmp_path / "profiles.toml"
+    legacy = registry.with_suffix(".json")
+    config = {"profiles": {"one": {"command": ["one"]}}, "other": "kept"}
+    legacy.write_text(json.dumps(config))
+    monkeypatch.setattr(deploy, "PROFILES", registry)
+    monkeypatch.setattr(deploy, "root_controlled_directory", lambda _: True)
+    monkeypatch.setattr(deploy.os, "fchown", lambda *args: None)
+    original_lstat = Path.lstat
+
+    def root_owned(path):
+        fields = list(original_lstat(path))
+        fields[4] = 0
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "lstat", root_owned)
+    deploy.initialize_profiles(os.getgid())
+    assert tomllib.loads(registry.read_text()) == config
+    assert json.loads(legacy.read_text()) == config

@@ -51,10 +51,10 @@ def test_workflows_navigation_uses_the_workflow_icon(tmp_path):
     assert attrs["stroke"] == "currentColor" and attrs["stroke-width"] == "2"
     assert attrs["aria-hidden"] == "true"
     assert all(attrs[key] == active["other"][key] for key in ("width", "height", "stroke", "stroke-width"))
-    # The original console logo connects three circles.
+    # One step branches into two downstream steps.
     assert active["shape"]["paths"] == [
-        "M3.5 6a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0",
-        "M15.5 12a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0",
-        "M3.5 18a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0",
-        "M8.3 7.2 15.7 10.8M8.3 16.8l7.4-3.6M6 8.5v7",
+        "M10 3h4q1 0 1 1v4q0 1-1 1h-4q-1 0-1-1V4q0-1 1-1z",
+        "M4 15h4q1 0 1 1v4q0 1-1 1H4q-1 0-1-1v-4q0-1 1-1z",
+        "M16 15h4q1 0 1 1v4q0 1-1 1h-4q-1 0-1-1v-4q0-1 1-1z",
+        "M12 9v3M6 15v-3h12v3",
     ]

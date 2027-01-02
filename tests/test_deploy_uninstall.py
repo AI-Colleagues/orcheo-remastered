@@ -11,8 +11,13 @@ def setup_removal(tmp_path, monkeypatch):
     resource.mkdir()
     (resource / "data").write_text("synthetic")
     info = resource.stat()
+    unit = tmp_path / "orcheo-api@.service"
+    unit.write_text("synthetic unit")
+    unit_info = unit.stat()
     plan = {"resources": [{"path": str(resource), "kind": "state",
-                            "device": info.st_dev, "inode": info.st_ino}],
+                            "device": info.st_dev, "inode": info.st_ino},
+                           {"path": str(unit), "kind": "unit", "device": unit_info.st_dev,
+                            "inode": unit_info.st_ino}],
             "removeAccount": None, "stateUnrecorded": False, "preserved": ["database"]}
     monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "journal")
     monkeypatch.setattr(deploy, "uninstall_plan", lambda args: plan)

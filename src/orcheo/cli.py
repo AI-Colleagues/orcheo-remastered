@@ -198,6 +198,7 @@ AI agents can use the same authoring and operating steps as MCP tools:
     remove.add_argument("--yes", action="store_true", help="Confirm removal without prompting")
     add = sub(servers, "add", "Discover, review and register a host stdio server")
     add.add_argument("name")
+    add.add_argument("--env-file", help="Service environment file for direct host access")
     add.add_argument("--artifact", action="append", default=[],
                      help="Absolute file or directory to include in the build (repeatable)")
     add.add_argument("--read-only-path", action="append", default=[],

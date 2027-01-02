@@ -32,6 +32,7 @@ from .schemas import first_error
 
 SYSTEM_NETWORK_MOUNTS = ("/etc/resolv.conf", "/etc/ssl/certs")
 MANAGED_SERVERS = Path("/opt/orcheo-servers")
+DEFAULT_HOST_ENV_FILE = Path("/etc/orcheo/default.env")
 PROFILE_WRITE_HINT = "Run as a host administrator with write access to ORCHEO_PROFILES and its directory"
 
 
@@ -620,8 +621,15 @@ def configure_add_environment(args):
     from .cli import api_url
     from .profile_store import configure_registration_environment
 
+    host_file = getattr(args, "env_file", None) or (
+        None if args.development else default_host_environment()
+    )
+    if host_file:
+        load_host_environment(args, api_only=True, selected_file=host_file)
     root = None
-    if not any(os.environ.get(key) for key in ("ORCHEO_DSN", "ORCHEO_PROFILES", "ORCHEO_URL")):
+    if not host_file and not any(
+        os.environ.get(key) for key in ("ORCHEO_DSN", "ORCHEO_PROFILES", "ORCHEO_URL")
+    ):
         root = development_host_directory()
     configure_registration_environment(root)
     if (root and os.environ.get("ORCHEO_PROFILES")
@@ -632,24 +640,53 @@ def configure_add_environment(args):
         args.development = True
 
 
-def load_host_environment(args):
+def default_host_environment():
+    """Select the managed default only for root with no workspace settings."""
+    selectors = ("ORCHEO_DSN", "ORCHEO_PROFILES", "ORCHEO_URL", "ORCHEO_PORT",
+                 "ORCHEO_WORKSPACE", "ORCHEO_SHARED_WORKSPACES")
+    if os.geteuid() != 0 or any(os.environ.get(key) for key in selectors):
+        return None
+    try:
+        DEFAULT_HOST_ENV_FILE.lstat()
+    except FileNotFoundError:
+        return None
+    return DEFAULT_HOST_ENV_FILE
+
+
+def load_host_environment(args, *, api_only=False, selected_file=None):
     """Load service settings for direct host administration without executing shell code."""
     import shlex
 
+    explicit = getattr(args, "env_file", None)
+    path = Path(selected_file or explicit) if selected_file or explicit else (
+        None if args.development else default_host_environment()
+    )
+    automatic = path is not None and not explicit
     root = None
-    if not args.env_file and (args.development or not any(
+    if not path and (args.development or not any(
         os.environ.get(key) for key in ("ORCHEO_DSN", "ORCHEO_PROFILES")
     )):
         root = development_host_directory()
     if root:
         args.development = True
-    path = Path(args.env_file) if args.env_file else (root / ".env" if root else None)
+        path = root / ".env"
     if path:
-        allowed = {"PGPASSWORD", "PGPASSFILE", "ORCHEO_DSN", "ORCHEO_STATE_DIR", "ORCHEO_PAYLOAD_KEY",
-                   "ORCHEO_CREDENTIAL_KEY", "ORCHEO_PROFILES", "ORCHEO_TOKEN",
-                   "ORCHEO_WORKSPACE", "ORCHEO_SHARED_WORKSPACES", "ORCHEO_PUBLIC_URL"}
+        allowed = {"ORCHEO_PROFILES", "ORCHEO_TOKEN", "ORCHEO_WORKSPACE", "ORCHEO_SHARED_WORKSPACES",
+                   "ORCHEO_URL", "ORCHEO_PORT"}
+        if not api_only:
+            allowed.update({"PGPASSWORD", "PGPASSFILE", "ORCHEO_DSN", "ORCHEO_STATE_DIR",
+                            "ORCHEO_PAYLOAD_KEY", "ORCHEO_CREDENTIAL_KEY", "ORCHEO_PUBLIC_URL"})
         try:
-            for line in path.read_text().splitlines():
+            if automatic:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, encoding="utf-8") as file:
+                    info = os.fstat(file.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                        fail("The default environment file must be owned by root and not writable by others")
+                    contents = file.read()
+            else:
+                contents = path.read_text(encoding="utf-8")
+            for line in contents.splitlines():
                 line = line.strip()
                 if line.startswith("export "):
                     line = line[7:].lstrip()

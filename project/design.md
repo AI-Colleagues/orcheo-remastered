@@ -3683,6 +3683,13 @@ discover a stdio server, review its tools and contract cases, and generate its
 profile, manifest and connection. The command uses the existing package and
 connection APIs and the paused runtime check. The console prepares this host
 command for copying. It never launches host commands through the API.
+For host registration and removal, root selects `/etc/orcheo/default.env`
+when no workspace settings are supplied. The file must be a regular file
+owned by root without group or other write permission. `--env-file` selects
+an explicit trusted file. The CLI parses assignments without executing shell
+code and preserves existing environment values. Registration loads only the
+API and profile settings it needs. Removal also loads the settings needed for
+direct workspace access.
 With no explicit host configuration, a checkout with the development registry
 and `.env` selects development discovery for a loopback API. The CLI warns
 that discovery runs without Linux confinement. Other configurations retain

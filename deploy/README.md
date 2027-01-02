@@ -978,30 +978,34 @@ dispatch lock.
 
 ### Add a local server with the CLI
 
-On the service host, load the workspace environment and use a token with
-`read` and `administer` permissions in `ORCHEO_TOKEN`. The operator needs write access to the existing
-`ORCHEO_PROFILES` file and its directory. To register an installed executable, run
+On the service host, use a token with `read` and `administer` permissions in
+`ORCHEO_TOKEN`. The operator needs write access to the existing
+`ORCHEO_PROFILES` file and its directory. On a managed installation, root
+automatically loads `/etc/orcheo/default.env` when no workspace settings are
+supplied. To register an installed executable, run
 
 ```sh
-orcheo servers add myserver -- /opt/myserver/bin/server
+sudo orcheo servers add myserver -- /opt/myserver/bin/server
 ```
 
 If the registry permission check fails, run as a host administrator with write
 access to the registry directory and its `.lock` file.
 
-For a managed installation, the CLI is at `/usr/local/bin/orcheo`, linked to
-`/opt/orcheo/.venv/bin/orcheo`. A root shell can load the protected
-environment and run registration with the configured profile file
+The managed CLI is at `/usr/local/bin/orcheo`, linked to
+`/opt/orcheo/.venv/bin/orcheo`. To select another workspace, pass its environment
+file explicitly. The same option is available for `servers remove`.
 
-```bash
-sudo -i
-set -a
-. /etc/orcheo/default.env
-set +a
-/opt/orcheo/.venv/bin/orcheo servers add myserver -- /opt/myserver/bin/server
+```sh
+sudo orcheo servers add myserver --env-file /etc/orcheo/acme.env -- /opt/myserver/bin/server
 ```
 
-Exit the root shell after registration. New installations create the empty
+Environment variables already set in the process take precedence over file
+values. Automatic loading is skipped when `ORCHEO_DSN`, `ORCHEO_PROFILES`,
+`ORCHEO_URL`, `ORCHEO_PORT`, `ORCHEO_WORKSPACE` or
+`ORCHEO_SHARED_WORKSPACES` is set. The default file must be a regular file owned
+by root and must not be writable by the group or others. The CLI reads
+assignments without executing shell code. Use a trusted file with `--env-file`.
+New installations create the empty
 profile registry automatically. For an older installation without a registry,
 create a root-owned file readable by `orcheo`, set `ORCHEO_PROFILES` in the
 service environment and restart the API, worker and Beat after pausing and

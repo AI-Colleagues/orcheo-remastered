@@ -32,6 +32,7 @@ from .schemas import first_error
 
 SYSTEM_NETWORK_MOUNTS = ("/etc/resolv.conf", "/etc/ssl/certs")
 MANAGED_SERVERS = Path("/opt/orcheo-servers")
+PROFILE_WRITE_HINT = "Run as a host administrator with write access to ORCHEO_PROFILES and its directory"
 
 
 def fail(reason, **details):
@@ -513,7 +514,15 @@ def profile_lock(path):
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
     except PermissionError:
-        fail("Run as a host administrator with write access to ORCHEO_PROFILES and its directory")
+        fail(PROFILE_WRITE_HINT)
+
+
+def check_profile_write_access(path):
+    """Check both the writer lock and directory before registration starts."""
+    with profile_lock(path):
+        # An existing writable lock does not imply the directory is writable.
+        with tempfile.TemporaryFile(dir=path.parent):
+            pass
 
 
 def profile_addition(original, path, name, profile):
@@ -521,6 +530,8 @@ def profile_addition(original, path, name, profile):
     if path.suffix == ".toml":
         try:
             config = tomllib.loads(original.decode())
+            if not config:
+                config["profiles"] = {}
             if name in config["profiles"]:
                 fail("Profile already exists")
             config["profiles"][name] = profile
@@ -883,6 +894,8 @@ def register_server(args, api):
         without_profile(path, args.name)
     else:
         profile_addition(path.read_bytes(), path, args.name, {})
+    if not getattr(args, "preview", False):
+        check_profile_write_access(path)
     status = api("GET", "/workspace")
     if "administer" not in status["permissions"] or not status["verified"]:
         raise Diagnostic("ACCESS_DENIED", exit_code=3)
@@ -1041,9 +1054,14 @@ def register_server(args, api):
             stage = "resume"
             api("POST", "/workspace/resume", {})
     except (Diagnostic, OSError, ValueError) as exc:
+        if isinstance(exc, PermissionError) and recovery is None:
+            fail(PROFILE_WRITE_HINT)
         code = exc.data["code"] if isinstance(exc, Diagnostic) else "INVALID_CONFIG"
+        permission_hint = (PROFILE_WRITE_HINT if isinstance(exc, PermissionError) or
+                           isinstance(exc, Diagnostic) and exc.data.get("reason") == PROFILE_WRITE_HINT else None)
         raise Diagnostic("SERVER_REGISTRATION_INCOMPLETE", exit_code=3, stage=stage,
                          cause=code, profile=args.name, profileFile=str(path),
+                         **({"hint": permission_hint} if permission_hint else {}),
                          recoveryDirectory=str(recovery) if recovery else None,
                          connectionId=connection_id, workspaceMayBePaused=bool(status["paused"] or paused_here),
                          workerMayBeStopped=worker_stopped, workerUnit=unit) from None

@@ -895,6 +895,9 @@ On the service host, load the workspace environment and use a token with
 orcheo servers add myserver -- /opt/myserver/bin/server
 ```
 
+If the registry permission check fails, run as a host administrator with write
+access to the registry directory and its `.lock` file.
+
 For a managed installation, the CLI is at `/usr/local/bin/orcheo`, linked to
 `/opt/orcheo/.venv/bin/orcheo`. A root shell can load the protected
 environment and run registration with the configured profile file

@@ -98,7 +98,10 @@ def registry_toml(config):
 def read_profiles(path):
     try:
         data = Path(path).read_bytes()
-        config = tomllib.loads(data.decode()) if str(path).endswith(".toml") else parse_json(data)
+        is_toml = str(path).endswith(".toml")
+        config = tomllib.loads(data.decode()) if is_toml else parse_json(data)
+        if is_toml and not config:
+            return {}
         profiles = config["profiles"]
         if not isinstance(profiles, dict):
             raise ValueError

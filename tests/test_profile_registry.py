@@ -72,6 +72,16 @@ def test_save_profile_extends_table_without_changing_other_settings(tmp_path):
     }
 
 
+def test_add_to_empty_toml_registry(tmp_path):
+    registry = tmp_path / "profiles.toml"
+    registry.write_text("# Empty registry\n")
+    assert profile_store.read_profiles(registry) == {}
+    server_registration.save_profile(registry, "new", {"command": ["new"]})
+    assert profile_store.read_profiles(registry) == {"new": {"command": ["new"]}}
+    registry.write_bytes(server_registration.without_profile(registry, "new"))
+    assert profile_store.read_profiles(registry) == {}
+
+
 def test_discovery_prefers_explicit_then_canonical_then_legacy(tmp_path, monkeypatch):
     monkeypatch.setattr(profile_store, "SYSTEM_PROFILE_DIRECTORY", tmp_path)
     monkeypatch.delenv("ORCHEO_PROFILES", raising=False)
@@ -296,6 +306,28 @@ def test_read_and_write_permission_errors_are_actionable(tmp_path, monkeypatch):
     with pytest.raises(Diagnostic) as exc:
         server_registration.save_profile(path, "one", {})
     assert "write access" in exc.value.data["reason"]
+
+
+def test_add_rejects_unwritable_registry_directory_before_side_effects(tmp_path, monkeypatch):
+    registry = tmp_path / "profiles.toml"
+    registry.write_text("[profiles]\n")
+    # A writable existing lock does not establish that the parent is writable.
+    lock = tmp_path / "profiles.toml.lock"
+    lock.touch()
+    monkeypatch.setenv("ORCHEO_PROFILES", str(registry))
+
+    def denied(*args, **kwargs):
+        raise PermissionError
+
+    monkeypatch.setattr(server_registration.tempfile, "TemporaryFile", denied)
+    monkeypatch.setattr(server_registration, "prepare_source",
+                        lambda *a: pytest.fail("Unexpected source installation"))
+    with pytest.raises(Diagnostic, match="SERVER_REGISTRATION_INVALID") as exc:
+        server_registration.register_server(SimpleNamespace(name="new", replace=False),
+                                           lambda *a: pytest.fail("Unexpected API call"))
+    assert "write access to ORCHEO_PROFILES and its directory" in exc.value.data["reason"]
+    assert registry.read_text() == "[profiles]\n"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["profiles.toml", "profiles.toml.lock"]
 
 
 def test_migration_permission_failure_does_not_publish(tmp_path, monkeypatch):

@@ -51,10 +51,10 @@ def test_workflows_navigation_uses_the_workflow_icon(tmp_path):
     assert attrs["stroke"] == "currentColor" and attrs["stroke-width"] == "2"
     assert attrs["aria-hidden"] == "true"
     assert all(attrs[key] == active["other"][key] for key in ("width", "height", "stroke", "stroke-width"))
-    # Two rounded steps and the two connectors of the Lucide workflow icon.
+    # The original console logo connects three circles.
     assert active["shape"]["paths"] == [
-        "M5 3h4a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z",
-        "M7 11v4a4 4 0 0 0 4 4h2",
-        "M15 13h4a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2z",
-        "M17 13V9a4 4 0 0 0-4-4h-2",
+        "M3.5 6a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0",
+        "M15.5 12a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0",
+        "M3.5 18a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0",
+        "M8.3 7.2 15.7 10.8M8.3 16.8l7.4-3.6M6 8.5v7",
     ]

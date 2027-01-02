@@ -98,14 +98,6 @@ def test_every_console_file_is_served_and_nothing_else():
         assert re.fullmatch(r'"[0-9a-f]{32}"', tag)
 
 
-def test_workflow_icon_license_is_in_served_ui():
-    ui = console_assets()["ui.js"][0].decode()
-    assert "Copyright (c) 2026 Lucide Icons and Contributors" in ui
-    assert "Permission to use, copy, modify, and/or distribute this software" in ui
-    assert "copyright notice and this permission notice appear in all copies." in ui
-    assert "THE SOFTWARE IS PROVIDED \"AS IS\"" in ui
-
-
 class Inspector(HTMLParser):
     def __init__(self):
         super().__init__()

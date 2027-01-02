@@ -55,34 +55,16 @@ export function uid(prefix = "id") {
 
 // Icons ---------------------------------------------------------------------
 
-/* The workflow icon is from Lucide (https://lucide.dev/icons/workflow).
-   ISC License
-
-Copyright (c) 2026 Lucide Icons and Contributors
-
-Permission to use, copy, modify, and/or distribute this software for any
-purpose with or without fee is hereby granted, provided that the above
-copyright notice and this permission notice appear in all copies.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
-WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
-ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
-OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-*/
-
 const circle = (cx, cy, r) => `M${cx - r} ${cy}a${r} ${r} 0 1 0 ${2 * r} 0a${r} ${r} 0 1 0 ${-2 * r} 0`;
 
 const ICONS = {
   overview: ["M4 4h6v7H4zM14 4h6v4h-6zM14 12h6v8h-6zM4 15h6v5H4z"],
   recipes: ["M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z", "M14 3v5h5M9 13h6M9 17h4"],
   workflow: [
-    "M5 3h4a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z",
-    "M7 11v4a4 4 0 0 0 4 4h2",
-    "M15 13h4a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2z",
-    "M17 13V9a4 4 0 0 0-4-4h-2",
+    circle(6, 6, 2.5),
+    circle(18, 12, 2.5),
+    circle(6, 18, 2.5),
+    "M8.3 7.2 15.7 10.8M8.3 16.8l7.4-3.6M6 8.5v7",
   ],
   runs: [circle(12, 12, 9), "M10 8.5v7l6-3.5z"],
   catalog: ["M12 3 3 7.5l9 4.5 9-4.5z", "M3 12l9 4.5 9-4.5M3 16.5 12 21l9-4.5"],

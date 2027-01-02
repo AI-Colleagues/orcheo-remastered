@@ -1644,6 +1644,18 @@ the remaining checks still run without exposing the URL or credentials.
 
 ### Ubuntu deployment commands
 
+`orcheo-deploy uninstall` inventories the managed default installation without
+reading workspace environment files or connecting to PostgreSQL. It previews
+the exact paths and requires `--confirm` to remove them. It stops and disables
+the API, worker and Beat before removing verified managed files. A root-only
+journal outside the configuration directory records resource identities and
+the removal phase; repeating the command with confirmation resumes an
+interrupted removal. Changed paths and mounts block removal for inspection.
+New installs record the state directory and whether the installer created the
+service account. Older installs require an explicit state directory to remove
+state. Account and backup removal are separate opt-ins. Databases, roles,
+shared packages, source checkouts and unrecognized resources remain untouched.
+
 The deployment helper prepares a single default workspace on Ubuntu 24.04.
 The standalone `deploy/orcheo-deploy.py` exposes the commands before
 Orcheo is installed. Privileged operations require a root controlled bootstrap

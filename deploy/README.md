@@ -439,6 +439,11 @@ sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall
 On resume, the helper checks the remaining entries in the renamed state
 directory before continuing deletion. If an unexpected entry is found, inspect
 it and the journal before resolving the conflict.
+For older installations without a recorded state path, specify the active path
+with `--state-dir`. Both recorded and older paths must contain only the default
+workspace's regular `default.json`, `default.lock`, `default.worker.lock` and
+`default.worker-active` files or its `default.exports` directory. Other entries
+and symlinks block automatic removal.
 
 The journal is `/var/lib/orcheo-deploy-uninstall.json`. Version 4 is required
 for automatic resume; older journals require manual inspection. If a resource changed

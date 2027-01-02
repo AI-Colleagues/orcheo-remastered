@@ -1366,9 +1366,6 @@ def uninstall_plan(args):
                     state = None
                 elif not stat.S_ISDIR(info.st_mode) or info.st_uid != account.pw_uid or info.st_mode & 0o077:
                     failed("unsafe-state-directory")
-            if state is not None and not recorded and any(not re.fullmatch(r"[A-Za-z0-9_-]+\.(json|lock)", p.name)
-                                    or not stat.S_ISREG(p.lstat().st_mode) for p in path.iterdir()):
-                failed("unrecognized-legacy-state-directory")
             if state is not None:
                 check_uninstall_state_workspaces(path)
                 add(path, "state")

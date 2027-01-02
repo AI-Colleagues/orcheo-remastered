@@ -1686,6 +1686,10 @@ inspection. File change times protect configuration against edits in place
 without reading its contents. The supported legacy helper link is removed
 without deleting its checkout.
 The state inventory rejects other workspace files and unknown entries. After
+explicit confirmation of an unrecorded legacy state path, the same inventory
+allows only regular `default.json`, `default.lock`, `default.worker.lock` and
+`default.worker-active` files and the `default.exports` directory. Symlinks and
+other entry types are rejected for recorded and legacy paths alike. After
 stopping managed services, the helper uses a service-account process with the
 systemd-provided workspace configuration to read the database workspace IDs.
 Only the single default workspace is supported. For a pending install, the

@@ -635,6 +635,50 @@ def test_inventory_accepts_explicit_active_state(tmp_path, monkeypatch):
     assert not plan["stateUnrecorded"]
 
 
+@pytest.mark.parametrize("recorded", [False, True])
+def test_inventory_accepts_default_workspace_state_files(tmp_path, monkeypatch, recorded):
+    settings = inventory_host(tmp_path, monkeypatch)
+    deploy.CONFIG.write_text("synthetic configuration")
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    if recorded:
+        settings["state"] = str(state)
+    for name in ("default.json", "default.lock", "default.worker.lock", "default.worker-active"):
+        (state / name).write_text("synthetic")
+    (state / "default.exports").mkdir()
+    plan = deploy.uninstall_plan(inventory_args(str(state)))
+    assert str(state) in {item["path"] for item in plan["resources"]}
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+@pytest.mark.parametrize("entry, kind", [
+    ("other.json", "file"), ("other.worker.lock", "file"), ("other.exports", "directory"),
+    ("unknown", "file"), ("default.json", "symlink"),
+    ("default.worker-active", "symlink"), ("default.exports", "symlink"),
+    ("default.exports", "file"), ("default.worker.lock", "directory"),
+])
+def test_inventory_rejects_unsafe_default_or_foreign_state(tmp_path, monkeypatch, recorded, entry, kind):
+    settings = inventory_host(tmp_path, monkeypatch)
+    deploy.CONFIG.write_text("synthetic configuration")
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    if recorded:
+        settings["state"] = str(state)
+    path = state / entry
+    if kind == "symlink":
+        target = tmp_path / "target"
+        target.mkdir() if entry == "default.exports" else target.write_text("synthetic")
+        path.symlink_to(target, target_is_directory=entry == "default.exports")
+    elif kind == "directory":
+        path.mkdir()
+    else:
+        path.write_text("synthetic")
+    with pytest.raises(Diagnostic) as exc:
+        deploy.uninstall_plan(inventory_args(str(state)))
+    assert exc.value.data["step"] == "multiple-workspaces-require-manual-uninstall"
+    assert path.exists() or path.is_symlink()
+
+
 @pytest.mark.parametrize("change", ["configuration", "backup", "release"])
 def test_confirmation_rejects_inventory_changes_until_new_preview(tmp_path, monkeypatch, change):
     inventory_host(tmp_path, monkeypatch)

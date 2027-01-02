@@ -182,25 +182,59 @@ database. It installs a local Redis broker for a new workspace. The
 sections cover custom units and multiple workspaces.
 
 The installer creates the state directory on the system disk by default.
-Provision the trusted bootstrap before installing or adopting an installation.
-It also creates `/etc/orcheo/profiles.toml` and sets `ORCHEO_PROFILES` in the
+It creates `/etc/orcheo/profiles.toml` and sets `ORCHEO_PROFILES` in the
 service environment for local servers. Existing installations retain their
 configured registry, including an explicit JSON path. Host CLI discovery
 prefers `/etc/orcheo/profiles.toml` and falls back to
 `/etc/orcheo/profiles.json` when the TOML file is absent. The managed `uv` executable is at
 `/opt/orcheo-tools/uv/bin/uv`.
 
-Before starting, confirm:
+Before starting, have a PostgreSQL session URL and password available, or
+prepare a Supabase project with the [required permissions](#hosted-databases).
+You also need SSH access for first login, or a TLS proxy and matching public
+URL. Arrange privileged access to the generated operator token.
 
-- An administrator has independently reviewed and verified the full bootstrap
-  commit SHA and root ownership, as described below.
-- Root can read the pinned bootstrap repository; the deployment user can read
-  a separate checkout and its reviewed `origin/main` release.
-- A PostgreSQL session URL and password are available, or a Supabase project
-  has been prepared with the [required permissions](#hosted-databases).
-- You can reach the host over SSH for first login, or have a TLS proxy and
-  matching public URL ready. Arrange privileged access to the generated operator
-  token through your approved secret management process.
+### Clone and install
+
+Install Git and system Python, then clone the repository as your normal
+deployment user. That user needs Git access to the repository.
+
+```bash
+sudo apt update
+sudo apt install -y git python3 openssh-client
+git clone git@github.com:AI-Colleagues/orcheo-remastered.git ~/orcheo-src
+cd ~/orcheo-src
+```
+
+The installer runs the checkout's Python code with root privileges. Review
+the checkout and its imported modules before invoking it with sudo. The
+installer fetches `origin/main` as the deployment user for the application
+release. Check that it points to the release you intend to deploy.
+
+```bash
+git rev-parse origin/main
+sudo /usr/bin/python3 -I "$PWD/deploy/orcheo-deploy.py" install
+```
+
+The installer asks for a PostgreSQL session URL and password, then offers
+SMTP configuration for email sign-in. If enabled, enter the SMTP host,
+TLS mode, port, sender and optional credentials. The password is entered
+without echo. The installer also asks for the initial administrator's email
+address. Skipping SMTP leaves token sign-in available.
+
+For Supabase, use the direct or session pooler URL on port 5432, for example
+`postgresql://postgres.PROJECT_REF@REGION.pooler.supabase.com:5432/postgres`.
+Enter the password at the hidden prompt. The helper adds TLS verification
+for remote connections. See [Hosted databases](#hosted-databases) for role
+permissions and API access restrictions. The installer does not create a
+Supabase project or configure its permissions.
+
+The installer prompts for the browser-facing public URL, defaulting to
+`http://localhost:5230` for an SSH tunnel. Use
+`--public-url https://orcheo.example.com` to supply it without a prompt when
+a TLS reverse proxy is configured. The helper generates the operator token
+and encryption keys in `/etc/orcheo/default.env`. Keep that file and the keys
+secure. The helper does not configure a public proxy.
 
 ### Ubuntu sandbox prerequisites
 
@@ -222,114 +256,12 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 Retry the installer after correcting the host policy. The installer does not
 change AppArmor settings or disable the host's namespace restrictions.
 
-### Provision the trusted bootstrap
-
-An administrator must independently review the official
-`AI-Colleagues/orcheo-remastered` repository and approve a full 40-character
-commit SHA containing the deployment helper. Obtain that SHA through your
-trusted review or release process and compare it with the commit shown in
-the official repository. Do not copy a SHA from an unverified message.
-The bootstrap runs with root privileges, so review its imports and all
-changes in the pinned commit before approval.
-
-Install Git and system Python from Ubuntu's package repositories. For a
-private repository, provision a dedicated **read-only** GitHub deploy key for
-this repository to root through your secure administrative process. Store
-the private key at `/root/.ssh/orcheo-bootstrap-readonly` with mode 0600,
-and the root-owned `/root/.ssh` directory with mode 0700. Install the
-independently verified GitHub SSH host key in root's
-`/root/.ssh/known_hosts` with mode 0600. Verify the host key fingerprint
-against [GitHub's published fingerprints](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints) through a trusted channel. Do not
-copy a deployment user's SSH agent or private key into root's account.
-For a public repository, use the HTTPS URL instead and omit the SSH key and
-`GIT_SSH_COMMAND` setting below.
-
-Run the following in a root Bash shell started with `sudo -i`. The commands
-assume a fresh host with no existing `/opt/orcheo-bootstrap`. Stop and
-inspect an existing directory before replacing it. The root-owned
-`/opt` and its ancestors must be unwritable by other users.
-
-```bash
-apt update
-apt install -y git python3 openssh-client
-umask 022
-stat -c '%U %a %n' / /opt
-test -z "$(find / /opt -maxdepth 0 \( ! -user root -o -perm /022 -o -type l \) -print)" || exit 1
-test ! -e /opt/orcheo-bootstrap && test ! -L /opt/orcheo-bootstrap || exit 1
-read -r -p 'Approved full commit SHA: ' BOOTSTRAP_SHA
-[[ "$BOOTSTRAP_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
-bootstrap_git() {
-  env -i HOME=/root PATH=/usr/bin:/bin \
-    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-    GIT_SSH_COMMAND='ssh -i /root/.ssh/orcheo-bootstrap-readonly -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes' \
-    git -c core.hooksPath=/dev/null "$@"
-}
-bootstrap_git clone --no-checkout git@github.com:AI-Colleagues/orcheo-remastered.git /opt/orcheo-bootstrap || exit 1
-actual=$(bootstrap_git -C /opt/orcheo-bootstrap rev-parse --verify "${BOOTSTRAP_SHA}^{commit}") || exit 1
-test "$actual" = "$BOOTSTRAP_SHA" || exit 1
-bootstrap_git -C /opt/orcheo-bootstrap checkout --detach "$BOOTSTRAP_SHA" || exit 1
-test "$(bootstrap_git -C /opt/orcheo-bootstrap rev-parse HEAD)" = "$BOOTSTRAP_SHA" || exit 1
-test -z "$(find /opt/orcheo-bootstrap \( ! -user root -o -perm /022 \) -print)" || exit 1
-```
-
-The ownership checks must succeed. Verify the displayed ownership and
-permissions of `/` and `/opt` are root-owned and lack group or other write
-permission before proceeding. The bootstrap includes
-`deploy/orcheo-deploy.py` and `src/orcheo/`. Keep the checkout root-owned
-and unwritable by other users. For public HTTPS, change the clone URL to
-`https://github.com/AI-Colleagues/orcheo-remastered.git` and remove the
-`GIT_SSH_COMMAND` assignment from `bootstrap_git`.
-
-Exit the root shell. As the unprivileged deployment user, clone a separate
-checkout with that user's GitHub access. The helper fetches
-`origin/main` as this user during installation and upgrades, so ensure
-`main` contains the reviewed deployment release. Check its current SHA
-against the approved release before running the installer. The bootstrap
-SHA controls the privileged helper, while the fetched main revision controls
-the application release. The helper fetches again during installation. Keep
-the approved main revision stable during this operation.
-
-```bash
-git clone git@github.com:AI-Colleagues/orcheo-remastered.git ~/orcheo-src || exit 1
-read -r -p 'Approved main release SHA: ' RELEASE_SHA
-test "$(git -C ~/orcheo-src rev-parse origin/main)" = "$RELEASE_SHA" || exit 1
-sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py \
-  install --source "$HOME/orcheo-src" --deploy-user "$(id -un)"
-```
-
-Never invoke a deployment script from the user-writable checkout as root.
-Use the isolated system Python command above. If the deployment user's
-GitHub access requires an SSH agent, see the agent guidance below.
-
 Use `--source /path/to/checkout` to select another deployment checkout and
 `--state-dir /path/to/workspace` to choose
 another state directory. The state directory stores Orcheo's history head
 and lock files. Keep it on persistent storage. The parent directory must be
 owned by root and unwritable by other users. Protect state and database backups
 against shared disk or host failure and verify consistency during restoration.
-
-The installer asks for a PostgreSQL session URL and password, then offers
-SMTP configuration for email sign-in. If enabled, enter the SMTP host,
-TLS mode, port, sender and optional username and password. The password
-is entered without echo. The installer also asks for the initial
-administrator's email address so they can sign in. Skipping SMTP leaves
-token sign-in available.
-For Supabase,
-use the direct or session pooler URL on port 5432, for example
-`postgresql://postgres.PROJECT_REF@REGION.pooler.supabase.com:5432/postgres`.
-Enter the password at the hidden prompt. The helper adds TLS verification
-for remote connections. See [Hosted databases](#hosted-databases) for role
-permissions and API access restrictions. The installer does not create a
-Supabase project or configure its permissions.
-
-The installer prompts for the browser-facing public URL, defaulting to
-`http://localhost:5230` for an SSH tunnel. Use
-`--public-url https://orcheo.example.com` to supply it without a prompt when
-a TLS reverse proxy is configured. The
-helper generates the operator token and encryption keys in
-`/etc/orcheo/default.env`. Keep that file and the keys secure. Configure
-email sign-in or the reverse proxy using the sections below when needed.
-The helper does not configure a public proxy.
 
 After installation, open the console through a tunnel:
 
@@ -359,7 +291,7 @@ This permanently removes the selected host files, including protected
 configuration and its keys. Back up the database, independent state and keys
 securely first. Losing the keys can make stored payloads and credentials
 unrecoverable. The command checks workspace IDs in PostgreSQL after stopping
-the managed services. It never drops databases or roles. It leaves Redis, system packages, uv, the bootstrap, source checkouts and
+the managed services. It never drops databases or roles. It leaves Redis, system packages, uv, source checkouts and
 unselected backups in place.
 
 Preview the paths before confirming:
@@ -437,11 +369,11 @@ journaled temporary sibling. An interrupted deletion resumes from that sibling.
 Do not move or modify it during recovery. It preserves the legacy checkout when removing
 its supported helper link. Migrated profile registries and older registries
 without explicit exclusive ownership are preserved. If the installed helper has already been removed, use the
-trusted bootstrap:
+reviewed deployment checkout:
 
 ```sh
-sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall --state-dir /var/lib/orcheo-state/workspace
-sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall --state-dir /var/lib/orcheo-state/workspace --confirm "$DIGEST"
+sudo /usr/bin/python3 -I "$HOME/orcheo-src/deploy/orcheo-deploy.py" uninstall --state-dir /var/lib/orcheo-state/workspace
+sudo /usr/bin/python3 -I "$HOME/orcheo-src/deploy/orcheo-deploy.py" uninstall --state-dir /var/lib/orcheo-state/workspace --confirm "$DIGEST"
 ```
 
 On resume, the helper checks the remaining entries in the renamed state
@@ -522,43 +454,37 @@ hardening checks. Package, PostgreSQL, uv, dependency and Chromium progress
 appears on stderr, with a message every 30 seconds during long commands;
 the final JSON result remains on stdout.
 
-To adopt an existing installation, provision the trusted bootstrap and clone
-the deployment checkout as above, then run:
+To adopt an existing installation, clone the deployment checkout as above,
+then run
 
 ```sh
 cd ~/orcheo-src
-sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py \
-  upgrade --source "$HOME/orcheo-src" --deploy-user "$(id -un)"
+sudo /usr/bin/python3 -I "$PWD/deploy/orcheo-deploy.py" upgrade
 ```
 
 The helper supports the standard units and one `default` workspace. It preserves
 the existing environment file and keys. A previous `/opt/orcheo` directory is
 renamed under `/opt/orcheo-before-<timestamp>` when switching releases. It
 stops if it finds custom unit files or additional workspace environment files.
-The installed `orcheo-deploy` entry runs a root owned snapshot under
-`/usr/local/lib/orcheo-deploy` with isolated system Python. Upgrades never
-replace that helper from the fetched release. Privileged commands from the
-application environment are refused. To update the helper or its unit policy,
-have an administrator review and provision a new trusted bootstrap, then run
-its upgrade command above. The bootstrap retains the previous snapshot and
-refreshes the installed helper after a successful upgrade. Helpers installed
-from older versions of `main` can fail to start because their Python snapshot
-omits required modules. Use the reviewed bootstrap directly in that case.
-Existing helper snapshots can upgrade to releases that accept their legacy state
-checks. State may share a disk with the application or local PostgreSQL; the
-helper still checks service access and workspace history before pausing.
+
+The installed `orcheo-deploy` entry runs a root-owned snapshot under
+`/usr/local/lib/orcheo-deploy` with isolated system Python. Routine upgrades
+through that command retain the helper and its unit policy. To refresh the
+helper, review the updated checkout and run its `upgrade` command as shown
+above. The previous helper snapshot is retained. State may share a disk with
+the application or local PostgreSQL; the helper still checks service access and
+workspace history before pausing.
+
 If an upgrade fails after pausing, inspect `status` and `doctor`. The helper
 records the sealed release and verified backup in a protected upgrade journal.
 Correct the reported problem, then run `sudo orcheo-deploy upgrade --resume`
 if the installed helper supports resume. If its snapshot predates resume, use
-the reviewed, root-owned bootstrap provisioned above instead.
+the reviewed checkout directly
 
 ```sh
-sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py upgrade --resume
+sudo /usr/bin/python3 -I "$HOME/orcheo-src/deploy/orcheo-deploy.py" upgrade --resume
 ```
 
-The installed helper is updated only after a successful upgrade. Never run
-the deployment user's writable checkout as root.
 This continues the recorded release without fetching or backing up again. A
 normal upgrade refuses to proceed while the journal exists. The resume command
 rechecks the release and keeps execution paused until compatibility and doctor
@@ -581,7 +507,7 @@ has not been written, the installer prompts for database credentials again.
 Once configuration exists, repeat the same command to resume with the original
 keys and data. A prepared retry repeats the database check using the protected
 service environment.
-If the helper has not yet been installed, use the bootstrap command above.
+If the helper has not yet been installed, use the checkout command above.
 
 If initialization lost its reply, the helper reads the database head, state
 head and operator grant. It continues when they agree, retries when both
@@ -2663,7 +2589,7 @@ run. A stale workflow head remains blocked until you publish its replacement.
 The upgrade prints these historical revision IDs and a reminder to re-point
 their triggers. Review and re-point them before resuming unattended work.
 Repeat for each credentialed local connection, including inference.
-For a managed upgrade, run the trusted bootstrap's `upgrade --resume` command
+For a managed upgrade, run the checkout's `upgrade --resume` command
 shown above after the bindings and any required revision repairs, or use
 `sudo orcheo-deploy upgrade --resume` if the installed helper supports it.
 It runs the runtime and doctor
@@ -2682,7 +2608,7 @@ secrets as above. Using the service account and workspace configuration as in
 `orcheo workspace resume --json`, then start the worker and Beat with
 `systemctl start orcheo-worker@default orcheo-beat@default`. Check status and
 doctor afterward. Retain the pre-upgrade backup and previous release. For a
-new upgrade, use the reviewed bootstrap or helper that supports `--resume`;
+new upgrade, use the reviewed checkout or helper that supports `--resume`;
 the installed helper snapshot does not update itself.
 Rotation in the console preserves the binding and policy version. Revocation
 blocks new launches and calls. The worker replaces a cached process before

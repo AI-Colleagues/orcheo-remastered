@@ -36,7 +36,6 @@ ENTRY = Path("/usr/local/bin/orcheo-deploy")
 CLI_ENTRY = Path("/usr/local/bin/orcheo")
 CLI_TARGET = ROOT / ".venv/bin/orcheo"
 HELPER = Path("/usr/local/lib/orcheo-deploy")
-BOOTSTRAP = Path("/opt/orcheo-bootstrap")
 UNIT_DIR = Path("/etc/systemd/system")
 INSTALL_JOURNAL = Path("/etc/orcheo/install-in-progress.json")
 UPGRADE_JOURNAL = Path("/etc/orcheo/upgrade-in-progress.json")
@@ -133,26 +132,35 @@ def as_user(user, *args):
     return ["runuser", "-u", user, "--", *args]
 
 
+def checkout_launcher():
+    """Recognize an explicit invocation of the deployment checkout's script."""
+    module = Path(__file__).resolve()
+    launcher = module.parents[2] / "deploy/orcheo-deploy.py"
+    return (module.name == "deploy.py" and module.parent.name == "orcheo"
+            and module.parents[1].name == "src" and launcher.is_file()
+            and Path(sys.argv[0]).resolve() == launcher)
+
+
 def require_root():
     if sys.platform != "linux" or os.geteuid() != 0:
         failed("run-with-sudo-on-ubuntu")
     module = Path(__file__).resolve()
-    if module not in (HELPER / "orcheo/deploy.py", BOOTSTRAP / "src/orcheo/deploy.py"):
+    installed = module == HELPER / "orcheo/deploy.py"
+    if not installed and not checkout_launcher():
         failed("trusted-deployment-helper-required")
     if not sys.flags.isolated:
         failed("isolated-system-python-required")
-    launcher = HELPER / "run" if module == HELPER / "orcheo/deploy.py" else (
-        BOOTSTRAP / "deploy/orcheo-deploy.py"
-    )
-    files = [module.parent / name for name in (
-        "deploy.py", "core.py", "defaults.py", "public_url.py", "smtp_setup.py", "profile_store.py", "__init__.py",
-    )]
-    for path in (*files, launcher, *launcher.parents, *module.parents):
-        if path.is_symlink():
-            failed("unsafe-deployment-helper")
-        info = path.stat()
-        if info.st_uid != 0 or info.st_mode & 0o022:
-            failed("unsafe-deployment-helper")
+    if installed:
+        launcher = HELPER / "run"
+        files = [module.parent / name for name in (
+            "deploy.py", "core.py", "defaults.py", "public_url.py", "smtp_setup.py", "profile_store.py", "__init__.py",
+        )]
+        for path in (*files, launcher, *launcher.parents, *module.parents):
+            if path.is_symlink():
+                failed("unsafe-deployment-helper")
+            info = path.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                failed("unsafe-deployment-helper")
     # Root commands must not resolve executables or systemd settings from a
     # deployment user's environment. Preserve the SSH agent for Git as that user.
     retained = {key: os.environ[key] for key in ("SUDO_USER", "SSH_AUTH_SOCK") if key in os.environ}
@@ -1884,8 +1892,9 @@ def install_helper():
     if HELPER.exists() or HELPER.is_symlink():
         if not protected_release(HELPER):
             failed("unsafe-deployment-helper")
-    # Only the independently provisioned bootstrap may refresh the helper.
-    refresh = (source == BOOTSTRAP / "src/orcheo" and HELPER.exists() and any(
+    # An explicit checkout invocation can refresh the installed helper.
+    # Routine upgrades through the installed helper keep its reviewed policy.
+    refresh = (checkout_launcher() and HELPER.exists() and any(
         not (HELPER / "orcheo" / name).is_file()
         or (HELPER / "orcheo" / name).read_bytes() != (source / name).read_bytes()
         for name in modules

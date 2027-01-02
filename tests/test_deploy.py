@@ -602,20 +602,11 @@ def test_privileged_helper_requires_trusted_isolated_code_and_cleans_environment
     monkeypatch.setattr(deploy.sys, "platform", "linux")
     monkeypatch.setattr(deploy.os, "geteuid", lambda: 0)
     monkeypatch.setattr(deploy.sys, "flags", SimpleNamespace(isolated=1))
-    monkeypatch.setattr(deploy, "BOOTSTRAP", root / "untrusted")
+    monkeypatch.setattr(deploy.sys, "argv", [str(root / "unrelated.py")])
     with pytest.raises(Diagnostic) as exc:
         deploy.require_root()
     assert exc.value.data["step"] == "trusted-deployment-helper-required"
-    monkeypatch.setattr(deploy, "BOOTSTRAP", root)
-    original = Path.stat
-
-    def root_owned(path, *args, **kwargs):
-        fields = list(original(path, *args, **kwargs))
-        fields[4] = 0
-        fields[0] &= ~0o022
-        return os.stat_result(fields)
-
-    monkeypatch.setattr(Path, "stat", root_owned)
+    monkeypatch.setattr(deploy.sys, "argv", [str(root / "deploy/orcheo-deploy.py")])
     monkeypatch.setattr(deploy.os, "environ", {
         "PATH": "/untrusted", "SYSTEMD_BUS_ADDRESS": "untrusted", "SUDO_USER": "builder",
     })

@@ -64,8 +64,9 @@ For a single workspace on Ubuntu 24.04, the
 [quick deployment commands](deploy/README.md#quick-deployment) install and
 upgrade Orcheo with local PostgreSQL or Supabase. The installer defaults to
 `/var/lib/orcheo-state/workspace` on the system disk.
-Provision the trusted bootstrap at `/opt/orcheo-bootstrap` as described in
-the operator guide, then run its installer with a separate deployment checkout.
+Clone the repository as the deployment user and run the checkout's installer
+with sudo as described in the operator guide. The installer executes the
+checkout's Python code with root privileges, so review it before running it.
 After installation, use `sudo orcheo-deploy status`, `doctor` or `upgrade`.
 Existing hosts retain their configured state directory and keys. Protect state
 and database backups against a shared disk or host failure.

@@ -1748,12 +1748,11 @@ older journals require manual inspection.
 
 The deployment helper prepares a single default workspace on Ubuntu 24.04.
 The standalone `deploy/orcheo-deploy.py` exposes the commands before
-Orcheo is installed. Privileged operations require a root controlled bootstrap
-at `/opt/orcheo-bootstrap` or the installed helper snapshot. The operator
-guide describes provisioning the bootstrap from an independently reviewed,
-pinned official commit using root-owned read-only Git access, separately
-from the deployment user's checkout. The application
-environment cannot run privileged deployment commands. The helper installs
+Orcheo is installed. An operator can run it from the deployment checkout with
+sudo and isolated system Python. The checkout and its imported modules execute
+as root, so the operator must trust the checkout. Privileged commands also
+accept the root-owned installed helper snapshot. The application environment
+cannot run privileged deployment commands. The helper installs
 the PostgreSQL client, Redis, system
 dependencies and a locked Python environment. The operator supplies a
 PostgreSQL session URL and enters the password at a hidden prompt. Remote
@@ -1788,9 +1787,9 @@ Operators must set service ownership and permissions and explicitly switch the
 service configuration after reviewing the copy. Existing configured registries
 are preserved. A legacy JSON registry can be read explicitly, and initialization
 copies its profiles into TOML when no TOML registry exists.
-The installed helper snapshot includes its standard library modules. A trusted
-bootstrap can refresh that snapshot during installation or upgrade, retaining
-the previous snapshot for recovery.
+The installed helper snapshot includes its standard library modules. An
+explicit invocation from the deployment checkout can refresh the snapshot
+during installation or upgrade, retaining the previous snapshot for recovery.
 Successful installation and upgrade ensure a root-managed
 `/usr/local/bin/orcheo` symlink points through `/opt/orcheo` to the active
 virtual environment. The helper checks the destination directory and refuses
@@ -1841,8 +1840,8 @@ messages on stderr, with a heartbeat every 30 seconds while a command runs; stdo
 contains the final JSON envelope. A successful install returns console access
 and secure token retrieval instructions without returning credentials.
 The helper snapshot uses isolated system Python and is never updated from a
-fetched release. Updating it requires an administrator to provision a reviewed
-bootstrap. Releases retain the legacy `data_directory_device` and
+fetched release during routine upgrades. Updating it requires invoking the
+reviewed checkout's deployment script directly. Releases retain the legacy `data_directory_device` and
 `check_state_volume` call signatures for installed snapshots. The former returns
 the legacy no-separation sentinel without inspecting the database host; the
 latter checks directory access and permissions and accepts the legacy device arguments. Database
@@ -1854,7 +1853,7 @@ the shared uv installation under /opt rather than a root user's PATH.
 The commands support one default workspace and the supplied systemd units on
 Ubuntu 24.04. Upgrades preserve the existing environment file and keys.
 The helper discovers the Orcheo Git checkout from the current directory or
-the bootstrap script. Upgrades prefer the saved checkout. An explicit
+the deployment script. Upgrades prefer the saved checkout. An explicit
 `--source` overrides either choice. The installer defaults to
 `/var/lib/orcheo-state/workspace`, which can be changed with `--state-dir`.
 This directory holds the history head and workspace lock files. The installer

@@ -1029,7 +1029,10 @@ a workspace. Review affected revisions and triggers at the prompt. For
 unattended removal, supply `--yes` and the preview's `--accept-impact` digest
 when revisions are affected.
 
-The command removes the workspace connection and its host profile. If other
+The command removes the workspace connection and its host profile.
+The command checks write access to the registry directory before removing the
+connection. If that check fails, run as a host administrator with write access
+to the registry directory and its `.lock` file, then retry. If other
 connections use the profile, remove them first with `--keep-profile`, then
 remove the final connection without it. Restart the API, worker and scheduler
 after deleting the profile to clear cached profiles. The source checkout,

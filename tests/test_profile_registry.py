@@ -383,6 +383,35 @@ def test_add_rejects_unwritable_registry_directory_before_side_effects(tmp_path,
     assert sorted(p.name for p in tmp_path.iterdir()) == ["profiles.toml", "profiles.toml.lock"]
 
 
+def test_remove_rejects_unwritable_registry_directory_before_removing_connection(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    registry = tmp_path / "profiles.toml"
+    original = '[profiles.sample]\ncommand = ["synthetic"]\n'
+    registry.write_text(original)
+    (tmp_path / "profiles.toml.lock").touch()
+    monkeypatch.setenv("ORCHEO_PROFILES", str(registry))
+    monkeypatch.setenv("ORCHEO_TOKEN", "synthetic-token")
+    service = MagicMock()
+    connection = service.storage.connect.return_value.__enter__.return_value
+    connection.execute.return_value.fetchall.return_value = [{"workspace_id": "demo", "id": "conn_one"}]
+    service.remotes.remove.return_value = {"impactDigest": "synthetic"}
+    monkeypatch.setattr(cli, "local_service", lambda *a, **kw: service)
+
+    def denied(*args, **kwargs):
+        raise PermissionError
+
+    monkeypatch.setattr(server_registration.tempfile, "TemporaryFile", denied)
+    args = SimpleNamespace(name="sample", workspace="demo", connection_id=None,
+                           keep_profile=False, development=True, dry_run=False,
+                           yes=True, accept_impact=None)
+    with pytest.raises(Diagnostic, match="SERVER_REGISTRATION_INVALID") as exc:
+        server_registration.remove_server(args)
+    assert "write access to ORCHEO_PROFILES and its directory" in exc.value.data["reason"]
+    service.remotes.remove.assert_called_once_with("synthetic-token", "conn_one", dry_run=True, host_local=True)
+    assert registry.read_text() == original
+
+
 def test_add_reports_recovery_directory_permission_failure(tmp_path, monkeypatch):
     registry = tmp_path / "profiles.toml"
     registry.write_text("[profiles]\n")

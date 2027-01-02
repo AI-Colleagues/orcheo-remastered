@@ -520,9 +520,14 @@ def profile_lock(path):
 def check_profile_write_access(path):
     """Check both the writer lock and directory before registration starts."""
     with profile_lock(path):
-        # An existing writable lock does not imply the directory is writable.
-        with tempfile.TemporaryFile(dir=path.parent):
-            pass
+        check_profile_directory_write_access(path)
+
+
+def check_profile_directory_write_access(path):
+    """Probe the directory used for atomic registry replacement under the lock."""
+    # An existing writable lock does not imply the directory is writable.
+    with tempfile.TemporaryFile(dir=path.parent):
+        pass
 
 
 def profile_addition(original, path, name, profile):
@@ -770,6 +775,10 @@ def remove_server(args):
                   "removeProfile": not args.keep_profile, **preview}
         if args.dry_run:
             return result
+        if data is not None:
+            # The lock can be writable even when atomic replacement cannot
+            # create a temporary file. Fail before removing the connection.
+            check_profile_directory_write_access(path)
         if preview.get("blocked") and args.accept_impact != preview["impactDigest"]:
             if args.yes or not sys.stdin.isatty():
                 raise Diagnostic("IMPACT_ACCEPTANCE_REQUIRED", exit_code=3, **preview)

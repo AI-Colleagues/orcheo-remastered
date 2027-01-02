@@ -9,6 +9,7 @@ import getpass
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import shutil
@@ -39,6 +40,9 @@ BOOTSTRAP = Path("/opt/orcheo-bootstrap")
 UNIT_DIR = Path("/etc/systemd/system")
 INSTALL_JOURNAL = Path("/etc/orcheo/install-in-progress.json")
 UPGRADE_JOURNAL = Path("/etc/orcheo/upgrade-in-progress.json")
+UNINSTALL_JOURNAL = Path("/var/lib/orcheo-deploy-uninstall.json")
+MANAGED_SERVERS = Path("/opt/orcheo-servers")
+SERVICE_HOME = Path("/var/lib/orcheo")
 BACKUPS = Path("/var/backups/orcheo")
 UV = Path("/opt/orcheo-tools/uv/bin/uv")
 PG_BIN = Path("/usr/lib/postgresql/17/bin")
@@ -81,6 +85,11 @@ def add_arguments(commands):
         parser.add_argument("--deploy-user", help="Unprivileged user with Git access")
     commands.add_parser("status", help="Show the installed release and service states")
     commands.add_parser("doctor", help="Run the host checks with the workspace configuration")
+    uninstall = commands.add_parser("uninstall", help="Preview or remove the managed installation")
+    uninstall.add_argument("--confirm", action="store_true", help="Confirm permanent removal of the previewed resources")
+    uninstall.add_argument("--state-dir", help="Explicit state directory for an older installation without recorded ownership")
+    uninstall.add_argument("--delete-backups", action="store_true", help="Also remove managed database backup files")
+    uninstall.add_argument("--remove-account", action="store_true", help="Also remove the installer-created service account and its home")
 
 
 def failed(step, **details):
@@ -915,7 +924,206 @@ def execute(args):
         ]
         return {"checks": checks}, diagnostics, 0 if response["ok"] else 1
     with deployment_lock():
+        if args.operation == "uninstall":
+            require_ubuntu()
+            return uninstall(args), [], 0
+        if UNINSTALL_JOURNAL.exists() or UNINSTALL_JOURNAL.is_symlink():
+            failed("uninstall-in-progress-run-uninstall")
         return execute_locked(args), [], 0
+
+
+def uninstall_mounts():
+    """Include bind mounts, which ismount alone cannot identify."""
+    if sys.platform != "linux":
+        return set()
+    try:
+        lines = Path("/proc/self/mountinfo").read_text().splitlines()
+        return {Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), line.split()[4]))
+                for line in lines}
+    except (OSError, IndexError):
+        failed("read-mount-table")
+
+
+def uninstall_plan(args):
+    """Inventory only paths with established ownership; never load environment files."""
+    import pwd
+
+    if SETTINGS.exists() or SETTINGS.is_symlink():
+        info = SETTINGS.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            failed("unsafe-deployment-settings")
+    settings = read_settings()
+    if any(p.name != "default.env" for p in CONFIG.parent.glob("*.env")):
+        failed("multiple-workspaces-require-manual-uninstall")
+    check_units()
+    paths = []
+    def add(path, kind):
+        if path.exists() or path.is_symlink():
+            paths.append({"path": str(path), "kind": kind})
+
+    for unit in UNITS:
+        add(UNIT_DIR / f"orcheo-{unit}@.service", "unit")
+    for link, target in ((ROOT, None), (CLI_ENTRY, CLI_TARGET), (ENTRY, HELPER / "run")):
+        if link.is_symlink():
+            actual = Path(os.path.abspath(link.parent / os.readlink(link)))
+            if target is not None and actual != target:
+                failed("custom-deployment-link", path=str(link))
+            if link == ROOT and actual.parent != RELEASES:
+                failed("custom-deployment-link", path=str(link))
+            add(link, "link")
+        elif link.exists():
+            failed("custom-deployment-link", path=str(link))
+    for release in sorted(RELEASES.glob("orcheo-release-*")):
+        if not re.fullmatch(r"orcheo-release-[0-9a-f]{7}(?:-[0-9a-f]{16})?", release.name):
+            continue
+        marker = release / ".orcheo-deploy-revision"
+        if not protected_release(release) or marker.is_symlink() or not marker.is_file():
+            continue
+        revision = marker.read_text().strip()
+        if re.fullmatch(r"[0-9a-f]{40,64}", revision) and revision.startswith(release.name[15:22]):
+            add(release, "release")
+    for path in (HELPER, *sorted(HELPER.parent.glob(HELPER.name + ".previous-*"))):
+        if path.exists() or path.is_symlink():
+            if (path != HELPER and not re.fullmatch(re.escape(HELPER.name) + r"\.previous-[0-9a-f]{16}", path.name)
+                    or not protected_release(path)):
+                failed("unsafe-deployment-helper")
+            add(path, "helper")
+    for path in (CONFIG, PROFILES, PROFILES.with_suffix(".json"), SETTINGS, INSTALL_JOURNAL, UPGRADE_JOURNAL):
+        if path.exists() or path.is_symlink():
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                failed("unsafe-deployment-configuration", path=str(path))
+            add(path, "configuration")
+    server_releases = MANAGED_SERVERS / ".releases"
+    if server_releases.exists() or server_releases.is_symlink():
+        if not root_controlled_directory(server_releases):
+            failed("unsafe-managed-server-directory")
+        for parent in sorted(server_releases.iterdir()):
+            if not re.fullmatch(r"[a-zA-Z0-9_-]+", parent.name) or not root_controlled_directory(parent):
+                continue
+            for release in sorted(parent.iterdir()):
+                if re.fullmatch(r"[0-9a-f]{32}", release.name) and root_controlled_directory(release):
+                    add(release, "local servers")
+            add(parent, "empty directory")
+        add(server_releases, "empty directory")
+        add(MANAGED_SERVERS, "empty directory")
+    if args.delete_backups and BACKUPS.exists():
+        if not root_controlled_directory(BACKUPS):
+            failed("unsafe-backup-directory")
+        for path in sorted(BACKUPS.glob("pre-deploy-*.dump")):
+            if not re.fullmatch(r"pre-deploy-[0-9]+\.dump", path.name) or not stat.S_ISREG(path.lstat().st_mode):
+                failed("unsafe-backup-directory")
+            add(path, "backup")
+    recorded = settings.get("state")
+    if recorded and args.state_dir and str(Path(args.state_dir)) != recorded:
+        failed("state-directory-mismatch")
+    state = recorded or args.state_dir
+    if state:
+        path = Path(state)
+        if (not path.is_absolute() or path == Path("/") or len(path.parts) < 4
+                or path != Path(os.path.normpath(path)) or not root_controlled_directory(path.parent)):
+            failed("unsafe-state-directory")
+        if path.exists() or path.is_symlink():
+            try:
+                account = pwd.getpwnam("orcheo")
+            except KeyError:
+                failed("service-account-missing")
+            info = path.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != account.pw_uid or info.st_mode & 0o077:
+                failed("unsafe-state-directory")
+            if not recorded and any(not re.fullmatch(r"[A-Za-z0-9_-]+\.(json|lock)", p.name)
+                                    or not stat.S_ISREG(p.lstat().st_mode) for p in path.iterdir()):
+                failed("unrecognized-legacy-state-directory")
+            add(path, "state")
+    if args.remove_account:
+        if settings.get("accountOwned") is not True:
+            failed("service-account-not-owned")
+        try:
+            account = pwd.getpwnam("orcheo")
+        except KeyError:
+            failed("service-account-missing")
+        if account.pw_dir != str(SERVICE_HOME) or account.pw_shell != "/usr/sbin/nologin":
+            failed("custom-service-account")
+    mounts = uninstall_mounts()
+    for item in paths:
+        path = Path(item["path"])
+        if item["kind"] not in ("link", "unit", "configuration", "backup"):
+            if any(m == path or path in m.parents for m in mounts):
+                failed("mounted-resource-requires-manual-removal", path=str(path))
+        info = path.lstat()
+        item.update(device=info.st_dev, inode=info.st_ino)
+    return {"resources": paths, "removeAccount": account.pw_uid if args.remove_account else None,
+            "stateUnrecorded": not bool(state),
+            "preserved": ["PostgreSQL databases and roles", "shared packages, Redis and uv",
+                          "bootstrap and source checkouts", "unselected backups and custom resources"]}
+
+
+def uninstall(args):
+    """Stop services before removing the confirmed inventory; resume from a root-only journal."""
+    journal = None
+    if UNINSTALL_JOURNAL.exists() or UNINSTALL_JOURNAL.is_symlink():
+        info = UNINSTALL_JOURNAL.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+            failed("unsafe-uninstall-journal")
+        try:
+            journal = json.loads(UNINSTALL_JOURNAL.read_text())
+            if journal["phase"] not in ("stopping", "removing", "account") or not isinstance(journal["plan"]["resources"], list):
+                failed("unsafe-uninstall-journal")
+        except (ValueError, KeyError, TypeError):
+            failed("unsafe-uninstall-journal")
+    plan = journal["plan"] if journal else uninstall_plan(args)
+    if not args.confirm:
+        return {"preview": plan, "interrupted": bool(journal), "confirmationRequired": True}
+    progress("Permanent removal preview: " + json.dumps(plan, sort_keys=True))
+    if not journal:
+        journal = {"phase": "stopping", "plan": plan}
+        save_journal(UNINSTALL_JOURNAL, journal)
+    if journal["phase"] == "stopping":
+        units = [f"orcheo-{unit}@default" for unit in UNITS]
+        systemctl("stop", *units)
+        systemctl("disable", *units)
+        journal["phase"] = "removing"
+        save_journal(UNINSTALL_JOURNAL, journal)
+    if journal["phase"] == "removing":
+        mounts = uninstall_mounts()
+        for item in plan["resources"]:
+            path = Path(item["path"])
+            if not path.exists() and not path.is_symlink():
+                continue
+            info = path.lstat()
+            if (info.st_dev, info.st_ino) != (item["device"], item["inode"]):
+                failed("uninstall-resource-changed", path=str(path))
+            if item["kind"] not in ("link", "unit", "configuration", "backup"):
+                if any(m == path or path in m.parents for m in mounts):
+                    failed("mounted-resource-requires-manual-removal", path=str(path))
+            if item["kind"] == "empty directory":
+                try:
+                    path.rmdir()
+                except OSError as exc:
+                    import errno
+                    if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                        raise
+            elif stat.S_ISDIR(info.st_mode):
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        systemctl("daemon-reload")
+        journal["phase"] = "account"
+        save_journal(UNINSTALL_JOURNAL, journal)
+    if plan["removeAccount"] is not None:
+        import pwd
+        try:
+            account = pwd.getpwnam("orcheo")
+        except KeyError:
+            account = None
+        if account:
+            if (account.pw_uid != plan["removeAccount"] or account.pw_dir != str(SERVICE_HOME)
+                    or account.pw_shell != "/usr/sbin/nologin"):
+                failed("custom-service-account")
+            run("remove service account", ["userdel", "orcheo"])
+    UNINSTALL_JOURNAL.unlink()
+    sync_directory(UNINSTALL_JOURNAL.parent)
+    return {"removed": True, "preserved": plan["preserved"], "stateUnrecorded": plan["stateUnrecorded"]}
 
 
 @contextlib.contextmanager
@@ -933,10 +1141,17 @@ def deployment_lock():
         os.close(fd)
 
 
-def record_installation(source, user):
+def record_installation(source, user, ownership=None):
     install_helper()
     install_cli_entry()
-    SETTINGS.write_text(json.dumps({"source": str(source), "deployUser": user.pw_name}) + "\n")
+    previous = read_settings()
+    data = {"source": str(source), "deployUser": user.pw_name}
+    for key in ("state", "accountOwned"):
+        if key in previous:
+            data[key] = previous[key]
+    if ownership:
+        data.update(ownership)
+    SETTINGS.write_text(json.dumps(data) + "\n")
 
 
 def check_cli_entry():
@@ -1265,6 +1480,12 @@ def execute_locked(args):
     if (installing and not journal) or not uv_binary() or not (PG_BIN / "pg_dump").exists():
         prerequisites(installing and not journal)
     if installing:
+        import pwd
+        try:
+            pwd.getpwnam("orcheo")
+            account_created = False
+        except KeyError:
+            account_created = True
         account = service_account()
         sandbox_preflight(account)
     if journal:
@@ -1298,6 +1519,7 @@ def execute_locked(args):
             journal = {
                 "phase": "prepared", "state": str(state), "source": str(source),
                 "release": str(release), "revision": revision, "deployUser": user.pw_name,
+                "accountOwned": account_created,
             }
             save_install_journal(journal)
             write_config(values, account.pw_gid)
@@ -1344,7 +1566,10 @@ def execute_locked(args):
     systemctl("enable", "--now", "orcheo-worker@default", "orcheo-beat@default")
     for unit in UNITS:
         systemctl("is-active", f"orcheo-{unit}@default")
-    record_installation(source, user)
+    if installing:
+        record_installation(source, user, {"state": str(state), "accountOwned": bool(journal.get("accountOwned"))})
+    else:
+        record_installation(source, user)
     if installing:
         INSTALL_JOURNAL.unlink()
         sync_directory(INSTALL_JOURNAL.parent)

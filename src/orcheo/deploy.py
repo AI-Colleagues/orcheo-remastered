@@ -1226,6 +1226,7 @@ def uninstall_plan(args):
                                 "ctimeNs": info.st_ctime_ns, "exclusive": True}
     if any(p.name != "default.env" for p in CONFIG.parent.glob("*.env")):
         failed("multiple-workspaces-require-manual-uninstall")
+    check_uninstall_instances()
     check_units()
     paths = []
     def add(path, kind):
@@ -1423,37 +1424,76 @@ def uninstall_unit_state(unit):
     return values
 
 
-def stop_uninstall_units(plan):
-    """Stop again on resume: an operator may have restarted services."""
-    templates = {Path(item["path"]).name: Path(item["path"])
-                 for item in plan["resources"] if item["kind"] == "unit"}
-    present, stopping, selected = [], [], []
+def check_uninstall_instances():
+    """Reject additional instances even when no workspace environment file exists."""
+    for action, options in (("list-units", ["--all", "--plain"]),
+                            ("list-unit-files", [])):
+        output = run("list-systemd-units", [SYSTEMCTL, action, *options, "--no-legend",
+                                             "--no-pager", "orcheo-*@*.service"]).decode()
+        for line in output.splitlines():
+            fields = line.split()
+            if not fields:
+                continue
+            name = fields[0]
+            for unit in UNITS:
+                prefix = f"orcheo-{unit}@"
+                if (name.startswith(prefix) and name.endswith(".service")
+                        and name not in (prefix + ".service", prefix + "default.service")):
+                    failed("additional-systemd-instances-require-manual-uninstall", unit=unit)
+
+
+def uninstall_units_present(plan):
+    """Check every managed unit against the confirmed inventory, including absences."""
+    check_uninstall_instances()
+    templates = {Path(item["path"]): item for item in plan["resources"] if item["kind"] == "unit"}
+    present, check = [], []
     for unit in UNITS:
-        if f"orcheo-{unit}@.service" not in templates:
+        path = UNIT_DIR / f"orcheo-{unit}@.service"
+        item = templates.get(path)
+        if path.exists() or path.is_symlink():
+            if item is None:
+                failed("uninstall-resource-changed", path=str(path))
+            uninstall_resource_info(item, set())
+            present.append(unit)
+            check.append(unit)
             continue
-        selected.append(unit)
-        name = f"orcheo-{unit}@default"
-        if templates[f"orcheo-{unit}@.service"].exists():
-            present.append(name)
-            stopping.append(unit)
-            continue
-        # A removed template can remain cached by systemd. An inactive
-        # instance needs no stop; an active one has no file to verify.
+        # A removed template may remain cached until daemon-reload. Never
+        # issue a stop against a unit whose template cannot be verified.
         values = uninstall_unit_state(unit)
-        if values["ActiveState"] != "inactive":
-            custom_unit(unit, [str(templates[f"orcheo-{unit}@.service"])])
-    if present:
-        # A journal records file identity, not the manager's effective policy.
-        # Recheck on every stop, including resume: drop-ins or instance units
-        # can change independently of the managed template.
-        check_units(units=stopping)
-        systemctl("stop", *present)
-        systemctl("disable", *present)
-    for unit in selected:
+        if (values["ActiveState"] != "inactive"
+                or values["UnitFileState"] not in ("", "disabled", "masked")):
+            custom_unit(unit, [str(path)])
+        # Check absent units too, except a previously inventoried template
+        # removed during this uninstall, which can still be cached.
+        if item is None:
+            check.append(unit)
+        else:
+            effective = effective_unit(unit)
+            if (effective["DropInPaths"] or effective["NeedDaemonReload"] not in ("yes", "no")
+                    or (effective["LoadState"], effective["FragmentPath"])
+                    not in (("not-found", ""), ("loaded", str(path)))):
+                custom_unit(unit, [effective["FragmentPath"] or str(path)])
+    check_units(units=check)
+    return present
+
+
+def verify_uninstall_units_stopped(plan):
+    uninstall_units_present(plan)
+    for unit in UNITS:
         values = uninstall_unit_state(unit)
         if (values["ActiveState"] != "inactive"
                 or values["UnitFileState"] not in ("", "disabled", "masked")):
             failed("uninstall-unit-not-stopped", unit=unit)
+
+
+def stop_uninstall_units(plan):
+    """Stop again on resume: an operator may have restarted services."""
+    present = uninstall_units_present(plan)
+    if present:
+        names = [f"orcheo-{unit}@default" for unit in present]
+        systemctl("stop", *names)
+        systemctl("disable", *names)
+    verify_uninstall_units_stopped(plan)
 
 
 def uninstall_resource_info(item, mounts):
@@ -1611,6 +1651,8 @@ def uninstall(args):
         for item in plan["resources"]:
             if item["kind"] in deferred:
                 continue
+            if item["kind"] == "state":
+                verify_uninstall_units_stopped(plan)
             path = Path(item["path"])
             if (journal.get("deletion", {}).get("path") == str(path)
                     or (path.is_dir() and not path.is_symlink())) and item["kind"] != "empty directory":
@@ -1651,6 +1693,8 @@ def uninstall(args):
         remaining.sort(key=lambda item: Path(item["path"]) != CONFIG)
         for item in remaining:
             path = Path(item["path"])
+            if path == CONFIG:
+                verify_uninstall_units_stopped(plan)
             if (journal.get("deletion", {}).get("path") == str(path)
                     or (path.is_dir() and not path.is_symlink())):
                 remove_uninstall_directory(item, journal, mounts=uninstall_mounts())
@@ -1659,6 +1703,7 @@ def uninstall(args):
         journal["phase"] = "account"
         save_journal(UNINSTALL_JOURNAL, journal)
     if plan["removeAccount"] is not None:
+        verify_uninstall_units_stopped(plan)
         import pwd
         try:
             account = pwd.getpwnam("orcheo")

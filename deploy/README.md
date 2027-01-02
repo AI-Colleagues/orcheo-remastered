@@ -439,6 +439,8 @@ The journal is `/var/lib/orcheo-deploy-uninstall.json`. Version 4 is required
 for automatic resume; older journals require manual inspection. If a resource changed
 or is mounted, removal stops. Inspect the journal and resource ownership and
 mounts before resolving the conflict; do not delete the journal to bypass it.
+Additional systemd instances or newly installed managed units also block removal.
+Inspect their ownership and running state before coordinating their removal.
 Removal cannot restore deleted state or keys. Recover from the secure backups
 on a separately prepared host and reconcile any uncertain external writes
 before resuming execution.

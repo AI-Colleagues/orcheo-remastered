@@ -1676,6 +1676,11 @@ again and verifies their state. Before each stop, the helper rechecks the
 effective systemd policy for the units being stopped, including drop-ins,
 instance overrides and pending reloads. A missing template with a running
 instance blocks automatic removal; an inactive missing template needs no stop.
+The helper checks all managed unit names against the confirmed inventory,
+including names absent from the preview, and rejects additional loaded or
+installed nondefault instances. It repeats these checks on resume and before
+removing state or configuration. Newly appearing templates or active instances
+without an inventoried template require manual inspection.
 Changed paths and mounts block removal for
 inspection. File change times protect configuration against edits in place
 without reading its contents. The supported legacy helper link is removed

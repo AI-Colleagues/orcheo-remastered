@@ -8,6 +8,7 @@ from orcheo.core import Diagnostic
 
 def setup_removal(tmp_path, monkeypatch):
     inventory_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(deploy, "UNIT_DIR", tmp_path)
     resource = tmp_path / "owned"
     resource.mkdir()
     (resource / "data").write_text("synthetic")
@@ -24,7 +25,8 @@ def setup_removal(tmp_path, monkeypatch):
     monkeypatch.setattr(deploy, "uninstall_plan", lambda args: plan)
     monkeypatch.setattr(deploy, "uninstall_mounts", lambda: set())
     monkeypatch.setattr(deploy, "uninstall_unit_state", lambda unit: {
-        "ActiveState": "inactive", "UnitFileState": "disabled", "LoadState": "loaded",
+        "ActiveState": "inactive", "UnitFileState": "disabled" if unit == "api" else "",
+        "LoadState": "loaded" if unit == "api" else "not-found",
     })
     calls = []
     monkeypatch.setattr(deploy, "systemctl", lambda *args: calls.append(args))
@@ -109,6 +111,48 @@ def test_resume_checks_unit_before_stopping_it(tmp_path, monkeypatch):
     assert resource.exists() and not calls
 
 
+@pytest.mark.parametrize("phase", ["confirmation", "stopping", "removing", "finalizing"])
+@pytest.mark.parametrize("change", ["template", "active", "enabled"])
+def test_uninstall_rejects_uninventoried_units(tmp_path, monkeypatch, phase, change):
+    resource, calls = setup_removal(tmp_path, monkeypatch)
+    args = SimpleNamespace(confirm=None)
+    args.confirm = deploy.uninstall(args)["digest"]
+    if phase != "confirmation":
+        save = deploy.save_journal
+        def interrupt(path, journal):
+            save(path, journal)
+            if journal["phase"] == phase:
+                raise RuntimeError("interrupted")
+        monkeypatch.setattr(deploy, "save_journal", interrupt)
+        with pytest.raises(RuntimeError):
+            deploy.uninstall(args)
+        monkeypatch.setattr(deploy, "save_journal", save)
+    calls.clear()
+    if change == "template":
+        (tmp_path / "orcheo-worker@.service").write_text("new unit")
+    else:
+        state = deploy.uninstall_unit_state
+        monkeypatch.setattr(deploy, "uninstall_unit_state", lambda unit: {
+            "ActiveState": "active" if change == "active" else "inactive",
+            "UnitFileState": "enabled" if change == "enabled" else "", "LoadState": "loaded",
+        } if unit == "worker" else state(unit))
+    with pytest.raises(Diagnostic) as exc:
+        deploy.uninstall(args)
+    assert exc.value.data["step"] in ("uninstall-resource-changed", "custom-systemd-unit")
+    assert resource.exists() and not calls
+
+
+@pytest.mark.parametrize("action", ["list-units", "list-unit-files"])
+def test_uninstall_rejects_nondefault_instances_without_environment(monkeypatch, action):
+    def listing(step, command):
+        return (b"orcheo-beat@other.service enabled\n" if action in command else
+                b"orcheo-beat@default.service loaded\n orcheo-beat@.service disabled\n")
+    monkeypatch.setattr(deploy, "run", listing)
+    with pytest.raises(Diagnostic) as exc:
+        deploy.check_uninstall_instances()
+    assert exc.value.data["step"] == "additional-systemd-instances-require-manual-uninstall"
+
+
 @pytest.mark.parametrize("phase", ["new", "stopping", "removing"])
 @pytest.mark.parametrize("override", [
     {"DropInPaths": "/etc/systemd/system/orcheo-api@default.service.d/override.conf"},
@@ -128,7 +172,9 @@ def test_stop_rechecks_effective_policy(tmp_path, monkeypatch, phase, override):
     monkeypatch.setattr(deploy, "check_units", check_units)
     effective = {"LoadState": "loaded", "FragmentPath": str(unit),
                  "DropInPaths": "", "NeedDaemonReload": "no"}
-    monkeypatch.setattr(deploy, "effective_unit", lambda _: effective)
+    monkeypatch.setattr(deploy, "effective_unit", lambda name: effective if name == "api" else {
+        "LoadState": "not-found", "FragmentPath": "", "DropInPaths": "", "NeedDaemonReload": "no",
+    })
     if phase == "stopping":
         save = deploy.save_journal
         def interrupt(path, journal):
@@ -160,11 +206,14 @@ def test_stop_handles_partially_removed_templates(tmp_path, monkeypatch):
     unit.write_bytes((Path(__file__).resolve().parents[1] / "deploy" / unit.name).read_bytes())
     monkeypatch.setattr(deploy, "UNIT_DIR", tmp_path)
     monkeypatch.setattr(deploy, "check_units", check_units)
-    monkeypatch.setattr(deploy, "effective_unit", lambda _: {
+    monkeypatch.setattr(deploy, "effective_unit", lambda name: {
+        "LoadState": "not-found", "FragmentPath": "", "DropInPaths": "", "NeedDaemonReload": "no",
+    } if name != "api" else {
         "LoadState": "loaded", "FragmentPath": str(unit), "DropInPaths": "",
         "NeedDaemonReload": "no",
     })
     plan = deploy.uninstall_plan(None)
+    plan["resources"][1]["ctimeNs"] = unit.stat().st_ctime_ns
     plan["resources"].append({"kind": "unit", "path": str(tmp_path / "orcheo-worker@.service")})
     deploy.stop_uninstall_units(plan)
     assert calls == [("stop", "orcheo-api@default"), ("disable", "orcheo-api@default")]
@@ -190,6 +239,14 @@ def inventory_host(tmp_path, monkeypatch):
     monkeypatch.setattr(deploy, "read_settings", lambda: settings)
     monkeypatch.setattr(deploy, "install_journal", lambda: None)
     monkeypatch.setattr(deploy, "check_units", lambda *args, **kwargs: None)
+    monkeypatch.setattr(deploy, "check_uninstall_instances", lambda: None)
+    monkeypatch.setattr(deploy, "system_unit_paths", lambda: [])
+    monkeypatch.setattr(deploy, "effective_unit", lambda unit: {
+        "LoadState": "not-found", "FragmentPath": "", "DropInPaths": "", "NeedDaemonReload": "no",
+    })
+    monkeypatch.setattr(deploy, "uninstall_unit_state", lambda unit: {
+        "ActiveState": "inactive", "UnitFileState": "", "LoadState": "not-found",
+    })
     monkeypatch.setattr(deploy, "uninstall_mounts", lambda: set())
     monkeypatch.setattr(deploy, "root_controlled_directory", lambda path: True)
     monkeypatch.setattr(deploy, "require_single_workspace", lambda *args, **kwargs: None)

@@ -348,6 +348,49 @@ group or other write access. Before upgrading, remove that access with
 `chmod go-w /path/to/workspace` and ensure the service account retains write
 and traversal access.
 
+### Uninstall the managed installation
+
+This permanently removes the selected host files, including protected
+configuration and its keys. Back up the database, independent state and keys
+securely first. Losing the keys can make stored payloads and credentials
+unrecoverable. The command never connects to or drops PostgreSQL databases or
+roles. It leaves Redis, system packages, uv, the bootstrap, source checkouts and
+unselected backups in place.
+
+Preview the paths before confirming:
+
+```sh
+sudo orcheo-deploy uninstall
+sudo orcheo-deploy uninstall --confirm
+```
+
+New installations record the state directory. Older installations do not:
+provide the exact dedicated state directory with `--state-dir /absolute/path`
+to include it in the preview and removal. Without it, state is preserved.
+Use `--delete-backups` to remove managed backup dumps and
+`--remove-account` to remove an installer-created service account. These
+options must be supplied to both preview and confirmation. The account home
+is retained for separate inspection. Existing or shared accounts are never
+removed automatically. Other workspace configurations or custom units require
+manual review.
+
+The command stops and disables the API, worker and Beat before removing files.
+If interrupted, preview again and repeat with `--confirm` to continue the
+recorded removal. If the installed helper has already been removed, use the
+trusted bootstrap:
+
+```sh
+sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall
+sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall --confirm
+```
+
+The journal is `/var/lib/orcheo-deploy-uninstall.json`. If a resource changed
+or is mounted, removal stops. Inspect the journal and resource ownership and
+mounts before resolving the conflict; do not delete the journal to bypass it.
+Removal cannot restore deleted state or keys. Recover from the secure backups
+on a separately prepared host and reconcile any uncertain external writes
+before resuming execution.
+
 After installation, use these commands from any directory.
 
 ```sh

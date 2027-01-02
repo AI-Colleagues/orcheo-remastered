@@ -210,7 +210,9 @@ AI agents can use the same authoring and operating steps as MCP tools:
     add.add_argument("--worker-unit", help="Systemd worker unit to stop and start for verification")
     add.add_argument("--development", action="store_true", help=argparse.SUPPRESS)
     add.add_argument("--install", action="store_true",
-                     help="Approve running the source definition's installation command if needed")
+                     help="Run the source definition's installation command even if the launcher exists")
+    add.add_argument("--replace", action="store_true",
+                     help="Stage a replacement for an existing profile while execution is paused")
     add.add_argument("--trust-definition", action="store_true",
                      help="Approve the discovered definition's artifact and mount paths")
     add.add_argument("--use-definition-verification", action="store_true",

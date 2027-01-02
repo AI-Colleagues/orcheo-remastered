@@ -130,7 +130,7 @@ uv run --locked orcheo init --actor operator
 ```
 
 When `ORCHEO_PROFILES` is unset, the launcher creates a private
-`.orcheo-dev/profiles.json` and passes it to the API and worker. Local
+`.orcheo-dev/profiles.toml` and passes it to the API and worker. Local
 server registration must use the same file. An explicitly configured path
 is retained. Restart the launcher to apply a changed path.
 
@@ -180,7 +180,7 @@ sections cover custom units and multiple workspaces.
 
 The installer creates the state directory on the system disk by default.
 Provision the trusted bootstrap before installing or adopting an installation.
-It also creates `/etc/orcheo/profiles.json` and sets `ORCHEO_PROFILES` in the
+It also creates `/etc/orcheo/profiles.toml` and sets `ORCHEO_PROFILES` in the
 service environment for local servers. Existing installations retain their
 configured registry. The managed `uv` executable is at
 `/opt/orcheo-tools/uv/bin/uv`.
@@ -412,10 +412,11 @@ The installed `orcheo-deploy` entry runs a root owned snapshot under
 `/usr/local/lib/orcheo-deploy` with isolated system Python. Upgrades never
 replace that helper from the fetched release. Privileged commands from the
 application environment are refused. To update the helper or its unit policy,
-have an administrator review and provision a new trusted bootstrap. With no
-deployment running, preserve the old helper directory, move it aside, then run
-the new bootstrap's upgrade command above. It installs the new snapshot after
-the upgrade succeeds. Keep the old snapshot until the new helper works.
+have an administrator review and provision a new trusted bootstrap, then run
+its upgrade command above. The bootstrap retains the previous snapshot and
+refreshes the installed helper after a successful upgrade. Helpers installed
+from older versions of `main` can fail to start because their Python snapshot
+omits required modules. Use the reviewed bootstrap directly in that case.
 Existing helper snapshots can upgrade to releases that accept their legacy state
 checks. State may share a disk with the application or local PostgreSQL; the
 helper still checks service access and workspace history before pausing.
@@ -908,17 +909,20 @@ draining the workspace. Preserve any existing profiles.
 
 For a production source checkout, pass the directory after `--` instead.
 Run as root with the workspace environment loaded. The command copies the
-checkout to `/opt/orcheo-servers/NAME`, installs the server there and registers
+checkout to a new release under `/opt/orcheo-servers/.releases/NAME`, installs the server there and registers
 the copy. Its `orcheo-server.toml` must declare a server command and may
 declare an installation command. The copy excludes Git metadata, virtual
-environments, caches and `.env` files. Source symlinks are rejected. Installed
+environments, `node_modules`, caches and `.env` files. Source symlinks are rejected. Installed
 files are owned by root and readable by the `orcheo` group.
 
 If the executable is missing, Orcheo asks before running the installation on
-the host. For approved unattended installs, use
+the host. `--install` also runs the declared command when the launcher exists.
+For approved unattended installs, use
 `--trust-definition --install`. Installation can download dependencies and
-run package build code with the operator's permissions. It receives a
-restricted environment without Orcheo tokens. Existing executables are reused.
+run package build code as the dedicated `orcheo-build` account for production
+source registrations. The completed release is copied into root-owned files.
+The build receives a restricted environment without Orcheo tokens. Existing
+executables are reused unless `--install` is supplied.
 For `uv` installations, the CLI also looks at `/opt/orcheo-tools/uv/bin/uv`
 when `uv` is absent from `PATH`.
 
@@ -926,10 +930,12 @@ when `uv` is absent from `PATH`.
 orcheo servers add myserver --network -- /home/ubuntu/myserver
 ```
 
-An existing managed directory is never overwritten. Register its executable
-directly if it is the intended release, or choose another name for a new
-release. A preview or failure before profile creation removes the unused copy.
-Once profile creation begins, the directory is retained for recovery.
+An existing managed release is never overwritten. To reuse a name for a new
+release, remove its connections and profile using `servers remove`, restart
+the services as instructed, then register the new checkout under the same name.
+Review the removal impact first. A preview or failure before profile creation
+removes the unused copy. Once profile creation begins, the directory is retained
+for recovery. Retired releases can be removed after confirming no profile uses them.
 
 A source definition can include
 
@@ -942,8 +948,8 @@ command = ["uv", "sync", "--locked", "--python", "3.12"]
 ```
 
 These tables go alongside the version and other settings shown below. The
-installation runs in the managed copy, or in the original checkout for
-development. Use a trusted checkout and review
+installation runs in the managed copy, or in the original checkout with
+the current user's permissions for development. Use a trusted checkout and review
 the command before approving it. The `--network` flag controls server
 execution access, and installation may independently need network access.
 
@@ -967,7 +973,7 @@ orcheo servers remove gathereasy --dry-run
 orcheo servers remove gathereasy
 ```
 
-The command detects the checkout's `.orcheo-dev/profiles.json` and loads its
+The command detects the checkout's `.orcheo-dev/profiles.toml` and loads its
 `.env` when no host configuration is set in the environment.
 
 In production, pass `--env-file /path/to/service.env` or export the service's
@@ -984,6 +990,17 @@ after deleting the profile to clear cached profiles. The source checkout,
 virtual environment, package history and run history remain. Workspace users
 cannot remove local servers from the console or API. Built-in servers cannot
 be removed.
+
+To keep the existing connection and workflow namespace when updating a source
+server, pause and drain every workspace using the profile first. Stage the new
+release with `servers add NAME --replace --trust-definition --install -- /path/to/checkout`.
+The command saves the previous registry and returns the candidate build digest.
+Restart the API, worker and Beat to load the new profile while workspaces remain
+paused. In each affected workspace, run `orcheo servers approve NAME --build DIGEST`
+and verify the result before resuming execution. If approval fails, restore the
+previous registry, restart the services and verify the previous build. Supply
+`--use-definition-verification` when the replacement needs a new offline test
+command. Replacement retains the existing reviewed contract cases.
 
 A server can provide a definition such as
 

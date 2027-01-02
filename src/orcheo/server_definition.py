@@ -25,9 +25,10 @@ def locate(command):
     return found[0] if found else None
 
 
-def load(path):
+def load(path, *, contents=None):
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        data = tomllib.loads(contents.decode("utf-8") if contents is not None
+                             else path.read_text(encoding="utf-8"))
     except (OSError, ValueError, UnicodeError):
         invalid("Cannot read or parse orcheo-server.toml")
     if set(data) - {"version", "name", "server", "install", "secrets", "build", "sandbox", "verification"}:

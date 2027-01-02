@@ -22,13 +22,14 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from .core import Diagnostic, envelope
 from .defaults import DEFAULT_API_PORT
 from .public_url import prompt_public_url, public_origin
+from .profile_store import profiles_toml, read_profiles
 from .smtp_setup import prompt_admin_email, prompt_smtp
 
 
 RELEASES = Path("/opt")
 ROOT = Path("/opt/orcheo")
 CONFIG = Path("/etc/orcheo/default.env")
-PROFILES = Path("/etc/orcheo/profiles.json")
+PROFILES = Path("/etc/orcheo/profiles.toml")
 SETTINGS = Path("/etc/orcheo/deploy.json")
 ENTRY = Path("/usr/local/bin/orcheo-deploy")
 CLI_ENTRY = Path("/usr/local/bin/orcheo")
@@ -133,7 +134,7 @@ def require_root():
         BOOTSTRAP / "deploy/orcheo-deploy.py"
     )
     files = [module.parent / name for name in (
-        "deploy.py", "core.py", "defaults.py", "public_url.py", "smtp_setup.py", "__init__.py",
+        "deploy.py", "core.py", "defaults.py", "public_url.py", "smtp_setup.py", "profile_store.py", "__init__.py",
     )]
     for path in (*files, launcher, *launcher.parents, *module.parents):
         if path.is_symlink():
@@ -378,7 +379,7 @@ def protected_release(release, owner=0):
         return False
 
 
-def seal_release(release, uid):
+def seal_release(release, uid, *, private=False):
     """Copy the build to new root-owned inodes before making it reusable.
 
     Chown alone cannot revoke writable descriptors held by the build user.
@@ -388,8 +389,8 @@ def seal_release(release, uid):
     holding = Path(tempfile.mkdtemp(prefix=".orcheo-build-", dir=release.parent))
     build = holding / "tree"
     release.rename(build)
-    release.mkdir(mode=0o755)
-    release.chmod(0o755)
+    release.mkdir(mode=0o700 if private else 0o755)
+    release.chmod(0o700 if private else 0o755)
 
     def onerror(exc):
         raise exc
@@ -414,8 +415,8 @@ def seal_release(release, uid):
             if stat.S_ISLNK(info.st_mode):
                 links.append((target, os.readlink(name, dir_fd=fd)))
             elif stat.S_ISDIR(info.st_mode):
-                target.mkdir(mode=0o755)
-                target.chmod(0o755)
+                target.mkdir(mode=0o700 if private else 0o755)
+                target.chmod(0o700 if private else 0o755)
                 copied_dirs.add(relative / name)
             elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
                 source_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
@@ -426,7 +427,7 @@ def seal_release(release, uid):
                         failed("unsafe-release-build")
                     with target.open("xb") as out:
                         shutil.copyfileobj(source, out)
-                    target.chmod(0o644 | (current.st_mode & 0o111))
+                    target.chmod((0o600 if private else 0o644) | (current.st_mode & 0o111))
             else:
                 failed("unsafe-release-build")
     # Every parent above was created as a directory by this process. Reject
@@ -567,22 +568,33 @@ def initialize_profiles(group):
         failed("unsafe-profile-registry")
     if PROFILES.exists() or PROFILES.is_symlink():
         info = PROFILES.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != group
-                or info.st_mode & 0o022 or not info.st_mode & 0o040):
+        readable = bool(info.st_mode & 0o004 or (info.st_gid == group and info.st_mode & 0o040))
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                or info.st_mode & 0o022 or not readable):
             failed("unsafe-profile-registry")
         try:
-            data = json.loads(PROFILES.read_text())
-            if not isinstance(data.get("profiles"), dict):
-                failed("invalid-profile-registry")
-        except (ValueError, AttributeError):
+            read_profiles(PROFILES)
+        except Diagnostic:
             failed("invalid-profile-registry")
         return
+    contents = "[profiles]\n"
+    legacy = PROFILES.with_suffix(".json")
+    if legacy.is_symlink():
+        failed("unsafe-profile-registry")
+    if legacy.exists():
+        info = legacy.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            failed("unsafe-profile-registry")
+        try:
+            contents = profiles_toml(read_profiles(legacy))
+        except Diagnostic:
+            failed("invalid-profile-registry")
     fd, name = tempfile.mkstemp(dir=PROFILES.parent)
     try:
         with os.fdopen(fd, "w") as file:
             os.fchown(file.fileno(), 0, group)
             os.fchmod(file.fileno(), 0o640)
-            file.write('{"profiles": {}}\n')
+            file.write(contents)
             file.flush()
             os.fsync(file.fileno())
         os.link(name, PROFILES)
@@ -953,7 +965,7 @@ def install_cli_entry():
 def install_helper():
     """Keep privileged code independent of releases fetched by the build user."""
     source = Path(__file__).resolve().parent
-    modules = ("deploy.py", "core.py", "defaults.py", "public_url.py", "smtp_setup.py")
+    modules = ("deploy.py", "core.py", "defaults.py", "public_url.py", "smtp_setup.py", "profile_store.py")
     if HELPER.exists() or HELPER.is_symlink():
         if not protected_release(HELPER):
             failed("unsafe-deployment-helper")
@@ -1282,12 +1294,12 @@ def execute_locked(args):
             if not values:
                 failed("installation-configuration-required")
             database_preflight(release, values)
+            initialize_profiles(account.pw_gid)
             journal = {
                 "phase": "prepared", "state": str(state), "source": str(source),
                 "release": str(release), "revision": revision, "deployUser": user.pw_name,
             }
             save_install_journal(journal)
-            initialize_profiles(account.pw_gid)
             write_config(values, account.pw_gid)
         elif not journal:
             failed("installation-already-exists")

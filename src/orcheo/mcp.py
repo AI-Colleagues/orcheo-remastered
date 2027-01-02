@@ -156,15 +156,20 @@ def launch(profile, binding, *, testing=False, synthetic=False, development=Fals
             raise Diagnostic("WORKSPACE_SECRET_MIGRATION_REQUIRED", exit_code=3)
         credential = binding.get("_resolvedSecret")
         if "credentialRequirements" in profile:
+            if credential is None and not any(item["required"] for item in profile["credentialRequirements"]):
+                credential = {}
             if not isinstance(credential, dict):
-                raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE", exit_code=3)
+                code = "WORKSPACE_SECRET_UNBOUND" if credential is None else "WORKSPACE_SECRET_UNAVAILABLE"
+                raise Diagnostic(code, exit_code=3)
             for item in profile["credentialRequirements"]:
                 value = credential.get(item["env"])
                 if item["required"] and not value:
-                    raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE", exit_code=3)
+                    raise Diagnostic("WORKSPACE_SECRET_UNBOUND", exit_code=3)
                 if value:
                     env[item["env"]] = value
         name = profile.get("credentialEnv")
+        if "credentialRequirements" not in profile and name and not credential:
+            raise Diagnostic("WORKSPACE_SECRET_UNBOUND", exit_code=3)
         if "credentialRequirements" not in profile and ((credential and not name) or (name and not credential)):
             raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE", exit_code=3)
         if name and credential:

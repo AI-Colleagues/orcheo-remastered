@@ -46,7 +46,7 @@ def test_launch_uses_only_resolved_secret_and_offline_is_credential_free(tmp_pat
                "synthetic": True}
     binding = {"package": "inference", "build": build_digest(profile)}
     monkeypatch.setenv("TEST_DEST", "ambient")
-    with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNAVAILABLE"):
+    with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNBOUND"):
         launch(profile, binding, synthetic=True)
     _, env = launch(profile, {**binding, "_resolvedSecret": "synthetic"}, synthetic=True)
     assert env["TEST_DEST"] == "synthetic"
@@ -66,5 +66,5 @@ def test_linux_profile_inspection_does_not_require_a_secret(tmp_path, monkeypatc
                "command": [sys.executable], "credentialEnv": "SYNTHETIC_DEST"}
     monkeypatch.setattr(mcp.os, "uname", lambda: SimpleNamespace(sysname="Linux"))
     assert profile_problem(profile, {}, True)[0] == "pass"
-    with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNAVAILABLE"):
+    with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNBOUND"):
         launch(profile, {"package": "inference", "build": build_digest(profile)})

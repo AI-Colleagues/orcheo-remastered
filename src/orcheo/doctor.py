@@ -966,6 +966,10 @@ def check_connections(report, env, profiles, conn, workspace):
             continue
         if bundled.is_builtin(record):
             secret_id = record.get("secretId")
+            if record["package"] == "inference" and secret_id is None:
+                report.add(name, "fail", "WORKSPACE_SECRET_UNBOUND",
+                           "Bind a workspace secret on the Connections page before execution.")
+                continue
             if record["package"] == "inference" and secret_id is not None:
                 found = conn.execute(
                     "SELECT 1 FROM workspace_secrets WHERE workspace_id=%s AND id=%s "

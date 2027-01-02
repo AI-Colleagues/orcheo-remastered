@@ -1276,6 +1276,8 @@ class Service:
                 continue
             if bundled.is_builtin(binding):
                 if binding["package"] == "inference":
+                    if binding.get("secretId") is None:
+                        raise conflict("WORKSPACE_SECRET_UNBOUND")
                     self.workspace_secrets.validate(conn, binding.get("secretId"))
                 # Built-ins are part of the runtime. A failed check blocks them.
                 if self.recorded(conn, "contract", bundled.server_key(self.runtime, binding["package"])) is False:

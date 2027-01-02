@@ -37,7 +37,7 @@ This mode uses the workspace execution lock and normal build and tool
 checks, while running local stdio commands on the host without cgroups or
 filesystem sandboxing. Custom contract tests require a disposable test
 command. When no profile path is configured, the launcher creates a private
-`.orcheo-dev/profiles.json` and supplies it to the services. Development
+`.orcheo-dev/profiles.toml` and supplies it to the services. Development
 services also resolve that existing file when launched with an older
 environment lacking the setting. Production
 startup continues to require the confined runtime.
@@ -1665,8 +1665,10 @@ and allow HTTP only on loopback.
 The installer initializes the workspace and installs the systemd units.
 Before staging a release, a new installation checks Bubblewrap as the service
 account. A failed check reports the host policy issue for the operator to fix.
-New installations create a protected empty JSON profile registry and set
-`ORCHEO_PROFILES` in the service environment. Existing registries are preserved.
+New installations create a protected TOML profile registry and set
+`ORCHEO_PROFILES` in the service environment. Existing configured registries
+are preserved. A legacy JSON registry can be read explicitly, and initialization
+copies its profiles into TOML when no TOML registry exists.
 The installed helper snapshot includes its standard library modules. A trusted
 bootstrap can refresh that snapshot during installation or upgrade, retaining
 the previous snapshot for recovery.
@@ -3499,15 +3501,19 @@ only. Both paths must exist. Explicit and definition mounts are deduplicated
 with these defaults. Existing profiles are unchanged.
 A source directory may declare its server and installation argument arrays.
 For production, the host CLI copies the checkout to
-`/opt/orcheo-servers/NAME` before installation and registration. It excludes
-Git metadata, virtual environments, caches and environment files, and rejects
-source symlinks. The installed files are owned by root with access for the
-`orcheo` group. Existing managed destinations are never overwritten.
-Development uses the original checkout. After host authorization and explicit
-operator approval, a missing executable can be installed with a restricted
-environment and the operator's permissions. Unused copies are removed after
+`/opt/orcheo-servers/.releases/NAME/RELEASE` before installation and registration.
+It excludes Git metadata, virtual environments, Node dependencies, caches and
+environment files, and rejects source symlinks. The dedicated build account runs
+the installation in a private directory. The completed build is copied into
+fresh root-owned files accessible to the `orcheo` group. Existing releases are
+never overwritten. Development uses the original checkout and current user.
+After host authorization and explicit operator approval, a missing executable
+can be installed with a restricted environment. The `--install` flag also
+runs the installation when the launcher exists. Unused copies are removed after
 preview or failure before profile creation. Copies are retained once profile
-creation begins for recovery.
+creation begins for recovery. A replacement stages a new release under the
+existing profile while execution is paused. Services must restart to load the
+profile before the existing server approval process tests the new build.
 The profile registry is generated on the host. Workspace administrators
 bind secret IDs after registration, and execution requires all required
 bindings. Without a reviewed offline fixture, registration verifies schemas

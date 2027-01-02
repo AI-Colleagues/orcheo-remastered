@@ -971,9 +971,21 @@ def uninstall_plan(args):
     for unit in UNITS:
         add(UNIT_DIR / f"orcheo-{unit}@.service", "unit")
     for link, target in ((ROOT, None), (CLI_ENTRY, CLI_TARGET), (ENTRY, HELPER / "run")):
+        if (link == ROOT and link.is_dir() and not link.is_symlink()
+                and ENTRY.is_symlink()
+                and Path(os.path.abspath(ENTRY.parent / os.readlink(ENTRY)))
+                == ROOT / "deploy/orcheo-deploy.py"
+                and (ROOT / "deploy/orcheo-deploy.py").is_file()):
+            # A legacy checkout is not a managed release. Remove only its
+            # verified entry link, leaving the checkout for the operator.
+            continue
         if link.is_symlink():
             actual = Path(os.path.abspath(link.parent / os.readlink(link)))
-            if target is not None and actual != target:
+            allowed = {target}
+            if link == ENTRY:
+                # install_helper accepts this exact legacy link during adoption.
+                allowed.add(ROOT / "deploy/orcheo-deploy.py")
+            if target is not None and actual not in allowed:
                 failed("custom-deployment-link", path=str(link))
             if link == ROOT and actual.parent != RELEASES:
                 failed("custom-deployment-link", path=str(link))
@@ -1062,13 +1074,72 @@ def uninstall_plan(args):
                 failed("mounted-resource-requires-manual-removal", path=str(path))
         info = path.lstat()
         item.update(device=info.st_dev, inode=info.st_ino)
-        if path == PROFILES:
+        # Identity alone does not detect edits made in place. Never read the
+        # configuration contents to establish whether they changed.
+        if item["kind"] in ("configuration", "unit", "link", "backup"):
             item["ctimeNs"] = info.st_ctime_ns
     return {"resources": paths, "removeAccount": account.pw_uid if args.remove_account else None,
             "stateUnrecorded": not bool(state),
             "preserved": ["PostgreSQL databases and roles", "shared packages, Redis and uv",
                           "bootstrap and source checkouts", "shared server releases and unowned profiles",
                           "unselected backups and custom resources"]}
+
+
+def uninstall_unit_state(unit):
+    try:
+        result = subprocess.run([
+            SYSTEMCTL, "show", f"orcheo-{unit}@default.service", "--no-pager", "--all",
+            "--property=LoadState,ActiveState,UnitFileState",
+        ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False)
+    except OSError:
+        failed("read-systemd-unit", unit=unit)
+    values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if (set(values) != {"LoadState", "ActiveState", "UnitFileState"}
+            or (result.returncode and values["LoadState"] != "not-found")):
+        failed("read-systemd-unit", unit=unit)
+    return values
+
+
+def stop_uninstall_units(plan):
+    """Stop again on resume: an operator may have restarted services."""
+    templates = {Path(item["path"]).name: Path(item["path"])
+                 for item in plan["resources"] if item["kind"] == "unit"}
+    present, loaded, selected = [], [], []
+    for unit in UNITS:
+        if f"orcheo-{unit}@.service" not in templates:
+            continue
+        selected.append(unit)
+        name = f"orcheo-{unit}@default"
+        if templates[f"orcheo-{unit}@.service"].exists():
+            present.append(name)
+            continue
+        # A previously removed template may still have a running instance.
+        values = uninstall_unit_state(unit)
+        if values["ActiveState"] != "inactive":
+            loaded.append(name)
+    if present or loaded:
+        systemctl("stop", *present, *loaded)
+    if present:
+        systemctl("disable", *present)
+    for unit in selected:
+        values = uninstall_unit_state(unit)
+        if (values["ActiveState"] != "inactive"
+                or values["UnitFileState"] not in ("", "disabled", "masked")):
+            failed("uninstall-unit-not-stopped", unit=unit)
+
+
+def uninstall_resource_info(item, mounts):
+    path = Path(item["path"])
+    if not path.exists() and not path.is_symlink():
+        return None
+    info = path.lstat()
+    if ((info.st_dev, info.st_ino) != (item["device"], item["inode"])
+            or ("ctimeNs" in item and info.st_ctime_ns != item["ctimeNs"])):
+        failed("uninstall-resource-changed", path=str(path))
+    if item["kind"] not in ("link", "unit", "configuration", "backup"):
+        if any(m == path or path in m.parents for m in mounts):
+            failed("mounted-resource-requires-manual-removal", path=str(path))
+    return info
 
 
 def uninstall(args):
@@ -1080,7 +1151,7 @@ def uninstall(args):
             failed("unsafe-uninstall-journal")
         try:
             journal = json.loads(UNINSTALL_JOURNAL.read_text())
-            if (journal.get("version") != 2 or journal["phase"] not in ("stopping", "removing", "account")
+            if (journal.get("version") != 3 or journal["phase"] not in ("stopping", "removing", "account")
                     or not isinstance(journal["plan"]["resources"], list)):
                 failed("unsafe-uninstall-journal")
         except (ValueError, KeyError, TypeError):
@@ -1090,30 +1161,26 @@ def uninstall(args):
         return {"preview": plan, "interrupted": bool(journal), "confirmationRequired": True}
     progress("Permanent removal preview: " + json.dumps(plan, sort_keys=True))
     if not journal:
-        journal = {"version": 2, "phase": "stopping", "plan": plan}
+        journal = {"version": 3, "phase": "stopping", "plan": plan}
         save_journal(UNINSTALL_JOURNAL, journal)
+    if journal["phase"] in ("stopping", "removing"):
+        mounts = uninstall_mounts()
+        # Check unit files before asking systemd to stop them, as a changed
+        # unit could have different stop commands.
+        for item in plan["resources"]:
+            uninstall_resource_info(item, mounts)
     if journal["phase"] == "stopping":
-        templates = {Path(item["path"]).name for item in plan["resources"] if item["kind"] == "unit"}
-        units = [f"orcheo-{unit}@default" for unit in UNITS
-                 if f"orcheo-{unit}@.service" in templates]
-        if units:
-            systemctl("stop", *units)
-            systemctl("disable", *units)
+        stop_uninstall_units(plan)
         journal["phase"] = "removing"
         save_journal(UNINSTALL_JOURNAL, journal)
+    elif journal["phase"] == "removing":
+        stop_uninstall_units(plan)
     if journal["phase"] == "removing":
-        mounts = uninstall_mounts()
         for item in plan["resources"]:
             path = Path(item["path"])
-            if not path.exists() and not path.is_symlink():
+            info = uninstall_resource_info(item, mounts)
+            if info is None:
                 continue
-            info = path.lstat()
-            if ((info.st_dev, info.st_ino) != (item["device"], item["inode"])
-                    or ("ctimeNs" in item and info.st_ctime_ns != item["ctimeNs"])):
-                failed("uninstall-resource-changed", path=str(path))
-            if item["kind"] not in ("link", "unit", "configuration", "backup"):
-                if any(m == path or path in m.parents for m in mounts):
-                    failed("mounted-resource-requires-manual-removal", path=str(path))
             if item["kind"] == "empty directory":
                 try:
                     path.rmdir()

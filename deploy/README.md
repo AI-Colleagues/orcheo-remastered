@@ -381,7 +381,9 @@ manual review.
 
 The command stops and disables the API, worker and Beat before removing files.
 If interrupted, preview again and repeat with `--confirm` to continue the
-recorded removal. If the installed helper has already been removed, use the
+recorded removal. The helper stops and disables services again on resume and
+checks that they are stopped. It preserves the legacy checkout when removing
+its supported helper link. If the installed helper has already been removed, use the
 trusted bootstrap:
 
 ```sh
@@ -389,7 +391,8 @@ sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall
 sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall --state-dir /var/lib/orcheo-state/workspace --confirm
 ```
 
-The journal is `/var/lib/orcheo-deploy-uninstall.json`. If a resource changed
+The journal is `/var/lib/orcheo-deploy-uninstall.json`. Version 3 is required
+for automatic resume; older journals require manual inspection. If a resource changed
 or is mounted, removal stops. Inspect the journal and resource ownership and
 mounts before resolving the conflict; do not delete the journal to bypass it.
 Removal cannot restore deleted state or keys. Recover from the secure backups

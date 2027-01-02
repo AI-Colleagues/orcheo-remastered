@@ -7,6 +7,7 @@ from orcheo.core import Diagnostic
 
 
 def setup_removal(tmp_path, monkeypatch):
+    inventory_host(tmp_path, monkeypatch)
     resource = tmp_path / "owned"
     resource.mkdir()
     (resource / "data").write_text("synthetic")
@@ -17,11 +18,14 @@ def setup_removal(tmp_path, monkeypatch):
     plan = {"resources": [{"path": str(resource), "kind": "state",
                             "device": info.st_dev, "inode": info.st_ino},
                            {"path": str(unit), "kind": "unit", "device": unit_info.st_dev,
-                            "inode": unit_info.st_ino}],
+                            "inode": unit_info.st_ino, "ctimeNs": unit_info.st_ctime_ns}],
             "removeAccount": None, "stateUnrecorded": False, "preserved": ["database"]}
     monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "journal")
     monkeypatch.setattr(deploy, "uninstall_plan", lambda args: plan)
     monkeypatch.setattr(deploy, "uninstall_mounts", lambda: set())
+    monkeypatch.setattr(deploy, "uninstall_unit_state", lambda unit: {
+        "ActiveState": "inactive", "UnitFileState": "disabled", "LoadState": "loaded",
+    })
     calls = []
     monkeypatch.setattr(deploy, "systemctl", lambda *args: calls.append(args))
     return resource, calls
@@ -54,6 +58,52 @@ def test_interrupted_removal_rejects_replaced_resource(tmp_path, monkeypatch):
     assert resource.exists() and deploy.UNINSTALL_JOURNAL.exists()
 
 
+def interrupt_after_stopping(monkeypatch):
+    save = deploy.save_journal
+    def interrupt(path, journal):
+        save(path, journal)
+        if journal["phase"] == "removing":
+            raise RuntimeError("interrupted")
+    monkeypatch.setattr(deploy, "save_journal", interrupt)
+    return save
+
+
+def test_resume_stops_and_disables_restarted_services(tmp_path, monkeypatch):
+    resource, calls = setup_removal(tmp_path, monkeypatch)
+    save = interrupt_after_stopping(monkeypatch)
+    with pytest.raises(RuntimeError):
+        deploy.uninstall(SimpleNamespace(confirm=True))
+    assert resource.exists()
+    monkeypatch.setattr(deploy, "save_journal", save)
+    calls.clear()
+    deploy.uninstall(SimpleNamespace(confirm=True))
+    assert [call[0] for call in calls] == ["stop", "disable", "daemon-reload"]
+    assert not resource.exists()
+
+
+def test_resume_refuses_active_or_enabled_service(tmp_path, monkeypatch):
+    resource, _ = setup_removal(tmp_path, monkeypatch)
+    monkeypatch.setattr(deploy, "uninstall_unit_state", lambda unit: {
+        "ActiveState": "active", "UnitFileState": "enabled", "LoadState": "loaded",
+    })
+    with pytest.raises(Diagnostic, match="DEPLOY_FAILED"):
+        deploy.uninstall(SimpleNamespace(confirm=True))
+    assert resource.exists() and deploy.UNINSTALL_JOURNAL.exists()
+
+
+def test_resume_checks_unit_before_stopping_it(tmp_path, monkeypatch):
+    resource, calls = setup_removal(tmp_path, monkeypatch)
+    save = interrupt_after_stopping(monkeypatch)
+    with pytest.raises(RuntimeError):
+        deploy.uninstall(SimpleNamespace(confirm=True))
+    (tmp_path / "orcheo-api@.service").write_text("changed stop command")
+    monkeypatch.setattr(deploy, "save_journal", save)
+    calls.clear()
+    with pytest.raises(Diagnostic, match="DEPLOY_FAILED"):
+        deploy.uninstall(SimpleNamespace(confirm=True))
+    assert resource.exists() and not calls
+
+
 def inventory_host(tmp_path, monkeypatch):
     """Use real paths and ownership identities in a synthetic host layout."""
     import os
@@ -72,12 +122,43 @@ def inventory_host(tmp_path, monkeypatch):
     def root_lstat(path):
         info = original(path)
         from types import SimpleNamespace
-        return SimpleNamespace(st_mode=info.st_mode, st_uid=0, st_gid=info.st_gid,
+        return SimpleNamespace(st_mode=info.st_mode, st_uid=0, st_gid=os.getgid(),
                                st_dev=info.st_dev, st_ino=info.st_ino,
                                st_ctime_ns=info.st_ctime_ns)
     monkeypatch.setattr(Path, "lstat", root_lstat)
     settings = {}
     return settings
+
+
+def test_resume_preserves_in_place_configuration_changes(tmp_path, monkeypatch):
+    inventory_host(tmp_path, monkeypatch)
+    deploy.CONFIG.write_text("synthetic original")
+    plan = deploy.uninstall_plan(inventory_args())
+    monkeypatch.setattr(deploy, "uninstall_plan", lambda args: plan)
+    monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "journal")
+    save = interrupt_after_stopping(monkeypatch)
+    with pytest.raises(RuntimeError):
+        deploy.uninstall(SimpleNamespace(confirm=True))
+    deploy.CONFIG.write_text("synthetic replacement")
+    monkeypatch.setattr(deploy, "save_journal", save)
+    with pytest.raises(Diagnostic, match="DEPLOY_FAILED") as exc:
+        deploy.uninstall(SimpleNamespace(confirm=True))
+    assert exc.value.data["step"] == "uninstall-resource-changed"
+    assert deploy.CONFIG.read_text() == "synthetic replacement"
+
+
+def test_inventory_accepts_only_supported_legacy_helper_link(tmp_path, monkeypatch):
+    inventory_host(tmp_path, monkeypatch)
+    (deploy.ROOT / "deploy").mkdir(parents=True)
+    (deploy.ROOT / "deploy/orcheo-deploy.py").write_text("synthetic")
+    deploy.ENTRY.symlink_to(deploy.ROOT / "deploy/orcheo-deploy.py")
+    plan = deploy.uninstall_plan(inventory_args())
+    assert str(deploy.ENTRY) in {item["path"] for item in plan["resources"]}
+    assert str(deploy.ROOT) not in {item["path"] for item in plan["resources"]}
+    deploy.ENTRY.unlink()
+    deploy.ENTRY.symlink_to(tmp_path / "custom")
+    with pytest.raises(Diagnostic, match="DEPLOY_FAILED"):
+        deploy.uninstall_plan(inventory_args())
 
 
 def inventory_args(state=None):

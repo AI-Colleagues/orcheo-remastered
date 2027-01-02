@@ -1650,7 +1650,11 @@ the exact paths and requires `--confirm` to remove them. It stops and disables
 the API, worker and Beat before removing verified managed files. A root-only
 journal outside the configuration directory records resource identities and
 the removal phase; repeating the command with confirmation resumes an
-interrupted removal. Changed paths and mounts block removal for inspection.
+interrupted removal. Resuming the removal phase stops and disables the services
+again and verifies their state. Changed paths and mounts block removal for
+inspection. File change times protect configuration against edits in place
+without reading its contents. The supported legacy helper link is removed
+without deleting its checkout.
 New installs record the state directory, whether the installer created the
 service account, and the identity of a newly created TOML profile registry.
 Uninstall requires the operator to specify the active state path; it must
@@ -1661,7 +1665,7 @@ Only the recorded, unchanged profile file is eligible for removal; existing
 registries and legacy JSON are preserved. Host-wide server releases are managed
 independently and are preserved. Account and backup removal are separate
 opt-ins. Databases, roles, shared packages, source checkouts and unrecognized
-resources remain untouched. Version 2 removal journals are required for resume;
+resources remain untouched. Version 3 removal journals are required for resume;
 older journals require manual inspection.
 
 The deployment helper prepares a single default workspace on Ubuntu 24.04.

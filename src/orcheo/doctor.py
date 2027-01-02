@@ -688,13 +688,14 @@ def mismatch(report):
 def load_profiles(report, env):
     """The server profiles by name. {} when no file is named, which only
     matters to local connections, and None when the file can't be read."""
-    from .cli import load_config
+    from .profile_store import configured_profile_path, read_profiles
 
-    path = env.get("ORCHEO_PROFILES")
-    if path is None:
-        return {}
+    path = None
     try:
-        profiles = load_config(path)["profiles"]
+        path = configured_profile_path(env)
+        if path is None:
+            return {}
+        profiles = read_profiles(path)
         if not isinstance(profiles, dict) or not all(
             isinstance(value, dict) for value in profiles.values()
         ):
@@ -1183,6 +1184,11 @@ def diagnose(env=None, *, root=Path("/")):
     report = Report()
     check_user(report)
     profiles = load_profiles(report, env)
+    # Connection checks must use the same registry selection as profile checks.
+    selected = next((item.get("detail", {}).get("path") for item in report.checks
+                     if item["check"] == "profiles"), None)
+    if selected is not None and "ORCHEO_PROFILES" not in env:
+        env = {**env, "ORCHEO_PROFILES": selected}
     # A profile file that can't be read may configure local servers, and the
     # bundled browser needs the sandbox too.
     linux = check_platform(

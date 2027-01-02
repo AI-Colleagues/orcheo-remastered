@@ -1668,10 +1668,12 @@ account. A failed check reports the host policy issue for the operator to fix.
 New installations create a protected TOML profile registry and set
 `ORCHEO_PROFILES` to `/etc/orcheo/profiles.toml` in the service environment.
 Host CLI discovery uses the same canonical path, falling back to
-`/etc/orcheo/profiles.json` only when the TOML file is absent. An explicit
+`/etc/orcheo/profiles.json` only when the TOML file is absent.
 The API, worker and Beat use the same discovery when no development registry
 is selected. `ORCHEO_PROFILES` always wins, including when it names a JSON file or a
 missing file. Both formats remain readable and writable for host registration.
+Doctor uses the same system registry discovery. Server discovery with
+`--development` selects the checkout registry before the system registry.
 `orcheo profiles migrate SOURCE DESTINATION` creates a new private TOML copy
 without changing the source or replacing an existing destination. Conversion
 preserves additional top-level settings and refuses values TOML cannot represent.

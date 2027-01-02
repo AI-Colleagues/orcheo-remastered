@@ -8,7 +8,7 @@ import tomllib
 import pytest
 from cryptography.fernet import Fernet
 
-from orcheo import cli, deploy, profile_store, server_registration
+from orcheo import cli, deploy, doctor, mcp, profile_store, server_registration
 from orcheo.core import Diagnostic
 
 
@@ -63,6 +63,53 @@ def test_service_startup_rejects_missing_explicit_registry(tmp_path, monkeypatch
     monkeypatch.setenv("ORCHEO_PROFILES", str(tmp_path / "missing.json"))
     with pytest.raises(Diagnostic, match="INVALID_CONFIG"):
         cli.local_service()
+
+
+@pytest.mark.parametrize("selection", ["development", "system", "explicit"])
+def test_discovery_uses_selected_registry(tmp_path, monkeypatch, selection):
+    system = tmp_path / "system"
+    system.mkdir()
+    dev = tmp_path / "dev.toml"
+    explicit = tmp_path / "explicit.json"
+    (system / "profiles.toml").write_text('[profiles.sample]\npackage = "system"\n')
+    dev.write_text('[profiles.sample]\npackage = "development"\n')
+    explicit.write_text('{"profiles":{"sample":{"package":"explicit"}}}')
+    monkeypatch.setattr(profile_store, "SYSTEM_PROFILE_DIRECTORY", system)
+    monkeypatch.setattr(profile_store, "development_profile_path", lambda: str(dev))
+    monkeypatch.delenv("ORCHEO_PROFILES", raising=False)
+    if selection == "explicit":
+        monkeypatch.setenv("ORCHEO_PROFILES", str(explicit))
+    seen = []
+    monkeypatch.setattr(mcp, "build_digest", lambda profile: "synthetic-build")
+    def launch(profile, binding, **kwargs):
+        seen.append((profile["package"], kwargs["development"]))
+        return [], {}
+    monkeypatch.setattr(mcp, "launch", launch)
+    monkeypatch.setattr(mcp, "discovery_identity", lambda **kw: None)
+    monkeypatch.setattr(mcp, "verify_production_tools", lambda *a, **kw: None)
+    class Session:
+        schemas = {}
+        notifications = []
+        def __init__(self, *a, **kw): pass
+        def verify(self, *a): pass
+        def close(self): pass
+    monkeypatch.setattr(mcp, "StdioSession", Session)
+    args = cli.parser().parse_args(["servers", "discover", "sample"] +
+                                   ([] if selection == "system" else ["--development"]))
+    cli.command(args)
+    assert seen == [(selection, selection != "system")]
+
+
+def test_doctor_uses_canonical_registry_and_explicit_override(tmp_path, monkeypatch):
+    (tmp_path / "profiles.toml").write_text('[profiles.canonical]\ncommand = ["example"]\n')
+    (tmp_path / "profiles.json").write_text('{"profiles":{"legacy":{}}}')
+    monkeypatch.setattr(profile_store, "SYSTEM_PROFILE_DIRECTORY", tmp_path)
+    report = doctor.Report()
+    assert set(doctor.load_profiles(report, {})) == {"canonical"}
+    assert report.checks[0]["detail"]["path"] == str(tmp_path / "profiles.toml")
+    report = doctor.Report()
+    assert set(doctor.load_profiles(report, {"ORCHEO_PROFILES": str(tmp_path / "profiles.json")})) == {"legacy"}
+    assert doctor.load_profiles(doctor.Report(), {"ORCHEO_PROFILES": str(tmp_path / "missing")}) is None
 
 
 @pytest.mark.parametrize("suffix", [".json", ".toml"])

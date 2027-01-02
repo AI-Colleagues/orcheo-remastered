@@ -157,6 +157,9 @@ Development profiles use the normal `command`, artifact digests and tool
 contracts. They do not need `synthetic = true`. Commands must use paths
 available on the host, since sandbox mounts such as `/exports` are absent.
 For discovery on macOS, use `orcheo servers discover PROFILE --development`.
+This selects the checkout registry before the system registry; an explicit
+`ORCHEO_PROFILES` path still takes precedence. Doctor checks the explicit path
+or the system registry, so set `ORCHEO_PROFILES` to check a development registry.
 Custom profile contract tests require a disposable `offlineTestCommand` or
 `testCommand` in development. These commands run without a sandbox, so point
 them at disposable resources. The launcher retains build checks, tool

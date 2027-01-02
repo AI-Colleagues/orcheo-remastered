@@ -29,13 +29,20 @@ def existing_profile_path(directory):
     return None
 
 
-def configured_profile_path():
-    """An explicit path always wins, even when it does not exist."""
-    return os.environ.get("ORCHEO_PROFILES") or existing_profile_path(SYSTEM_PROFILE_DIRECTORY)
+def configured_profile_path(env=None, *, development=False):
+    """Resolve an explicit path, then the selected development or system registry."""
+    env = os.environ if env is None else env
+    if "ORCHEO_PROFILES" in env:
+        return env["ORCHEO_PROFILES"]
+    if development:
+        path = development_profile_path()
+        if path:
+            return path
+    return existing_profile_path(SYSTEM_PROFILE_DIRECTORY)
 
 
-def require_profile_path():
-    path = configured_profile_path()
+def require_profile_path(*, development=False):
+    path = configured_profile_path(development=development)
     if not path:
         raise Diagnostic("INVALID_CONFIG", hint="Set ORCHEO_PROFILES to the service's profile registry.")
     return path
@@ -92,13 +99,13 @@ def read_profiles(path):
     try:
         data = Path(path).read_bytes()
         config = tomllib.loads(data.decode()) if str(path).endswith(".toml") else parse_json(data)
-        profiles = config.get("profiles", {})
+        profiles = config["profiles"]
         if not isinstance(profiles, dict):
             raise ValueError
         return profiles
     except PermissionError:
         raise Diagnostic("INVALID_CONFIG", hint="Check read access to ORCHEO_PROFILES and its directory.") from None
-    except (OSError, ValueError, UnicodeError, AttributeError):
+    except (OSError, ValueError, UnicodeError, AttributeError, KeyError, TypeError):
         raise Diagnostic("INVALID_CONFIG") from None
 
 

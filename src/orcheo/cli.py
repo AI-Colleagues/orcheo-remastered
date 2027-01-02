@@ -505,16 +505,11 @@ def local_service(workspace=None, *, development=False):
     from .storage import Storage
 
     try:
-        from .profile_store import (
-            ProfileStore, configured_profile_path, development_profile_path, read_profiles,
-        )
+        from .profile_store import ProfileStore, configured_profile_path, read_profiles
 
-        profile_path = os.environ.get("ORCHEO_PROFILES")
-        if not profile_path and development:
-            profile_path = development_profile_path()
-        if not profile_path:
-            profile_path = configured_profile_path()
-        profiles = ProfileStore(profile_path, read_profiles(profile_path)) if profile_path else {}
+        profile_path = configured_profile_path(development=development)
+        profiles = (ProfileStore(profile_path, read_profiles(profile_path))
+                    if profile_path is not None else {})
         storage = Storage(
             os.environ["ORCHEO_DSN"],
             workspace or os.environ.get("ORCHEO_WORKSPACE", "default"),
@@ -628,7 +623,7 @@ def command(args):
 
             from .profile_store import read_profiles, require_profile_path
 
-            profile = read_profiles(require_profile_path())[args.profile]
+            profile = read_profiles(require_profile_path(development=args.development))[args.profile]
             build = build_digest(profile)
             command, env = launch(
                 profile,

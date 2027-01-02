@@ -6,8 +6,9 @@ from pathlib import Path
 import tomllib
 
 import pytest
+from cryptography.fernet import Fernet
 
-from orcheo import deploy, profile_store, server_registration
+from orcheo import cli, deploy, profile_store, server_registration
 from orcheo.core import Diagnostic
 
 
@@ -26,6 +27,42 @@ def test_discovery_prefers_explicit_then_canonical_then_legacy(tmp_path, monkeyp
     assert profile_store.require_profile_path() == str(override)
     with pytest.raises(Diagnostic, match="INVALID_CONFIG"):
         profile_store.read_profiles(override)
+
+
+@pytest.mark.parametrize("selection", ["canonical", "legacy", "explicit", "development"])
+def test_service_startup_uses_discovered_registry(tmp_path, monkeypatch, selection):
+    system = tmp_path / "system"
+    system.mkdir()
+    canonical = system / "profiles.toml"
+    legacy = system / "profiles.json"
+    override = tmp_path / "custom.json"
+    development = tmp_path / "dev.toml"
+    canonical.write_text('[profiles.canonical]\ncommand = ["canonical"]\n')
+    legacy.write_text('{"profiles":{"legacy":{"command":["legacy"]}}}')
+    override.write_text('{"profiles":{"explicit":{"command":["explicit"]}}}')
+    development.write_text('[profiles.development]\ncommand = ["development"]\n')
+    monkeypatch.setattr(profile_store, "SYSTEM_PROFILE_DIRECTORY", system)
+    monkeypatch.setattr(profile_store, "development_profile_path", lambda: str(development))
+    monkeypatch.setattr("orcheo.remotes.configured_clients", lambda env: ())
+    monkeypatch.delenv("ORCHEO_PROFILES", raising=False)
+    monkeypatch.setenv("ORCHEO_DSN", "synthetic-unused")
+    monkeypatch.setenv("ORCHEO_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("ORCHEO_PAYLOAD_KEY", Fernet.generate_key().decode())
+    if selection == "legacy":
+        canonical.unlink()
+    if selection == "explicit":
+        monkeypatch.setenv("ORCHEO_PROFILES", str(override))
+    service = cli.local_service(development=selection in ("explicit", "development"))
+    assert isinstance(service.profiles, profile_store.ProfileStore)
+    assert dict(service.profiles) == {selection: {"command": [selection]}}
+
+
+def test_service_startup_rejects_missing_explicit_registry(tmp_path, monkeypatch):
+    (tmp_path / "profiles.toml").write_text('[profiles.canonical]\ncommand = ["canonical"]\n')
+    monkeypatch.setattr(profile_store, "SYSTEM_PROFILE_DIRECTORY", tmp_path)
+    monkeypatch.setenv("ORCHEO_PROFILES", str(tmp_path / "missing.json"))
+    with pytest.raises(Diagnostic, match="INVALID_CONFIG"):
+        cli.local_service()
 
 
 @pytest.mark.parametrize("suffix", [".json", ".toml"])

@@ -1669,7 +1669,8 @@ New installations create a protected TOML profile registry and set
 `ORCHEO_PROFILES` to `/etc/orcheo/profiles.toml` in the service environment.
 Host CLI discovery uses the same canonical path, falling back to
 `/etc/orcheo/profiles.json` only when the TOML file is absent. An explicit
-`ORCHEO_PROFILES` always wins, including when it names a JSON file or a
+The API, worker and Beat use the same discovery when no development registry
+is selected. `ORCHEO_PROFILES` always wins, including when it names a JSON file or a
 missing file. Both formats remain readable and writable for host registration.
 `orcheo profiles migrate SOURCE DESTINATION` creates a new private TOML copy
 without changing the source or replacing an existing destination. Conversion

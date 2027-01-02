@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from orcheo.core import Diagnostic
+from orcheo.profile_store import read_profiles
 from orcheo.server_registration import configure_add_environment, load_host_environment, without_profile
 
 
@@ -27,6 +28,15 @@ def test_remove_toml_profile_with_nested_tables(tmp_path):
     edited = without_profile(path, "one").decode()
     assert "# Host profiles" in edited
     assert tomllib.loads(edited) == {"profiles": {"two": {"command": ["two"]}}}
+
+
+def test_remove_last_toml_profile_preserves_top_level_settings(tmp_path):
+    path = tmp_path / "profiles.toml"
+    path.write_text('# Host settings\nsetting = "kept"\n[profiles.one]\ncommand = ["one"]\n')
+    path.write_bytes(without_profile(path, "one"))
+    assert "# Host settings" in path.read_text()
+    assert tomllib.loads(path.read_text()) == {"setting": "kept", "profiles": {}}
+    assert read_profiles(path) == {}
 
 
 def test_refuse_unsafe_toml_edit(tmp_path):

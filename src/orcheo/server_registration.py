@@ -694,7 +694,10 @@ def without_profile(path, name):
     data = "".join(kept).encode()
     try:
         parsed = tomllib.loads(data.decode())
-        parsed.setdefault("profiles", {})
+        if "profiles" not in parsed:
+            # Keep the registry readable when the last profile was its only table.
+            data += b"\n[profiles]\n"
+            parsed = tomllib.loads(data.decode())
         if parsed != config:
             fail("Cannot safely edit this TOML layout; use --keep-profile and edit it on the host")
     except ValueError:

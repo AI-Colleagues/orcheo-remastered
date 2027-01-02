@@ -334,6 +334,8 @@ function webhookFields(current) {
   const signaturePrefix = h("input", { class: "input mono", value: current.signaturePrefix ?? GITHUB.signaturePrefix });
   const deliveryHeader = h("input", { class: "input mono", value: current.deliveryHeader ?? "" });
   const queueLimit = h("input", { class: "input mono", type: "number", min: "1", value: current.queueLimit ?? "" });
+  const rateRequests = h("input", { class: "input mono", type: "number", min: "1", max: "100000", value: current.rateLimit?.requests ?? "" });
+  const rateWindow = h("input", { class: "input mono", type: "number", min: "1", max: "86400", value: current.rateLimit?.windowSeconds ?? "60" });
   const pointers = jsonArea(3, current.inputs);
   const conditions = jsonArea(3, current.conditions, current.conditionsText);
   const hmacFields = h("div", { hidden: scheme.value !== "hmac" }, field("Signature header", signatureHeader), field("Signature prefix", signaturePrefix));
@@ -350,8 +352,10 @@ function webhookFields(current) {
       field("Inputs from the delivery", pointers, "Input name to JSON pointer. Map only fields that select what the workflow reads; take destinations from fixed inputs."),
       current.scheme === "workspace" ? null : field("Conditions", conditions, "JSON pointer to the value it must equal. Other deliveries are acknowledged and recorded as not matching."),
       field("Queue limit", queueLimit, "Runs that may wait behind the running one. Leave empty for the most allowed."),
+      field("Rate limit", rateRequests, "Maximum new runs per window for this webhook. Leave empty for no rate limit."),
+      field("Rate window (seconds)", rateWindow, "A rolling window shared by all API instances."),
     ),
-    [scheme, signatureHeader, signaturePrefix, deliveryHeader, pointers, conditions, queueLimit],
+    [scheme, signatureHeader, signaturePrefix, deliveryHeader, pointers, conditions, queueLimit, rateRequests, rateWindow],
     () => {
       const webhook = {
         scheme: scheme.value,
@@ -361,6 +365,9 @@ function webhookFields(current) {
       };
       if (scheme.value === "hmac") Object.assign(webhook, { signatureHeader: signatureHeader.value.trim(), signaturePrefix: signaturePrefix.value });
       if (queueLimit.value.trim()) webhook.queueLimit = Number(queueLimit.value);
+      if (rateRequests.value.trim()) webhook.rateLimit = {
+        requests: Number(rateRequests.value), windowSeconds: Number(rateWindow.value),
+      };
       return { webhook };
     },
   );

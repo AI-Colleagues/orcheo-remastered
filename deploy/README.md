@@ -789,8 +789,9 @@ Failed token checks and webhook deliveries that fail verification are
 limited to 60 per client address in five minutes, after which the API
 answers `429`. A request that a recognized token isn't permitted to make
 doesn't count. Agents' authorization requests are limited to 60 per client
-address in 15 minutes. Run one API process per workspace: rate limits and
-event fan-out are kept in its memory.
+address in 15 minutes. Run one API process per workspace: authentication rate
+limits and event fan-out are kept in its memory. Webhook run limits use shared
+history; instances serving one workspace must share its state volume and locks.
 
 ### Remote access and grants
 
@@ -2046,6 +2047,25 @@ the mapped values. On a webhook with its own secret, conditions select which
 deliveries run; one that takes a workspace API key has none. **Preview
 delivery** shows what a sample delivery would produce without starting a run.
 Each delivery ID starts at most one run, so a sender's retries are safe.
+
+To limit new runs, set the webhook's **Rate limit** and **Rate window** in
+the trigger settings, or declare them in the workflow source:
+
+```python
+webhook("forms", from_payload={"message": "/message"},
+        rate_limit={"requests": 20, "window_seconds": 60})
+```
+
+The API also accepts `"rateLimit":{"requests":20,"windowSeconds":60}`
+in the `webhook` object. Limits apply per trigger across all API instances and
+both webhook URLs. The rolling window counts runs started, including those
+since completed or cancelled. A retry of a started delivery does not consume
+another slot. Invalid, nonmatching and refused deliveries do not count. At the
+limit the sender receives `429`, code `WEBHOOK_RATE_LIMITED` and a
+`Retry-After` header in seconds; retry with the same delivery ID afterward.
+The queue limit still applies independently. Omit the rate limit for no limit
+on starts. For a declared webhook, publish and promote a revision to change
+its rate limit. Editing a limit retains the recent firing history.
 
 Workflow declarations can set `delivery_header="X-Delivery-ID"`. Send a
 fresh ID for each new event and reuse it for retries of that event. Without

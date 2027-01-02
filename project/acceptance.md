@@ -702,3 +702,13 @@ and execution evidence behavior. The LangGraph semantics checks and Ruff
 checks passed. The PostgreSQL integration test was added but could not be
 run locally because PostgreSQL startup was blocked by shared-memory restrictions.
 The broader suite encountered environment failures and has not been verified.
+
+## ORCH-168 · Webhook run limits · 2027-01-02
+
+Seven synthetic tests passed for configuration, concurrent API instances,
+delivery retries, window expiry, authorization, independent triggers, the
+console and HTTP retry responses. The trigger regression suite passed 37 tests
+with two Redis cases skipped. An additional audited compiler, console and MCP
+suite passed 236 tests. PostgreSQL 17.12 ran in a disposable container.
+Nine LangGraph semantics checks and Ruff F/E9 passed. Environment and
+deployment configuration tests were excluded.

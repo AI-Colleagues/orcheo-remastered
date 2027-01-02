@@ -134,6 +134,7 @@ const MESSAGES = {
   PIN_CONFLICT: ["The revision's pins no longer match its connection", "The connection was disabled or its reviewed policy changed. Re-enable the connection or publish a revision against the current policy."],
   PREVIOUS_RUN_UNFINISHED: ["Previous run unfinished", "The schedule skipped this time because its last run was still queued or running."],
   QUEUE_FULL: ["Too many unfinished runs", "The webhook already has as many queued runs as its limit allows."],
+  WEBHOOK_RATE_LIMITED: ["Webhook rate limit reached", "Retry the delivery after the indicated window expires."],
   RATE_LIMITED: ["Too many attempts", "Wait a few minutes before trying again."],
   REPOSITORY_DENIED: ["Repository not permitted", "The connection policy doesn't include this repository."],
   REQUEST_EPOCH_LOST: ["The request key belongs to a lost history", "History was reset after an acknowledged loss. Reconcile any writes, then submit with a new key."],

@@ -42,7 +42,7 @@ def collect(compiler, tree):
             continue
         kind = call.func.id
         allowed = ({"cron", "dtstart", "timezone", "rrule", "inputs"}
-                   if kind == "schedule" else {"inputs", "from_payload", "delivery_header"})
+                   if kind == "schedule" else {"inputs", "from_payload", "delivery_header", "rate_limit"})
         values = compiler.call(call, 1, allowed)
         name = compiler.string(call.args[0])
         compiler.identifier(name, call.args[0])
@@ -86,4 +86,14 @@ def collect(compiler, tree):
             declarations[name] = {"kind": kind, "inputs": inputs, "from_payload": mapping}
             if header:
                 declarations[name]["delivery_header"] = header
+            rate = args.get("rate_limit")
+            if rate is not None:
+                from .triggers import check_rate_limit
+                try:
+                    if not isinstance(rate, dict) or set(rate) != {"requests", "window_seconds"}:
+                        raise ValueError
+                    check_rate_limit({"requests": rate["requests"], "windowSeconds": rate["window_seconds"]})
+                except (Diagnostic, ValueError):
+                    compiler.fail("INVALID_WEBHOOK", call, path="/rate_limit")
+                declarations[name]["rate_limit"] = rate
     return ast.Module(body=body, type_ignores=[]), declarations

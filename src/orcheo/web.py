@@ -874,12 +874,13 @@ class API:
         except Exception:
             logger.exception("Webhook delivery failed")
             return json_reply(500, {"error": "server_error"})
-        headers = [("Retry-After", "60")] if status in (429, 503) else []
+        retry = firing.get("retryAfter", 60) if firing is not None else 60
+        headers = [("Retry-After", str(retry))] if status in (429, 503) else []
         data = {}
         if firing is not None:
             data = {
                 key: firing[key]
-                for key in ("outcome", "code", "run", "delivery")
+                for key in ("outcome", "code", "run", "delivery", "retryAfter")
                 if firing.get(key) is not None
             }
         return json_reply(status, data, headers)

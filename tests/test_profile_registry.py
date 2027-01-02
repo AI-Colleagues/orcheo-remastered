@@ -330,6 +330,44 @@ def test_add_rejects_unwritable_registry_directory_before_side_effects(tmp_path,
     assert sorted(p.name for p in tmp_path.iterdir()) == ["profiles.toml", "profiles.toml.lock"]
 
 
+def test_add_reports_recovery_directory_permission_failure(tmp_path, monkeypatch):
+    registry = tmp_path / "profiles.toml"
+    registry.write_text("[profiles]\n")
+    monkeypatch.setenv("ORCHEO_PROFILES", str(registry))
+    monkeypatch.setattr(server_registration, "prepare_source", lambda _: None)
+    monkeypatch.setattr(server_registration, "trust_definition", lambda *a: None)
+    monkeypatch.setattr(server_registration.server_definition, "locate", lambda _: None)
+    monkeypatch.setattr(server_registration, "absolute_command", lambda command: command)
+    monkeypatch.setattr(server_registration, "make_profile", lambda _: {
+        "schemaOnly": True, "command": ["synthetic"], "readOnlyPaths": []})
+    monkeypatch.setattr(server_registration, "discover", lambda *a: {
+        "read": {"schema": {"type": "object"}, "output": {}, "fingerprint": "synthetic"}})
+    monkeypatch.setattr(server_registration, "build_digest", lambda _: "synthetic")
+    monkeypatch.setattr(server_registration, "worker_unit", lambda *a: None)
+    monkeypatch.setattr(server_registration, "ask", lambda _: "y")
+
+    def denied(*args, **kwargs):
+        raise PermissionError
+
+    monkeypatch.setattr(server_registration.tempfile, "mkdtemp", denied)
+    status = {"permissions": ["administer"], "verified": True, "paused": False,
+              "sharedWorkspaces": False, "workspace": "synthetic"}
+
+    def api(method, route, *args, **kwargs):
+        assert method == "GET"
+        return {"/workspace": status, "/packages": {"manifests": []},
+                "/connections/new-id": {"id": "synthetic-id"}}[route]
+
+    args = SimpleNamespace(name="new", replace=False, preview=False, development=False,
+                           server_command=["synthetic"], review=None,
+                           use_definition_verification=False, secret_id=None, network=False,
+                           worker_unit=None)
+    with pytest.raises(Diagnostic, match="SERVER_REGISTRATION_INVALID") as exc:
+        server_registration.register_server(args, api)
+    assert "write access to ORCHEO_PROFILES and its directory" in exc.value.data["reason"]
+    assert registry.read_text() == "[profiles]\n"
+
+
 def test_migration_permission_failure_does_not_publish(tmp_path, monkeypatch):
     source, destination = tmp_path / "source.json", tmp_path / "copy.toml"
     source.write_text('{"profiles":{}}')

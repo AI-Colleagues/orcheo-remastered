@@ -953,6 +953,10 @@ def uninstall_plan(args):
         if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             failed("unsafe-deployment-settings")
     settings = read_settings()
+    pending_install = install_journal()
+    if pending_install:
+        settings.setdefault("state", pending_install["state"])
+        settings.setdefault("accountOwned", pending_install.get("accountOwned", False))
     if any(p.name != "default.env" for p in CONFIG.parent.glob("*.env")):
         failed("multiple-workspaces-require-manual-uninstall")
     check_units()
@@ -1079,9 +1083,12 @@ def uninstall(args):
         journal = {"phase": "stopping", "plan": plan}
         save_journal(UNINSTALL_JOURNAL, journal)
     if journal["phase"] == "stopping":
-        units = [f"orcheo-{unit}@default" for unit in UNITS]
-        systemctl("stop", *units)
-        systemctl("disable", *units)
+        templates = {Path(item["path"]).name for item in plan["resources"] if item["kind"] == "unit"}
+        units = [f"orcheo-{unit}@default" for unit in UNITS
+                 if f"orcheo-{unit}@.service" in templates]
+        if units:
+            systemctl("stop", *units)
+            systemctl("disable", *units)
         journal["phase"] = "removing"
         save_journal(UNINSTALL_JOURNAL, journal)
     if journal["phase"] == "removing":

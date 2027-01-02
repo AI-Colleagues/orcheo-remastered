@@ -18,7 +18,7 @@ import * as workspace from "./page-workspace.js";
 
 const NAV = [
   { id: "overview", label: "Overview", href: "#/", icon: "overview" },
-  { id: "recipes", label: "Workflows", href: "#/workflows", icon: "recipes" },
+  { id: "recipes", label: "Workflows", href: "#/workflows", icon: "workflow" },
   { id: "runs", label: "Runs", href: "#/runs", icon: "runs" },
   { id: "triggers", label: "Triggers", href: "#/triggers", icon: "clock" },
   { id: "catalog", label: "Catalog", href: "#/catalog", icon: "catalog" },

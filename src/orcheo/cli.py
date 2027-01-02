@@ -220,6 +220,12 @@ AI agents can use the same authoring and operating steps as MCP tools:
     add_review = add.add_mutually_exclusive_group()
     add_review.add_argument("--review", help="Read reviewed tool selections and cases from a JSON file")
     add_review.add_argument("--preview", action="store_true", help="Show discovered tools without registering")
+    profiles = sub(commands, "profiles", "Host profile registry administration").add_subparsers(
+        dest="operation", required=True
+    )
+    migrate = sub(profiles, "migrate", "Copy a profile registry to a new TOML file")
+    migrate.add_argument("source", help="Existing JSON or TOML profile registry")
+    migrate.add_argument("destination", help="New TOML file; must not already exist")
     workspace = sub(
         commands, "workspace", "Execution history administration"
     ).add_subparsers(dest="operation", required=True)
@@ -499,12 +505,11 @@ def local_service(workspace=None, *, development=False):
     from .storage import Storage
 
     try:
-        from .profile_store import ProfileStore, development_profile_path, read_profiles
+        from .profile_store import ProfileStore, configured_profile_path, read_profiles
 
-        profile_path = os.environ.get("ORCHEO_PROFILES")
-        if not profile_path and development:
-            profile_path = development_profile_path()
-        profiles = ProfileStore(profile_path, read_profiles(profile_path)) if profile_path else {}
+        profile_path = configured_profile_path(development=development)
+        profiles = (ProfileStore(profile_path, read_profiles(profile_path))
+                    if profile_path is not None else {})
         storage = Storage(
             os.environ["ORCHEO_DSN"],
             workspace or os.environ.get("ORCHEO_WORKSPACE", "default"),
@@ -616,9 +621,9 @@ def command(args):
             from .mcp import (StdioSession, build_digest, discovery_identity, fingerprint, launch, PROTOCOL,
                               verify_production_tools)
 
-            profile = load_config(os.environ["ORCHEO_PROFILES"])["profiles"][
-                args.profile
-            ]
+            from .profile_store import read_profiles, require_profile_path
+
+            profile = read_profiles(require_profile_path(development=args.development))[args.profile]
             build = build_digest(profile)
             command, env = launch(
                 profile,
@@ -711,10 +716,16 @@ def command(args):
             [],
             0,
         )
+    if name == "profiles":
+        from .profile_store import migrate_profiles
+
+        migrate_profiles(args.source, args.destination)
+        return {"destination": args.destination}, [], 0
     if name == "build-digest":
         from .mcp import build_digest
+        from .profile_store import read_profiles, require_profile_path
 
-        profiles = load_config(os.environ["ORCHEO_PROFILES"])["profiles"]
+        profiles = read_profiles(require_profile_path())
         return {"build": build_digest(profiles[args.profile])}, [], 0
     if name == "browser":
         from .bundled import install

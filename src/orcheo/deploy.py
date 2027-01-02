@@ -20,17 +20,17 @@ import sys
 import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from .core import Diagnostic, envelope
+from .core import Diagnostic, envelope, parse_json
 from .defaults import DEFAULT_API_PORT
 from .public_url import prompt_public_url, public_origin
-from .profile_store import profiles_toml, read_profiles
+from .profile_store import SYSTEM_PROFILE_PATH, read_profiles, registry_toml
 from .smtp_setup import prompt_admin_email, prompt_smtp
 
 
 RELEASES = Path("/opt")
 ROOT = Path("/opt/orcheo")
 CONFIG = Path("/etc/orcheo/default.env")
-PROFILES = Path("/etc/orcheo/profiles.toml")
+PROFILES = SYSTEM_PROFILE_PATH
 SETTINGS = Path("/etc/orcheo/deploy.json")
 ENTRY = Path("/usr/local/bin/orcheo-deploy")
 CLI_ENTRY = Path("/usr/local/bin/orcheo")
@@ -780,8 +780,8 @@ def initialize_profiles(group, marker=None):
         if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             failed("unsafe-profile-registry")
         try:
-            contents = profiles_toml(read_profiles(legacy))
-        except Diagnostic:
+            contents = registry_toml(parse_json(legacy.read_bytes()))
+        except (Diagnostic, OSError, ValueError, UnicodeError):
             failed("invalid-profile-registry")
     if marker and not migrated:
         contents = "# " + marker + "\n" + contents

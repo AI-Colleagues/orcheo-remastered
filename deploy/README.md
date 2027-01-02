@@ -157,6 +157,9 @@ Development profiles use the normal `command`, artifact digests and tool
 contracts. They do not need `synthetic = true`. Commands must use paths
 available on the host, since sandbox mounts such as `/exports` are absent.
 For discovery on macOS, use `orcheo servers discover PROFILE --development`.
+This selects the checkout registry before the system registry; an explicit
+`ORCHEO_PROFILES` path still takes precedence. Doctor checks the explicit path
+or the system registry, so set `ORCHEO_PROFILES` to check a development registry.
 Custom profile contract tests require a disposable `offlineTestCommand` or
 `testCommand` in development. These commands run without a sandbox, so point
 them at disposable resources. The launcher retains build checks, tool
@@ -182,7 +185,9 @@ The installer creates the state directory on the system disk by default.
 Provision the trusted bootstrap before installing or adopting an installation.
 It also creates `/etc/orcheo/profiles.toml` and sets `ORCHEO_PROFILES` in the
 service environment for local servers. Existing installations retain their
-configured registry. The managed `uv` executable is at
+configured registry, including an explicit JSON path. Host CLI discovery
+prefers `/etc/orcheo/profiles.toml` and falls back to
+`/etc/orcheo/profiles.json` when the TOML file is absent. The managed `uv` executable is at
 `/opt/orcheo-tools/uv/bin/uv`.
 
 Before starting, confirm:
@@ -1023,6 +1028,9 @@ On the service host, load the workspace environment and use a token with
 orcheo servers add myserver -- /opt/myserver/bin/server
 ```
 
+If the registry permission check fails, run as a host administrator with write
+access to the registry directory and its `.lock` file.
+
 For a managed installation, the CLI is at `/usr/local/bin/orcheo`, linked to
 `/opt/orcheo/.venv/bin/orcheo`. A root shell can load the protected
 environment and run registration with the configured profile file
@@ -1040,6 +1048,35 @@ profile registry automatically. For an older installation without a registry,
 create a root-owned file readable by `orcheo`, set `ORCHEO_PROFILES` in the
 service environment and restart the API, worker and Beat after pausing and
 draining the workspace. Preserve any existing profiles.
+
+### Migrate a profile registry to TOML
+
+An explicit `ORCHEO_PROFILES` path remains authoritative, including for JSON.
+To migrate, pause execution and drain active runs. As a host administrator,
+create a new private copy at a destination that does not exist:
+
+```sh
+sudo orcheo profiles migrate /etc/orcheo/profiles.json /etc/orcheo/profiles.toml
+sudo chown root:orcheo /etc/orcheo/profiles.toml
+sudo chmod 0640 /etc/orcheo/profiles.toml
+```
+
+The command leaves the source intact and refuses to replace an existing file.
+TOML sources are copied verbatim, including empty and comment-only registries.
+Each named profile must be a table. Invalid entries are rejected before a copy
+is created.
+Registration requires separate
+`[profiles.NAME]` tables; convert inline `profiles = {...}` layouts to separate
+tables before adding profiles. Unsupported layouts are rejected before any
+server installation or discovery.
+If the destination exists, review both registries and choose a new destination
+instead. Conversion fails without publishing a copy if a value cannot be
+represented in TOML. Review the copy and set `ORCHEO_PROFILES` to its path in
+the service configuration. Restart the API, worker and Beat, run the runtime
+and doctor checks, then resume execution. Keep the original until the checks
+pass. For a custom path, use the same path in the service configuration and
+ensure the service account can read it. Registration also requires host write
+access to the file and its parent directory.
 
 For a production source checkout, pass the directory after `--` instead.
 Run as root with the workspace environment loaded. The command copies the
@@ -1096,7 +1133,14 @@ checkout's `.env` for API settings when `ORCHEO_PROFILES` is unset.
 For a local development checkout, `servers add` automatically uses development
 discovery when the registry and `.env` are present and the API is on loopback.
 This runs the server on the host without Linux confinement. Production uses
-the configured service profile file and confined discovery.
+the configured service profile file and confined discovery. If `ORCHEO_URL` or
+`ORCHEO_DSN` is already set, the CLI does not select a checkout registry;
+set `ORCHEO_PROFILES` to the service's registry if it is not the system default.
+For `servers discover --development`, the current directory's registry takes
+priority over the module checkout's registry and the system registry. An
+explicit `ORCHEO_PROFILES` path takes priority over all discovery. If doctor
+reports an access failure, check read permissions on the registry and its parent
+directories as the service account.
 
 ### Remove a local server
 
@@ -1118,7 +1162,10 @@ a workspace. Review affected revisions and triggers at the prompt. For
 unattended removal, supply `--yes` and the preview's `--accept-impact` digest
 when revisions are affected.
 
-The command removes the workspace connection and its host profile. If other
+The command removes the workspace connection and its host profile.
+The command prepares the replacement registry and preserves its ownership before
+removing the connection. If preparation fails, run as a host administrator with write access
+to the registry directory and its `.lock` file, then retry. If other
 connections use the profile, remove them first with `--keep-profile`, then
 remove the final connection without it. Restart the API, worker and scheduler
 after deleting the profile to clear cached profiles. The source checkout,

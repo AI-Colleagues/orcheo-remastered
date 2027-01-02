@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
@@ -25,12 +26,13 @@ from .core import Diagnostic, parse_json
 from .deploy import UV as MANAGED_UV, mark_managed_server, seal_release
 from .mcp import (StdioSession, build_digest, discovery_identity, fingerprint, launch,
                   verify_production_tools)
-from .profile_store import read_profiles, toml_value
+from .profile_store import configured_profile_path, existing_profile_path, read_profiles, toml_value
 from .schemas import first_error
 
 
 SYSTEM_NETWORK_MOUNTS = ("/etc/resolv.conf", "/etc/ssl/certs")
 MANAGED_SERVERS = Path("/opt/orcheo-servers")
+PROFILE_WRITE_HINT = "Run as a host administrator with write access to ORCHEO_PROFILES and its directory"
 
 
 def fail(reason, **details):
@@ -505,24 +507,58 @@ def make_schema_manifest(package, tools):
     return manifest
 
 
-def save_profile(path, name, profile):
-    # Serialize writers using a separate lock so the file can be replaced atomically.
-    with open(str(path) + ".lock", "a", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        profiles = read_profiles(path)
-        if name in profiles:
-            fail("Profile already exists")
-        original = path.read_bytes()
-        if path.suffix == ".toml":
+@contextmanager
+def profile_lock(path):
+    """Report host permission failures before exposing a generic I/O error."""
+    try:
+        with open(str(path) + ".lock", "a", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+    except PermissionError:
+        fail(PROFILE_WRITE_HINT)
+
+
+def check_profile_write_access(path):
+    """Check both the writer lock and directory before registration starts."""
+    with profile_lock(path):
+        # An existing writable lock does not imply the directory is writable.
+        with tempfile.TemporaryFile(dir=path.parent):
+            pass
+
+
+def profile_addition(original, path, name, profile):
+    """Prepare and verify an edit without changing the original registry."""
+    if path.suffix == ".toml":
+        try:
+            config = tomllib.loads(original.decode())
+            if not config:
+                config["profiles"] = {}
+            if name in config["profiles"]:
+                fail("Profile already exists")
+            config["profiles"][name] = profile
             addition = "\n[profiles." + toml_value(name) + "]\n"
             addition += "".join(toml_value(k) + " = " + toml_value(v) + "\n"
                                 for k, v in profile.items())
             data = original + addition.encode()
-            tomllib.loads(data.decode())
-        else:
-            config = parse_json(original)
-            config.setdefault("profiles", {})[name] = profile
-            data = json.dumps(config, indent=2, ensure_ascii=False).encode() + b"\n"
+            if tomllib.loads(data.decode()) != config:
+                raise ValueError
+            return data
+        except (ValueError, KeyError, TypeError, UnicodeError):
+            fail("Cannot safely extend this TOML layout; use separate [profiles.NAME] tables")
+    if path.suffix != ".json":
+        fail("Use a JSON or TOML profile registry")
+    config = parse_json(original)
+    if name in config["profiles"]:
+        fail("Profile already exists")
+    config["profiles"][name] = profile
+    return json.dumps(config, indent=2, ensure_ascii=False).encode() + b"\n"
+
+
+def save_profile(path, name, profile):
+    # Serialize writers using a separate lock so the file can be replaced atomically.
+    with profile_lock(path):
+        read_profiles(path)
+        data = profile_addition(path.read_bytes(), path, name, profile)
         stat = path.stat()
         temporary = None
         try:
@@ -544,8 +580,7 @@ def save_profile(path, name, profile):
 
 def replace_profile(path, name, previous, profile):
     """Replace a reviewed host profile while retaining its previous definition."""
-    with open(str(path) + ".lock", "a", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with profile_lock(path):
         if read_profiles(path).get(name) != previous:
             fail("The host profile changed during review")
         original = path.read_bytes()
@@ -573,7 +608,7 @@ def replace_profile(path, name, previous, profile):
 def development_host_directory():
     """Find a checkout with a development registry and environment file."""
     for root in (Path.cwd(), Path(__file__).resolve().parents[2]):
-        if (root / ".orcheo-dev" / "profiles.toml").is_file() and (root / ".env").is_file():
+        if existing_profile_path(root / ".orcheo-dev") and (root / ".env").is_file():
             return root
     return None
 
@@ -588,9 +623,11 @@ def configure_add_environment(args):
     root = None
     if not any(os.environ.get(key) for key in ("ORCHEO_DSN", "ORCHEO_PROFILES", "ORCHEO_URL")):
         root = development_host_directory()
-    configure_registration_environment()
+    configure_registration_environment(root)
     if (root and os.environ.get("ORCHEO_PROFILES")
-            and Path(os.environ["ORCHEO_PROFILES"]).resolve() == (root / ".orcheo-dev" / "profiles.toml").resolve()
+            and Path(os.environ["ORCHEO_PROFILES"]).resolve() in {
+                (root / ".orcheo-dev" / name).resolve() for name in ("profiles.toml", "profiles.json")
+            }
             and urlsplit(api_url()).hostname in ("localhost", "127.0.0.1", "::1")):
         args.development = True
 
@@ -627,11 +664,11 @@ def load_host_environment(args):
             fail("Cannot read host environment file")
     if not os.environ.get("ORCHEO_PROFILES"):
         if root:
-            os.environ["ORCHEO_PROFILES"] = str(root / ".orcheo-dev" / "profiles.toml")
+            os.environ["ORCHEO_PROFILES"] = existing_profile_path(root / ".orcheo-dev")
         else:
-            production = Path("/etc/orcheo/profiles.toml")
-            if production.is_file():
-                os.environ["ORCHEO_PROFILES"] = str(production)
+            production = configured_profile_path()
+            if production:
+                os.environ["ORCHEO_PROFILES"] = production
 
 
 def without_profile(path, name):
@@ -658,7 +695,10 @@ def without_profile(path, name):
     data = "".join(kept).encode()
     try:
         parsed = tomllib.loads(data.decode())
-        parsed.setdefault("profiles", {})
+        if "profiles" not in parsed:
+            # Keep the registry readable when the last profile was its only table.
+            data += b"\n[profiles]\n"
+            parsed = tomllib.loads(data.decode())
         if parsed != config:
             fail("Cannot safely edit this TOML layout; use --keep-profile and edit it on the host")
     except ValueError:
@@ -666,7 +706,9 @@ def without_profile(path, name):
     return data
 
 
-def replace_profile_file(path, data):
+@contextmanager
+def prepared_profile_file(path, data):
+    """Prepare an atomic replacement, including ownership, before any mutation."""
     stat = path.stat()
     temporary = None
     try:
@@ -679,11 +721,23 @@ def replace_profile_file(path, data):
             out.write(data)
             out.flush()
             os.fsync(out.fileno())
-        os.replace(temporary, path)
-        temporary = None
+        yield temporary
     finally:
         if temporary:
-            os.unlink(temporary)
+            failed = sys.exc_info()[0] is not None
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                # Preserve the original failure, especially an incomplete removal.
+                if not failed:
+                    raise
+
+
+def replace_profile_file(path, data):
+    with prepared_profile_file(path, data) as temporary:
+        os.replace(temporary, path)
 
 
 def remove_server(args):
@@ -704,8 +758,7 @@ def remove_server(args):
     service = local_service(workspace, development=args.development)
     # The registry lock coordinates with servers add. Workspace API requests
     # cannot invoke the host-only removal path.
-    with open(str(path) + ".lock", "a", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with profile_lock(path):
         if args.name not in read_profiles(path):
             fail("Host profile does not exist")
         with service.storage.connect() as conn:
@@ -739,23 +792,27 @@ def remove_server(args):
             sys.stderr.write(json.dumps(result, indent=2) + "\n")
             if not sys.stdin.isatty() or ask("Remove this local server? [y/N]:").lower() != "y":
                 raise Diagnostic("REGISTRATION_CANCELLED", exit_code=1)
-        if connection:
-            service.remotes.remove(token, connection, accept=preview["impactDigest"], host_local=True)
-        if data is not None:
-            try:
-                # Check again after removal in case another workspace registered it.
-                with service.storage.connect() as conn:
-                    used = conn.execute(
-                        "SELECT 1 FROM connections WHERE record->>'profile'=%s "
-                        "AND NOT COALESCE((record->>'removed')::boolean,false) LIMIT 1", (args.name,)
-                    ).fetchone()
-                if used:
-                    fail("Profile is still in use")
-                replace_profile_file(path, data)
-            except (OSError, Diagnostic):
-                raise Diagnostic("SERVER_REGISTRATION_INCOMPLETE", exit_code=3,
-                                 stage="remove profile", profile=args.name,
-                                 profileFile=str(path)) from None
+        # A writable lock does not establish that the directory allows replacement,
+        # or that the replacement can retain the original file's ownership.
+        with (prepared_profile_file(path, data) if data is not None else nullcontext()) as temporary:
+            if connection:
+                service.remotes.remove(token, connection, accept=preview["impactDigest"], host_local=True)
+            if data is not None:
+                try:
+                    # Check again after removal in case another workspace registered it.
+                    with service.storage.connect() as conn:
+                        used = conn.execute(
+                            "SELECT 1 FROM connections WHERE record->>'profile'=%s "
+                            "AND NOT COALESCE((record->>'removed')::boolean,false) LIMIT 1", (args.name,)
+                        ).fetchone()
+                    if used:
+                        fail("Profile is still in use")
+                    os.replace(temporary, path)
+                except (OSError, Diagnostic) as exc:
+                    hint = {"hint": PROFILE_WRITE_HINT} if isinstance(exc, PermissionError) else {}
+                    raise Diagnostic("SERVER_REGISTRATION_INCOMPLETE", exit_code=3,
+                                     stage="remove profile", profile=args.name,
+                                     profileFile=str(path), **hint) from None
         return {**result, "removed": True, "restartServices": data is not None}
 
 
@@ -853,6 +910,14 @@ def register_server(args, api):
         fail("Profile already exists")
     if args.replace and previous is None:
         fail("No existing profile to replace")
+    # Check the registry layout before installing or launching any server. The
+    # actual edit is checked again under the writer lock when it is committed.
+    if args.replace:
+        without_profile(path, args.name)
+    else:
+        profile_addition(path.read_bytes(), path, args.name, {})
+    if not getattr(args, "preview", False):
+        check_profile_write_access(path)
     status = api("GET", "/workspace")
     if "administer" not in status["permissions"] or not status["verified"]:
         raise Diagnostic("ACCESS_DENIED", exit_code=3)
@@ -1011,9 +1076,14 @@ def register_server(args, api):
             stage = "resume"
             api("POST", "/workspace/resume", {})
     except (Diagnostic, OSError, ValueError) as exc:
+        if isinstance(exc, PermissionError) and recovery is None:
+            fail(PROFILE_WRITE_HINT)
         code = exc.data["code"] if isinstance(exc, Diagnostic) else "INVALID_CONFIG"
+        permission_hint = (PROFILE_WRITE_HINT if isinstance(exc, PermissionError) or
+                           isinstance(exc, Diagnostic) and exc.data.get("reason") == PROFILE_WRITE_HINT else None)
         raise Diagnostic("SERVER_REGISTRATION_INCOMPLETE", exit_code=3, stage=stage,
                          cause=code, profile=args.name, profileFile=str(path),
+                         **({"hint": permission_hint} if permission_hint else {}),
                          recoveryDirectory=str(recovery) if recovery else None,
                          connectionId=connection_id, workspaceMayBePaused=bool(status["paused"] or paused_here),
                          workerMayBeStopped=worker_stopped, workerUnit=unit) from None

@@ -1768,7 +1768,24 @@ The installer initializes the workspace and installs the systemd units.
 Before staging a release, a new installation checks Bubblewrap as the service
 account. A failed check reports the host policy issue for the operator to fix.
 New installations create a protected TOML profile registry and set
-`ORCHEO_PROFILES` in the service environment. Existing configured registries
+`ORCHEO_PROFILES` to `/etc/orcheo/profiles.toml` in the service environment.
+Host CLI discovery uses the same canonical path, falling back to
+`/etc/orcheo/profiles.json` only when the TOML file is absent.
+The API, worker and Beat use the same discovery when no development registry
+is selected. `ORCHEO_PROFILES` always wins, including when it names a JSON file or a
+missing file. Both formats remain readable and writable for host registration.
+TOML registration requires separate profile tables; layouts that cannot be
+extended safely are rejected before installation or discovery. A configured
+service URL or host environment prevents implicit checkout registry selection.
+Doctor uses the same system registry discovery. Server discovery with
+`--development` selects the current directory's checkout registry, then the
+module checkout's registry, before the system registry. Doctor preserves
+registry access hints when reporting an inaccessible file or directory.
+`orcheo profiles migrate SOURCE DESTINATION` creates a new private TOML copy
+without changing the source or replacing an existing destination. Conversion
+preserves additional top-level settings and refuses values TOML cannot represent.
+Operators must set service ownership and permissions and explicitly switch the
+service configuration after reviewing the copy. Existing configured registries
 are preserved. A legacy JSON registry can be read explicitly, and initialization
 copies its profiles into TOML when no TOML registry exists.
 The installed helper snapshot includes its standard library modules. A trusted
@@ -3643,7 +3660,11 @@ even after profile removal; changed contracts require a new package name.
 Services must restart to load the profile before the existing server approval
 process tests the new build. Host writes to history state preserve ownership
 by the state directory's owner, so root administration leaves files usable by
-the service account. An empty profile registry is valid.
+the service account. An empty profile registry is valid. Migration copies
+empty and comment-only TOML registries verbatim, as it does populated TOML
+registries. Nonempty registries must contain a profiles table, and each named
+profile must itself be a table. The shared reader and migration reject invalid
+entries before returning profiles or creating a destination.
 The profile registry is generated on the host. Workspace administrators
 bind secret IDs after registration, and execution requires all required
 bindings. Without a reviewed offline fixture, registration verifies schemas
@@ -3657,10 +3678,18 @@ command for copying. It never launches host commands through the API.
 With no explicit host configuration, a checkout with the development registry
 and `.env` selects development discovery for a loopback API. The CLI warns
 that discovery runs without Linux confinement. Other configurations retain
-confined discovery by default.
+confined discovery by default and select the system registry unless
+`ORCHEO_PROFILES` is explicitly set.
 Running services load new profile names from the trusted host file on first
 use and retain their startup or first use snapshot for existing names until
 restart. Registration preserves recovery files beside the profile file.
+Before registration, the host command checks write access to the registry
+directory and writer lock. Permission failures identify the required host access.
+Removal prepares the replacement registry under the writer lock before removing
+a connection when the host profile will also be deleted. This checks directory
+access and preservation of file ownership and mode. A preparation failure leaves
+the connection and profile intact. A later permission failure reports the
+required host access with the incomplete removal diagnostic.
 The host command pauses dispatch, waits for running jobs, and stops the
 workspace's systemd worker when active so the runtime check can acquire the
 execution slot. It starts the worker after a successful check and resumes

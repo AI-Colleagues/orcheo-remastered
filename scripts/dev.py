@@ -1,7 +1,6 @@
 """Run Orcheo services with source watching for local development."""
 
 import argparse
-import json
 import os
 from pathlib import Path
 import re
@@ -104,9 +103,13 @@ def configure_profiles(settings):
     if not path.exists() and legacy.is_symlink():
         raise ValueError("The legacy development profile store must not be a symbolic link.")
     if not path.exists() and legacy.is_file():
-        from orcheo.profile_store import profiles_toml
+        from orcheo.core import Diagnostic
+        from orcheo.profile_store import migrate_profiles
 
-        contents = profiles_toml(json.loads(legacy.read_text())["profiles"])
+        try:
+            migrate_profiles(legacy, path)
+        except Diagnostic:
+            raise ValueError("Could not safely migrate the development profile registry.") from None
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     except FileExistsError:

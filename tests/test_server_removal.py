@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from orcheo.core import Diagnostic
+from orcheo.profile_store import read_profiles
 from orcheo.server_registration import configure_add_environment, load_host_environment, without_profile
 
 
@@ -27,6 +28,15 @@ def test_remove_toml_profile_with_nested_tables(tmp_path):
     edited = without_profile(path, "one").decode()
     assert "# Host profiles" in edited
     assert tomllib.loads(edited) == {"profiles": {"two": {"command": ["two"]}}}
+
+
+def test_remove_last_toml_profile_preserves_top_level_settings(tmp_path):
+    path = tmp_path / "profiles.toml"
+    path.write_text('# Host settings\nsetting = "kept"\n[profiles.one]\ncommand = ["one"]\n')
+    path.write_bytes(without_profile(path, "one"))
+    assert "# Host settings" in path.read_text()
+    assert tomllib.loads(path.read_text()) == {"setting": "kept", "profiles": {}}
+    assert read_profiles(path) == {}
 
 
 def test_refuse_unsafe_toml_edit(tmp_path):
@@ -84,7 +94,8 @@ def test_add_selects_development_only_for_local_checkout(tmp_path, monkeypatch, 
         monkeypatch.delenv(key)
     monkeypatch.setattr("orcheo.server_registration.development_host_directory", lambda: tmp_path)
 
-    def configure():
+    def configure(root):
+        assert root == tmp_path
         monkeypatch.setenv("ORCHEO_PROFILES", str(tmp_path / ".orcheo-dev" / "profiles.toml"))
         monkeypatch.setenv("ORCHEO_URL", url)
 
@@ -98,7 +109,7 @@ def test_add_keeps_explicit_host_confined(monkeypatch):
     monkeypatch.setenv("ORCHEO_PROFILES", "/etc/orcheo/profiles.toml")
     monkeypatch.setattr("orcheo.server_registration.development_host_directory",
                         lambda: pytest.fail("Unexpected development lookup"))
-    monkeypatch.setattr("orcheo.profile_store.configure_registration_environment", lambda: None)
+    monkeypatch.setattr("orcheo.profile_store.configure_registration_environment", lambda root: None)
     args = SimpleNamespace(development=False)
     configure_add_environment(args)
     assert not args.development

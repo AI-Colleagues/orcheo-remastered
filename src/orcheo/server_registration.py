@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 import tomllib
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
@@ -520,14 +520,9 @@ def profile_lock(path):
 def check_profile_write_access(path):
     """Check both the writer lock and directory before registration starts."""
     with profile_lock(path):
-        check_profile_directory_write_access(path)
-
-
-def check_profile_directory_write_access(path):
-    """Probe the directory used for atomic registry replacement under the lock."""
-    # An existing writable lock does not imply the directory is writable.
-    with tempfile.TemporaryFile(dir=path.parent):
-        pass
+        # An existing writable lock does not imply the directory is writable.
+        with tempfile.TemporaryFile(dir=path.parent):
+            pass
 
 
 def profile_addition(original, path, name, profile):
@@ -710,7 +705,9 @@ def without_profile(path, name):
     return data
 
 
-def replace_profile_file(path, data):
+@contextmanager
+def prepared_profile_file(path, data):
+    """Prepare an atomic replacement, including ownership, before any mutation."""
     stat = path.stat()
     temporary = None
     try:
@@ -723,11 +720,23 @@ def replace_profile_file(path, data):
             out.write(data)
             out.flush()
             os.fsync(out.fileno())
-        os.replace(temporary, path)
-        temporary = None
+        yield temporary
     finally:
         if temporary:
-            os.unlink(temporary)
+            failed = sys.exc_info()[0] is not None
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                # Preserve the original failure, especially an incomplete removal.
+                if not failed:
+                    raise
+
+
+def replace_profile_file(path, data):
+    with prepared_profile_file(path, data) as temporary:
+        os.replace(temporary, path)
 
 
 def remove_server(args):
@@ -775,10 +784,6 @@ def remove_server(args):
                   "removeProfile": not args.keep_profile, **preview}
         if args.dry_run:
             return result
-        if data is not None:
-            # The lock can be writable even when atomic replacement cannot
-            # create a temporary file. Fail before removing the connection.
-            check_profile_directory_write_access(path)
         if preview.get("blocked") and args.accept_impact != preview["impactDigest"]:
             if args.yes or not sys.stdin.isatty():
                 raise Diagnostic("IMPACT_ACCEPTANCE_REQUIRED", exit_code=3, **preview)
@@ -786,23 +791,27 @@ def remove_server(args):
             sys.stderr.write(json.dumps(result, indent=2) + "\n")
             if not sys.stdin.isatty() or ask("Remove this local server? [y/N]:").lower() != "y":
                 raise Diagnostic("REGISTRATION_CANCELLED", exit_code=1)
-        if connection:
-            service.remotes.remove(token, connection, accept=preview["impactDigest"], host_local=True)
-        if data is not None:
-            try:
-                # Check again after removal in case another workspace registered it.
-                with service.storage.connect() as conn:
-                    used = conn.execute(
-                        "SELECT 1 FROM connections WHERE record->>'profile'=%s "
-                        "AND NOT COALESCE((record->>'removed')::boolean,false) LIMIT 1", (args.name,)
-                    ).fetchone()
-                if used:
-                    fail("Profile is still in use")
-                replace_profile_file(path, data)
-            except (OSError, Diagnostic):
-                raise Diagnostic("SERVER_REGISTRATION_INCOMPLETE", exit_code=3,
-                                 stage="remove profile", profile=args.name,
-                                 profileFile=str(path)) from None
+        # A writable lock does not establish that the directory allows replacement,
+        # or that the replacement can retain the original file's ownership.
+        with (prepared_profile_file(path, data) if data is not None else nullcontext()) as temporary:
+            if connection:
+                service.remotes.remove(token, connection, accept=preview["impactDigest"], host_local=True)
+            if data is not None:
+                try:
+                    # Check again after removal in case another workspace registered it.
+                    with service.storage.connect() as conn:
+                        used = conn.execute(
+                            "SELECT 1 FROM connections WHERE record->>'profile'=%s "
+                            "AND NOT COALESCE((record->>'removed')::boolean,false) LIMIT 1", (args.name,)
+                        ).fetchone()
+                    if used:
+                        fail("Profile is still in use")
+                    os.replace(temporary, path)
+                except (OSError, Diagnostic) as exc:
+                    hint = {"hint": PROFILE_WRITE_HINT} if isinstance(exc, PermissionError) else {}
+                    raise Diagnostic("SERVER_REGISTRATION_INCOMPLETE", exit_code=3,
+                                     stage="remove profile", profile=args.name,
+                                     profileFile=str(path), **hint) from None
         return {**result, "removed": True, "restartServices": data is not None}
 
 

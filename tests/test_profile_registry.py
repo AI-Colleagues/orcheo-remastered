@@ -383,7 +383,8 @@ def test_add_rejects_unwritable_registry_directory_before_side_effects(tmp_path,
     assert sorted(p.name for p in tmp_path.iterdir()) == ["profiles.toml", "profiles.toml.lock"]
 
 
-def test_remove_rejects_unwritable_registry_directory_before_removing_connection(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", ["directory", "ownership", "replace", None])
+def test_remove_prepares_registry_before_removing_connection(tmp_path, monkeypatch, failure):
     from unittest.mock import MagicMock
 
     registry = tmp_path / "profiles.toml"
@@ -395,21 +396,46 @@ def test_remove_rejects_unwritable_registry_directory_before_removing_connection
     service = MagicMock()
     connection = service.storage.connect.return_value.__enter__.return_value
     connection.execute.return_value.fetchall.return_value = [{"workspace_id": "demo", "id": "conn_one"}]
+    connection.execute.return_value.fetchone.return_value = None
     service.remotes.remove.return_value = {"impactDigest": "synthetic"}
     monkeypatch.setattr(cli, "local_service", lambda *a, **kw: service)
 
     def denied(*args, **kwargs):
         raise PermissionError
 
-    monkeypatch.setattr(server_registration.tempfile, "TemporaryFile", denied)
+    if failure == "directory":
+        monkeypatch.setattr(server_registration.tempfile, "NamedTemporaryFile", denied)
+    elif failure == "ownership":
+        original_fstat = os.fstat
+
+        def different_owner(fd):
+            info = original_fstat(fd)
+            fields = list(info)
+            fields[4] += 1
+            return os.stat_result(fields)
+
+        monkeypatch.setattr(server_registration.os, "fstat", different_owner)
+        monkeypatch.setattr(server_registration.os, "fchown", denied)
+    elif failure == "replace":
+        monkeypatch.setattr(server_registration.os, "replace", denied)
     args = SimpleNamespace(name="sample", workspace="demo", connection_id=None,
                            keep_profile=False, development=True, dry_run=False,
                            yes=True, accept_impact=None)
-    with pytest.raises(Diagnostic, match="SERVER_REGISTRATION_INVALID") as exc:
+    if failure is None:
+        result = server_registration.remove_server(args)
+        assert result["removed"] and result["restartServices"]
+        assert profile_store.read_profiles(registry) == {}
+        assert service.remotes.remove.call_count == 2
+        return
+    code = "SERVER_REGISTRATION_INCOMPLETE" if failure == "replace" else "SERVER_REGISTRATION_INVALID"
+    with pytest.raises(Diagnostic, match=code) as exc:
         server_registration.remove_server(args)
-    assert "write access to ORCHEO_PROFILES and its directory" in exc.value.data["reason"]
-    service.remotes.remove.assert_called_once_with("synthetic-token", "conn_one", dry_run=True, host_local=True)
+    detail = "hint" if failure == "replace" else "reason"
+    assert "write access to ORCHEO_PROFILES and its directory" in exc.value.data[detail]
+    assert service.remotes.remove.call_count == (2 if failure == "replace" else 1)
+    service.remotes.remove.assert_any_call("synthetic-token", "conn_one", dry_run=True, host_local=True)
     assert registry.read_text() == original
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["profiles.toml", "profiles.toml.lock"]
 
 
 def test_add_reports_recovery_directory_permission_failure(tmp_path, monkeypatch):

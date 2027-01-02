@@ -3583,9 +3583,11 @@ use and retain their startup or first use snapshot for existing names until
 restart. Registration preserves recovery files beside the profile file.
 Before registration, the host command checks write access to the registry
 directory and writer lock. Permission failures identify the required host access.
-Removal checks the registry directory under the writer lock before removing a
-connection when the host profile will also be deleted. A failed check leaves
-the connection and profile intact.
+Removal prepares the replacement registry under the writer lock before removing
+a connection when the host profile will also be deleted. This checks directory
+access and preservation of file ownership and mode. A preparation failure leaves
+the connection and profile intact. A later permission failure reports the
+required host access with the incomplete removal diagnostic.
 The host command pauses dispatch, waits for running jobs, and stops the
 workspace's systemd worker when active so the runtime check can acquire the
 execution slot. It starts the worker after a successful check and resumes

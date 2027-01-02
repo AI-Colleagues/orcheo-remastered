@@ -1030,8 +1030,8 @@ unattended removal, supply `--yes` and the preview's `--accept-impact` digest
 when revisions are affected.
 
 The command removes the workspace connection and its host profile.
-The command checks write access to the registry directory before removing the
-connection. If that check fails, run as a host administrator with write access
+The command prepares the replacement registry and preserves its ownership before
+removing the connection. If preparation fails, run as a host administrator with write access
 to the registry directory and its `.lock` file, then retry. If other
 connections use the profile, remove them first with `--keep-profile`, then
 remove the final connection without it. Restart the API, worker and scheduler

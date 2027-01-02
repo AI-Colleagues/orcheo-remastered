@@ -1663,7 +1663,11 @@ the API, worker and Beat before removing verified managed files. A root-only
 journal outside the configuration directory records resource identities and
 the removal phase; repeating the command with confirmation resumes an
 interrupted removal. Resuming the removal phase stops and disables the services
-again and verifies their state. Changed paths and mounts block removal for
+again and verifies their state. Before each stop, the helper rechecks the
+effective systemd policy for the units being stopped, including drop-ins,
+instance overrides and pending reloads. A missing template with a running
+instance blocks automatic removal; an inactive missing template needs no stop.
+Changed paths and mounts block removal for
 inspection. File change times protect configuration against edits in place
 without reading its contents. The supported legacy helper link is removed
 without deleting its checkout.

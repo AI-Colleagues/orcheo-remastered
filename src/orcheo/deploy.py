@@ -843,9 +843,9 @@ def custom_unit(unit, paths):
                     "overrides only after reviewing their hardening settings, then daemon-reload.")
 
 
-def check_units(release=None):
+def check_units(release=None, *, units=UNITS):
     paths = None
-    for unit in UNITS:
+    for unit in units:
         name = f"orcheo-{unit}@.service"
         target = UNIT_DIR / name
         if release is not None:
@@ -1216,7 +1216,7 @@ def stop_uninstall_units(plan):
     """Stop again on resume: an operator may have restarted services."""
     templates = {Path(item["path"]).name: Path(item["path"])
                  for item in plan["resources"] if item["kind"] == "unit"}
-    present, loaded, selected = [], [], []
+    present, stopping, selected = [], [], []
     for unit in UNITS:
         if f"orcheo-{unit}@.service" not in templates:
             continue
@@ -1224,14 +1224,19 @@ def stop_uninstall_units(plan):
         name = f"orcheo-{unit}@default"
         if templates[f"orcheo-{unit}@.service"].exists():
             present.append(name)
+            stopping.append(unit)
             continue
-        # A previously removed template may still have a running instance.
+        # A removed template can remain cached by systemd. An inactive
+        # instance needs no stop; an active one has no file to verify.
         values = uninstall_unit_state(unit)
         if values["ActiveState"] != "inactive":
-            loaded.append(name)
-    if present or loaded:
-        systemctl("stop", *present, *loaded)
+            custom_unit(unit, [str(templates[f"orcheo-{unit}@.service"])])
     if present:
+        # A journal records file identity, not the manager's effective policy.
+        # Recheck on every stop, including resume: drop-ins or instance units
+        # can change independently of the managed template.
+        check_units(units=stopping)
+        systemctl("stop", *present)
         systemctl("disable", *present)
     for unit in selected:
         values = uninstall_unit_state(unit)

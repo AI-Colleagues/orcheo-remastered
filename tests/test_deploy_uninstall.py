@@ -109,6 +109,74 @@ def test_resume_checks_unit_before_stopping_it(tmp_path, monkeypatch):
     assert resource.exists() and not calls
 
 
+@pytest.mark.parametrize("phase", ["new", "stopping", "removing"])
+@pytest.mark.parametrize("override", [
+    {"DropInPaths": "/etc/systemd/system/orcheo-api@default.service.d/override.conf"},
+    {"FragmentPath": "/etc/systemd/system/orcheo-api@default.service"},
+    {"NeedDaemonReload": "yes"},
+])
+def test_stop_rechecks_effective_policy(tmp_path, monkeypatch, phase, override):
+    from pathlib import Path
+
+    check_units = deploy.check_units
+    resource, calls = setup_removal(tmp_path, monkeypatch)
+    unit = tmp_path / "orcheo-api@.service"
+    unit.write_bytes((Path(__file__).resolve().parents[1] / "deploy" / unit.name).read_bytes())
+    plan = deploy.uninstall_plan(None)
+    plan["resources"][1]["ctimeNs"] = unit.stat().st_ctime_ns
+    monkeypatch.setattr(deploy, "UNIT_DIR", tmp_path)
+    monkeypatch.setattr(deploy, "check_units", check_units)
+    effective = {"LoadState": "loaded", "FragmentPath": str(unit),
+                 "DropInPaths": "", "NeedDaemonReload": "no"}
+    monkeypatch.setattr(deploy, "effective_unit", lambda _: effective)
+    if phase == "stopping":
+        save = deploy.save_journal
+        def interrupt(path, journal):
+            save(path, journal)
+            raise RuntimeError("interrupted")
+        monkeypatch.setattr(deploy, "save_journal", interrupt)
+        with pytest.raises(RuntimeError):
+            confirm_removal()
+        monkeypatch.setattr(deploy, "save_journal", save)
+    elif phase == "removing":
+        save = interrupt_after_stopping(monkeypatch)
+        with pytest.raises(RuntimeError):
+            confirm_removal()
+        monkeypatch.setattr(deploy, "save_journal", save)
+    calls.clear()
+    effective.update(override)
+    with pytest.raises(Diagnostic) as exc:
+        confirm_removal()
+    assert exc.value.data["step"] == "custom-systemd-unit"
+    assert resource.exists() and not calls
+
+
+def test_stop_handles_partially_removed_templates(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    check_units = deploy.check_units
+    _, calls = setup_removal(tmp_path, monkeypatch)
+    unit = tmp_path / "orcheo-api@.service"
+    unit.write_bytes((Path(__file__).resolve().parents[1] / "deploy" / unit.name).read_bytes())
+    monkeypatch.setattr(deploy, "UNIT_DIR", tmp_path)
+    monkeypatch.setattr(deploy, "check_units", check_units)
+    monkeypatch.setattr(deploy, "effective_unit", lambda _: {
+        "LoadState": "loaded", "FragmentPath": str(unit), "DropInPaths": "",
+        "NeedDaemonReload": "no",
+    })
+    plan = deploy.uninstall_plan(None)
+    plan["resources"].append({"kind": "unit", "path": str(tmp_path / "orcheo-worker@.service")})
+    deploy.stop_uninstall_units(plan)
+    assert calls == [("stop", "orcheo-api@default"), ("disable", "orcheo-api@default")]
+    calls.clear()
+    monkeypatch.setattr(deploy, "uninstall_unit_state", lambda _: {
+        "ActiveState": "active", "UnitFileState": "disabled", "LoadState": "loaded",
+    })
+    with pytest.raises(Diagnostic) as exc:
+        deploy.stop_uninstall_units(plan)
+    assert exc.value.data["step"] == "custom-systemd-unit" and not calls
+
+
 def inventory_host(tmp_path, monkeypatch):
     """Use real paths and ownership identities in a synthetic host layout."""
     import os
@@ -121,7 +189,7 @@ def inventory_host(tmp_path, monkeypatch):
         monkeypatch.setattr(deploy, name, tmp_path / name.lower())
     monkeypatch.setattr(deploy, "read_settings", lambda: settings)
     monkeypatch.setattr(deploy, "install_journal", lambda: None)
-    monkeypatch.setattr(deploy, "check_units", lambda: None)
+    monkeypatch.setattr(deploy, "check_units", lambda *args, **kwargs: None)
     monkeypatch.setattr(deploy, "uninstall_mounts", lambda: set())
     monkeypatch.setattr(deploy, "root_controlled_directory", lambda path: True)
     monkeypatch.setattr(deploy, "require_single_workspace", lambda *args, **kwargs: None)

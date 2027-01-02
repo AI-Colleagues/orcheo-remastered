@@ -392,7 +392,10 @@ The command stops and disables the API, worker and Beat before removing files.
 If interrupted, preview again and repeat with `--confirm "$DIGEST"` using the
 returned digest to continue the
 recorded removal. The helper stops and disables services again on resume and
-checks that they are stopped. Directory removal first renames each verified tree to a
+checks that they are stopped. Before stopping, it rechecks the effective systemd
+units and rejects changed drop-ins, instance overrides or pending reloads. If a
+template is missing but its instance is running, inspect and resolve it manually
+before resuming. Directory removal first renames each verified tree to a
 journaled temporary sibling. An interrupted deletion resumes from that sibling.
 Do not move or modify it during recovery. It preserves the legacy checkout when removing
 its supported helper link. Migrated profile registries and older registries

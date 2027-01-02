@@ -140,7 +140,7 @@ def test_managed_install_drops_privileges_before_sealing(tmp_path, monkeypatch):
         'version = 1\n[server]\ncommand = ["server"]\n'
         f'[install]\ncommand = ["{sys.executable}", "-V"]\n'
     )
-    args = SimpleNamespace(server_command=[str(tmp_path)], development=False, install=True)
+    args = SimpleNamespace(name="example", server_command=[str(tmp_path)], development=False, install=True)
 
     def stage(args, root):
         args._managed_directory = root
@@ -157,6 +157,7 @@ def test_managed_install_drops_privileges_before_sealing(tmp_path, monkeypatch):
     monkeypatch.setattr(registration, "seal_release",
                         lambda *a, **kw: calls.append(("seal", kw)))
     monkeypatch.setattr(registration, "seal_managed_source", lambda *a: None)
+    monkeypatch.setattr(registration, "mark_managed_server", lambda *a: None)
     registration.prepare_source(args)
     assert calls[0][1]["user"] == 123 and calls[0][1]["group"] == 456
     assert calls[0][1]["extra_groups"] == []

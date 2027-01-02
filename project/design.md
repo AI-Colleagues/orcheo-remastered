@@ -1644,6 +1644,108 @@ the remaining checks still run without exposing the URL or credentials.
 
 ### Ubuntu deployment commands
 
+Installation records a unique ownership intent before creating the service account
+or an exclusive profile registry. The account comment and registry marker allow
+recovery to recognize creations interrupted before the ownership record is saved.
+The installer creates or verifies the service account before running the read-only
+database preflight as that account. The prepared journal survives a failed check.
+Configuration and state creation follow a successful check. A prepared retry
+with an existing configuration repeats the check using the protected service
+environment. Initialization recovery uses the recorded phase and history checks.
+The account UID and installation marker are retained together. Account removal
+verifies both, along with the expected home and shell, at preview and immediately
+before deletion. Older records without this identity cannot authorize removal.
+Existing and migrated registries remain shared. Uninstall journals a verified
+directory's rename to a sibling before recursive deletion. Resume checks the
+sibling's identity and mount status before continuing a partial deletion. State
+deletion also checks the remaining top-level entries against the default
+workspace's allowed files and directories, including on the journaled sibling.
+Missing entries are permitted after partial deletion. Unexpected entries block
+removal before further configuration or key deletion.
+
+The version 6 journal records each resource as completed only after deletion
+and a sync of its parent directory. On resume, every absent inventoried path
+must have a completion record or a verified, journaled rename sibling. A
+completed path that reappears also blocks removal. A rename intent can recover
+from an interruption after the rename when the sibling still has the recorded
+identity. A deleting intent without its sibling cannot establish that deletion
+finished, so it blocks further removal. The same applies to a file unlinked
+before its completion record was saved. These cases require manual
+reconciliation. Configuration and keys remain protected from subsequent removal
+when state completion is unverified.
+
+`orcheo-deploy uninstall` inventories the managed default installation without
+reading workspace environment files in the helper. It previews
+the exact paths and returns a digest. `--confirm DIGEST` recomputes the inventory
+and requires the same digest, rejecting changes until a new preview is reviewed.
+It stops and disables
+the API, worker and Beat before removing verified managed files. A root-only
+journal outside the configuration directory records resource identities and
+the removal phase; repeating the command with confirmation resumes an
+interrupted removal. Resuming the removal phase stops and disables the services
+again and verifies their state. Before each stop, the helper rechecks the
+effective systemd policy for the units being stopped, including drop-ins,
+instance overrides and pending reloads. A missing template with a running
+instance blocks automatic removal; an inactive missing template needs no stop.
+The helper checks all managed unit names against the confirmed inventory,
+including names absent from the preview, and rejects additional loaded or
+installed nondefault instances. It repeats these checks on resume and before
+removing state or configuration. Newly appearing templates or active instances
+without an inventoried template require manual inspection.
+Changed paths and mounts block removal for
+inspection. File change times protect configuration against edits in place
+without reading its contents. The supported legacy helper link is removed
+without deleting its checkout.
+The state inventory rejects other workspace files and unknown entries. After
+explicit confirmation of an unrecorded legacy state path, the same inventory
+allows only regular `default.json`, `default.lock`, `default.worker.lock` and
+`default.worker-active` files and the `default.exports` directory. Symlinks and
+other entry types are rejected for recorded and legacy paths alike. After
+stopping managed services, the helper uses a service-account process with the
+systemd-provided workspace configuration to read the database workspace IDs.
+Only the single default workspace is supported. For a pending install, the
+helper verifies the journal's staged release and uses it even before the
+active link exists. A read-only database check accepts an empty database or,
+after initialization began, the default workspace alone. A missing workspace
+table is accepted only in an otherwise empty public schema. A missing state
+directory is allowed before initialization; an empty root-owned directory
+interrupted before ownership was set is preserved. Before configuration exists,
+a prepared install also preserves a preexisting empty root-owned state directory
+that is not group or other writable. A pending `.orcheo-next` link is inventoried
+only when it points to the verified release in a prepared install or switching
+upgrade journal. Custom or newly introduced links block removal. A failed check blocks deletion
+and requires manual coordination. The read-only database check repeats after
+each stop, including resume. Configuration and executable releases are retained
+until state removal finishes. Finalization checks again while configuration is
+available and removes it before executable releases. After configuration is gone,
+only non-state resources remain and the helper verifies units are stopped.
+The service-account check compares the configured state path to the confirmed
+path and returns only a match result, never the environment. It applies to
+recorded and legacy installations and staged installs, including when a state
+directory has been renamed for deletion. The confirmed path is retained in
+the journal and checked again on resume before keys are removed. Version 6
+journals record this path and resource completion; older journals require
+manual inspection.
+New installs record the state directory, whether the installer created the
+service account, and the identity of an exclusively created TOML profile registry.
+Uninstall requires the operator to specify the active state path; it must
+match the recorded path when present. Since the helper never reads workspace
+environment files, a moved directory must be verified and the record updated
+before removal. Older installs require an explicit path to remove state.
+Only a recorded, unchanged, explicitly exclusive profile file is normally eligible for
+removal. Migrated registries, legacy JSON and older ambiguous ownership records
+are preserved. Managed source registration records the installation identity in
+each sealed release when the installer owns the registry. The optional
+`--delete-server-release PATH` selects a release with that provenance. The helper
+checks root control, the marker, registry ownership and references to other
+profiles or unselected releases. It may remove the owned registry when all its
+entries reference selected releases. The operator must also attest that no
+other database or registry uses the selected releases. Unmarked releases and
+shared or ambiguous registries require manual inspection. Account and backup removal are separate
+opt-ins. Databases, roles, shared packages, source checkouts and unrecognized
+resources remain untouched. Version 6 removal journals are required for resume;
+older journals require manual inspection.
+
 The deployment helper prepares a single default workspace on Ubuntu 24.04.
 The standalone `deploy/orcheo-deploy.py` exposes the commands before
 Orcheo is installed. Privileged operations require a root controlled bootstrap

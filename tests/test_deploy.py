@@ -23,6 +23,26 @@ def test_deploy_defaults_and_removed_override():
         assert cli.parser().parse_args(["deploy", action]).operation == action
 
 
+@pytest.mark.parametrize("resume", [False, True])
+def test_database_preflight_runs_as_service_account_without_argument_secrets(tmp_path, monkeypatch, resume):
+    calls = []
+    monkeypatch.setattr(deploy, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr(deploy, "service_command", lambda command, **kwargs: ["systemd-run", *command])
+    values = {"ORCHEO_DSN": "postgresql://synthetic/db", "PGPASSWORD": "synthetic-password"}
+    deploy.database_preflight(tmp_path, None if resume else values)
+    (step, command), kwargs = calls[0]
+    assert step == "database-preflight"
+    if resume:
+        assert command[0] == "systemd-run" and command[-1] == "environment"
+        assert not kwargs
+    else:
+        assert command[:4] == ["runuser", "-u", "orcheo", "--"]
+        assert command[-1] == "stdin"
+        assert json.loads(kwargs["input"]) == values
+    assert all("synthetic-password" not in str(arg) for arg in command)
+    assert "to_regclass('workspaces')" in command[-2]
+
+
 def test_state_on_system_disk_is_accepted(tmp_path):
     report = doctor.Report()
     assert doctor.check_state_volume(report, tmp_path)
@@ -641,7 +661,27 @@ def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_pat
     monkeypatch.setattr(deploy, "systemctl", lambda *a: None)
     monkeypatch.setattr(deploy, "wait_for_api", lambda: None)
     monkeypatch.setattr(deploy.os, "chown", lambda *a: None)
-    monkeypatch.setattr(pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=1, pw_gid=1))
+    accounts = {}
+    events = []
+
+    def lookup_account(name):
+        if name not in accounts:
+            raise KeyError(name)
+        return accounts[name]
+
+    def create_account(step, command):
+        assert step == "create service account"
+        saved = json.loads(journal.read_text())
+        marker = command[command.index("--comment") + 1]
+        assert saved["accountIntent"] == marker
+        assert not saved["accountOwned"]
+        events.append("create-account")
+        accounts["orcheo"] = SimpleNamespace(pw_uid=1, pw_gid=1, pw_gecos=marker)
+
+    monkeypatch.setattr(pwd, "getpwnam", lookup_account)
+    monkeypatch.setattr(deploy, "run", create_account)
+    monkeypatch.setattr(deploy, "sandbox_preflight", lambda _: None)
+    monkeypatch.setattr(deploy, "initialize_profiles", lambda *args: None)
     monkeypatch.setattr(deploy.sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr("builtins.input", lambda: "postgresql://user@db.example/db")
     monkeypatch.setattr(deploy.getpass, "getpass", lambda _: "synthetic-password")
@@ -694,12 +734,17 @@ def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_pat
     monkeypatch.setattr(deploy, "stage", lambda *a: release)
 
     def unavailable(*a):
+        assert "orcheo" in accounts
+        saved = json.loads(journal.read_text())
+        assert saved["accountOwned"] and saved["accountIdentity"]["uid"] == 1
+        events.append("database-preflight")
         raise Diagnostic("DEPLOY_FAILED", step="database-preflight")
 
     monkeypatch.setattr(deploy, "database_preflight", unavailable)
     with pytest.raises(Diagnostic):
         deploy.execute_locked(args)
-    assert not config.exists() and not state.exists() and not journal.exists()
+    assert not config.exists() and not state.exists() and journal.exists()
+    assert events == ["create-account", "database-preflight"]
 
     monkeypatch.setattr(deploy, "database_preflight", lambda *a: None)
     calls = []
@@ -714,10 +759,27 @@ def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_pat
         deploy.execute_locked(args)
     original_config = config.read_bytes()
     assert json.loads(original_config)["ORCHEO_PUBLIC_URL"] == "http://localhost:8745"
-    # A failed preflight has not saved the configuration yet.
+    # A failed preflight has not saved the configuration yet; credentials are prompted again.
     assert prompts == ([f"http://localhost:{deploy.DEFAULT_API_PORT}"] * 2 if public_url is None else [])
     assert json.loads(journal.read_text())["phase"] == "initializing"
     assert "synthetic-password" not in journal.read_text()
+    # Simulate interruption after configuration was published but before init.
+    prepared = json.loads(journal.read_text())
+    prepared["phase"] = "prepared"
+    deploy.save_install_journal(prepared)
+
+    def reject_resume(release_arg, values_arg):
+        assert release_arg == release and values_arg is None
+        raise Diagnostic("DEPLOY_FAILED", step="database-preflight")
+
+    monkeypatch.setattr(deploy, "database_preflight", reject_resume)
+    with pytest.raises(Diagnostic) as exc:
+        deploy.execute_locked(args)
+    assert exc.value.data["step"] == "database-preflight"
+    assert config.read_bytes() == original_config
+    prepared["phase"] = "initializing"
+    deploy.save_install_journal(prepared)
+    monkeypatch.setattr(deploy, "database_preflight", lambda *a: pytest.fail("rechecked initialized schema"))
     config.unlink()
     with pytest.raises(Diagnostic) as exc:
         deploy.execute_locked(args)

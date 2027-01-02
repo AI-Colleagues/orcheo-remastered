@@ -9,6 +9,7 @@ import getpass
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import shutil
@@ -39,6 +40,9 @@ BOOTSTRAP = Path("/opt/orcheo-bootstrap")
 UNIT_DIR = Path("/etc/systemd/system")
 INSTALL_JOURNAL = Path("/etc/orcheo/install-in-progress.json")
 UPGRADE_JOURNAL = Path("/etc/orcheo/upgrade-in-progress.json")
+UNINSTALL_JOURNAL = Path("/var/lib/orcheo-deploy-uninstall.json")
+MANAGED_SERVERS = Path("/opt/orcheo-servers")
+SERVICE_HOME = Path("/var/lib/orcheo")
 BACKUPS = Path("/var/backups/orcheo")
 UV = Path("/opt/orcheo-tools/uv/bin/uv")
 PG_BIN = Path("/usr/lib/postgresql/17/bin")
@@ -81,6 +85,13 @@ def add_arguments(commands):
         parser.add_argument("--deploy-user", help="Unprivileged user with Git access")
     commands.add_parser("status", help="Show the installed release and service states")
     commands.add_parser("doctor", help="Run the host checks with the workspace configuration")
+    uninstall = commands.add_parser("uninstall", help="Preview or remove the managed installation")
+    uninstall.add_argument("--confirm", metavar="DIGEST", help="Confirm the inventory digest returned by preview")
+    uninstall.add_argument("--state-dir", help="Verified active state directory to remove")
+    uninstall.add_argument("--delete-backups", action="store_true", help="Also remove managed database backup files")
+    uninstall.add_argument("--remove-account", action="store_true", help="Also remove the installer-created service account")
+    uninstall.add_argument("--delete-server-release", action="append", default=[], metavar="PATH",
+                           help="Remove a proven owned release; attests no external database or registry uses it (repeatable)")
 
 
 def failed(step, **details):
@@ -243,7 +254,7 @@ def prerequisites(installing):
         systemctl("enable", "--now", "redis-server")
 
 
-def service_account():
+def service_account(marker=None):
     import pwd
 
     try:
@@ -251,9 +262,184 @@ def service_account():
     except KeyError:
         run("create service account", [
             "useradd", "--system", "--user-group", "--create-home", "--home-dir",
-            "/var/lib/orcheo", "--shell", "/usr/sbin/nologin", "orcheo",
+            "/var/lib/orcheo", "--shell", "/usr/sbin/nologin", *(["--comment", marker] if marker else []), "orcheo",
         ])
         return pwd.getpwnam("orcheo")
+
+
+def install_service_account(journal):
+    """Recognize only the account created with the durable installation intent."""
+    import pwd
+
+    intent = journal.get("accountIntent")
+    if intent:
+        account = service_account(intent)
+    else:
+        # A previously existing account may be used, but must never be recreated
+        # without an ownership intent if it disappeared during recovery.
+        try:
+            account = pwd.getpwnam("orcheo")
+        except KeyError:
+            failed("custom-service-account")
+    if intent:
+        if account.pw_gecos != intent:
+            failed("custom-service-account")
+        identity = {"uid": account.pw_uid, "marker": intent}
+        if journal.get("accountIdentity") not in (None, identity):
+            failed("custom-service-account")
+        journal["accountOwned"] = True
+        journal["accountIdentity"] = identity
+    return account
+
+
+def verify_owned_account(account, identity):
+    """A name, home and shell alone cannot establish installation ownership."""
+    if (not isinstance(identity, dict) or type(identity.get("uid")) is not int
+            or identity["uid"] <= 0 or not isinstance(identity.get("marker"), str)
+            or not re.fullmatch(r"orcheo-install-[0-9a-f]{32}", identity["marker"])):
+        failed("service-account-not-owned")
+    if (account.pw_uid != identity["uid"] or account.pw_gecos != identity["marker"]
+            or account.pw_dir != str(SERVICE_HOME) or account.pw_shell != "/usr/sbin/nologin"):
+        failed("custom-service-account")
+
+
+def owned_registry_id(settings):
+    """Recognize the registry created by this installation even after registration edits."""
+    identity = settings.get("installationId")
+    if not isinstance(identity, str) or not re.fullmatch(r"orcheo-install-[0-9a-f]{32}", identity):
+        return None
+    try:
+        for path in (SETTINGS, PROFILES):
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                return None
+        with PROFILES.open() as file:
+            return identity if file.readline() == "# " + identity + "\n" else None
+    except OSError:
+        return None
+
+
+def mark_managed_server(release, name, registry):
+    """Record provenance only for a release staged for this install's own registry."""
+    if Path(registry) != PROFILES or not SETTINGS.exists():
+        return
+    info = SETTINGS.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        return
+    identity = owned_registry_id(read_settings())
+    if not identity:
+        return
+    if (release.parent != MANAGED_SERVERS / ".releases" / name
+            or not re.fullmatch(r"[a-z][a-z0-9_-]*", name)
+            or not re.fullmatch(r"[0-9a-f]{32}", release.name)):
+        failed("unsafe-managed-server-release")
+    marker = release / ".orcheo-deploy-owner.json"
+    try:
+        with marker.open("x") as file:
+            json.dump({"installationId": identity, "name": name}, file)
+        marker.chmod(0o644)
+    except OSError:
+        failed("unsafe-managed-server-release")
+
+
+def server_release_inventory(selected, settings):
+    """Verify provenance and ensure the owned registry has no other references."""
+    identity = owned_registry_id(settings)
+    if not identity:
+        failed("server-release-ownership-unproven")
+    releases = {}
+    for raw in selected:
+        path = Path(raw)
+        name = path.parent.name
+        if (str(path) != str(raw) or path.parent.parent != MANAGED_SERVERS / ".releases"
+                or not re.fullmatch(r"[a-z][a-z0-9_-]*", name)
+                or not re.fullmatch(r"[0-9a-f]{32}", path.name) or path in releases):
+            failed("unsafe-managed-server-release")
+        if not protected_server_release(path):
+            failed("unsafe-managed-server-release")
+        marker = path / ".orcheo-deploy-owner.json"
+        try:
+            info = marker.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                failed("server-release-ownership-unproven")
+            owner = json.loads(marker.read_text())
+        except (OSError, ValueError):
+            failed("server-release-ownership-unproven")
+        if owner != {"installationId": identity, "name": name}:
+            failed("server-release-ownership-unproven")
+        releases[path] = name
+    try:
+        profiles = read_profiles(PROFILES)
+    except Diagnostic:
+        failed("server-release-ownership-unproven")
+    referenced = False
+    for name, profile in profiles.items():
+        if not isinstance(profile, dict):
+            failed("server-release-shared")
+        if any(not isinstance(profile.get(key, []), list)
+               or any(not isinstance(p, str) for p in profile.get(key, []))
+               for key in ("command", "offlineTestCommand", "artifacts", "readOnlyPaths")):
+            failed("server-release-shared")
+        values = [p for key in ("command", "offlineTestCommand", "artifacts", "readOnlyPaths")
+                  for p in (profile.get(key) or []) if isinstance(p, str) and p.startswith("/")]
+        locations = {location for value in values for location in
+                     (Path(os.path.normpath(value)), Path(value).resolve())}
+        matches = {path for path in releases for location in locations
+                   if location == path or path in location.parents or location in path.parents}
+        if matches:
+            referenced = True
+            if any(releases[path] != name for path in matches):
+                failed("server-release-shared")
+            if any(location in path.parents for location in locations for path in matches):
+                failed("server-release-shared")
+            release_root = MANAGED_SERVERS / ".releases"
+            if any(release_root in location.parents and not any(
+                    location == path or path in location.parents for path in releases)
+                   for location in locations):
+                failed("server-release-shared")
+        # Removing the registry is safe only when every entry belongs to a selected release.
+    remove_registry = referenced and all(
+        any(owner == name and any(
+            isinstance(value, str) and (value == str(path) or value.startswith(str(path) + "/"))
+            for key in ("command", "offlineTestCommand", "artifacts", "readOnlyPaths")
+            for value in (profile.get(key) or [])) for path, owner in releases.items())
+        for name, profile in profiles.items())
+    if referenced and not remove_registry:
+        failed("server-release-shared")
+    return list(releases), remove_registry
+
+
+def protected_server_release(path):
+    """Check root control without following links inside the sealed server tree."""
+    try:
+        if path.is_symlink() or not path.is_dir() or path.parent.resolve(strict=True) != path.parent:
+            return False
+        for parent in (path.parent, *path.parent.parents):
+            info = parent.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                return False
+        for directory, dirs, files in os.walk(path, followlinks=False, onerror=lambda exc: (_ for _ in ()).throw(exc)):
+            for entry in [Path(directory), *(Path(directory) / n for n in dirs + files)]:
+                info = entry.lstat()
+                if info.st_uid != 0 or (not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o022):
+                    return False
+                if not (stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                        or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1)):
+                    return False
+        return True
+    except OSError:
+        return False
+
+
+def check_uninstall_state_workspaces(path):
+    """Reject other workspaces and unknown state before removing shared keys."""
+    allowed = {"default.json", "default.lock", "default.worker.lock",
+               "default.worker-active", "default.exports"}
+    for entry in path.iterdir():
+        mode = entry.lstat().st_mode
+        expected = stat.S_ISDIR(mode) if entry.name == "default.exports" else stat.S_ISREG(mode)
+        if entry.name not in allowed or not expected:
+            failed("multiple-workspaces-require-manual-uninstall")
 
 
 def sandbox_preflight(user):
@@ -561,7 +747,7 @@ def write_config(values, group):
         os.unlink(name)
 
 
-def initialize_profiles(group):
+def initialize_profiles(group, marker=None):
     """Create the host registry without replacing an existing file."""
     PROFILES.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
     if not root_controlled_directory(PROFILES.parent):
@@ -576,12 +762,20 @@ def initialize_profiles(group):
             read_profiles(PROFILES)
         except Diagnostic:
             failed("invalid-profile-registry")
-        return
+        if marker:
+            # Only a registry bearing this installation's durable intent is exclusive.
+            with PROFILES.open() as file:
+                owned = file.readline() == "# " + marker + "\n"
+            if owned:
+                return {"device": info.st_dev, "inode": info.st_ino,
+                        "ctimeNs": info.st_ctime_ns, "exclusive": True}
+        return None  # Existing registries may be shared.
     contents = "[profiles]\n"
     legacy = PROFILES.with_suffix(".json")
     if legacy.is_symlink():
         failed("unsafe-profile-registry")
-    if legacy.exists():
+    migrated = legacy.exists()
+    if migrated:
         info = legacy.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             failed("unsafe-profile-registry")
@@ -589,6 +783,8 @@ def initialize_profiles(group):
             contents = profiles_toml(read_profiles(legacy))
         except Diagnostic:
             failed("invalid-profile-registry")
+    if marker and not migrated:
+        contents = "# " + marker + "\n" + contents
     fd, name = tempfile.mkstemp(dir=PROFILES.parent)
     try:
         with os.fdopen(fd, "w") as file:
@@ -601,6 +797,11 @@ def initialize_profiles(group):
         sync_directory(PROFILES.parent)
     finally:
         os.unlink(name)
+    info = PROFILES.lstat()
+    if migrated:
+        return None  # The imported registry may be shared with other installations.
+    return {"device": info.st_dev, "inode": info.st_ino, "ctimeNs": info.st_ctime_ns,
+            "exclusive": True}
 
 
 def sync_directory(path):
@@ -703,15 +904,20 @@ def upgrade_journal():
 def database_preflight(release, values):
     # Credentials travel through stdin, never command arguments or diagnostics.
     code = """
-import json, sys, psycopg
-v = json.load(sys.stdin)
+import json, os, sys, psycopg
+v = json.load(sys.stdin) if sys.argv[1] == 'stdin' else os.environ
 with psycopg.connect(v['ORCHEO_DSN'], password=v['PGPASSWORD'], connect_timeout=10) as conn:
     if conn.execute("SELECT to_regclass('workspaces')").fetchone()[0] is not None:
         sys.exit(1)
 """
-    run("database-preflight", as_user(
-        "orcheo", release / ".venv/bin/python", "-I", "-c", code,
-    ), input=json.dumps(values).encode())
+    command = [release / ".venv/bin/python", "-I", "-c", code]
+    if values is None:
+        # Resume from the protected systemd environment file without reading it
+        # in the helper or exposing its contents in arguments.
+        run("database-preflight", service_command([*command, "environment"], release=release))
+    else:
+        run("database-preflight", as_user("orcheo", *command, "stdin"),
+            input=json.dumps(values).encode())
 
 
 def initialization_state(release):
@@ -741,6 +947,63 @@ else:
     if result not in ("empty", "ready", "unknown"):
         failed("inspect-initialization")
     return result
+
+
+def recorded_uninstall_release(journal):
+    """Verify the sealed release named by a protected deployment journal."""
+    release = Path(journal["release"])
+    marker = release / ".orcheo-deploy-revision"
+    revision = journal["revision"]
+    if (release.parent != RELEASES or not re.fullmatch(r"[0-9a-f]{40,64}", revision)
+            or not re.fullmatch(r"orcheo-release-[0-9a-f]{7}(?:-[0-9a-f]{16})?", release.name)
+            or not revision.startswith(release.name[15:22]) or not protected_release(release)
+            or marker.is_symlink() or not marker.is_file() or marker.read_text().strip() != revision):
+        failed("unsafe-install-release")
+    return release
+
+
+def install_uninstall_release(journal):
+    """Verify the staged code and active link for an interrupted install."""
+    release = recorded_uninstall_release(journal)
+    if ((ROOT.exists() or ROOT.is_symlink()) and
+            (not ROOT.is_symlink() or ROOT.resolve() != release)):
+        failed("unsafe-install-release")
+    return release
+
+
+def require_install_uninstall_workspaces(release, phase, state_path=None):
+    """Check workspace IDs and the selected state path without exposing configuration."""
+    code = """
+import json, os, sys, psycopg
+configured = os.environ.get('ORCHEO_STATE_DIR', '')
+matches = (bool(configured) and os.path.isabs(configured) and
+           os.path.realpath(configured) == os.path.realpath(sys.argv[1]))
+with psycopg.connect(os.environ['ORCHEO_DSN'], password=os.environ['PGPASSWORD'], connect_timeout=10) as conn:
+    conn.execute('SET TRANSACTION READ ONLY')
+    exists = conn.execute("SELECT to_regclass('workspaces')").fetchone()[0]
+    if exists:
+        ids = [r[0] for r in conn.execute('SELECT workspace_id FROM workspaces ORDER BY workspace_id')]
+    else:
+        # A missing workspaces table is safe only in an otherwise empty database.
+        tables = conn.execute("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
+                              "WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','f')").fetchone()[0]
+        ids = [] if not tables else None
+    print(json.dumps({'ids': ids, 'stateMatches': matches}))
+"""
+    output = run("inspect-install-workspaces", service_command(
+        [release / ".venv/bin/python", "-I", "-c", code, str(state_path or "")], release=release,
+    ))
+    try:
+        result = json.loads(output)
+        ids = result["ids"]
+        matches = result["stateMatches"]
+    except (ValueError, TypeError, KeyError):
+        failed("inspect-install-workspaces")
+    if matches is not True:
+        failed("state-directory-mismatch")
+    allowed = (["default"],) if phase == "installed" else (([],) if phase == "prepared" else ([], ["default"]))
+    if ids not in allowed:
+        failed("shared-workspace-uninstall-requires-manual-coordination")
 
 
 def effective_unit(unit):
@@ -782,9 +1045,9 @@ def custom_unit(unit, paths):
                     "overrides only after reviewing their hardening settings, then daemon-reload.")
 
 
-def check_units(release=None):
+def check_units(release=None, *, units=UNITS):
     paths = None
-    for unit in UNITS:
+    for unit in units:
         name = f"orcheo-{unit}@.service"
         target = UNIT_DIR / name
         if release is not None:
@@ -915,7 +1178,652 @@ def execute(args):
         ]
         return {"checks": checks}, diagnostics, 0 if response["ok"] else 1
     with deployment_lock():
+        if args.operation == "uninstall":
+            require_ubuntu()
+            return uninstall(args), [], 0
+        if UNINSTALL_JOURNAL.exists() or UNINSTALL_JOURNAL.is_symlink():
+            failed("uninstall-in-progress-run-uninstall")
         return execute_locked(args), [], 0
+
+
+def uninstall_mounts():
+    """Include bind mounts, which ismount alone cannot identify."""
+    if sys.platform != "linux":
+        return set()
+    try:
+        lines = Path("/proc/self/mountinfo").read_text().splitlines()
+        return {Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), line.split()[4]))
+                for line in lines}
+    except (OSError, IndexError):
+        failed("read-mount-table")
+
+
+def uninstall_plan(args):
+    """Inventory only paths with established ownership; never load environment files."""
+    import pwd
+
+    if SETTINGS.exists() or SETTINGS.is_symlink():
+        info = SETTINGS.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            failed("unsafe-deployment-settings")
+    settings = read_settings()
+    pending_install = install_journal()
+    install_check = None
+    if pending_install:
+        release = install_uninstall_release(pending_install)
+        if CONFIG.exists():
+            install_check = {"release": str(release), "revision": pending_install["revision"],
+                             "phase": pending_install["phase"]}
+        settings.setdefault("state", pending_install["state"])
+        settings.setdefault("accountOwned", pending_install.get("accountOwned", False))
+        settings.setdefault("accountIdentity", pending_install.get("accountIdentity"))
+        settings.setdefault("profileOwned", pending_install.get("profileOwned"))
+        # Recover creation interrupted between the OS operation and journal update.
+        if pending_install.get("accountIntent") and not settings.get("accountOwned"):
+            try:
+                account = pwd.getpwnam("orcheo")
+            except KeyError:
+                pass
+            else:
+                if account.pw_gecos == pending_install["accountIntent"]:
+                    settings["accountOwned"] = True
+                    settings["accountIdentity"] = {
+                        "uid": account.pw_uid, "marker": pending_install["accountIntent"]}
+        if pending_install.get("profileIntent") and not settings.get("profileOwned"):
+            if PROFILES.exists() and not PROFILES.is_symlink():
+                info = PROFILES.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022:
+                    with PROFILES.open() as file:
+                        if file.readline() == "# " + pending_install["profileIntent"] + "\n":
+                            settings["profileOwned"] = {
+                                "device": info.st_dev, "inode": info.st_ino,
+                                "ctimeNs": info.st_ctime_ns, "exclusive": True}
+    if any(p.name != "default.env" for p in CONFIG.parent.glob("*.env")):
+        failed("multiple-workspaces-require-manual-uninstall")
+    check_uninstall_instances()
+    check_units()
+    paths = []
+    def add(path, kind):
+        if path.exists() or path.is_symlink():
+            paths.append({"path": str(path), "kind": kind})
+
+    for unit in UNITS:
+        add(UNIT_DIR / f"orcheo-{unit}@.service", "unit")
+    pending_link = ROOT.parent / ".orcheo-next"
+    if pending_link.exists() or pending_link.is_symlink():
+        # A switch can stop after symlink creation and before replace. Only
+        # a protected journal can authorize removing this link.
+        upgrade = None if pending_install else upgrade_journal()
+        if pending_install and pending_install["phase"] == "prepared":
+            target = install_uninstall_release(pending_install)
+        elif upgrade and upgrade["phase"] == "switching":
+            target = recorded_uninstall_release(upgrade)
+        else:
+            failed("custom-deployment-link", path=str(pending_link))
+        if (not pending_link.is_symlink() or pending_link.lstat().st_uid != 0 or
+                Path(os.path.abspath(pending_link.parent / os.readlink(pending_link))) != target):
+            failed("custom-deployment-link", path=str(pending_link))
+        add(pending_link, "link")
+    for link, target in ((ROOT, None), (CLI_ENTRY, CLI_TARGET), (ENTRY, HELPER / "run")):
+        if (link == ROOT and link.is_dir() and not link.is_symlink()
+                and ENTRY.is_symlink()
+                and Path(os.path.abspath(ENTRY.parent / os.readlink(ENTRY)))
+                == ROOT / "deploy/orcheo-deploy.py"
+                and (ROOT / "deploy/orcheo-deploy.py").is_file()):
+            # A legacy checkout is not a managed release. Remove only its
+            # verified entry link, leaving the checkout for the operator.
+            continue
+        if link.is_symlink():
+            actual = Path(os.path.abspath(link.parent / os.readlink(link)))
+            allowed = {target}
+            if link == ENTRY:
+                # install_helper accepts this exact legacy link during adoption.
+                allowed.add(ROOT / "deploy/orcheo-deploy.py")
+            if target is not None and actual not in allowed:
+                failed("custom-deployment-link", path=str(link))
+            if link == ROOT and actual.parent != RELEASES:
+                failed("custom-deployment-link", path=str(link))
+            add(link, "link")
+        elif link.exists():
+            failed("custom-deployment-link", path=str(link))
+    for release in sorted(RELEASES.glob("orcheo-release-*")):
+        if not re.fullmatch(r"orcheo-release-[0-9a-f]{7}(?:-[0-9a-f]{16})?", release.name):
+            continue
+        marker = release / ".orcheo-deploy-revision"
+        if not protected_release(release) or marker.is_symlink() or not marker.is_file():
+            continue
+        revision = marker.read_text().strip()
+        if re.fullmatch(r"[0-9a-f]{40,64}", revision) and revision.startswith(release.name[15:22]):
+            add(release, "release")
+    for path in (HELPER, *sorted(HELPER.parent.glob(HELPER.name + ".previous-*"))):
+        if path.exists() or path.is_symlink():
+            if (path != HELPER and not re.fullmatch(re.escape(HELPER.name) + r"\.previous-[0-9a-f]{16}", path.name)
+                    or not protected_release(path)):
+                failed("unsafe-deployment-helper")
+            add(path, "helper")
+    # Only the TOML file created by this installation has ownership evidence.
+    # JSON registries and independently created TOML files can be shared.
+    owned_profile = settings.get("profileOwned")
+    if owned_profile and (PROFILES.exists() or PROFILES.is_symlink()):
+        info = PROFILES.lstat()
+        if (stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
+                and owned_profile == {"device": info.st_dev, "inode": info.st_ino,
+                                      "ctimeNs": info.st_ctime_ns, "exclusive": True}):
+            add(PROFILES, "configuration")
+    for path in (CONFIG, SETTINGS, INSTALL_JOURNAL, UPGRADE_JOURNAL):
+        if path.exists() or path.is_symlink():
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                failed("unsafe-deployment-configuration", path=str(path))
+            add(path, "configuration")
+    selected_servers = getattr(args, "delete_server_release", [])
+    if selected_servers:
+        if not CONFIG.exists():
+            failed("workspace-configuration-required-for-uninstall")
+        server_paths, remove_registry = server_release_inventory(selected_servers, settings)
+        for path in server_paths:
+            add(path, "server release")
+        if remove_registry and not any(item["path"] == str(PROFILES) for item in paths):
+            add(PROFILES, "configuration")
+        # A server release may not be removed while its registry is retained.
+        if remove_registry and not any(item["path"] == str(PROFILES) for item in paths):
+            failed("server-release-shared")
+    if args.delete_backups and BACKUPS.exists():
+        if not root_controlled_directory(BACKUPS):
+            failed("unsafe-backup-directory")
+        for path in sorted(BACKUPS.glob("pre-deploy-*.dump")):
+            if not re.fullmatch(r"pre-deploy-[0-9]+\.dump", path.name) or not stat.S_ISREG(path.lstat().st_mode):
+                failed("unsafe-backup-directory")
+            add(path, "backup")
+    recorded = settings.get("state")
+    # A supported state move retains the old directory for recovery. The
+    # environment is deliberately never read, so require the operator to
+    # confirm the active path and reconcile the record before removing it.
+    if recorded and not args.state_dir:
+        failed("active-state-directory-confirmation-required")
+    if recorded and str(Path(args.state_dir)) != recorded:
+        failed("state-directory-mismatch")
+    state = args.state_dir
+    if not state and (CONFIG.exists() or recorded):
+        failed("active-state-directory-confirmation-required")
+    if state:
+        path = Path(state)
+        if (not path.is_absolute() or path == Path("/")
+                or path != Path(os.path.normpath(path)) or not root_controlled_directory(path.parent)):
+            failed("unsafe-state-directory")
+        if path.exists() or path.is_symlink():
+            info = path.lstat()
+            if (not CONFIG.exists() and pending_install and pending_install["phase"] == "prepared"
+                    and stat.S_ISDIR(info.st_mode) and info.st_uid == 0
+                    and not info.st_mode & 0o022 and not any(path.iterdir())):
+                # The installer accepts a preexisting empty root-owned directory.
+                # Before configuration creation it has no ownership evidence.
+                state = None
+            elif not CONFIG.exists():
+                failed("workspace-configuration-required-for-uninstall")
+            else:
+                try:
+                    account = pwd.getpwnam("orcheo")
+                except KeyError:
+                    failed("service-account-missing")
+                if (pending_install and pending_install["phase"] == "prepared" and stat.S_ISDIR(info.st_mode)
+                        and info.st_uid == 0 and not info.st_mode & 0o077 and not any(path.iterdir())
+                        and info.st_uid != account.pw_uid):
+                    # mkdir may have completed before chown. Preserve it.
+                    state = None
+                elif not stat.S_ISDIR(info.st_mode) or info.st_uid != account.pw_uid or info.st_mode & 0o077:
+                    failed("unsafe-state-directory")
+            if state is not None:
+                check_uninstall_state_workspaces(path)
+                add(path, "state")
+        elif CONFIG.exists() and not (pending_install and pending_install["phase"] in ("prepared", "initializing")):
+            failed("active-state-directory-missing")
+    if args.remove_account:
+        if settings.get("accountOwned") is not True:
+            failed("service-account-not-owned")
+        try:
+            account = pwd.getpwnam("orcheo")
+        except KeyError:
+            failed("service-account-missing")
+        verify_owned_account(account, settings.get("accountIdentity"))
+    mounts = uninstall_mounts()
+    for item in paths:
+        path = Path(item["path"])
+        if item["kind"] not in ("link", "unit", "configuration", "backup"):
+            if any(m == path or path in m.parents for m in mounts):
+                failed("mounted-resource-requires-manual-removal", path=str(path))
+        info = path.lstat()
+        item.update(device=info.st_dev, inode=info.st_ino)
+        # Identity alone does not detect edits made in place. Never read the
+        # configuration contents to establish whether they changed.
+        if item["kind"] in ("configuration", "unit", "link", "backup"):
+            item["ctimeNs"] = info.st_ctime_ns
+        elif stat.S_ISDIR(info.st_mode):
+            # Compare directory changes at confirmation time. State can change
+            # while services stop, so this is not a removal-time constraint.
+            item["previewCtimeNs"] = info.st_ctime_ns
+            item["directoryMode"] = info.st_mode
+            item["directoryOwner"] = info.st_uid
+            if item["kind"] in ("release", "helper", "server release"):
+                item["treeDigest"] = uninstall_tree_digest(path)
+    return {"resources": paths, "removeAccount": settings["accountIdentity"] if args.remove_account else None,
+            "activeStatePath": str(Path(args.state_dir)) if args.state_dir else None,
+            "workspaceCheck": CONFIG.exists(), "installWorkspaceCheck": install_check,
+            "stateUnrecorded": not bool(args.state_dir),
+            "serverReleaseAttestation": bool(selected_servers),
+            "preserved": ["PostgreSQL databases and roles", "shared packages, Redis and uv",
+                          "bootstrap and source checkouts", "shared server releases and unowned profiles",
+                          "unselected backups and custom resources"]}
+
+
+def uninstall_digest(plan):
+    """Bind confirmation to the complete, deterministic preview inventory."""
+    data = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(("orcheo-uninstall-v4\n" + data).encode()).hexdigest()
+
+
+def uninstall_tree_digest(path):
+    """Fingerprint directory metadata without opening file contents or following links."""
+    digest = hashlib.sha256()
+
+    def visit(directory):
+        try:
+            for child in sorted(directory.iterdir()):
+                info = child.lstat()
+                relative = str(child.relative_to(path))
+                record = [relative, info.st_dev, info.st_ino, info.st_mode, info.st_ctime_ns]
+                digest.update(json.dumps(record, ensure_ascii=True).encode() + b"\n")
+                if stat.S_ISDIR(info.st_mode):
+                    visit(child)
+        except OSError:
+            failed("uninstall-resource-unreadable", path=str(directory))
+
+    visit(path)
+    return digest.hexdigest()
+
+
+def uninstall_unit_state(unit):
+    try:
+        result = subprocess.run([
+            SYSTEMCTL, "show", f"orcheo-{unit}@default.service", "--no-pager", "--all",
+            "--property=LoadState,ActiveState,UnitFileState",
+        ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False)
+    except OSError:
+        failed("read-systemd-unit", unit=unit)
+    values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if (set(values) != {"LoadState", "ActiveState", "UnitFileState"}
+            or (result.returncode and values["LoadState"] != "not-found")):
+        failed("read-systemd-unit", unit=unit)
+    return values
+
+
+def check_uninstall_instances():
+    """Reject additional instances even when no workspace environment file exists."""
+    for action, options in (("list-units", ["--all", "--plain"]),
+                            ("list-unit-files", [])):
+        output = run("list-systemd-units", [SYSTEMCTL, action, *options, "--no-legend",
+                                             "--no-pager", "orcheo-*@*.service"]).decode()
+        for line in output.splitlines():
+            fields = line.split()
+            if not fields:
+                continue
+            name = fields[0]
+            for unit in UNITS:
+                prefix = f"orcheo-{unit}@"
+                if (name.startswith(prefix) and name.endswith(".service")
+                        and name not in (prefix + ".service", prefix + "default.service")):
+                    failed("additional-systemd-instances-require-manual-uninstall", unit=unit)
+
+
+def uninstall_units_present(plan):
+    """Check every managed unit against the confirmed inventory, including absences."""
+    check_uninstall_instances()
+    templates = {Path(item["path"]): item for item in plan["resources"] if item["kind"] == "unit"}
+    present, check = [], []
+    for unit in UNITS:
+        path = UNIT_DIR / f"orcheo-{unit}@.service"
+        item = templates.get(path)
+        if path.exists() or path.is_symlink():
+            if item is None:
+                failed("uninstall-resource-changed", path=str(path))
+            uninstall_resource_info(item, set())
+            present.append(unit)
+            check.append(unit)
+            continue
+        # A removed template may remain cached until daemon-reload. Never
+        # issue a stop against a unit whose template cannot be verified.
+        values = uninstall_unit_state(unit)
+        if (values["ActiveState"] != "inactive"
+                or values["UnitFileState"] not in ("", "disabled", "masked")):
+            custom_unit(unit, [str(path)])
+        # Check absent units too, except a previously inventoried template
+        # removed during this uninstall, which can still be cached.
+        if item is None:
+            check.append(unit)
+        else:
+            effective = effective_unit(unit)
+            if (effective["DropInPaths"] or effective["NeedDaemonReload"] not in ("yes", "no")
+                    or (effective["LoadState"], effective["FragmentPath"])
+                    not in (("not-found", ""), ("loaded", str(path)))):
+                custom_unit(unit, [effective["FragmentPath"] or str(path)])
+    check_units(units=check)
+    return present
+
+
+def verify_uninstall_units_stopped(plan):
+    uninstall_units_present(plan)
+    for unit in UNITS:
+        values = uninstall_unit_state(unit)
+        if (values["ActiveState"] != "inactive"
+                or values["UnitFileState"] not in ("", "disabled", "masked")):
+            failed("uninstall-unit-not-stopped", unit=unit)
+
+
+def check_uninstall_switch_link(plan):
+    """Reject a switch link introduced or replaced after the preview."""
+    path = ROOT.parent / ".orcheo-next"
+    if path.exists() or path.is_symlink():
+        item = next((item for item in plan["resources"]
+                     if item["kind"] == "link" and item["path"] == str(path)), None)
+        if item is None:
+            failed("custom-deployment-link", path=str(path))
+        uninstall_resource_info(item, set())
+
+
+def stop_uninstall_units(plan):
+    """Stop again on resume: an operator may have restarted services."""
+    present = uninstall_units_present(plan)
+    if present:
+        names = [f"orcheo-{unit}@default" for unit in present]
+        systemctl("stop", *names)
+        systemctl("disable", *names)
+    verify_uninstall_units_stopped(plan)
+
+
+def uninstall_resource_info(item, mounts):
+    path = Path(item["path"])
+    if not path.exists() and not path.is_symlink():
+        return None
+    info = path.lstat()
+    if ((info.st_dev, info.st_ino) != (item["device"], item["inode"])
+            or ("ctimeNs" in item and info.st_ctime_ns != item["ctimeNs"])):
+        failed("uninstall-resource-changed", path=str(path))
+    if ("directoryMode" in item and (info.st_mode != item["directoryMode"]
+            or info.st_uid != item["directoryOwner"])):
+        failed("uninstall-resource-changed", path=str(path))
+    if (item["kind"] in ("release", "helper", "server release") and "previewCtimeNs" in item
+            and info.st_ctime_ns != item["previewCtimeNs"]):
+        failed("uninstall-resource-changed", path=str(path))
+    if item["kind"] not in ("link", "unit", "configuration", "backup"):
+        if any(m == path or path in m.parents for m in mounts):
+            failed("mounted-resource-requires-manual-removal", path=str(path))
+    if "treeDigest" in item and uninstall_tree_digest(path) != item["treeDigest"]:
+        failed("uninstall-resource-changed", path=str(path))
+    return info
+
+
+def uninstall_deletion_tomb(path, pending):
+    if pending["path"] != str(path):
+        failed("unsafe-uninstall-journal")
+    tomb = Path(pending["tomb"])
+    if tomb.parent != path.parent or not re.fullmatch(r"\.orcheo-uninstall-[0-9a-f]{32}", tomb.name):
+        failed("unsafe-uninstall-journal")
+    return tomb
+
+
+def check_uninstall_tomb(item, tomb, mounts):
+    info = tomb.lstat()
+    if ((info.st_dev, info.st_ino) != (item["device"], item["inode"])
+            or not stat.S_ISDIR(info.st_mode)
+            or ("directoryMode" in item and (info.st_mode != item["directoryMode"]
+                or info.st_uid != item["directoryOwner"]))):
+        failed("uninstall-resource-changed", path=str(tomb))
+    if any(m == tomb or tomb in m.parents for m in mounts):
+        failed("mounted-resource-requires-manual-removal", path=str(tomb))
+    if item["kind"] == "state":
+        check_uninstall_state_workspaces(tomb)
+
+
+def complete_uninstall_resource(item, journal):
+    """Record completion only after the removal and parent directory are synced."""
+    completed = journal["completed"]
+    path = item["path"]
+    if path in completed:
+        failed("unsafe-uninstall-journal")
+    completed.append(path)
+    if journal.get("deletion", {}).get("path") == path:
+        del journal["deletion"]
+    save_journal(UNINSTALL_JOURNAL, journal)
+
+
+def check_uninstall_completion(plan, journal, mounts):
+    """Require evidence for every absent resource before removing anything else."""
+    items = {item["path"]: item for item in plan["resources"]}
+    completed = journal.get("completed")
+    if (len(items) != len(plan["resources"]) or not isinstance(completed, list)
+            or any(not isinstance(path, str) or path not in items for path in completed)
+            or len(set(completed)) != len(completed)):
+        failed("unsafe-uninstall-journal")
+    pending = journal.get("deletion")
+    if pending is not None:
+        if (not isinstance(pending, dict) or pending.get("path") not in items
+                or pending["path"] in completed or pending.get("phase") not in ("renaming", "deleting")
+                or not isinstance(pending.get("tomb"), str)):
+            failed("unsafe-uninstall-journal")
+        tomb = uninstall_deletion_tomb(Path(pending["path"]), pending)
+        if tomb.exists() or tomb.is_symlink():
+            check_uninstall_tomb(items[pending["path"]], tomb, mounts)
+        elif pending["phase"] == "deleting":
+            # A missing tomb could have been moved externally. The deleting
+            # intent alone cannot prove that rmtree completed.
+            failed("uninstall-removal-unverified", path=str(tomb))
+    for path, item in items.items():
+        present = Path(path).exists() or Path(path).is_symlink()
+        if path in completed:
+            if present:
+                failed("uninstall-resource-changed", path=path)
+        elif pending and pending["path"] == path:
+            tomb = uninstall_deletion_tomb(Path(path), pending)
+            tomb_present = tomb.exists() or tomb.is_symlink()
+            if present and tomb_present or not present and not tomb_present:
+                failed("uninstall-removal-unverified", path=path)
+            if pending["phase"] == "deleting" and present:
+                failed("uninstall-resource-changed", path=path)
+            if present:
+                uninstall_resource_info(item, mounts)
+        elif not present:
+            failed("uninstall-removal-unverified", path=path)
+        else:
+            uninstall_resource_info(item, mounts)
+
+
+def remove_uninstall_directory(item, journal, mounts):
+    """Rename a verified tree before deletion so a partial rmtree can resume."""
+    path = Path(item["path"])
+    pending = journal.get("deletion")
+    if pending is None:
+        if uninstall_resource_info(item, mounts) is None:
+            failed("uninstall-removal-unverified", path=str(path))
+        if item["kind"] == "state":
+            check_uninstall_state_workspaces(path)
+        tomb = path.with_name(".orcheo-uninstall-" + secrets.token_hex(16))
+        pending = {"path": str(path), "tomb": str(tomb), "phase": "renaming"}
+        journal["deletion"] = pending
+        save_journal(UNINSTALL_JOURNAL, journal)
+    tomb = uninstall_deletion_tomb(path, pending)
+    if pending["phase"] == "renaming":
+        if not tomb.exists() and not tomb.is_symlink():
+            if uninstall_resource_info(item, mounts) is None:
+                failed("uninstall-resource-changed", path=str(path))
+            path.rename(tomb)
+            sync_directory(path.parent)
+        elif path.exists() or path.is_symlink():
+            failed("uninstall-resource-changed", path=str(path))
+        info = tomb.lstat()
+        if ((info.st_dev, info.st_ino) != (item["device"], item["inode"])
+                or not stat.S_ISDIR(info.st_mode)
+                or ("directoryMode" in item and (info.st_mode != item["directoryMode"]
+                    or info.st_uid != item["directoryOwner"]))
+                or ("treeDigest" in item and uninstall_tree_digest(tomb) != item["treeDigest"])):
+            failed("uninstall-resource-changed", path=str(tomb))
+        # A previous process may have stopped immediately after rename.
+        sync_directory(path.parent)
+        pending["phase"] = "deleting"
+        save_journal(UNINSTALL_JOURNAL, journal)
+    if pending["phase"] != "deleting":
+        failed("unsafe-uninstall-journal")
+    if path.exists() or path.is_symlink():
+        failed("uninstall-resource-changed", path=str(path))
+    if not tomb.exists() and not tomb.is_symlink():
+        failed("uninstall-removal-unverified", path=str(tomb))
+    check_uninstall_tomb(item, tomb, mounts)
+    shutil.rmtree(tomb)
+    sync_directory(tomb.parent)
+    complete_uninstall_resource(item, journal)
+
+
+def remove_uninstall_file(item, journal, mounts):
+    path = Path(item["path"])
+    info = uninstall_resource_info(item, mounts)
+    if info is None:
+        failed("uninstall-removal-unverified", path=str(path))
+    if item["kind"] == "empty directory":
+        path.rmdir()
+    else:
+        path.unlink()
+    sync_directory(path.parent)
+    complete_uninstall_resource(item, journal)
+
+
+def uninstall_workspace_check(plan):
+    """Check the database using the retained configuration and release."""
+    state = plan.get("activeStatePath")
+    if plan.get("workspaceCheck") and not state:
+        failed("active-state-directory-confirmation-required")
+    if plan.get("installWorkspaceCheck"):
+        check = plan["installWorkspaceCheck"]
+        release = install_uninstall_release(check)
+        require_install_uninstall_workspaces(release, check["phase"], state)
+    elif plan.get("workspaceCheck"):
+        require_install_uninstall_workspaces(ROOT, "installed", state)
+
+
+def uninstall(args):
+    """Stop services before removing the confirmed inventory; resume from a root-only journal."""
+    journal = None
+    if UNINSTALL_JOURNAL.exists() or UNINSTALL_JOURNAL.is_symlink():
+        info = UNINSTALL_JOURNAL.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+            failed("unsafe-uninstall-journal")
+        try:
+            journal = json.loads(UNINSTALL_JOURNAL.read_text())
+            if (journal.get("version") != 6 or journal["phase"] not in ("stopping", "removing", "finalizing", "account")
+                    or not isinstance(journal["plan"]["resources"], list)):
+                failed("unsafe-uninstall-journal")
+        except (ValueError, KeyError, TypeError):
+            failed("unsafe-uninstall-journal")
+    plan = journal["plan"] if journal else uninstall_plan(args)
+    digest = uninstall_digest(plan)
+    if not args.confirm:
+        return {"preview": plan, "digest": digest, "interrupted": bool(journal), "confirmationRequired": True}
+    if (not isinstance(args.confirm, str) or not re.fullmatch(r"[0-9a-f]{64}", args.confirm)
+            or not secrets.compare_digest(args.confirm, digest)):
+        failed("uninstall-preview-changed-run-preview")
+    check_uninstall_switch_link(plan)
+    progress("Permanent removal preview: " + json.dumps(plan, sort_keys=True))
+    if not journal:
+        journal = {"version": 6, "phase": "stopping", "plan": plan, "completed": []}
+        save_journal(UNINSTALL_JOURNAL, journal)
+    mounts = uninstall_mounts()
+    check_uninstall_completion(plan, journal, mounts)
+    if journal["phase"] == "account" and len(journal["completed"]) != len(plan["resources"]):
+        failed("unsafe-uninstall-journal")
+    if journal["phase"] in ("stopping", "removing"):
+        # Check unit files before asking systemd to stop them, as a changed
+        # unit could have different stop commands.
+        for item in plan["resources"]:
+            if (item["path"] not in journal["completed"]
+                    and journal.get("deletion", {}).get("path") != item["path"]):
+                info = uninstall_resource_info(item, mounts)
+                if item["kind"] == "state" and info is not None:
+                    check_uninstall_state_workspaces(Path(item["path"]))
+    if journal["phase"] in ("stopping", "removing"):
+        stop_uninstall_units(plan)
+        uninstall_workspace_check(plan)
+        if journal["phase"] == "stopping":
+            journal["phase"] = "removing"
+            save_journal(UNINSTALL_JOURNAL, journal)
+    # Keep the configuration and executable releases available until all
+    # state has been removed. A crash can occur after any individual unlink.
+    deferred = {"configuration", "release", "helper", "link"}
+    if journal["phase"] == "removing":
+        # Check shared state before deleting configuration or keys on resume.
+        for item in plan["resources"]:
+            if item["kind"] == "state":
+                path = Path(item["path"])
+                pending = journal.get("deletion")
+                if pending and pending["path"] == str(path):
+                    tomb = uninstall_deletion_tomb(path, pending)
+                    if tomb.exists() or tomb.is_symlink():
+                        check_uninstall_tomb(item, tomb, mounts)
+                if path.is_dir():
+                    check_uninstall_state_workspaces(path)
+        for item in plan["resources"]:
+            if item["kind"] in deferred or item["path"] in journal["completed"]:
+                continue
+            if item["kind"] == "state":
+                verify_uninstall_units_stopped(plan)
+            path = Path(item["path"])
+            if (journal.get("deletion", {}).get("path") == str(path)
+                    or (path.is_dir() and not path.is_symlink())) and item["kind"] != "empty directory":
+                remove_uninstall_directory(item, journal, mounts)
+                continue
+            remove_uninstall_file(item, journal, mounts)
+        systemctl("daemon-reload")
+        journal["phase"] = "finalizing"
+        save_journal(UNINSTALL_JOURNAL, journal)
+    if journal["phase"] == "finalizing":
+        # No units or state may remain in this phase. Verify stopped units
+        # without issuing another stop after configuration has been removed.
+        for item in plan["resources"]:
+            if item["kind"] not in deferred and (Path(item["path"]).exists()
+                    or Path(item["path"]).is_symlink()):
+                failed("uninstall-resource-changed", path=item["path"])
+            if item["kind"] in deferred and journal.get("deletion", {}).get("path") != item["path"]:
+                uninstall_resource_info(item, uninstall_mounts())
+        stop_uninstall_units(plan)
+        if CONFIG.exists() or CONFIG.is_symlink():
+            uninstall_workspace_check(plan)
+        # Configuration is removed first, while the executable still exists.
+        # After that point only non-state resources remain on interruption.
+        remaining = [item for item in plan["resources"] if item["kind"] in deferred]
+        remaining.sort(key=lambda item: Path(item["path"]) != CONFIG)
+        for item in remaining:
+            path = Path(item["path"])
+            if item["path"] in journal["completed"]:
+                continue
+            if path == CONFIG:
+                verify_uninstall_units_stopped(plan)
+            if (journal.get("deletion", {}).get("path") == str(path)
+                    or (path.is_dir() and not path.is_symlink())):
+                remove_uninstall_directory(item, journal, mounts=uninstall_mounts())
+            else:
+                remove_uninstall_file(item, journal, uninstall_mounts())
+        journal["phase"] = "account"
+        save_journal(UNINSTALL_JOURNAL, journal)
+    if plan["removeAccount"] is not None:
+        verify_uninstall_units_stopped(plan)
+        import pwd
+        try:
+            account = pwd.getpwnam("orcheo")
+        except KeyError:
+            account = None
+        if account:
+            verify_owned_account(account, plan["removeAccount"])
+            run("remove service account", ["userdel", "orcheo"])
+    UNINSTALL_JOURNAL.unlink()
+    sync_directory(UNINSTALL_JOURNAL.parent)
+    return {"removed": True, "preserved": plan["preserved"], "stateUnrecorded": plan["stateUnrecorded"]}
 
 
 @contextlib.contextmanager
@@ -933,10 +1841,17 @@ def deployment_lock():
         os.close(fd)
 
 
-def record_installation(source, user):
+def record_installation(source, user, ownership=None):
     install_helper()
     install_cli_entry()
-    SETTINGS.write_text(json.dumps({"source": str(source), "deployUser": user.pw_name}) + "\n")
+    previous = read_settings()
+    data = {"source": str(source), "deployUser": user.pw_name}
+    for key in ("state", "accountOwned", "accountIdentity", "profileOwned", "installationId"):
+        if key in previous:
+            data[key] = previous[key]
+    if ownership:
+        data.update(ownership)
+    SETTINGS.write_text(json.dumps(data) + "\n")
 
 
 def check_cli_entry():
@@ -1044,7 +1959,7 @@ def workspace_ready():
         systemctl("is-active", f"orcheo-{unit}@default")
 
 
-def require_single_workspace(release):
+def require_single_workspace(release, *, operation="upgrade"):
     """The managed upgrade controls the default units only."""
     code = (
         "import json; from orcheo.cli import local_service; "
@@ -1059,7 +1974,7 @@ def require_single_workspace(release):
     except ValueError:
         failed("list workspaces")
     if ids != ["default"]:
-        failed("shared-workspace-upgrade-requires-manual-coordination")
+        failed(f"shared-workspace-{operation}-requires-manual-coordination")
 
 
 def check_state_filesystem(release):
@@ -1264,9 +2179,6 @@ def execute_locked(args):
             values["ORCHEO_BOOTSTRAP_EMAIL"] = prompt_admin_email()
     if (installing and not journal) or not uv_binary() or not (PG_BIN / "pg_dump").exists():
         prerequisites(installing and not journal)
-    if installing:
-        account = service_account()
-        sandbox_preflight(account)
     if journal:
         revision = journal["revision"]
         release = Path(journal["release"])
@@ -1290,19 +2202,31 @@ def execute_locked(args):
         record_installation(source, user)
         return {"release": revision, "changed": False}
     if installing:
-        if not CONFIG.exists():
-            if not values:
-                failed("installation-configuration-required")
-            database_preflight(release, values)
-            initialize_profiles(account.pw_gid)
+        import pwd
+        if not CONFIG.exists() and not values:
+            failed("installation-configuration-required")
+        if not journal:
+            try:
+                pwd.getpwnam("orcheo")
+                account_intent = None
+            except KeyError:
+                account_intent = "orcheo-install-" + secrets.token_hex(16)
             journal = {
                 "phase": "prepared", "state": str(state), "source": str(source),
                 "release": str(release), "revision": revision, "deployUser": user.pw_name,
+                "accountOwned": False, "profileOwned": None,
+                "accountIntent": account_intent, "profileIntent": "orcheo-install-" + secrets.token_hex(16),
             }
             save_install_journal(journal)
+        account = install_service_account(journal)
+        save_install_journal(journal)
+        sandbox_preflight(account)
+        if journal["phase"] == "prepared":
+            database_preflight(release, values if not CONFIG.exists() else None)
+        if not CONFIG.exists():
+            journal["profileOwned"] = initialize_profiles(account.pw_gid, journal.get("profileIntent"))
+            save_install_journal(journal)
             write_config(values, account.pw_gid)
-        elif not journal:
-            failed("installation-already-exists")
         if journal["phase"] == "prepared":
             state.mkdir(mode=0o700, exist_ok=True)
             os.chown(state, account.pw_uid, account.pw_gid)
@@ -1344,7 +2268,13 @@ def execute_locked(args):
     systemctl("enable", "--now", "orcheo-worker@default", "orcheo-beat@default")
     for unit in UNITS:
         systemctl("is-active", f"orcheo-{unit}@default")
-    record_installation(source, user)
+    if installing:
+        record_installation(source, user, {"state": str(state), "accountOwned": bool(journal.get("accountOwned")),
+                                           "accountIdentity": journal.get("accountIdentity"),
+                                           "profileOwned": journal.get("profileOwned"),
+                                           "installationId": journal.get("profileIntent") if journal.get("profileOwned") else None})
+    else:
+        record_installation(source, user)
     if installing:
         INSTALL_JOURNAL.unlink()
         sync_directory(INSTALL_JOURNAL.parent)

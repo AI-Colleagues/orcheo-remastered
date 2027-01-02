@@ -348,6 +348,128 @@ group or other write access. Before upgrading, remove that access with
 `chmod go-w /path/to/workspace` and ensure the service account retains write
 and traversal access.
 
+### Uninstall the managed installation
+
+This permanently removes the selected host files, including protected
+configuration and its keys. Back up the database, independent state and keys
+securely first. Losing the keys can make stored payloads and credentials
+unrecoverable. The command checks workspace IDs in PostgreSQL after stopping
+the managed services. It never drops databases or roles. It leaves Redis, system packages, uv, the bootstrap, source checkouts and
+unselected backups in place.
+
+Preview the paths before confirming:
+
+```sh
+# Substitute the verified active state directory if it differs.
+sudo orcheo-deploy uninstall --state-dir /var/lib/orcheo-state/workspace
+# Set DIGEST to the digest returned by the preview after reviewing its paths.
+sudo orcheo-deploy uninstall --state-dir /var/lib/orcheo-state/workspace --confirm "$DIGEST"
+```
+
+New installations record the state directory. Verify the active path and
+supply it with `--state-dir /absolute/path` for both preview and confirmation.
+The helper refuses a missing or mismatched path for a recorded installation,
+except for a verified pending installation whose state directory has not yet been created.
+The helper does not read the protected environment file itself. After services
+stop, systemd supplies it to a service-account process for the read-only
+workspace check. If state was moved, reconcile
+the recorded path as described in [Move an existing state directory](#move-an-existing-state-directory)
+before uninstalling. For older installations, supply the verified active
+state path when configuration is present. The service-account check compares
+the configured path with the confirmed path without displaying the environment.
+A mismatch blocks removal, including on resume. Resolve the configuration and
+state record before retrying.
+If installation stopped before the release switch or workspace initialization,
+use the state path recorded by the install journal. The helper uses the verified
+staged release for a read-only database check. It accepts an empty database or,
+once initialization started, the default workspace alone. A missing state
+directory is acceptable at these stages. An empty root-owned directory left
+before ownership was set is preserved for inspection. Other workspaces or an
+unrecognized database schema block removal.
+An empty root-owned state directory that predates configuration is also preserved
+when it is not group or other writable. An interrupted release switch can leave
+`.orcheo-next` behind. The helper removes it only when the protected install or
+upgrade journal identifies its verified target. A custom or changed link requires
+manual inspection before removal.
+
+Managed server releases are preserved by default. For releases carrying this
+installation's ownership marker, repeat `--delete-server-release /absolute/path`
+for each release to include in both preview and confirmation. Selecting a release
+attests that no other database or profile registry uses it; verify that first.
+The helper checks the owned registry for other references and checks workspace
+IDs after stopping services. It removes the registry only when its entries all
+refer to the selected releases. Shared references block removal. Older unmarked
+releases, migrated registries and releases used by other installations require
+manual inspection and removal after checking all consumers. Never infer ownership
+from a release name or root ownership alone.
+Use `--delete-backups` to remove managed backup dumps and
+`--remove-account` to remove an installer-created service account. These
+options must be supplied to both preview and confirmation. Confirmation checks
+the current inventory against the supplied preview digest. If anything changes,
+run a new preview and review its digest before confirming. The account home
+is retained for separate inspection. Existing or shared accounts are never
+removed automatically. The installer records the account UID and unique comment
+and checks both at preview and deletion. Older records without this identity
+cannot authorize account removal. Other workspace state, database workspaces
+or custom units require manual coordination. If the database check fails after
+stopping services, they remain stopped. Resolve the cause and review the
+installation before resuming.
+
+The command stops and disables the API, worker and Beat before removing files.
+If interrupted, preview again and repeat with `--confirm "$DIGEST"` using the
+returned digest to continue the
+recorded removal. The helper stops and disables services again on resume and
+checks that they are stopped. The database workspace check repeats after each
+stop. Configuration and executable releases remain available until state removal
+finishes. Finalization checks again while configuration is available, then
+removes it before executable releases. If interrupted after configuration is
+removed, only non-state resources remain and the helper verifies units are
+stopped. Before stopping, it rechecks the effective systemd
+units and rejects changed drop-ins, instance overrides or pending reloads. If a
+template is missing but its instance is running, inspect and resolve it manually
+before resuming. Directory removal first renames each verified tree to a
+journaled temporary sibling. An interrupted deletion resumes from that sibling.
+Do not move or modify it during recovery. It preserves the legacy checkout when removing
+its supported helper link. Migrated profile registries and older registries
+without explicit exclusive ownership are preserved. If the installed helper has already been removed, use the
+trusted bootstrap:
+
+```sh
+sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall --state-dir /var/lib/orcheo-state/workspace
+sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall --state-dir /var/lib/orcheo-state/workspace --confirm "$DIGEST"
+```
+
+On resume, the helper checks the remaining entries in the renamed state
+directory before continuing deletion. If an unexpected entry is found, inspect
+it and the journal before resolving the conflict.
+For older installations without a recorded state path, specify the active path
+with `--state-dir`. Both recorded and older paths must contain only the default
+workspace's regular `default.json`, `default.lock`, `default.worker.lock` and
+`default.worker-active` files or its `default.exports` directory. Other entries
+and symlinks block automatic removal.
+
+The journal is `/var/lib/orcheo-deploy-uninstall.json`. Version 6 is required
+for automatic resume; older journals require manual inspection. The helper
+records each removal only after syncing the resource's parent directory.
+An absent path without a completion record blocks removal unless its verified
+rename sibling is present. If the sibling is missing during deletion, or a file
+was unlinked before its completion record was saved, the helper cannot establish
+what happened. It stops before removing further resources.
+
+Keep the journal and backups. With services stopped, inspect the recorded path,
+the journaled sibling and any external moves. If the original resource or sibling
+can be returned with its identity intact, restore it to its recorded location
+and retry. Otherwise, have the operator reconcile the inventory and actual
+resources manually, including state and keys, before completing removal.
+Do not edit or delete the journal to bypass the check. If a resource changed
+or is mounted, removal stops. Inspect the journal and resource ownership and
+mounts before resolving the conflict; do not delete the journal to bypass it.
+Additional systemd instances or newly installed managed units also block removal.
+Inspect their ownership and running state before coordinating their removal.
+Removal cannot restore deleted state or keys. Recover from the secure backups
+on a separately prepared host and reconcile any uncertain external writes
+before resuming execution.
+
 After installation, use these commands from any directory.
 
 ```sh
@@ -443,12 +565,17 @@ directories after confirming no service uses them.
 
 ### Resume a failed installation
 
-The installer checks database connectivity and the
-absence of an existing Orcheo schema before writing the configuration or
-creating the state directory. Correct a failed preflight and repeat the
-install command. Once preparation starts, a root owned journal at
+The installer records account ownership intent and creates or verifies the
+service account before checking database connectivity and the absence of an
+existing Orcheo schema. The check runs as that account before writing the
+configuration or creating the state directory. Correct a failed preflight and
+repeat the install command. The root-owned journal at
 `/etc/orcheo/install-in-progress.json` records the release and state path.
-Repeat the same install command to resume with the original keys and data.
+The service account may already exist after a failed check. If configuration
+has not been written, the installer prompts for database credentials again.
+Once configuration exists, repeat the same command to resume with the original
+keys and data. A prepared retry repeats the database check using the protected
+service environment.
 If the helper has not yet been installed, use the bootstrap command above.
 
 If initialization lost its reply, the helper reads the database head, state
@@ -469,6 +596,12 @@ for recovery. Securely update ORCHEO_STATE_DIR in the protected configuration
 without changing the database URL, token or keys. Verify history against the
 database before starting the API and resuming execution. If verification fails,
 keep execution paused and follow the [restore checklist](#restore-checklist).
+
+After verifying the new active directory, securely update only the `state`
+field in the root-owned `/etc/orcheo/deploy.json` to the new absolute path
+before using uninstall. Preserve all other fields and the file permissions.
+Keep the original recovery copy outside the active path. Uninstall requires
+the explicit active path to match this record; inspect both before confirming.
 
 For installations predating Beat or using custom units, follow the
 [runtime update procedure](#runtime-and-server-updates) and the cutover steps

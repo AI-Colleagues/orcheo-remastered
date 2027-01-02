@@ -510,12 +510,17 @@ directories after confirming no service uses them.
 
 ### Resume a failed installation
 
-The installer checks database connectivity and the
-absence of an existing Orcheo schema before writing the configuration or
-creating the state directory. Correct a failed preflight and repeat the
-install command. Once preparation starts, a root owned journal at
+The installer records account ownership intent and creates or verifies the
+service account before checking database connectivity and the absence of an
+existing Orcheo schema. The check runs as that account before writing the
+configuration or creating the state directory. Correct a failed preflight and
+repeat the install command. The root-owned journal at
 `/etc/orcheo/install-in-progress.json` records the release and state path.
-Repeat the same install command to resume with the original keys and data.
+The service account may already exist after a failed check. If configuration
+has not been written, the installer prompts for database credentials again.
+Once configuration exists, repeat the same command to resume with the original
+keys and data. A prepared retry repeats the database check using the protected
+service environment.
 If the helper has not yet been installed, use the bootstrap command above.
 
 If initialization lost its reply, the helper reads the database head, state

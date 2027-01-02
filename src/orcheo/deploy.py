@@ -267,8 +267,18 @@ def service_account(marker=None):
 
 def install_service_account(journal):
     """Recognize only the account created with the durable installation intent."""
+    import pwd
+
     intent = journal.get("accountIntent")
-    account = service_account(intent) if intent else service_account()
+    if intent:
+        account = service_account(intent)
+    else:
+        # A previously existing account may be used, but must never be recreated
+        # without an ownership intent if it disappeared during recovery.
+        try:
+            account = pwd.getpwnam("orcheo")
+        except KeyError:
+            failed("custom-service-account")
     if intent:
         if account.pw_gecos != intent:
             failed("custom-service-account")
@@ -764,15 +774,20 @@ def upgrade_journal():
 def database_preflight(release, values):
     # Credentials travel through stdin, never command arguments or diagnostics.
     code = """
-import json, sys, psycopg
-v = json.load(sys.stdin)
+import json, os, sys, psycopg
+v = json.load(sys.stdin) if sys.argv[1] == 'stdin' else os.environ
 with psycopg.connect(v['ORCHEO_DSN'], password=v['PGPASSWORD'], connect_timeout=10) as conn:
     if conn.execute("SELECT to_regclass('workspaces')").fetchone()[0] is not None:
         sys.exit(1)
 """
-    run("database-preflight", as_user(
-        "orcheo", release / ".venv/bin/python", "-I", "-c", code,
-    ), input=json.dumps(values).encode())
+    command = [release / ".venv/bin/python", "-I", "-c", code]
+    if values is None:
+        # Resume from the protected systemd environment file without reading it
+        # in the helper or exposing its contents in arguments.
+        run("database-preflight", service_command([*command, "environment"], release=release))
+    else:
+        run("database-preflight", as_user("orcheo", *command, "stdin"),
+            input=json.dumps(values).encode())
 
 
 def initialization_state(release):
@@ -1787,7 +1802,6 @@ def execute_locked(args):
         if not CONFIG.exists() and not values:
             failed("installation-configuration-required")
         if not journal:
-            database_preflight(release, values)
             try:
                 pwd.getpwnam("orcheo")
                 account_intent = None
@@ -1803,6 +1817,8 @@ def execute_locked(args):
         account = install_service_account(journal)
         save_install_journal(journal)
         sandbox_preflight(account)
+        if journal["phase"] == "prepared":
+            database_preflight(release, values if not CONFIG.exists() else None)
         if not CONFIG.exists():
             journal["profileOwned"] = initialize_profiles(account.pw_gid, journal.get("profileIntent"))
             save_install_journal(journal)

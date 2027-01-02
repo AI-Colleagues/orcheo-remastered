@@ -1647,6 +1647,11 @@ the remaining checks still run without exposing the URL or credentials.
 Installation records a unique ownership intent before creating the service account
 or an exclusive profile registry. The account comment and registry marker allow
 recovery to recognize creations interrupted before the ownership record is saved.
+The installer creates or verifies the service account before running the read-only
+database preflight as that account. The prepared journal survives a failed check.
+Configuration and state creation follow a successful check. A prepared retry
+with an existing configuration repeats the check using the protected service
+environment. Initialization recovery uses the recorded phase and history checks.
 The account UID and installation marker are retained together. Account removal
 verifies both, along with the expected home and shell, at preview and immediately
 before deletion. Older records without this identity cannot authorize removal.

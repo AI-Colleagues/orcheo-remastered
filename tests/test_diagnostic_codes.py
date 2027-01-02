@@ -26,7 +26,7 @@ NOT_CODES = {
     # The file Playwright writes beside a browser it has installed
     "INSTALLATION_COMPLETE",
     # Command-line placeholders
-    "CRON", "INPUT_JSON_FILE", "JSON_FILE", "JSON_FILE_OR_DIR", "VARIABLE",
+    "CRON", "DIGEST", "INPUT_JSON_FILE", "JSON_FILE", "JSON_FILE_OR_DIR", "VARIABLE",
     # Header, SQL, protocol and recipe words
     "DENY", "DESC", "PUBLIC", "S256", "SAMEORIGIN", "START", "UTF8", "XOAUTH2",
     # RFC 5545 recurrence fields and frequencies

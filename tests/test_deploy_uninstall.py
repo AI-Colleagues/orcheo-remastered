@@ -15,7 +15,7 @@ def setup_removal(tmp_path, monkeypatch):
     unit = tmp_path / "orcheo-api@.service"
     unit.write_text("synthetic unit")
     unit_info = unit.stat()
-    plan = {"resources": [{"path": str(resource), "kind": "state",
+    plan = {"resources": [{"path": str(resource), "kind": "release",
                             "device": info.st_dev, "inode": info.st_ino},
                            {"path": str(unit), "kind": "unit", "device": unit_info.st_dev,
                             "inode": unit_info.st_ino, "ctimeNs": unit_info.st_ctime_ns}],
@@ -112,6 +112,7 @@ def test_resume_checks_unit_before_stopping_it(tmp_path, monkeypatch):
 def inventory_host(tmp_path, monkeypatch):
     """Use real paths and ownership identities in a synthetic host layout."""
     import os
+    import pwd
     from pathlib import Path
 
     for name in ("RELEASES", "ROOT", "CONFIG", "PROFILES", "SETTINGS", "ENTRY",
@@ -123,6 +124,8 @@ def inventory_host(tmp_path, monkeypatch):
     monkeypatch.setattr(deploy, "check_units", lambda: None)
     monkeypatch.setattr(deploy, "uninstall_mounts", lambda: set())
     monkeypatch.setattr(deploy, "root_controlled_directory", lambda path: True)
+    monkeypatch.setattr(deploy, "require_single_workspace", lambda *args, **kwargs: None)
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=0))
     original = Path.lstat
     def root_lstat(path):
         info = original(path)
@@ -138,7 +141,9 @@ def inventory_host(tmp_path, monkeypatch):
 def test_resume_preserves_in_place_configuration_changes(tmp_path, monkeypatch):
     inventory_host(tmp_path, monkeypatch)
     deploy.CONFIG.write_text("synthetic original")
-    plan = deploy.uninstall_plan(inventory_args())
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    plan = deploy.uninstall_plan(inventory_args(str(state)))
     monkeypatch.setattr(deploy, "uninstall_plan", lambda args: plan)
     monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "journal")
     save = interrupt_after_stopping(monkeypatch)
@@ -238,6 +243,7 @@ def test_inventory_accepts_explicit_active_state(tmp_path, monkeypatch):
     import pwd
 
     settings = inventory_host(tmp_path, monkeypatch)
+    deploy.CONFIG.write_text("synthetic configuration")
     active = tmp_path / "state" / "active"
     active.mkdir(parents=True, mode=0o700)
     settings["state"] = str(active)
@@ -255,9 +261,11 @@ def test_confirmation_rejects_inventory_changes_until_new_preview(tmp_path, monk
     calls = []
     monkeypatch.setattr(deploy, "systemctl", lambda *args: calls.append(args))
     deploy.CONFIG.write_text("synthetic original")
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
     deploy.BACKUPS.mkdir()
     deploy.RELEASES.mkdir()
-    args = SimpleNamespace(confirm=None, state_dir=None, delete_backups=True, remove_account=False)
+    args = SimpleNamespace(confirm=None, state_dir=str(state), delete_backups=True, remove_account=False)
     preview = deploy.uninstall(args)
     if change == "configuration":
         deploy.CONFIG.write_text("synthetic changed")
@@ -299,6 +307,7 @@ def test_inventory_accepts_shallow_state_path(tmp_path, monkeypatch):
     import tempfile
 
     settings = inventory_host(tmp_path, monkeypatch)
+    deploy.CONFIG.write_text("synthetic configuration")
     monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=0))
     with tempfile.TemporaryDirectory(prefix="orcheo-test-", dir="/tmp") as directory:
         from pathlib import Path
@@ -352,7 +361,7 @@ def test_resume_profile_creation_uses_durable_intent(tmp_path, monkeypatch):
     inventory_host(tmp_path, monkeypatch)
     monkeypatch.setattr(os, "fchown", lambda *args: None)
     monkeypatch.setattr(deploy, "PROFILES", tmp_path / "profiles.toml")
-    marker = "orcheo-install-synthetic"
+    marker = "orcheo-install-" + "a" * 32
     owned = deploy.initialize_profiles(os.getgid(), marker)
     assert owned["exclusive"]
     assert deploy.initialize_profiles(os.getgid(), marker) == owned
@@ -373,7 +382,7 @@ def test_resume_account_creation_uses_durable_intent(monkeypatch):
 
     def create_account(label, command):
         assert command[command.index("--comment") + 1] == marker
-        accounts["orcheo"] = SimpleNamespace(pw_gecos=marker)
+        accounts["orcheo"] = SimpleNamespace(pw_gecos=marker, pw_uid=501)
         raise RuntimeError("interrupted after useradd")
 
     monkeypatch.setattr(pwd, "getpwnam", lookup)
@@ -383,6 +392,97 @@ def test_resume_account_creation_uses_durable_intent(monkeypatch):
     assert not journal["accountOwned"]
     deploy.install_service_account(journal)
     assert journal["accountOwned"]
+    assert journal["accountIdentity"] == {"uid": 501, "marker": marker}
     accounts["orcheo"] = SimpleNamespace(pw_gecos="unrelated")
     with pytest.raises(Diagnostic, match="DEPLOY_FAILED"):
         deploy.install_service_account(journal)
+
+
+@pytest.mark.parametrize("change", ["marker", "uid", "legacy"])
+def test_account_removal_requires_recorded_identity(tmp_path, monkeypatch, change):
+    import pwd
+
+    settings = inventory_host(tmp_path, monkeypatch)
+    marker = "orcheo-install-" + "a" * 32
+    settings.update(accountOwned=True, accountIdentity={"uid": 501, "marker": marker})
+    account = SimpleNamespace(pw_uid=501, pw_gecos=marker, pw_dir=str(deploy.SERVICE_HOME),
+                              pw_shell="/usr/sbin/nologin")
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: account)
+    args = inventory_args()
+    args.remove_account = True
+    plan = deploy.uninstall_plan(args)
+    assert plan["removeAccount"] == settings["accountIdentity"]
+    if change == "marker":
+        account.pw_gecos = "unrelated"
+    elif change == "uid":
+        account.pw_uid = 502
+    else:
+        del settings["accountIdentity"]
+    with pytest.raises(Diagnostic, match="DEPLOY_FAILED"):
+        deploy.uninstall_plan(args)
+
+
+@pytest.mark.parametrize("change", ["marker", "uid"])
+def test_account_replacement_after_preview_is_never_deleted(tmp_path, monkeypatch, change):
+    import pwd
+
+    _, _ = setup_removal(tmp_path, monkeypatch)
+    marker = "orcheo-install-" + "b" * 32
+    identity = {"uid": 501, "marker": marker}
+    account = SimpleNamespace(pw_uid=501, pw_gecos=marker, pw_dir=str(deploy.SERVICE_HOME),
+                              pw_shell="/usr/sbin/nologin")
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: account)
+    calls = []
+    monkeypatch.setattr(deploy, "run", lambda *args: calls.append(args))
+    plan = {"resources": [], "removeAccount": identity, "stateUnrecorded": False, "preserved": []}
+    deploy.save_journal(deploy.UNINSTALL_JOURNAL, {"version": 4, "phase": "account", "plan": plan})
+    if change == "marker":
+        account.pw_gecos = "unrelated"
+    else:
+        account.pw_uid = 502
+    with pytest.raises(Diagnostic, match="DEPLOY_FAILED"):
+        confirm_removal()
+    assert not calls and deploy.UNINSTALL_JOURNAL.exists()
+
+
+def test_shared_state_blocks_preview_and_resume(tmp_path, monkeypatch):
+    settings = inventory_host(tmp_path, monkeypatch)
+    deploy.CONFIG.write_text("synthetic configuration")
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    settings["state"] = str(state)
+    (state / "default.json").write_text("synthetic")
+    args = inventory_args(str(state))
+    plan = deploy.uninstall_plan(args)
+    (state / "other.json").write_text("synthetic")
+    with pytest.raises(Diagnostic) as exc:
+        deploy.uninstall_plan(args)
+    assert exc.value.data["step"] == "multiple-workspaces-require-manual-uninstall"
+    monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "journal")
+    monkeypatch.setattr(deploy, "uninstall_plan", lambda args: plan)
+    calls = []
+    monkeypatch.setattr(deploy, "systemctl", lambda *args: calls.append(args))
+    with pytest.raises(Diagnostic):
+        confirm_removal()
+    assert state.exists() and (state / "other.json").exists() and not calls
+
+
+def test_database_workspace_check_after_services_stop(tmp_path, monkeypatch):
+    settings = inventory_host(tmp_path, monkeypatch)
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    settings["state"] = str(state)
+    deploy.CONFIG.write_text("synthetic configuration")
+    monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "journal")
+    monkeypatch.setattr(deploy, "stop_uninstall_units", lambda plan: None)
+    def reject(release, *, operation):
+        assert operation == "uninstall"
+        deploy.failed("shared-workspace-uninstall-requires-manual-coordination")
+    monkeypatch.setattr(deploy, "require_single_workspace", reject)
+    args = SimpleNamespace(confirm=None, state_dir=str(state), delete_backups=False, remove_account=False)
+    preview = deploy.uninstall(args)
+    args.confirm = preview["digest"]
+    with pytest.raises(Diagnostic):
+        deploy.uninstall(args)
+    assert state.exists() and deploy.CONFIG.exists()
+    assert deploy.UNINSTALL_JOURNAL.exists()

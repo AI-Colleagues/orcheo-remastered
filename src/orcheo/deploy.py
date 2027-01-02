@@ -89,7 +89,7 @@ def add_arguments(commands):
     uninstall.add_argument("--confirm", metavar="DIGEST", help="Confirm the inventory digest returned by preview")
     uninstall.add_argument("--state-dir", help="Verified active state directory to remove")
     uninstall.add_argument("--delete-backups", action="store_true", help="Also remove managed database backup files")
-    uninstall.add_argument("--remove-account", action="store_true", help="Also remove the installer-created service account and its home")
+    uninstall.add_argument("--remove-account", action="store_true", help="Also remove the installer-created service account")
 
 
 def failed(step, **details):
@@ -272,8 +272,34 @@ def install_service_account(journal):
     if intent:
         if account.pw_gecos != intent:
             failed("custom-service-account")
+        identity = {"uid": account.pw_uid, "marker": intent}
+        if journal.get("accountIdentity") not in (None, identity):
+            failed("custom-service-account")
         journal["accountOwned"] = True
+        journal["accountIdentity"] = identity
     return account
+
+
+def verify_owned_account(account, identity):
+    """A name, home and shell alone cannot establish installation ownership."""
+    if (not isinstance(identity, dict) or type(identity.get("uid")) is not int
+            or identity["uid"] <= 0 or not isinstance(identity.get("marker"), str)
+            or not re.fullmatch(r"orcheo-install-[0-9a-f]{32}", identity["marker"])):
+        failed("service-account-not-owned")
+    if (account.pw_uid != identity["uid"] or account.pw_gecos != identity["marker"]
+            or account.pw_dir != str(SERVICE_HOME) or account.pw_shell != "/usr/sbin/nologin"):
+        failed("custom-service-account")
+
+
+def check_uninstall_state_workspaces(path):
+    """Reject other workspaces and unknown state before removing shared keys."""
+    allowed = {"default.json", "default.lock", "default.worker.lock",
+               "default.worker-active", "default.exports"}
+    for entry in path.iterdir():
+        mode = entry.lstat().st_mode
+        expected = stat.S_ISDIR(mode) if entry.name == "default.exports" else stat.S_ISREG(mode)
+        if entry.name not in allowed or not expected:
+            failed("multiple-workspaces-require-manual-uninstall")
 
 
 def sandbox_preflight(user):
@@ -983,6 +1009,7 @@ def uninstall_plan(args):
     if pending_install:
         settings.setdefault("state", pending_install["state"])
         settings.setdefault("accountOwned", pending_install.get("accountOwned", False))
+        settings.setdefault("accountIdentity", pending_install.get("accountIdentity"))
         settings.setdefault("profileOwned", pending_install.get("profileOwned"))
         # Recover creation interrupted between the OS operation and journal update.
         if pending_install.get("accountIntent") and not settings.get("accountOwned"):
@@ -993,6 +1020,8 @@ def uninstall_plan(args):
             else:
                 if account.pw_gecos == pending_install["accountIntent"]:
                     settings["accountOwned"] = True
+                    settings["accountIdentity"] = {
+                        "uid": account.pw_uid, "marker": pending_install["accountIntent"]}
         if pending_install.get("profileIntent") and not settings.get("profileOwned"):
             if PROFILES.exists() and not PROFILES.is_symlink():
                 info = PROFILES.lstat()
@@ -1082,12 +1111,16 @@ def uninstall_plan(args):
     if recorded and str(Path(args.state_dir)) != recorded:
         failed("state-directory-mismatch")
     state = args.state_dir
+    if not state and (CONFIG.exists() or recorded):
+        failed("active-state-directory-confirmation-required")
     if state:
         path = Path(state)
         if (not path.is_absolute() or path == Path("/")
                 or path != Path(os.path.normpath(path)) or not root_controlled_directory(path.parent)):
             failed("unsafe-state-directory")
         if path.exists() or path.is_symlink():
+            if not CONFIG.exists():
+                failed("workspace-configuration-required-for-uninstall")
             try:
                 account = pwd.getpwnam("orcheo")
             except KeyError:
@@ -1098,7 +1131,10 @@ def uninstall_plan(args):
             if not recorded and any(not re.fullmatch(r"[A-Za-z0-9_-]+\.(json|lock)", p.name)
                                     or not stat.S_ISREG(p.lstat().st_mode) for p in path.iterdir()):
                 failed("unrecognized-legacy-state-directory")
+            check_uninstall_state_workspaces(path)
             add(path, "state")
+        elif CONFIG.exists():
+            failed("active-state-directory-missing")
     if args.remove_account:
         if settings.get("accountOwned") is not True:
             failed("service-account-not-owned")
@@ -1106,8 +1142,7 @@ def uninstall_plan(args):
             account = pwd.getpwnam("orcheo")
         except KeyError:
             failed("service-account-missing")
-        if account.pw_dir != str(SERVICE_HOME) or account.pw_shell != "/usr/sbin/nologin":
-            failed("custom-service-account")
+        verify_owned_account(account, settings.get("accountIdentity"))
     mounts = uninstall_mounts()
     for item in paths:
         path = Path(item["path"])
@@ -1128,7 +1163,8 @@ def uninstall_plan(args):
             item["directoryOwner"] = info.st_uid
             if item["kind"] in ("release", "helper"):
                 item["treeDigest"] = uninstall_tree_digest(path)
-    return {"resources": paths, "removeAccount": account.pw_uid if args.remove_account else None,
+    return {"resources": paths, "removeAccount": settings["accountIdentity"] if args.remove_account else None,
+            "workspaceCheck": CONFIG.exists(),
             "stateUnrecorded": not bool(state),
             "preserved": ["PostgreSQL databases and roles", "shared packages, Redis and uv",
                           "bootstrap and source checkouts", "shared server releases and unowned profiles",
@@ -1138,7 +1174,7 @@ def uninstall_plan(args):
 def uninstall_digest(plan):
     """Bind confirmation to the complete, deterministic preview inventory."""
     data = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(("orcheo-uninstall-v3\n" + data).encode()).hexdigest()
+    return hashlib.sha256(("orcheo-uninstall-v4\n" + data).encode()).hexdigest()
 
 
 def uninstall_tree_digest(path):
@@ -1233,6 +1269,8 @@ def remove_uninstall_directory(item, journal, mounts):
     if pending is None:
         if uninstall_resource_info(item, mounts) is None:
             return
+        if item["kind"] == "state":
+            check_uninstall_state_workspaces(path)
         tomb = path.with_name(".orcheo-uninstall-" + secrets.token_hex(16))
         pending = {"path": str(path), "tomb": str(tomb), "phase": "renaming"}
         journal["deletion"] = pending
@@ -1287,7 +1325,7 @@ def uninstall(args):
             failed("unsafe-uninstall-journal")
         try:
             journal = json.loads(UNINSTALL_JOURNAL.read_text())
-            if (journal.get("version") != 3 or journal["phase"] not in ("stopping", "removing", "account")
+            if (journal.get("version") != 4 or journal["phase"] not in ("stopping", "removing", "account")
                     or not isinstance(journal["plan"]["resources"], list)):
                 failed("unsafe-uninstall-journal")
         except (ValueError, KeyError, TypeError):
@@ -1301,7 +1339,7 @@ def uninstall(args):
         failed("uninstall-preview-changed-run-preview")
     progress("Permanent removal preview: " + json.dumps(plan, sort_keys=True))
     if not journal:
-        journal = {"version": 3, "phase": "stopping", "plan": plan}
+        journal = {"version": 4, "phase": "stopping", "plan": plan}
         save_journal(UNINSTALL_JOURNAL, journal)
     if journal["phase"] in ("stopping", "removing"):
         mounts = uninstall_mounts()
@@ -1309,14 +1347,24 @@ def uninstall(args):
         # unit could have different stop commands.
         for item in plan["resources"]:
             if journal.get("deletion", {}).get("path") != item["path"]:
-                uninstall_resource_info(item, mounts)
+                info = uninstall_resource_info(item, mounts)
+                if item["kind"] == "state" and info is not None:
+                    check_uninstall_state_workspaces(Path(item["path"]))
     if journal["phase"] == "stopping":
         stop_uninstall_units(plan)
+        if plan.get("workspaceCheck"):
+            # The database is authoritative. Check again with managed services
+            # stopped so a workspace cannot be created between preview and removal.
+            require_single_workspace(ROOT, operation="uninstall")
         journal["phase"] = "removing"
         save_journal(UNINSTALL_JOURNAL, journal)
     elif journal["phase"] == "removing":
         stop_uninstall_units(plan)
     if journal["phase"] == "removing":
+        # Check shared state before deleting configuration or keys on resume.
+        for item in plan["resources"]:
+            if item["kind"] == "state" and Path(item["path"]).is_dir():
+                check_uninstall_state_workspaces(Path(item["path"]))
         for item in plan["resources"]:
             path = Path(item["path"])
             if (journal.get("deletion", {}).get("path") == str(path)
@@ -1347,9 +1395,7 @@ def uninstall(args):
         except KeyError:
             account = None
         if account:
-            if (account.pw_uid != plan["removeAccount"] or account.pw_dir != str(SERVICE_HOME)
-                    or account.pw_shell != "/usr/sbin/nologin"):
-                failed("custom-service-account")
+            verify_owned_account(account, plan["removeAccount"])
             run("remove service account", ["userdel", "orcheo"])
     UNINSTALL_JOURNAL.unlink()
     sync_directory(UNINSTALL_JOURNAL.parent)
@@ -1376,7 +1422,7 @@ def record_installation(source, user, ownership=None):
     install_cli_entry()
     previous = read_settings()
     data = {"source": str(source), "deployUser": user.pw_name}
-    for key in ("state", "accountOwned", "profileOwned"):
+    for key in ("state", "accountOwned", "accountIdentity", "profileOwned"):
         if key in previous:
             data[key] = previous[key]
     if ownership:
@@ -1489,7 +1535,7 @@ def workspace_ready():
         systemctl("is-active", f"orcheo-{unit}@default")
 
 
-def require_single_workspace(release):
+def require_single_workspace(release, *, operation="upgrade"):
     """The managed upgrade controls the default units only."""
     code = (
         "import json; from orcheo.cli import local_service; "
@@ -1504,7 +1550,7 @@ def require_single_workspace(release):
     except ValueError:
         failed("list workspaces")
     if ids != ["default"]:
-        failed("shared-workspace-upgrade-requires-manual-coordination")
+        failed(f"shared-workspace-{operation}-requires-manual-coordination")
 
 
 def check_state_filesystem(release):
@@ -1750,6 +1796,7 @@ def execute_locked(args):
             }
             save_install_journal(journal)
         account = install_service_account(journal)
+        save_install_journal(journal)
         sandbox_preflight(account)
         if not CONFIG.exists():
             journal["profileOwned"] = initialize_profiles(account.pw_gid, journal.get("profileIntent"))
@@ -1798,6 +1845,7 @@ def execute_locked(args):
         systemctl("is-active", f"orcheo-{unit}@default")
     if installing:
         record_installation(source, user, {"state": str(state), "accountOwned": bool(journal.get("accountOwned")),
+                                           "accountIdentity": journal.get("accountIdentity"),
                                            "profileOwned": journal.get("profileOwned")})
     else:
         record_installation(source, user)

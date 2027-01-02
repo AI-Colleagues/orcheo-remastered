@@ -353,8 +353,8 @@ and traversal access.
 This permanently removes the selected host files, including protected
 configuration and its keys. Back up the database, independent state and keys
 securely first. Losing the keys can make stored payloads and credentials
-unrecoverable. The command never connects to or drops PostgreSQL databases or
-roles. It leaves Redis, system packages, uv, the bootstrap, source checkouts and
+unrecoverable. The command checks workspace IDs in PostgreSQL after stopping
+the managed services. It never drops databases or roles. It leaves Redis, system packages, uv, the bootstrap, source checkouts and
 unselected backups in place.
 
 Preview the paths before confirming:
@@ -368,19 +368,25 @@ sudo orcheo-deploy uninstall --state-dir /var/lib/orcheo-state/workspace --confi
 
 New installations record the state directory. Verify the active path and
 supply it with `--state-dir /absolute/path` for both preview and confirmation.
-The helper refuses a missing or mismatched path for a recorded installation;
-it never reads the protected environment file. If state was moved, reconcile
+The helper refuses a missing or mismatched path for a recorded installation.
+The helper does not read the protected environment file itself. After services
+stop, systemd supplies it to a service-account process for the read-only
+workspace check. If state was moved, reconcile
 the recorded path as described in [Move an existing state directory](#move-an-existing-state-directory)
-before uninstalling. Older installations without a record require the same
-option to include state; without it, state is preserved.
+before uninstalling. Older installations also require the verified active
+state path when configuration is present.
 Use `--delete-backups` to remove managed backup dumps and
 `--remove-account` to remove an installer-created service account. These
 options must be supplied to both preview and confirmation. Confirmation checks
 the current inventory against the supplied preview digest. If anything changes,
 run a new preview and review its digest before confirming. The account home
 is retained for separate inspection. Existing or shared accounts are never
-removed automatically. Other workspace configurations or custom units require
-manual review.
+removed automatically. The installer records the account UID and unique comment
+and checks both at preview and deletion. Older records without this identity
+cannot authorize account removal. Other workspace state, database workspaces
+or custom units require manual coordination. If the database check fails after
+stopping services, they remain stopped. Resolve the cause and review the
+installation before resuming.
 
 The command stops and disables the API, worker and Beat before removing files.
 If interrupted, preview again and repeat with `--confirm "$DIGEST"` using the
@@ -398,7 +404,7 @@ sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall
 sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall --state-dir /var/lib/orcheo-state/workspace --confirm "$DIGEST"
 ```
 
-The journal is `/var/lib/orcheo-deploy-uninstall.json`. Version 3 is required
+The journal is `/var/lib/orcheo-deploy-uninstall.json`. Version 4 is required
 for automatic resume; older journals require manual inspection. If a resource changed
 or is mounted, removal stops. Inspect the journal and resource ownership and
 mounts before resolving the conflict; do not delete the journal to bypass it.

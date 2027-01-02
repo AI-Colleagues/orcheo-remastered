@@ -1647,12 +1647,15 @@ the remaining checks still run without exposing the URL or credentials.
 Installation records a unique ownership intent before creating the service account
 or an exclusive profile registry. The account comment and registry marker allow
 recovery to recognize creations interrupted before the ownership record is saved.
+The account UID and installation marker are retained together. Account removal
+verifies both, along with the expected home and shell, at preview and immediately
+before deletion. Older records without this identity cannot authorize removal.
 Existing and migrated registries remain shared. Uninstall journals a verified
 directory's rename to a sibling before recursive deletion. Resume checks the
 sibling's identity and mount status before continuing a partial deletion.
 
 `orcheo-deploy uninstall` inventories the managed default installation without
-reading workspace environment files or connecting to PostgreSQL. It previews
+reading workspace environment files in the helper. It previews
 the exact paths and returns a digest. `--confirm DIGEST` recomputes the inventory
 and requires the same digest, rejecting changes until a new preview is reviewed.
 It stops and disables
@@ -1664,6 +1667,13 @@ again and verifies their state. Changed paths and mounts block removal for
 inspection. File change times protect configuration against edits in place
 without reading its contents. The supported legacy helper link is removed
 without deleting its checkout.
+The state inventory rejects other workspace files and unknown entries. After
+stopping managed services, the helper uses a service-account process with the
+systemd-provided workspace configuration to read the database workspace IDs.
+Only the single default workspace is supported. A failed check blocks deletion
+and requires manual coordination. State is checked again on resume before keys
+are removed. Version 4 journals record this check; older journals require
+manual inspection.
 New installs record the state directory, whether the installer created the
 service account, and the identity of an exclusively created TOML profile registry.
 Uninstall requires the operator to specify the active state path; it must
@@ -1675,7 +1685,7 @@ removal. Migrated registries, legacy JSON and older ambiguous ownership records
 are preserved. Host-wide server releases are managed
 independently and are preserved. Account and backup removal are separate
 opt-ins. Databases, roles, shared packages, source checkouts and unrecognized
-resources remain untouched. Version 3 removal journals are required for resume;
+resources remain untouched. Version 4 removal journals are required for resume;
 older journals require manual inspection.
 
 The deployment helper prepares a single default workspace on Ubuntu 24.04.

@@ -60,6 +60,12 @@ const circle = (cx, cy, r) => `M${cx - r} ${cy}a${r} ${r} 0 1 0 ${2 * r} 0a${r} 
 const ICONS = {
   overview: ["M4 4h6v7H4zM14 4h6v4h-6zM14 12h6v8h-6zM4 15h6v5H4z"],
   recipes: ["M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z", "M14 3v5h5M9 13h6M9 17h4"],
+  workflow: [
+    "M10 3h4q1 0 1 1v4q0 1-1 1h-4q-1 0-1-1V4q0-1 1-1z",
+    "M4 15h4q1 0 1 1v4q0 1-1 1H4q-1 0-1-1v-4q0-1 1-1z",
+    "M16 15h4q1 0 1 1v4q0 1-1 1h-4q-1 0-1-1v-4q0-1 1-1z",
+    "M12 9v3M6 15v-3h12v3",
+  ],
   runs: [circle(12, 12, 9), "M10 8.5v7l6-3.5z"],
   catalog: ["M12 3 3 7.5l9 4.5 9-4.5z", "M3 12l9 4.5 9-4.5M3 16.5 12 21l9-4.5"],
   connections: ["M9 3v4M15 3v4M6 7h12v3a6 6 0 0 1-12 0zM12 16v5"],

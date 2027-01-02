@@ -168,8 +168,12 @@ class ProfileStore(dict):
 
 
 def development_profile_path():
-    """Return the checkout's existing development registry, when available."""
-    return existing_profile_path(Path(__file__).resolve().parents[2] / ".orcheo-dev")
+    """Prefer the current checkout, then the checkout containing the module."""
+    for root in (Path.cwd(), Path(__file__).resolve().parents[2]):
+        path = existing_profile_path(root / ".orcheo-dev")
+        if path:
+            return path
+    return None
 
 def configure_registration_environment():
     """Find the development registry and load only CLI connection settings."""

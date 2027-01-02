@@ -700,13 +700,14 @@ def load_profiles(report, env):
             isinstance(value, dict) for value in profiles.values()
         ):
             raise Diagnostic("INVALID_CONFIG")
-    except (Diagnostic, KeyError, TypeError):
+    except (Diagnostic, KeyError, TypeError) as exc:
+        hint = exc.data.get("hint") if isinstance(exc, Diagnostic) else None
         report.add(
             "profiles",
             "fail",
             "INVALID_CONFIG",
-            "ORCHEO_PROFILES must name a TOML or JSON file with a [profiles] "
-            "table, as in deploy/profiles.example.toml.",
+            hint or ("ORCHEO_PROFILES must name a TOML or JSON file with a [profiles] "
+                     "table, as in deploy/profiles.example.toml."),
             path=path,
         )
         return None

@@ -112,6 +112,52 @@ def test_doctor_uses_canonical_registry_and_explicit_override(tmp_path, monkeypa
     assert doctor.load_profiles(doctor.Report(), {"ORCHEO_PROFILES": str(tmp_path / "missing")}) is None
 
 
+def test_development_discovery_prefers_current_checkout(tmp_path, monkeypatch):
+    checkout, installation, system = (tmp_path / name for name in ("checkout", "installation", "system"))
+    for root in (checkout, installation):
+        registry = root / ".orcheo-dev" / "profiles.toml"
+        registry.parent.mkdir(parents=True)
+        registry.write_text('[profiles.sample]\npackage = "' + root.name + '"\n')
+    system.mkdir()
+    (system / "profiles.toml").write_text('[profiles.sample]\npackage = "system"\n')
+    monkeypatch.chdir(checkout)
+    monkeypatch.setattr(profile_store, "__file__", str(installation / "src/orcheo/profile_store.py"))
+    monkeypatch.setattr(profile_store, "SYSTEM_PROFILE_DIRECTORY", system)
+    monkeypatch.delenv("ORCHEO_PROFILES", raising=False)
+    assert profile_store.configured_profile_path(development=True) == str(checkout / ".orcheo-dev/profiles.toml")
+    assert profile_store.configured_profile_path() == str(system / "profiles.toml")
+    legacy = checkout / ".orcheo-dev/profiles.json"
+    (checkout / ".orcheo-dev/profiles.toml").unlink()
+    legacy.write_text('{"profiles":{}}')
+    assert profile_store.configured_profile_path(development=True) == str(legacy)
+    override = tmp_path / "override.json"
+    monkeypatch.setenv("ORCHEO_PROFILES", str(override))
+    assert profile_store.configured_profile_path(development=True) == str(override)
+    monkeypatch.delenv("ORCHEO_PROFILES")
+    monkeypatch.chdir(system)
+    assert profile_store.configured_profile_path(development=True) == str(installation / ".orcheo-dev/profiles.toml")
+
+
+@pytest.mark.parametrize("failure", ["stat", "read"])
+def test_doctor_reports_registry_permission_hint(tmp_path, monkeypatch, failure):
+    registry = tmp_path / "profiles.toml"
+    registry.write_text("[profiles]\n")
+    monkeypatch.setattr(profile_store, "SYSTEM_PROFILE_DIRECTORY", tmp_path)
+    operation = "stat" if failure == "stat" else "read_bytes"
+    original = getattr(Path, operation)
+
+    def denied(path, *args, **kwargs):
+        if path == registry:
+            raise PermissionError
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, operation, denied)
+    report = doctor.Report()
+    assert doctor.load_profiles(report, {}) is None
+    assert report.checks[0]["code"] == "INVALID_CONFIG"
+    assert "access" in report.checks[0]["hint"]
+
+
 @pytest.mark.parametrize("suffix", [".json", ".toml"])
 def test_profile_store_reads_both_formats(tmp_path, suffix):
     source = tmp_path / ("profiles" + suffix)

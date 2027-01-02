@@ -991,6 +991,11 @@ For a local development checkout, `servers add` automatically uses development
 discovery when the registry and `.env` are present and the API is on loopback.
 This runs the server on the host without Linux confinement. Production uses
 the configured service profile file and confined discovery.
+For `servers discover --development`, the current directory's registry takes
+priority over the module checkout's registry and the system registry. An
+explicit `ORCHEO_PROFILES` path takes priority over all discovery. If doctor
+reports an access failure, check read permissions on the registry and its parent
+directories as the service account.
 
 ### Remove a local server
 

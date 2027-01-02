@@ -613,7 +613,7 @@ def command(args):
 
             return add_server(args, api), [], 0
         if args.operation == "discover":
-            from .mcp import (StdioSession, build_digest, fingerprint, launch, PROTOCOL,
+            from .mcp import (StdioSession, build_digest, discovery_identity, fingerprint, launch, PROTOCOL,
                               verify_production_tools)
 
             profile = load_config(os.environ["ORCHEO_PROFILES"])["profiles"][
@@ -627,12 +627,14 @@ def command(args):
                 synthetic=args.synthetic,
                 development=args.development,
             )
-            session = StdioSession(command, env, profile.get("timeout", 30))
+            identity = discovery_identity(development=args.development, synthetic=args.synthetic)
+            session = StdioSession(command, env, profile.get("timeout", 30), process_identity=identity)
             try:
                 session.verify({})
                 production_notifications = verify_production_tools(
                     profile, {"package": profile["package"], "build": build},
                     session.schemas, synthetic=args.synthetic, development=args.development,
+                    process_identity=identity,
                 )
                 return (
                     {
@@ -779,9 +781,12 @@ def main():
 
             load_host_environment(args)
         if args.command == "servers" and args.operation == "add":
-            from .server_registration import configure_add_environment
+            from .server_registration import configure_add_environment, load_host_environment
 
             configure_add_environment(args)
+            if args.replace and args.development:
+                args.env_file = None
+                load_host_environment(args)
             args.server_command = server_command
         if args.command == "mcp":
             # The protocol owns stdout, so no result envelope follows.

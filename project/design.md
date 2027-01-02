@@ -3504,7 +3504,8 @@ For production, the host CLI copies the checkout to
 `/opt/orcheo-servers/.releases/NAME/RELEASE` before installation and registration.
 It excludes Git metadata, virtual environments, Node dependencies, caches and
 environment files, and rejects source symlinks. The dedicated build account runs
-the installation in a private directory. The completed build is copied into
+the installation in a private directory. Production discovery runs as the
+`orcheo` account inside the sandbox. The completed build is copied into
 fresh root-owned files accessible to the `orcheo` group. Existing releases are
 never overwritten. Development uses the original checkout and current user.
 After host authorization and explicit operator approval, a missing executable
@@ -3512,8 +3513,14 @@ can be installed with a restricted environment. The `--install` flag also
 runs the installation when the launcher exists. Unused copies are removed after
 preview or failure before profile creation. Copies are retained once profile
 creation begins for recovery. A replacement stages a new release under the
-existing profile while execution is paused. Services must restart to load the
-profile before the existing server approval process tests the new build.
+existing profile while every workspace using it is paused and drained. It
+retains the previous access settings and rejects changes to registered tool
+fingerprints before writing the profile. Local package manifests are immutable
+even after profile removal; changed contracts require a new package name.
+Services must restart to load the profile before the existing server approval
+process tests the new build. Host writes to history state preserve ownership
+by the state directory's owner, so root administration leaves files usable by
+the service account. An empty profile registry is valid.
 The profile registry is generated on the host. Workspace administrators
 bind secret IDs after registration, and execution requires all required
 bindings. Without a reviewed offline fixture, registration verifies schemas

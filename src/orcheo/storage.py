@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import stat
 import tempfile
 import time
 from contextlib import contextmanager
@@ -307,7 +308,21 @@ class Storage:
     @contextmanager
     def lock(self, timeout=15):
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with self.lock_path.open("a+b") as lock:
+        # Host administration may run as root. New files must remain usable
+        # by the service account that owns the state directory.
+        try:
+            fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            fd = os.open(self.lock_path, os.O_RDWR | os.O_NOFOLLOW)
+        with os.fdopen(fd, "r+b") as lock:
+            if os.geteuid() == 0:
+                info = os.fstat(lock.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise Diagnostic("HISTORY_STATE_UNREADABLE", exit_code=1)
+                owner = self.directory.stat()
+                if info.st_uid == 0 and owner.st_uid != 0:
+                    os.fchown(lock.fileno(), owner.st_uid, owner.st_gid)
+                    os.fchmod(lock.fileno(), 0o600)
             deadline = time.monotonic() + timeout
             while True:
                 try:
@@ -343,6 +358,9 @@ class Storage:
         fd, tmp = tempfile.mkstemp(dir=self.directory)
         try:
             with os.fdopen(fd, "wb") as file:
+                if os.geteuid() == 0:
+                    owner = self.directory.stat()
+                    os.fchown(file.fileno(), owner.st_uid, owner.st_gid)
                 file.write(canonical(state))
                 file.flush()
                 os.fsync(file.fileno())

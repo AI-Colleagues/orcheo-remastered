@@ -47,7 +47,7 @@ def read_profiles(path):
     try:
         data = Path(path).read_bytes()
         config = tomllib.loads(data.decode()) if str(path).endswith(".toml") else parse_json(data)
-        profiles = config.get("profiles")
+        profiles = config.get("profiles", {})
         if not isinstance(profiles, dict):
             raise ValueError
         return profiles

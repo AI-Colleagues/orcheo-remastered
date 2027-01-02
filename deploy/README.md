@@ -881,8 +881,8 @@ dispatch lock.
 
 ### Add a local server with the CLI
 
-On the service host, load the workspace environment and use an administrator
-token in `ORCHEO_TOKEN`. The operator needs write access to the existing
+On the service host, load the workspace environment and use a token with
+`read` and `administer` permissions in `ORCHEO_TOKEN`. The operator needs write access to the existing
 `ORCHEO_PROFILES` file and its directory. To register an installed executable, run
 
 ```sh
@@ -921,7 +921,8 @@ For approved unattended installs, use
 `--trust-definition --install`. Installation can download dependencies and
 run package build code as the dedicated `orcheo-build` account for production
 source registrations. The completed release is copied into root-owned files.
-The build receives a restricted environment without Orcheo tokens. Existing
+The build receives a restricted environment without Orcheo tokens. Production
+discovery runs as the `orcheo` service account inside the sandbox. Existing
 executables are reused unless `--install` is supplied.
 For `uv` installations, the CLI also looks at `/opt/orcheo-tools/uv/bin/uv`
 when `uv` is absent from `PATH`.
@@ -930,10 +931,10 @@ when `uv` is absent from `PATH`.
 orcheo servers add myserver --network -- /home/ubuntu/myserver
 ```
 
-An existing managed release is never overwritten. To reuse a name for a new
-release, remove its connections and profile using `servers remove`, restart
-the services as instructed, then register the new checkout under the same name.
-Review the removal impact first. A preview or failure before profile creation
+An existing managed release is never overwritten. Local package manifests are
+immutable: removing a profile does not free its package name for a different
+contract. Register a release with changed tool schemas under a new name and
+update the workflows that use it. A preview or failure before profile creation
 removes the unused copy. Once profile creation begins, the directory is retained
 for recovery. Retired releases can be removed after confirming no profile uses them.
 
@@ -992,7 +993,8 @@ cannot remove local servers from the console or API. Built-in servers cannot
 be removed.
 
 To keep the existing connection and workflow namespace when updating a source
-server, pause and drain every workspace using the profile first. Stage the new
+server with unchanged tool schemas, load the service environment as above and
+pause and drain every workspace using the profile first. Stage the new
 release with `servers add NAME --replace --trust-definition --install -- /path/to/checkout`.
 The command saves the previous registry and returns the candidate build digest.
 Restart the API, worker and Beat to load the new profile while workspaces remain
@@ -1000,7 +1002,10 @@ paused. In each affected workspace, run `orcheo servers approve NAME --build DIG
 and verify the result before resuming execution. If approval fails, restore the
 previous registry, restart the services and verify the previous build. Supply
 `--use-definition-verification` when the replacement needs a new offline test
-command. Replacement retains the existing reviewed contract cases.
+command. Replacement retains the existing reviewed contract cases, network access,
+credential settings, external artifacts, mounts and timeout. Change secret
+bindings separately on the Connections page. The command checks all workspaces
+using the profile before updating it.
 
 A server can provide a definition such as
 

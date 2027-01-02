@@ -23,7 +23,8 @@ from jsonschema import Draft202012Validator
 from . import bundled, server_definition
 from .core import Diagnostic, parse_json
 from .deploy import UV as MANAGED_UV, seal_release
-from .mcp import StdioSession, build_digest, fingerprint, launch, verify_production_tools
+from .mcp import (StdioSession, build_digest, discovery_identity, fingerprint, launch,
+                  verify_production_tools)
 from .profile_store import read_profiles, toml_value
 from .schemas import first_error
 
@@ -318,10 +319,12 @@ def make_profile(args):
 def discover(profile, development):
     binding = {"package": profile["package"], "build": build_digest(profile)}
     command, env = launch(profile, binding, testing=True, development=development)
-    session = StdioSession(command, env, profile.get("timeout", 30))
+    identity = discovery_identity(development=development)
+    session = StdioSession(command, env, profile.get("timeout", 30), process_identity=identity)
     try:
         session.verify({})
-        verify_production_tools(profile, binding, session.schemas, development=development)
+        verify_production_tools(profile, binding, session.schemas, development=development,
+                                process_identity=identity)
         return {name: {"schema": tool["inputSchema"], "output": tool.get("outputSchema"),
                        "fingerprint": fingerprint(tool)}
                 for name, tool in sorted(session.schemas.items())}
@@ -768,6 +771,58 @@ def add_server(args, api):
                 sys.stderr.write(f"Could not remove unused managed checkout {directory}\n")
 
 
+def inherit_profile_options(args, previous):
+    """Retain host access granted to the previous release unless explicitly extended."""
+    if args.secret_id:
+        fail("Change workspace secret bindings separately from a replacement")
+    if args.credential_env and args.credential_env != previous.get("credentialEnv"):
+        fail("Change credential settings separately from a replacement")
+    args.credential_env = previous.get("credentialEnv")
+    args.network = bool(args.network or previous.get("network"))
+    # Paths inside the old managed release are replaced by the new release.
+    releases = MANAGED_SERVERS / ".releases"
+
+    def external(path):
+        return not Path(path).is_relative_to(releases)
+
+    args.artifact = list(dict.fromkeys([
+        *(p for p in previous.get("artifacts", []) if external(p)), *args.artifact,
+    ]))
+    args.read_only_path = list(dict.fromkeys([
+        *(p for p in previous.get("readOnlyPaths", []) if external(p)), *args.read_only_path,
+    ]))
+
+
+def require_profile_workspaces_paused(name):
+    """Check every workspace using a host profile, including shared deployments."""
+    from .cli import local_service
+    from .storage import Storage
+
+    service = local_service()
+    with service.storage.connect() as conn:
+        service.authorize(conn, os.environ.get("ORCHEO_TOKEN"), "administer")
+        workspaces = [r["workspace_id"] for r in conn.execute(
+            "SELECT DISTINCT workspace_id FROM connections WHERE record->>'profile'=%s "
+            "AND NOT COALESCE((record->>'removed')::boolean,false) "
+            "AND COALESCE(record->>'kind','local')='local'", (name,))]
+    for workspace in workspaces:
+        storage = Storage(service.storage.dsn, workspace, service.storage.directory)
+        with storage.transaction(snapshot=True) as (conn, state, verified):
+            active = conn.execute(
+                "SELECT count(*) AS n FROM runs WHERE workspace_id=%s AND record->>'state'='running'",
+                (workspace,),
+            ).fetchone()["n"]
+            if not verified or not state["paused"] or active:
+                raise Diagnostic("WORKSPACE_PAUSE_REQUIRED", exit_code=3, workspace=workspace)
+
+
+def registered_manifest(api, name):
+    """Find the immutable local manifest used by this registration format."""
+    return next((m for m in api("GET", "/packages")["manifests"]
+                 if m["package"] == name and m["version"] == "1.0.0"
+                 and m.get("kind") != "remote"), None)
+
+
 def register_server(args, api):
     if not re.fullmatch(r"[a-z][a-z0-9_-]*", args.name) or bundled.reserved(args.name) or args.name == "github":
         fail("Choose an unused package name")
@@ -785,12 +840,19 @@ def register_server(args, api):
         raise Diagnostic("ACCESS_DENIED", exit_code=3)
     if args.replace and (not status["paused"] or status["activeRuns"]):
         raise Diagnostic("WORKSPACE_PAUSE_REQUIRED", exit_code=3)
+    if args.replace:
+        inherit_profile_options(args, previous)
+        require_profile_workspaces_paused(args.name)
     # A source directory can supply an installation command. Authorization is
     # checked above before any host-side installation runs.
     prepare_source(args)
     definition_path = getattr(args, "source_definition", None) or server_definition.locate(absolute_command(args.server_command))
     trust_definition(args, definition_path)
     profile = make_profile(args)
+    if args.replace:
+        profile["timeout"] = previous.get("timeout", 30)
+        if profile.get("credentialRequirements") != previous.get("credentialRequirements"):
+            fail("Change credential requirements separately from a replacement")
     if args.development:
         sys.stderr.write("Development discovery runs the server on the host without Linux confinement.\n")
     tools = discover(profile, args.development)
@@ -810,11 +872,18 @@ def register_server(args, api):
             profile.pop("schemaOnly", None)
         if previous.get("schemaOnly"):
             profile["schemaOnly"] = True
+        manifest = registered_manifest(api, args.name)
+        if not manifest or any(
+            name not in tools or contract.get("upstreamFingerprint") != tools[name]["fingerprint"]
+            for name, contract in manifest["tools"].items()
+        ):
+            fail("Tool contracts changed; register the release under a new server name")
         status = api("GET", "/workspace")
         if "administer" not in status["permissions"] or not status["verified"]:
             raise Diagnostic("ACCESS_DENIED", exit_code=3)
         if not status["paused"] or status["activeRuns"]:
             raise Diagnostic("WORKSPACE_PAUSE_REQUIRED", exit_code=3)
+        require_profile_workspaces_paused(args.name)
         build = build_digest(profile)
         args._keep_managed_directory = True
         backup = replace_profile(path, args.name, previous, profile)
@@ -838,6 +907,9 @@ def register_server(args, api):
     else:
         manifest, cases = make_manifest(args.name, tools, review)
         profile["contractTests"] = cases
+    existing = registered_manifest(api, args.name)
+    if existing is not None and existing != manifest:
+        fail("This name has a different immutable package; register the release under a new server name")
     build = build_digest(profile)
     connection_id = api("GET", "/connections/new-id")["id"]
     contracts = {args.name + "." + name: tools[name]["fingerprint"] for name in review}

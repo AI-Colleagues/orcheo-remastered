@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import grp
 import os
+import pwd
 import select
 import subprocess
 import time
@@ -15,6 +17,20 @@ from .core import Diagnostic, MAX_BYTES, canonical, digest, parse_json
 from .schemas import first_error
 
 PROTOCOL = "2025-11-25"
+
+
+def discovery_identity(*, development=False, synthetic=False):
+    """Run host discovery with the same privileges as the production service."""
+    if development or synthetic or os.geteuid() != 0:
+        return None
+    try:
+        user = pwd.getpwnam("orcheo")
+        group = grp.getgrnam("orcheo")
+    except KeyError:
+        raise Diagnostic("MCP_LAUNCH_FAILED", exit_code=1) from None
+    if user.pw_uid == 0 or group.gr_gid == 0:
+        raise Diagnostic("MCP_LAUNCH_FAILED", exit_code=1)
+    return {"user": user.pw_uid, "group": group.gr_gid, "extra_groups": []}
 
 
 def get_profile(profiles, name):
@@ -200,14 +216,15 @@ def launch(profile, binding, *, testing=False, synthetic=False, development=Fals
     return confined + ["--"] + command, env
 
 
-def verify_production_tools(profile, binding, test_tools, *, synthetic=False, development=False):
+def verify_production_tools(profile, binding, test_tools, *, synthetic=False, development=False,
+                            process_identity=None):
     """Check that an offline test command describes the actual server."""
     if not (profile.get("offlineTestCommand") or (development and profile.get("testCommand"))):
         return
     command, env = launch(profile, binding, testing=True, synthetic=synthetic,
                           development=development,
                           production_inspection=True)
-    session = StdioSession(command, env, profile.get("timeout", 30))
+    session = StdioSession(command, env, profile.get("timeout", 30), process_identity=process_identity)
     try:
         session.verify({})
         actual = {name: fingerprint(tool) for name, tool in session.schemas.items()}
@@ -220,7 +237,8 @@ def verify_production_tools(profile, binding, test_tools, *, synthetic=False, de
 
 
 class StdioSession:
-    def __init__(self, command, env, timeout=30, lifetime=600, *, defer_initialize=False):
+    def __init__(self, command, env, timeout=30, lifetime=600, *, defer_initialize=False,
+                 process_identity=None):
         self.timeout = min(max(timeout, 1), 120)
         self.deadline = time.monotonic() + min(max(lifetime, 1), 3600)
         try:
@@ -231,6 +249,7 @@ class StdioSession:
                 stderr=subprocess.DEVNULL,
                 env=env,
                 close_fds=True,
+                **(process_identity or {}),
             )
         except OSError:
             raise Diagnostic("MCP_LAUNCH_FAILED", exit_code=1) from None

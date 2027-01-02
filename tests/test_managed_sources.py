@@ -8,9 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from orcheo import deploy, server_registration as registration
+from orcheo import deploy, mcp, server_registration as registration
 from orcheo.core import Diagnostic
-from orcheo.profile_store import profiles_toml
+from orcheo.profile_store import profiles_toml, read_profiles
 
 
 def test_toml_profiles_round_trip():
@@ -192,7 +192,9 @@ def test_replace_stages_only_while_paused_and_keeps_package_identity(tmp_path, m
     registry = tmp_path / "profiles.toml"
     registry.write_text(profiles_toml({"example": {"package": "example", "schemaOnly": True}}))
     monkeypatch.setenv("ORCHEO_PROFILES", str(registry))
-    args = SimpleNamespace(name="example", replace=True, preview=False, development=False)
+    args = SimpleNamespace(name="example", replace=True, preview=False, development=False,
+                           secret_id=None, credential_env=None, network=False,
+                           artifact=[], read_only_path=[])
     staged = []
 
     def prepare(args):
@@ -205,6 +207,9 @@ def test_replace_stages_only_while_paused_and_keeps_package_identity(tmp_path, m
     monkeypatch.setattr(registration, "make_profile", lambda _: {"package": "example", "schemaOnly": True})
     monkeypatch.setattr(registration, "discover", lambda *a: {"read": {"fingerprint": "abc"}})
     monkeypatch.setattr(registration, "build_digest", lambda _: "candidate")
+    monkeypatch.setattr(registration, "require_profile_workspaces_paused", lambda _: None)
+    monkeypatch.setattr(registration, "registered_manifest", lambda *a: {
+        "tools": {"read": {"upstreamFingerprint": "abc"}}})
     status = {"permissions": ["administer"], "verified": True, "paused": False, "activeRuns": []}
     api = lambda *a: status
     with pytest.raises(Diagnostic, match="WORKSPACE_PAUSE_REQUIRED"):
@@ -215,3 +220,53 @@ def test_replace_stages_only_while_paused_and_keeps_package_identity(tmp_path, m
     assert result["approvalRequired"] and result["restartServices"]
     assert result["build"] == "candidate" and args._keep_managed_directory
     assert tomllib.loads(Path(result["previousRegistry"]).read_text())["profiles"]["example"]["package"] == "example"
+
+
+def test_replacement_retains_access_and_rejects_changed_contract(tmp_path, monkeypatch):
+    registry = tmp_path / "profiles.toml"
+    previous = {"package": "example", "network": True, "timeout": 75,
+                "credentialEnv": "API_TOKEN", "artifacts": ["/opt/data"],
+                "readOnlyPaths": ["/opt/data", "/etc/ssl/certs"]}
+    registry.write_text(profiles_toml({"example": previous}))
+    monkeypatch.setenv("ORCHEO_PROFILES", str(registry))
+    args = SimpleNamespace(name="example", replace=True, preview=False, development=False,
+                           secret_id=None, credential_env=None, network=False,
+                           artifact=[], read_only_path=[])
+    monkeypatch.setattr(registration, "require_profile_workspaces_paused", lambda _: None)
+    def prepare(args):
+        args._managed_directory = tmp_path / "release"
+        args.server_command = [sys.executable]
+
+    monkeypatch.setattr(registration, "prepare_source", prepare)
+    monkeypatch.setattr(registration, "trust_definition", lambda *a: None)
+    monkeypatch.setattr(registration, "make_profile", lambda _: {"package": "example"})
+    monkeypatch.setattr(registration, "discover", lambda *a: {"read": {"fingerprint": "new"}})
+    monkeypatch.setattr(registration, "registered_manifest", lambda *a: {
+        "tools": {"read": {"upstreamFingerprint": "old"}}})
+    status = {"permissions": ["administer"], "verified": True, "paused": True, "activeRuns": 0}
+    with pytest.raises(Diagnostic, match="SERVER_REGISTRATION_INVALID"):
+        registration.register_server(args, lambda *a: status)
+    assert args.network and args.credential_env == "API_TOKEN"
+    assert args.artifact == ["/opt/data"]
+    assert args.read_only_path == ["/opt/data", "/etc/ssl/certs"]
+    assert read_profiles(registry)["example"] == previous
+
+
+def test_empty_registry_without_profiles_header(tmp_path):
+    registry = tmp_path / "profiles.toml"
+    registry.write_text("")
+    assert read_profiles(registry) == {}
+    registry.write_text('[profiles.example]\ncommand = ["server"]\n')
+    registry.write_bytes(registration.without_profile(registry, "example"))
+    assert read_profiles(registry) == {}
+
+
+def test_root_discovery_uses_service_account(monkeypatch):
+    monkeypatch.setattr(mcp.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(mcp.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=123))
+    monkeypatch.setattr(mcp.grp, "getgrnam", lambda _: SimpleNamespace(gr_gid=456))
+    assert mcp.discovery_identity() == {"user": 123, "group": 456, "extra_groups": []}
+    assert mcp.discovery_identity(development=True) is None
+    monkeypatch.setattr(mcp.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=0))
+    with pytest.raises(Diagnostic, match="MCP_LAUNCH_FAILED"):
+        mcp.discovery_identity()

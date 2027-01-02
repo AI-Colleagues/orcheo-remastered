@@ -1,6 +1,7 @@
 """Checks for managed source staging and host profile updates."""
 
 import os
+import shutil
 import sys
 import tomllib
 from pathlib import Path
@@ -250,6 +251,42 @@ def test_replacement_retains_access_and_rejects_changed_contract(tmp_path, monke
     assert args.artifact == ["/opt/data"]
     assert args.read_only_path == ["/opt/data", "/etc/ssl/certs"]
     assert read_profiles(registry)["example"] == previous
+
+
+def release_options(command, **extra):
+    return SimpleNamespace(**{"name": "example", "server_command": command, "development": False,
+                              "use_definition_verification": False, "test_command_json": None,
+                              "review": None, "credential_env": None, "secret_id": None,
+                              "network": False, "artifact": [], "read_only_path": [], **extra})
+
+
+@pytest.mark.parametrize("definition", [True, False], ids=["source-checkout", "installed-executable"])
+def test_replacement_does_not_depend_on_the_previous_release(tmp_path, capsys, definition):
+    old, new, data = tmp_path / "old", tmp_path / "new", tmp_path / "data"
+    data.mkdir()
+    for root in (old, new):
+        (root / ".venv/bin").mkdir(parents=True)
+        (root / ".venv/bin/server").write_text("#!/bin/sh\n")
+        (root / ".venv/bin/server").chmod(0o755)
+        (root / "lib").mkdir()
+        (root / "main.js").write_text("")
+        if definition:
+            (root / "orcheo-server.toml").write_text(
+                'version = 1\n[server]\ncommand = [".venv/bin/server"]\n[build]\nartifacts = ["lib"]\n'
+            )
+
+    def command(root):
+        return [str(root / ".venv/bin/server"), *([] if definition else [str(root / "main.js")])]
+
+    previous = registration.make_profile(release_options(command(old), read_only_path=[str(data)]))
+    shutil.rmtree(old)
+    args = release_options(command(new))
+    registration.inherit_profile_options(args, previous)
+    profile = registration.make_profile(args)
+    assert not [p for p in profile["artifacts"] + profile["readOnlyPaths"] if Path(p).is_relative_to(old)]
+    # Access granted outside the previous release is still carried over.
+    assert str(data) in profile["readOnlyPaths"]
+    assert str(old / ".venv/bin/server") in capsys.readouterr().err
 
 
 def test_empty_registry_without_profiles_header(tmp_path):

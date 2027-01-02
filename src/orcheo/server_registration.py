@@ -779,11 +779,25 @@ def inherit_profile_options(args, previous):
         fail("Change credential settings separately from a replacement")
     args.credential_env = previous.get("credentialEnv")
     args.network = bool(args.network or previous.get("network"))
-    # Paths inside the old managed release are replaced by the new release.
+    # The new release brings its own files. Depending on the previous ones would
+    # break the server when they change or are removed.
     releases = MANAGED_SERVERS / ".releases"
+    # A directory holding a definition is the previous release's source, which
+    # may be a checkout registered before releases were managed.
+    sources = [Path(p).parent for p in previous.get("artifacts", [])
+               if Path(p).name == "orcheo-server.toml"]
+    commands = {os.path.normpath(p) for p in (
+        *previous.get("command", []), *previous.get("offlineTestCommand", []))}
+    dropped = {}
 
     def external(path):
-        return not Path(path).is_relative_to(releases)
+        location = Path(os.path.normpath(path))
+        if location.is_relative_to(releases):
+            return False
+        if str(location) in commands or any(location.is_relative_to(source) for source in sources):
+            dropped[path] = None
+            return False
+        return True
 
     args.artifact = list(dict.fromkeys([
         *(p for p in previous.get("artifacts", []) if external(p)), *args.artifact,
@@ -791,6 +805,9 @@ def inherit_profile_options(args, previous):
     args.read_only_path = list(dict.fromkeys([
         *(p for p in previous.get("readOnlyPaths", []) if external(p)), *args.read_only_path,
     ]))
+    if dropped:
+        sys.stderr.write(f"Not carried over from the previous release: {', '.join(dropped)}\n"
+                         "Pass --artifact or --read-only-path for any the new release still needs.\n")
 
 
 def require_profile_workspaces_paused(name):

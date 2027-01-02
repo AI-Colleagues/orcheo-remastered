@@ -1003,9 +1003,15 @@ and verify the result before resuming execution. If approval fails, restore the
 previous registry, restart the services and verify the previous build. Supply
 `--use-definition-verification` when the replacement needs a new offline test
 command. Replacement retains the existing reviewed contract cases, network access,
-credential settings, external artifacts, mounts and timeout. Change secret
-bindings separately on the Connections page. The command checks all workspaces
-using the profile before updating it.
+credential settings, timeout, and artifacts and mounts outside the previous
+release. It leaves out that release's own files, which are the managed copy,
+the directory holding its `orcheo-server.toml` and the paths in its commands,
+so the server keeps working when an older checkout or installation changes or
+is removed. Repeat any server arguments after the new checkout directory, and
+pass `--artifact` or `--read-only-path` for anything else there that is still
+needed. The command lists what it left out of an older checkout or installation.
+Change secret bindings separately on the Connections page. The command checks
+all workspaces using the profile before updating it.
 
 A server can provide a definition such as
 

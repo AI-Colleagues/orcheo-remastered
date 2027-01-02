@@ -3515,7 +3515,10 @@ preview or failure before profile creation. Copies are retained once profile
 creation begins for recovery. A replacement stages a new release under the
 existing profile while every workspace using it is paused and drained. It
 retains the previous access settings and rejects changes to registered tool
-fingerprints before writing the profile. Local package manifests are immutable
+fingerprints before writing the profile. The previous release's own files are
+not carried into the new profile: managed releases, the directory holding its
+definition and the paths in its commands. The CLI lists those it leaves out of
+an older checkout or installation. Local package manifests are immutable
 even after profile removal; changed contracts require a new package name.
 Services must restart to load the profile before the existing server approval
 process tests the new build. Host writes to history state preserve ownership

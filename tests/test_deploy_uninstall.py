@@ -243,6 +243,145 @@ def inventory_args(state=None):
     return SimpleNamespace(state_dir=state, delete_backups=False, remove_account=False)
 
 
+@pytest.mark.parametrize("point", ["after-config", "before-switch", "before-init"])
+def test_partial_install_can_be_uninstalled(tmp_path, monkeypatch, point):
+    inventory_host(tmp_path, monkeypatch)
+    release = deploy.RELEASES / "orcheo-release-abcdef0"
+    release.mkdir(parents=True)
+    revision = "abcdef0" + "0" * 33
+    (release / ".orcheo-deploy-revision").write_text(revision)
+    monkeypatch.setattr(deploy, "protected_release", lambda path: path == release)
+    state = tmp_path / "state"
+    deploy.CONFIG.write_text("synthetic configuration")
+    if point != "after-config":
+        state.mkdir(mode=0o700)
+    if point == "before-init":
+        deploy.ROOT.symlink_to(release)
+    phase = "initializing" if point == "before-init" else "prepared"
+    journal = {"state": str(state), "release": str(release), "revision": revision, "phase": phase}
+    monkeypatch.setattr(deploy, "install_journal", lambda: journal)
+    monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "uninstall-journal")
+    checks = []
+    monkeypatch.setattr(deploy, "require_install_uninstall_workspaces", lambda *a: checks.append(a))
+    monkeypatch.setattr(deploy, "systemctl", lambda *a: None)
+    args = inventory_args(str(state))
+    args.confirm = None
+    preview = deploy.uninstall(args)
+    assert preview["preview"]["installWorkspaceCheck"]["release"] == str(release)
+    args.confirm = preview["digest"]
+    assert deploy.uninstall(args)["removed"]
+    assert checks == [(release, phase)]
+    assert not state.exists() and not release.exists() and not deploy.CONFIG.exists()
+
+
+def test_partial_install_rejects_other_workspaces_before_removal(tmp_path, monkeypatch):
+    inventory_host(tmp_path, monkeypatch)
+    release = deploy.RELEASES / "orcheo-release-abcdef0"
+    release.mkdir(parents=True)
+    revision = "abcdef0" + "0" * 33
+    (release / ".orcheo-deploy-revision").write_text(revision)
+    monkeypatch.setattr(deploy, "protected_release", lambda path: True)
+    state = tmp_path / "missing-state"
+    deploy.CONFIG.write_text("synthetic configuration")
+    monkeypatch.setattr(deploy, "install_journal", lambda: {
+        "state": str(state), "release": str(release), "revision": revision, "phase": "prepared"})
+    monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "uninstall-journal")
+    monkeypatch.setattr(deploy, "systemctl", lambda *a: None)
+    monkeypatch.setattr(deploy, "service_command", lambda command, **kw: command)
+    monkeypatch.setattr(deploy, "run", lambda *a, **kw: b'["other"]')
+    args = inventory_args(str(state))
+    args.confirm = None
+    args.confirm = deploy.uninstall(args)["digest"]
+    with pytest.raises(Diagnostic) as exc:
+        deploy.uninstall(args)
+    assert exc.value.data["step"] == "shared-workspace-uninstall-requires-manual-coordination"
+    assert release.exists() and deploy.CONFIG.exists()
+
+
+@pytest.mark.parametrize(("phase", "ids", "allowed"), [
+    ("prepared", [], True), ("prepared", ["default"], False),
+    ("initializing", [], True), ("initializing", ["default"], True),
+    ("initializing", ["default", "other"], False), ("initializing", None, False),
+])
+def test_partial_workspace_check_is_read_only(monkeypatch, tmp_path, phase, ids, allowed):
+    import json
+
+    calls = []
+    monkeypatch.setattr(deploy, "service_command", lambda command, **kw: command)
+    def run(step, command):
+        calls.append(command)
+        return json.dumps(ids).encode()
+    monkeypatch.setattr(deploy, "run", run)
+    if allowed:
+        deploy.require_install_uninstall_workspaces(tmp_path, phase)
+    else:
+        with pytest.raises(Diagnostic):
+            deploy.require_install_uninstall_workspaces(tmp_path, phase)
+    code = calls[0][-1]
+    assert "SET TRANSACTION READ ONLY" in code and "to_regclass" in code
+    assert str(tmp_path / ".venv/bin/python") == str(calls[0][0])
+
+
+def owned_server_host(tmp_path, monkeypatch):
+    settings = inventory_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(deploy, "PROFILES", tmp_path / "profiles.toml")
+    monkeypatch.setattr(deploy, "protected_server_release", lambda path: True)
+    settings["installationId"] = "orcheo-install-" + "a" * 32
+    deploy.SETTINGS.write_text("synthetic settings")
+    deploy.CONFIG.write_text("synthetic configuration")
+    deploy.PROFILES.write_text("# " + settings["installationId"] + "\n[profiles]\n")
+    release = deploy.MANAGED_SERVERS / ".releases" / "example" / ("b" * 32)
+    release.mkdir(parents=True)
+    (release / "server").write_text("synthetic server")
+    deploy.mark_managed_server(release, "example", deploy.PROFILES)
+    deploy.PROFILES.write_text("# " + settings["installationId"] + "\n" + deploy.profiles_toml({
+        "example": {"command": [str(release / "server")], "artifacts": [str(release)]},
+    }))
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    settings["state"] = str(state)
+    args = inventory_args(str(state))
+    args.delete_server_release = [str(release)]
+    args.confirm = None
+    return settings, release, args
+
+
+def test_owned_server_release_requires_opt_in_and_is_removed(tmp_path, monkeypatch):
+    settings, release, args = owned_server_host(tmp_path, monkeypatch)
+    default = inventory_args(args.state_dir)
+    assert str(release) not in {r["path"] for r in deploy.uninstall_plan(default)["resources"]}
+    monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "journal")
+    monkeypatch.setattr(deploy, "systemctl", lambda *a: None)
+    preview = deploy.uninstall(args)
+    assert preview["preview"]["serverReleaseAttestation"]
+    assert str(deploy.PROFILES) in {r["path"] for r in preview["preview"]["resources"]}
+    args.confirm = preview["digest"]
+    assert deploy.uninstall(args)["removed"]
+    assert not release.exists() and not deploy.PROFILES.exists()
+
+
+@pytest.mark.parametrize("problem", ["unmarked", "wrong-owner", "shared-profile", "other-profile", "unsafe-tree"])
+def test_server_release_rejects_ambiguous_ownership(tmp_path, monkeypatch, problem):
+    import json
+
+    settings, release, args = owned_server_host(tmp_path, monkeypatch)
+    marker = release / ".orcheo-deploy-owner.json"
+    if problem == "unmarked":
+        marker.unlink()
+    elif problem == "wrong-owner":
+        marker.write_text(json.dumps({"installationId": "other", "name": "example"}))
+    elif problem in ("shared-profile", "other-profile"):
+        profiles = {"example": {"command": [str(release / "server")]},
+                    "other": {"artifacts": [str(release)] if problem == "shared-profile" else ["/usr/bin"]}}
+        deploy.PROFILES.write_text("# " + settings["installationId"] + "\n" + deploy.profiles_toml(profiles))
+    else:
+        def unsafe(path):
+            return False
+        monkeypatch.setattr(deploy, "protected_server_release", unsafe)
+    with pytest.raises(Diagnostic):
+        deploy.uninstall_plan(args)
+
+
 def test_inventory_preserves_shared_profiles_and_server_releases(tmp_path, monkeypatch):
     settings = inventory_host(tmp_path, monkeypatch)
     deploy.PROFILES.write_text("[profiles]\n")

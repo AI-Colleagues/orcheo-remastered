@@ -1679,7 +1679,13 @@ without deleting its checkout.
 The state inventory rejects other workspace files and unknown entries. After
 stopping managed services, the helper uses a service-account process with the
 systemd-provided workspace configuration to read the database workspace IDs.
-Only the single default workspace is supported. A failed check blocks deletion
+Only the single default workspace is supported. For a pending install, the
+helper verifies the journal's staged release and uses it even before the
+active link exists. A read-only database check accepts an empty database or,
+after initialization began, the default workspace alone. A missing workspace
+table is accepted only in an otherwise empty public schema. A missing state
+directory is allowed before initialization; an empty root-owned directory
+interrupted before ownership was set is preserved. A failed check blocks deletion
 and requires manual coordination. State is checked again on resume before keys
 are removed. Version 4 journals record this check; older journals require
 manual inspection.
@@ -1689,10 +1695,16 @@ Uninstall requires the operator to specify the active state path; it must
 match the recorded path when present. Since the helper never reads workspace
 environment files, a moved directory must be verified and the record updated
 before removal. Older installs require an explicit path to remove state.
-Only a recorded, unchanged, explicitly exclusive profile file is eligible for
+Only a recorded, unchanged, explicitly exclusive profile file is normally eligible for
 removal. Migrated registries, legacy JSON and older ambiguous ownership records
-are preserved. Host-wide server releases are managed
-independently and are preserved. Account and backup removal are separate
+are preserved. Managed source registration records the installation identity in
+each sealed release when the installer owns the registry. The optional
+`--delete-server-release PATH` selects a release with that provenance. The helper
+checks root control, the marker, registry ownership and references to other
+profiles or unselected releases. It may remove the owned registry when all its
+entries reference selected releases. The operator must also attest that no
+other database or registry uses the selected releases. Unmarked releases and
+shared or ambiguous registries require manual inspection. Account and backup removal are separate
 opt-ins. Databases, roles, shared packages, source checkouts and unrecognized
 resources remain untouched. Version 4 removal journals are required for resume;
 older journals require manual inspection.

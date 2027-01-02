@@ -90,6 +90,8 @@ def add_arguments(commands):
     uninstall.add_argument("--state-dir", help="Verified active state directory to remove")
     uninstall.add_argument("--delete-backups", action="store_true", help="Also remove managed database backup files")
     uninstall.add_argument("--remove-account", action="store_true", help="Also remove the installer-created service account")
+    uninstall.add_argument("--delete-server-release", action="append", default=[], metavar="PATH",
+                           help="Remove a proven owned release; attests no external database or registry uses it (repeatable)")
 
 
 def failed(step, **details):
@@ -299,6 +301,134 @@ def verify_owned_account(account, identity):
     if (account.pw_uid != identity["uid"] or account.pw_gecos != identity["marker"]
             or account.pw_dir != str(SERVICE_HOME) or account.pw_shell != "/usr/sbin/nologin"):
         failed("custom-service-account")
+
+
+def owned_registry_id(settings):
+    """Recognize the registry created by this installation even after registration edits."""
+    identity = settings.get("installationId")
+    if not isinstance(identity, str) or not re.fullmatch(r"orcheo-install-[0-9a-f]{32}", identity):
+        return None
+    try:
+        for path in (SETTINGS, PROFILES):
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                return None
+        with PROFILES.open() as file:
+            return identity if file.readline() == "# " + identity + "\n" else None
+    except OSError:
+        return None
+
+
+def mark_managed_server(release, name, registry):
+    """Record provenance only for a release staged for this install's own registry."""
+    if Path(registry) != PROFILES or not SETTINGS.exists():
+        return
+    info = SETTINGS.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        return
+    identity = owned_registry_id(read_settings())
+    if not identity:
+        return
+    if (release.parent != MANAGED_SERVERS / ".releases" / name
+            or not re.fullmatch(r"[a-z][a-z0-9_-]*", name)
+            or not re.fullmatch(r"[0-9a-f]{32}", release.name)):
+        failed("unsafe-managed-server-release")
+    marker = release / ".orcheo-deploy-owner.json"
+    try:
+        with marker.open("x") as file:
+            json.dump({"installationId": identity, "name": name}, file)
+        marker.chmod(0o644)
+    except OSError:
+        failed("unsafe-managed-server-release")
+
+
+def server_release_inventory(selected, settings):
+    """Verify provenance and ensure the owned registry has no other references."""
+    identity = owned_registry_id(settings)
+    if not identity:
+        failed("server-release-ownership-unproven")
+    releases = {}
+    for raw in selected:
+        path = Path(raw)
+        name = path.parent.name
+        if (str(path) != str(raw) or path.parent.parent != MANAGED_SERVERS / ".releases"
+                or not re.fullmatch(r"[a-z][a-z0-9_-]*", name)
+                or not re.fullmatch(r"[0-9a-f]{32}", path.name) or path in releases):
+            failed("unsafe-managed-server-release")
+        if not protected_server_release(path):
+            failed("unsafe-managed-server-release")
+        marker = path / ".orcheo-deploy-owner.json"
+        try:
+            info = marker.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                failed("server-release-ownership-unproven")
+            owner = json.loads(marker.read_text())
+        except (OSError, ValueError):
+            failed("server-release-ownership-unproven")
+        if owner != {"installationId": identity, "name": name}:
+            failed("server-release-ownership-unproven")
+        releases[path] = name
+    try:
+        profiles = read_profiles(PROFILES)
+    except Diagnostic:
+        failed("server-release-ownership-unproven")
+    referenced = False
+    for name, profile in profiles.items():
+        if not isinstance(profile, dict):
+            failed("server-release-shared")
+        if any(not isinstance(profile.get(key, []), list)
+               or any(not isinstance(p, str) for p in profile.get(key, []))
+               for key in ("command", "offlineTestCommand", "artifacts", "readOnlyPaths")):
+            failed("server-release-shared")
+        values = [p for key in ("command", "offlineTestCommand", "artifacts", "readOnlyPaths")
+                  for p in (profile.get(key) or []) if isinstance(p, str) and p.startswith("/")]
+        locations = {location for value in values for location in
+                     (Path(os.path.normpath(value)), Path(value).resolve())}
+        matches = {path for path in releases for location in locations
+                   if location == path or path in location.parents or location in path.parents}
+        if matches:
+            referenced = True
+            if any(releases[path] != name for path in matches):
+                failed("server-release-shared")
+            if any(location in path.parents for location in locations for path in matches):
+                failed("server-release-shared")
+            release_root = MANAGED_SERVERS / ".releases"
+            if any(release_root in location.parents and not any(
+                    location == path or path in location.parents for path in releases)
+                   for location in locations):
+                failed("server-release-shared")
+        # Removing the registry is safe only when every entry belongs to a selected release.
+    remove_registry = referenced and all(
+        any(owner == name and any(
+            isinstance(value, str) and (value == str(path) or value.startswith(str(path) + "/"))
+            for key in ("command", "offlineTestCommand", "artifacts", "readOnlyPaths")
+            for value in (profile.get(key) or [])) for path, owner in releases.items())
+        for name, profile in profiles.items())
+    if referenced and not remove_registry:
+        failed("server-release-shared")
+    return list(releases), remove_registry
+
+
+def protected_server_release(path):
+    """Check root control without following links inside the sealed server tree."""
+    try:
+        if path.is_symlink() or not path.is_dir() or path.parent.resolve(strict=True) != path.parent:
+            return False
+        for parent in (path.parent, *path.parent.parents):
+            info = parent.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                return False
+        for directory, dirs, files in os.walk(path, followlinks=False, onerror=lambda exc: (_ for _ in ()).throw(exc)):
+            for entry in [Path(directory), *(Path(directory) / n for n in dirs + files)]:
+                info = entry.lstat()
+                if info.st_uid != 0 or (not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o022):
+                    return False
+                if not (stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                        or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1)):
+                    return False
+        return True
+    except OSError:
+        return False
 
 
 def check_uninstall_state_workspaces(path):
@@ -819,6 +949,49 @@ else:
     return result
 
 
+def install_uninstall_release(journal):
+    """Verify the staged code before using it for an interrupted install check."""
+    release = Path(journal["release"])
+    marker = release / ".orcheo-deploy-revision"
+    revision = journal["revision"]
+    if (release.parent != RELEASES or not re.fullmatch(r"[0-9a-f]{40,64}", revision)
+            or not re.fullmatch(r"orcheo-release-[0-9a-f]{7}(?:-[0-9a-f]{16})?", release.name)
+            or not revision.startswith(release.name[15:22]) or not protected_release(release)
+            or marker.is_symlink() or not marker.is_file() or marker.read_text().strip() != revision
+            or ((ROOT.exists() or ROOT.is_symlink()) and
+                (not ROOT.is_symlink() or ROOT.resolve() != release))):
+        failed("unsafe-install-release")
+    return release
+
+
+def require_install_uninstall_workspaces(release, phase):
+    """Read workspace IDs without initializing a missing schema or touching state."""
+    code = """
+import json, os, psycopg
+with psycopg.connect(os.environ['ORCHEO_DSN'], password=os.environ['PGPASSWORD'], connect_timeout=10) as conn:
+    conn.execute('SET TRANSACTION READ ONLY')
+    exists = conn.execute("SELECT to_regclass('workspaces')").fetchone()[0]
+    if exists:
+        ids = [r[0] for r in conn.execute('SELECT workspace_id FROM workspaces ORDER BY workspace_id')]
+    else:
+        # A missing workspaces table is safe only in an otherwise empty database.
+        tables = conn.execute("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
+                              "WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','f')").fetchone()[0]
+        ids = [] if not tables else None
+    print(json.dumps(ids))
+"""
+    output = run("inspect-install-workspaces", service_command(
+        [release / ".venv/bin/python", "-I", "-c", code], release=release,
+    ))
+    try:
+        ids = json.loads(output)
+    except (ValueError, TypeError):
+        failed("inspect-install-workspaces")
+    allowed = ([],) if phase == "prepared" else ([], ["default"])
+    if ids not in allowed:
+        failed("shared-workspace-uninstall-requires-manual-coordination")
+
+
 def effective_unit(unit):
     try:
         result = subprocess.run([
@@ -1021,7 +1194,12 @@ def uninstall_plan(args):
             failed("unsafe-deployment-settings")
     settings = read_settings()
     pending_install = install_journal()
+    install_check = None
     if pending_install:
+        release = install_uninstall_release(pending_install)
+        if CONFIG.exists():
+            install_check = {"release": str(release), "revision": pending_install["revision"],
+                             "phase": pending_install["phase"]}
         settings.setdefault("state", pending_install["state"])
         settings.setdefault("accountOwned", pending_install.get("accountOwned", False))
         settings.setdefault("accountIdentity", pending_install.get("accountIdentity"))
@@ -1108,8 +1286,18 @@ def uninstall_plan(args):
             if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
                 failed("unsafe-deployment-configuration", path=str(path))
             add(path, "configuration")
-    # Server registration manages host-wide releases independently of this
-    # workspace. Names and root ownership do not prove exclusive ownership.
+    selected_servers = getattr(args, "delete_server_release", [])
+    if selected_servers:
+        if not CONFIG.exists():
+            failed("workspace-configuration-required-for-uninstall")
+        server_paths, remove_registry = server_release_inventory(selected_servers, settings)
+        for path in server_paths:
+            add(path, "server release")
+        if remove_registry and not any(item["path"] == str(PROFILES) for item in paths):
+            add(PROFILES, "configuration")
+        # A server release may not be removed while its registry is retained.
+        if remove_registry and not any(item["path"] == str(PROFILES) for item in paths):
+            failed("server-release-shared")
     if args.delete_backups and BACKUPS.exists():
         if not root_controlled_directory(BACKUPS):
             failed("unsafe-backup-directory")
@@ -1141,14 +1329,21 @@ def uninstall_plan(args):
             except KeyError:
                 failed("service-account-missing")
             info = path.lstat()
-            if not stat.S_ISDIR(info.st_mode) or info.st_uid != account.pw_uid or info.st_mode & 0o077:
+            if (pending_install and pending_install["phase"] == "prepared" and stat.S_ISDIR(info.st_mode)
+                    and info.st_uid == 0 and not info.st_mode & 0o077 and not any(path.iterdir())
+                    and info.st_uid != account.pw_uid):
+                # mkdir may have completed before chown. An empty root-owned
+                # directory could also have predated installation; leave it alone.
+                state = None
+            elif not stat.S_ISDIR(info.st_mode) or info.st_uid != account.pw_uid or info.st_mode & 0o077:
                 failed("unsafe-state-directory")
-            if not recorded and any(not re.fullmatch(r"[A-Za-z0-9_-]+\.(json|lock)", p.name)
+            if state is not None and not recorded and any(not re.fullmatch(r"[A-Za-z0-9_-]+\.(json|lock)", p.name)
                                     or not stat.S_ISREG(p.lstat().st_mode) for p in path.iterdir()):
                 failed("unrecognized-legacy-state-directory")
-            check_uninstall_state_workspaces(path)
-            add(path, "state")
-        elif CONFIG.exists():
+            if state is not None:
+                check_uninstall_state_workspaces(path)
+                add(path, "state")
+        elif CONFIG.exists() and not (pending_install and pending_install["phase"] in ("prepared", "initializing")):
             failed("active-state-directory-missing")
     if args.remove_account:
         if settings.get("accountOwned") is not True:
@@ -1176,11 +1371,12 @@ def uninstall_plan(args):
             item["previewCtimeNs"] = info.st_ctime_ns
             item["directoryMode"] = info.st_mode
             item["directoryOwner"] = info.st_uid
-            if item["kind"] in ("release", "helper"):
+            if item["kind"] in ("release", "helper", "server release"):
                 item["treeDigest"] = uninstall_tree_digest(path)
     return {"resources": paths, "removeAccount": settings["accountIdentity"] if args.remove_account else None,
-            "workspaceCheck": CONFIG.exists(),
-            "stateUnrecorded": not bool(state),
+            "workspaceCheck": CONFIG.exists(), "installWorkspaceCheck": install_check,
+            "stateUnrecorded": not bool(args.state_dir),
+            "serverReleaseAttestation": bool(selected_servers),
             "preserved": ["PostgreSQL databases and roles", "shared packages, Redis and uv",
                           "bootstrap and source checkouts", "shared server releases and unowned profiles",
                           "unselected backups and custom resources"]}
@@ -1271,7 +1467,7 @@ def uninstall_resource_info(item, mounts):
     if ("directoryMode" in item and (info.st_mode != item["directoryMode"]
             or info.st_uid != item["directoryOwner"])):
         failed("uninstall-resource-changed", path=str(path))
-    if (item["kind"] in ("release", "helper") and "previewCtimeNs" in item
+    if (item["kind"] in ("release", "helper", "server release") and "previewCtimeNs" in item
             and info.st_ctime_ns != item["previewCtimeNs"]):
         failed("uninstall-resource-changed", path=str(path))
     if item["kind"] not in ("link", "unit", "configuration", "backup"):
@@ -1372,7 +1568,11 @@ def uninstall(args):
                     check_uninstall_state_workspaces(Path(item["path"]))
     if journal["phase"] == "stopping":
         stop_uninstall_units(plan)
-        if plan.get("workspaceCheck"):
+        if plan.get("installWorkspaceCheck"):
+            check = plan["installWorkspaceCheck"]
+            release = install_uninstall_release(check)
+            require_install_uninstall_workspaces(release, check["phase"])
+        elif plan.get("workspaceCheck"):
             # The database is authoritative. Check again with managed services
             # stopped so a workspace cannot be created between preview and removal.
             require_single_workspace(ROOT, operation="uninstall")
@@ -1442,7 +1642,7 @@ def record_installation(source, user, ownership=None):
     install_cli_entry()
     previous = read_settings()
     data = {"source": str(source), "deployUser": user.pw_name}
-    for key in ("state", "accountOwned", "accountIdentity", "profileOwned"):
+    for key in ("state", "accountOwned", "accountIdentity", "profileOwned", "installationId"):
         if key in previous:
             data[key] = previous[key]
     if ownership:
@@ -1867,7 +2067,8 @@ def execute_locked(args):
     if installing:
         record_installation(source, user, {"state": str(state), "accountOwned": bool(journal.get("accountOwned")),
                                            "accountIdentity": journal.get("accountIdentity"),
-                                           "profileOwned": journal.get("profileOwned")})
+                                           "profileOwned": journal.get("profileOwned"),
+                                           "installationId": journal.get("profileIntent") if journal.get("profileOwned") else None})
     else:
         record_installation(source, user)
     if installing:

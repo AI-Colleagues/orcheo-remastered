@@ -22,7 +22,7 @@ from jsonschema import Draft202012Validator
 
 from . import bundled, server_definition
 from .core import Diagnostic, parse_json
-from .deploy import UV as MANAGED_UV, seal_release
+from .deploy import UV as MANAGED_UV, mark_managed_server, seal_release
 from .mcp import (StdioSession, build_digest, discovery_identity, fingerprint, launch,
                   verify_production_tools)
 from .profile_store import read_profiles, toml_value
@@ -244,6 +244,7 @@ def prepare_source(args):
         seal_managed_source(root, args._managed_group)
         if definition_path.read_bytes() != definition_bytes:
             fail("The server definition changed during installation; review it again")
+        mark_managed_server(root, args.name, os.environ.get("ORCHEO_PROFILES", ""))
     args.server_command = [*server, *command[1:]]
     args.source_definition = definition_path
 

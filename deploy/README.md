@@ -368,13 +368,32 @@ sudo orcheo-deploy uninstall --state-dir /var/lib/orcheo-state/workspace --confi
 
 New installations record the state directory. Verify the active path and
 supply it with `--state-dir /absolute/path` for both preview and confirmation.
-The helper refuses a missing or mismatched path for a recorded installation.
+The helper refuses a missing or mismatched path for a recorded installation,
+except for a verified pending installation whose state directory has not yet been created.
 The helper does not read the protected environment file itself. After services
 stop, systemd supplies it to a service-account process for the read-only
 workspace check. If state was moved, reconcile
 the recorded path as described in [Move an existing state directory](#move-an-existing-state-directory)
 before uninstalling. Older installations also require the verified active
 state path when configuration is present.
+If installation stopped before the release switch or workspace initialization,
+use the state path recorded by the install journal. The helper uses the verified
+staged release for a read-only database check. It accepts an empty database or,
+once initialization started, the default workspace alone. A missing state
+directory is acceptable at these stages. An empty root-owned directory left
+before ownership was set is preserved for inspection. Other workspaces or an
+unrecognized database schema block removal.
+
+Managed server releases are preserved by default. For releases carrying this
+installation's ownership marker, repeat `--delete-server-release /absolute/path`
+for each release to include in both preview and confirmation. Selecting a release
+attests that no other database or profile registry uses it; verify that first.
+The helper checks the owned registry for other references and checks workspace
+IDs after stopping services. It removes the registry only when its entries all
+refer to the selected releases. Shared references block removal. Older unmarked
+releases, migrated registries and releases used by other installations require
+manual inspection and removal after checking all consumers. Never infer ownership
+from a release name or root ownership alone.
 Use `--delete-backups` to remove managed backup dumps and
 `--remove-account` to remove an installer-created service account. These
 options must be supplied to both preview and confirmation. Confirmation checks

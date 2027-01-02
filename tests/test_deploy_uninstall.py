@@ -332,6 +332,122 @@ def test_partial_install_can_be_uninstalled(tmp_path, monkeypatch, point):
     assert not state.exists() and not release.exists() and not deploy.CONFIG.exists()
 
 
+@pytest.mark.parametrize("operation", ["install", "upgrade"])
+def test_uninstall_removes_verified_interrupted_switch_link(tmp_path, monkeypatch, operation):
+    inventory_host(tmp_path, monkeypatch)
+    release = deploy.RELEASES / "orcheo-release-abcdef0"
+    release.mkdir(parents=True)
+    revision = "abcdef0" + "0" * 33
+    (release / ".orcheo-deploy-revision").write_text(revision)
+    state = tmp_path / "state"
+    journal = {"state": str(state), "release": str(release), "revision": revision}
+    if operation == "install":
+        journal["phase"] = "prepared"
+        monkeypatch.setattr(deploy, "install_journal", lambda: journal)
+        monkeypatch.setattr(deploy, "protected_release", lambda path: path == release)
+    else:
+        previous = deploy.RELEASES / "orcheo-release-1234567"
+        previous.mkdir()
+        (previous / ".orcheo-deploy-revision").write_text("1234567" + "0" * 33)
+        deploy.ROOT.symlink_to(previous)
+        deploy.CONFIG.write_text("synthetic configuration")
+        state.mkdir(mode=0o700)
+        journal["phase"] = "switching"
+        monkeypatch.setattr(deploy, "upgrade_journal", lambda: journal)
+        monkeypatch.setattr(deploy, "protected_release", lambda path: path in (release, previous))
+    monkeypatch.setattr(deploy, "require_install_uninstall_workspaces", lambda *a: None)
+    monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "uninstall-journal")
+    monkeypatch.setattr(deploy, "systemctl", lambda *a: None)
+    monkeypatch.setattr(deploy, "run", lambda *a, **kw: None)
+    monkeypatch.setattr(deploy, "check_units", lambda *a, **kw: None)
+    monkeypatch.setattr(deploy, "check_uninstall_instances", lambda: None)
+    def interrupted(*args):
+        raise KeyboardInterrupt
+    with monkeypatch.context() as patch:
+        patch.setattr(deploy.os, "replace", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            deploy.switch_release(release)
+    pending = deploy.ROOT.parent / ".orcheo-next"
+    assert pending.is_symlink() and pending.resolve() == release
+    args = inventory_args(str(state))
+    args.confirm = None
+    preview = deploy.uninstall(args)
+    assert str(pending) in {item["path"] for item in preview["preview"]["resources"]}
+    args.confirm = preview["digest"]
+    assert deploy.uninstall(args)["removed"]
+    assert not pending.is_symlink() and not release.exists()
+
+
+@pytest.mark.parametrize("custom", ["link", "file", "after-preview"])
+def test_uninstall_rejects_custom_switch_link(tmp_path, monkeypatch, custom):
+    inventory_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "uninstall-journal")
+    args = inventory_args()
+    args.confirm = None
+    if custom == "after-preview":
+        args.confirm = deploy.uninstall(args)["digest"]
+    pending = deploy.ROOT.parent / ".orcheo-next"
+    if custom == "file":
+        pending.write_text("custom")
+    else:
+        pending.symlink_to(tmp_path / "custom")
+    with pytest.raises(Diagnostic) as exc:
+        deploy.uninstall(args)
+    assert exc.value.data["step"] == "custom-deployment-link"
+    assert pending.exists() or pending.is_symlink()
+
+
+def test_uninstall_rejects_switch_link_to_unrecorded_release(tmp_path, monkeypatch):
+    inventory_host(tmp_path, monkeypatch)
+    release = deploy.RELEASES / "orcheo-release-abcdef0"
+    release.mkdir(parents=True)
+    revision = "abcdef0" + "0" * 33
+    (release / ".orcheo-deploy-revision").write_text(revision)
+    monkeypatch.setattr(deploy, "protected_release", lambda path: path == release)
+    monkeypatch.setattr(deploy, "install_journal", lambda: {
+        "state": str(tmp_path / "state"), "release": str(release),
+        "revision": revision, "phase": "prepared"})
+    pending = deploy.ROOT.parent / ".orcheo-next"
+    pending.symlink_to(tmp_path / "custom")
+    with pytest.raises(Diagnostic) as exc:
+        deploy.uninstall(inventory_args(str(tmp_path / "state")))
+    assert exc.value.data["step"] == "custom-deployment-link"
+    assert pending.is_symlink() and release.exists()
+
+
+@pytest.mark.parametrize("contents,mode,allowed", [(False, 0o755, True), (False, 0o700, True),
+                                                   (True, 0o700, False), (False, 0o777, False)])
+def test_prepared_install_preserves_preexisting_root_state(tmp_path, monkeypatch, contents, mode, allowed):
+    inventory_host(tmp_path, monkeypatch)
+    release = deploy.RELEASES / "orcheo-release-abcdef0"
+    release.mkdir(parents=True)
+    revision = "abcdef0" + "0" * 33
+    (release / ".orcheo-deploy-revision").write_text(revision)
+    state = tmp_path / "state"
+    state.mkdir(mode=mode)
+    state.chmod(mode)
+    if contents:
+        (state / "other.json").write_text("synthetic")
+    monkeypatch.setattr(deploy, "protected_release", lambda path: path == release)
+    monkeypatch.setattr(deploy, "install_journal", lambda: {
+        "state": str(state), "release": str(release), "revision": revision, "phase": "prepared"})
+    monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "uninstall-journal")
+    monkeypatch.setattr(deploy, "systemctl", lambda *a: None)
+    args = inventory_args(str(state))
+    args.confirm = None
+    if not allowed:
+        with pytest.raises(Diagnostic) as exc:
+            deploy.uninstall(args)
+        assert exc.value.data["step"] == "workspace-configuration-required-for-uninstall"
+        assert release.exists() and state.exists()
+        return
+    preview = deploy.uninstall(args)
+    assert str(state) not in {item["path"] for item in preview["preview"]["resources"]}
+    args.confirm = preview["digest"]
+    assert deploy.uninstall(args)["removed"]
+    assert state.is_dir() and not release.exists()
+
+
 def test_partial_install_rejects_other_workspaces_before_removal(tmp_path, monkeypatch):
     inventory_host(tmp_path, monkeypatch)
     release = deploy.RELEASES / "orcheo-release-abcdef0"

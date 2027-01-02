@@ -949,17 +949,24 @@ else:
     return result
 
 
-def install_uninstall_release(journal):
-    """Verify the staged code before using it for an interrupted install check."""
+def recorded_uninstall_release(journal):
+    """Verify the sealed release named by a protected deployment journal."""
     release = Path(journal["release"])
     marker = release / ".orcheo-deploy-revision"
     revision = journal["revision"]
     if (release.parent != RELEASES or not re.fullmatch(r"[0-9a-f]{40,64}", revision)
             or not re.fullmatch(r"orcheo-release-[0-9a-f]{7}(?:-[0-9a-f]{16})?", release.name)
             or not revision.startswith(release.name[15:22]) or not protected_release(release)
-            or marker.is_symlink() or not marker.is_file() or marker.read_text().strip() != revision
-            or ((ROOT.exists() or ROOT.is_symlink()) and
-                (not ROOT.is_symlink() or ROOT.resolve() != release))):
+            or marker.is_symlink() or not marker.is_file() or marker.read_text().strip() != revision):
+        failed("unsafe-install-release")
+    return release
+
+
+def install_uninstall_release(journal):
+    """Verify the staged code and active link for an interrupted install."""
+    release = recorded_uninstall_release(journal)
+    if ((ROOT.exists() or ROOT.is_symlink()) and
+            (not ROOT.is_symlink() or ROOT.resolve() != release)):
         failed("unsafe-install-release")
     return release
 
@@ -1235,6 +1242,21 @@ def uninstall_plan(args):
 
     for unit in UNITS:
         add(UNIT_DIR / f"orcheo-{unit}@.service", "unit")
+    pending_link = ROOT.parent / ".orcheo-next"
+    if pending_link.exists() or pending_link.is_symlink():
+        # A switch can stop after symlink creation and before replace. Only
+        # a protected journal can authorize removing this link.
+        upgrade = None if pending_install else upgrade_journal()
+        if pending_install and pending_install["phase"] == "prepared":
+            target = install_uninstall_release(pending_install)
+        elif upgrade and upgrade["phase"] == "switching":
+            target = recorded_uninstall_release(upgrade)
+        else:
+            failed("custom-deployment-link", path=str(pending_link))
+        if (not pending_link.is_symlink() or pending_link.lstat().st_uid != 0 or
+                Path(os.path.abspath(pending_link.parent / os.readlink(pending_link))) != target):
+            failed("custom-deployment-link", path=str(pending_link))
+        add(pending_link, "link")
     for link, target in ((ROOT, None), (CLI_ENTRY, CLI_TARGET), (ENTRY, HELPER / "run")):
         if (link == ROOT and link.is_dir() and not link.is_symlink()
                 and ENTRY.is_symlink()
@@ -1323,21 +1345,27 @@ def uninstall_plan(args):
                 or path != Path(os.path.normpath(path)) or not root_controlled_directory(path.parent)):
             failed("unsafe-state-directory")
         if path.exists() or path.is_symlink():
-            if not CONFIG.exists():
-                failed("workspace-configuration-required-for-uninstall")
-            try:
-                account = pwd.getpwnam("orcheo")
-            except KeyError:
-                failed("service-account-missing")
             info = path.lstat()
-            if (pending_install and pending_install["phase"] == "prepared" and stat.S_ISDIR(info.st_mode)
-                    and info.st_uid == 0 and not info.st_mode & 0o077 and not any(path.iterdir())
-                    and info.st_uid != account.pw_uid):
-                # mkdir may have completed before chown. An empty root-owned
-                # directory could also have predated installation; leave it alone.
+            if (not CONFIG.exists() and pending_install and pending_install["phase"] == "prepared"
+                    and stat.S_ISDIR(info.st_mode) and info.st_uid == 0
+                    and not info.st_mode & 0o022 and not any(path.iterdir())):
+                # The installer accepts a preexisting empty root-owned directory.
+                # Before configuration creation it has no ownership evidence.
                 state = None
-            elif not stat.S_ISDIR(info.st_mode) or info.st_uid != account.pw_uid or info.st_mode & 0o077:
-                failed("unsafe-state-directory")
+            elif not CONFIG.exists():
+                failed("workspace-configuration-required-for-uninstall")
+            else:
+                try:
+                    account = pwd.getpwnam("orcheo")
+                except KeyError:
+                    failed("service-account-missing")
+                if (pending_install and pending_install["phase"] == "prepared" and stat.S_ISDIR(info.st_mode)
+                        and info.st_uid == 0 and not info.st_mode & 0o077 and not any(path.iterdir())
+                        and info.st_uid != account.pw_uid):
+                    # mkdir may have completed before chown. Preserve it.
+                    state = None
+                elif not stat.S_ISDIR(info.st_mode) or info.st_uid != account.pw_uid or info.st_mode & 0o077:
+                    failed("unsafe-state-directory")
             if state is not None and not recorded and any(not re.fullmatch(r"[A-Za-z0-9_-]+\.(json|lock)", p.name)
                                     or not stat.S_ISREG(p.lstat().st_mode) for p in path.iterdir()):
                 failed("unrecognized-legacy-state-directory")
@@ -1486,6 +1514,17 @@ def verify_uninstall_units_stopped(plan):
             failed("uninstall-unit-not-stopped", unit=unit)
 
 
+def check_uninstall_switch_link(plan):
+    """Reject a switch link introduced or replaced after the preview."""
+    path = ROOT.parent / ".orcheo-next"
+    if path.exists() or path.is_symlink():
+        item = next((item for item in plan["resources"]
+                     if item["kind"] == "link" and item["path"] == str(path)), None)
+        if item is None:
+            failed("custom-deployment-link", path=str(path))
+        uninstall_resource_info(item, set())
+
+
 def stop_uninstall_units(plan):
     """Stop again on resume: an operator may have restarted services."""
     present = uninstall_units_present(plan)
@@ -1614,6 +1653,7 @@ def uninstall(args):
     if (not isinstance(args.confirm, str) or not re.fullmatch(r"[0-9a-f]{64}", args.confirm)
             or not secrets.compare_digest(args.confirm, digest)):
         failed("uninstall-preview-changed-run-preview")
+    check_uninstall_switch_link(plan)
     progress("Permanent removal preview: " + json.dumps(plan, sort_keys=True))
     if not journal:
         journal = {"version": 4, "phase": "stopping", "plan": plan}

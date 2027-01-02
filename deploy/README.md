@@ -383,6 +383,11 @@ once initialization started, the default workspace alone. A missing state
 directory is acceptable at these stages. An empty root-owned directory left
 before ownership was set is preserved for inspection. Other workspaces or an
 unrecognized database schema block removal.
+An empty root-owned state directory that predates configuration is also preserved
+when it is not group or other writable. An interrupted release switch can leave
+`.orcheo-next` behind. The helper removes it only when the protected install or
+upgrade journal identifies its verified target. A custom or changed link requires
+manual inspection before removal.
 
 Managed server releases are preserved by default. For releases carrying this
 installation's ownership marker, repeat `--delete-server-release /absolute/path`

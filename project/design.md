@@ -1694,7 +1694,11 @@ active link exists. A read-only database check accepts an empty database or,
 after initialization began, the default workspace alone. A missing workspace
 table is accepted only in an otherwise empty public schema. A missing state
 directory is allowed before initialization; an empty root-owned directory
-interrupted before ownership was set is preserved. A failed check blocks deletion
+interrupted before ownership was set is preserved. Before configuration exists,
+a prepared install also preserves a preexisting empty root-owned state directory
+that is not group or other writable. A pending `.orcheo-next` link is inventoried
+only when it points to the verified release in a prepared install or switching
+upgrade journal. Custom or newly introduced links block removal. A failed check blocks deletion
 and requires manual coordination. The read-only database check repeats after
 each stop, including resume. Configuration and executable releases are retained
 until state removal finishes. Finalization checks again while configuration is

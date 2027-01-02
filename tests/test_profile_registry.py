@@ -288,6 +288,36 @@ def test_migration_rejects_invalid_toml_registry(tmp_path, content):
     assert not destination.exists()
 
 
+@pytest.mark.parametrize("suffix, content", [
+    (".toml", "[profiles]\ninvalid = 42\n"),
+    (".toml", '[profiles]\nvalid = {}\ninvalid = ["example"]\n'),
+    (".json", '{"profiles":{"valid":{},"invalid":false}}'),
+    (".json", '{"profiles":{"invalid":null}}'),
+])
+def test_registry_validates_each_profile_before_read_or_migration(tmp_path, suffix, content):
+    source, destination = tmp_path / ("source" + suffix), tmp_path / "copy.toml"
+    source.write_text(content)
+    with pytest.raises(Diagnostic, match="INVALID_CONFIG"):
+        profile_store.read_profiles(source)
+    with pytest.raises(Diagnostic, match="INVALID_CONFIG"):
+        profile_store.migrate_profiles(source, destination)
+    with pytest.raises(Diagnostic, match="INVALID_CONFIG"):
+        profile_store.ProfileStore(source, {}).get("invalid")
+    report = doctor.Report()
+    assert doctor.load_profiles(report, {"ORCHEO_PROFILES": str(source)}) is None
+    assert report.checks[0]["code"] == "INVALID_CONFIG"
+    assert source.read_text() == content
+    assert not destination.exists()
+
+
+def test_empty_profile_tables_are_valid(tmp_path):
+    source, destination = tmp_path / "source.toml", tmp_path / "copy.toml"
+    source.write_text("[profiles.empty]\n")
+    assert profile_store.read_profiles(source) == {"empty": {}}
+    profile_store.migrate_profiles(source, destination)
+    assert profile_store.read_profiles(destination) == {"empty": {}}
+
+
 @pytest.mark.parametrize("content", [
     '{"profiles":{"one":{"value":null}}}',
     '{"profiles":{},"profiles":{}}',

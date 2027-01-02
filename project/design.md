@@ -3560,7 +3560,9 @@ process tests the new build. Host writes to history state preserve ownership
 by the state directory's owner, so root administration leaves files usable by
 the service account. An empty profile registry is valid. Migration copies
 empty and comment-only TOML registries verbatim, as it does populated TOML
-registries. Nonempty registries must contain a profiles table.
+registries. Nonempty registries must contain a profiles table, and each named
+profile must itself be a table. The shared reader and migration reject invalid
+entries before returning profiles or creating a destination.
 The profile registry is generated on the host. Workspace administrators
 bind secret IDs after registration, and execution requires all required
 bindings. Without a reviewed offline fixture, registration verifies schemas

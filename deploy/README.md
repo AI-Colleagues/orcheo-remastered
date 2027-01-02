@@ -930,6 +930,8 @@ sudo chmod 0640 /etc/orcheo/profiles.toml
 
 The command leaves the source intact and refuses to replace an existing file.
 TOML sources are copied verbatim, including empty and comment-only registries.
+Each named profile must be a table. Invalid entries are rejected before a copy
+is created.
 Registration requires separate
 `[profiles.NAME]` tables; convert inline `profiles = {...}` layouts to separate
 tables before adding profiles. Unsupported layouts are rejected before any

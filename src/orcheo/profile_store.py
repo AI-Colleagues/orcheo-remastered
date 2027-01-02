@@ -95,17 +95,24 @@ def registry_toml(config):
     return result
 
 
+def registry_profiles(config, *, toml=False):
+    """Validate the common registry structure before reading or copying it."""
+    if toml and config == {}:
+        return {}
+    if not isinstance(config, dict) or not isinstance(config.get("profiles"), dict):
+        raise Diagnostic("INVALID_CONFIG")
+    profiles = config["profiles"]
+    if not all(isinstance(profile, dict) for profile in profiles.values()):
+        raise Diagnostic("INVALID_CONFIG")
+    return profiles
+
+
 def read_profiles(path):
     try:
         data = Path(path).read_bytes()
         is_toml = str(path).endswith(".toml")
         config = tomllib.loads(data.decode()) if is_toml else parse_json(data)
-        if is_toml and not config:
-            return {}
-        profiles = config["profiles"]
-        if not isinstance(profiles, dict):
-            raise ValueError
-        return profiles
+        return registry_profiles(config, toml=is_toml)
     except PermissionError:
         raise Diagnostic("INVALID_CONFIG", hint="Check read access to ORCHEO_PROFILES and its directory.") from None
     except (OSError, ValueError, UnicodeError, AttributeError, KeyError, TypeError):
@@ -123,11 +130,7 @@ def migrate_profiles(source, destination):
             raise Diagnostic("INVALID_CONFIG", hint="Choose a regular profile registry as the source.")
         raw = source.read_bytes()
         config = tomllib.loads(raw.decode()) if source.suffix == ".toml" else parse_json(raw)
-        # Match read_profiles: an empty or comment-only TOML registry is valid.
-        if source.suffix == ".toml" and not config:
-            config = {"profiles": {}}
-        if not isinstance(config, dict) or not isinstance(config.get("profiles"), dict):
-            raise Diagnostic("INVALID_CONFIG")
+        registry_profiles(config, toml=source.suffix == ".toml")
         if source.suffix == ".toml":
             data = raw
         else:

@@ -926,6 +926,10 @@ sudo chmod 0640 /etc/orcheo/profiles.toml
 ```
 
 The command leaves the source intact and refuses to replace an existing file.
+TOML sources are copied verbatim. Registration requires separate
+`[profiles.NAME]` tables; convert inline `profiles = {...}` layouts to separate
+tables before adding profiles. Unsupported layouts are rejected before any
+server installation or discovery.
 If the destination exists, review both registries and choose a new destination
 instead. Conversion fails without publishing a copy if a value cannot be
 represented in TOML. Review the copy and set `ORCHEO_PROFILES` to its path in
@@ -990,7 +994,9 @@ checkout's `.env` for API settings when `ORCHEO_PROFILES` is unset.
 For a local development checkout, `servers add` automatically uses development
 discovery when the registry and `.env` are present and the API is on loopback.
 This runs the server on the host without Linux confinement. Production uses
-the configured service profile file and confined discovery.
+the configured service profile file and confined discovery. If `ORCHEO_URL` or
+`ORCHEO_DSN` is already set, the CLI does not select a checkout registry;
+set `ORCHEO_PROFILES` to the service's registry if it is not the system default.
 For `servers discover --development`, the current directory's registry takes
 priority over the module checkout's registry and the system registry. An
 explicit `ORCHEO_PROFILES` path takes priority over all discovery. If doctor

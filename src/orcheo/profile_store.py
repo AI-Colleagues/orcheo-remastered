@@ -175,14 +175,14 @@ def development_profile_path():
             return path
     return None
 
-def configure_registration_environment():
-    """Find the development registry and load only CLI connection settings."""
+def configure_registration_environment(development_root=None):
+    """Select the service registry; inspect a checkout only when explicitly selected."""
     if os.environ.get("ORCHEO_PROFILES"):
         return
-    candidates = [Path.cwd() / ".orcheo-dev", Path(__file__).resolve().parents[2] / ".orcheo-dev"]
-    registry = next((path for p in candidates if (path := existing_profile_path(p))), None)
-    directory = Path(registry).parent if registry else None
-    if directory:
+    registry = (existing_profile_path(development_root / ".orcheo-dev")
+                if development_root else None)
+    if registry:
+        directory = Path(registry).parent
         env_file = directory.parent / ".env"
         if env_file.is_file():
             allowed = {"ORCHEO_TOKEN", "ORCHEO_URL", "ORCHEO_PORT", "ORCHEO_WORKSPACE",
@@ -198,9 +198,14 @@ def configure_registration_environment():
                     if len(parts) > 1:
                         raise Diagnostic("INVALID_CONFIG")
                     os.environ[key] = parts[0] if parts else ""
-        if not os.environ.get("ORCHEO_PROFILES"):
+        from urllib.parse import urlsplit
+
+        url = os.environ.get("ORCHEO_URL")
+        local = not url or urlsplit(url).hostname in ("localhost", "127.0.0.1", "::1")
+        if local and not os.environ.get("ORCHEO_PROFILES"):
             os.environ["ORCHEO_PROFILES"] = registry
-        os.environ.setdefault("ORCHEO_SHARED_WORKSPACES", "1")
+        if local:
+            os.environ.setdefault("ORCHEO_SHARED_WORKSPACES", "1")
     if not os.environ.get("ORCHEO_PROFILES"):
         production = configured_profile_path()
         if production:

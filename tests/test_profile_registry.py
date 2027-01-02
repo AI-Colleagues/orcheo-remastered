@@ -4,12 +4,72 @@ import json
 import os
 from pathlib import Path
 import tomllib
+from types import SimpleNamespace
 
 import pytest
 from cryptography.fernet import Fernet
 
 from orcheo import cli, deploy, doctor, mcp, profile_store, server_registration
 from orcheo.core import Diagnostic
+
+
+def test_add_with_explicit_service_url_uses_system_registry(tmp_path, monkeypatch):
+    system = tmp_path / "system"
+    system.mkdir()
+    registry = system / "profiles.json"
+    registry.write_text('{"profiles":{"production":{}}}')
+    dev = tmp_path / ".orcheo-dev" / "profiles.json"
+    dev.parent.mkdir()
+    dev.write_text('{"profiles":{"development":{}}}')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(profile_store, "SYSTEM_PROFILE_DIRECTORY", system)
+    monkeypatch.setattr(server_registration, "development_host_directory",
+                        lambda: pytest.fail("Unexpected development lookup"))
+    monkeypatch.delenv("ORCHEO_PROFILES", raising=False)
+    monkeypatch.setenv("ORCHEO_URL", "https://production.example.test")
+    args = SimpleNamespace(development=False)
+    server_registration.configure_add_environment(args)
+    assert os.environ["ORCHEO_PROFILES"] == str(registry)
+    assert not args.development
+
+
+def test_add_explicit_registry_wins_for_remote_service(tmp_path, monkeypatch):
+    registry = tmp_path / "custom.toml"
+    monkeypatch.setenv("ORCHEO_PROFILES", str(registry))
+    monkeypatch.setenv("ORCHEO_URL", "https://production.example.test")
+    monkeypatch.setattr(server_registration, "development_host_directory",
+                        lambda: pytest.fail("Unexpected development lookup"))
+    args = SimpleNamespace(development=False)
+    server_registration.configure_add_environment(args)
+    assert os.environ["ORCHEO_PROFILES"] == str(registry)
+    assert not args.development
+
+
+def test_add_rejects_inline_toml_before_side_effects(tmp_path, monkeypatch):
+    source, registry = tmp_path / "source.toml", tmp_path / "registry.toml"
+    original = 'profiles = { old = { command = ["old"] } }\n'
+    source.write_text(original)
+    profile_store.migrate_profiles(source, registry)
+    monkeypatch.setenv("ORCHEO_PROFILES", str(registry))
+    monkeypatch.setattr(server_registration, "prepare_source",
+                        lambda *a: pytest.fail("Unexpected source installation"))
+    with pytest.raises(Diagnostic, match="SERVER_REGISTRATION_INVALID") as exc:
+        server_registration.register_server(SimpleNamespace(name="new", replace=False),
+                                          lambda *a: pytest.fail("Unexpected API call"))
+    assert "separate [profiles.NAME]" in exc.value.data["reason"]
+    assert registry.read_text() == original
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["registry.toml", "source.toml"]
+
+
+def test_save_profile_extends_table_without_changing_other_settings(tmp_path):
+    registry = tmp_path / "registry.toml"
+    original = '# Keep comments\nsetting = "kept"\n[profiles.old]\ncommand = ["old"]\n'
+    registry.write_text(original)
+    server_registration.save_profile(registry, "new", {"command": ["new"]})
+    assert registry.read_text().startswith(original)
+    assert tomllib.loads(registry.read_text()) == {
+        "setting": "kept", "profiles": {"old": {"command": ["old"]}, "new": {"command": ["new"]}}
+    }
 
 
 def test_discovery_prefers_explicit_then_canonical_then_legacy(tmp_path, monkeypatch):

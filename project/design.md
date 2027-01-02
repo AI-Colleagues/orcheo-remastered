@@ -1672,6 +1672,9 @@ Host CLI discovery uses the same canonical path, falling back to
 The API, worker and Beat use the same discovery when no development registry
 is selected. `ORCHEO_PROFILES` always wins, including when it names a JSON file or a
 missing file. Both formats remain readable and writable for host registration.
+TOML registration requires separate profile tables; layouts that cannot be
+extended safely are rejected before installation or discovery. A configured
+service URL or host environment prevents implicit checkout registry selection.
 Doctor uses the same system registry discovery. Server discovery with
 `--development` selects the current directory's checkout registry, then the
 module checkout's registry, before the system registry. Doctor preserves
@@ -3569,7 +3572,8 @@ command for copying. It never launches host commands through the API.
 With no explicit host configuration, a checkout with the development registry
 and `.env` selects development discovery for a loopback API. The CLI warns
 that discovery runs without Linux confinement. Other configurations retain
-confined discovery by default.
+confined discovery by default and select the system registry unless
+`ORCHEO_PROFILES` is explicitly set.
 Running services load new profile names from the trusted host file on first
 use and retain their startup or first use snapshot for existing names until
 restart. Registration preserves recovery files beside the profile file.

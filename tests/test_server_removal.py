@@ -84,7 +84,8 @@ def test_add_selects_development_only_for_local_checkout(tmp_path, monkeypatch, 
         monkeypatch.delenv(key)
     monkeypatch.setattr("orcheo.server_registration.development_host_directory", lambda: tmp_path)
 
-    def configure():
+    def configure(root):
+        assert root == tmp_path
         monkeypatch.setenv("ORCHEO_PROFILES", str(tmp_path / ".orcheo-dev" / "profiles.toml"))
         monkeypatch.setenv("ORCHEO_URL", url)
 
@@ -98,7 +99,7 @@ def test_add_keeps_explicit_host_confined(monkeypatch):
     monkeypatch.setenv("ORCHEO_PROFILES", "/etc/orcheo/profiles.toml")
     monkeypatch.setattr("orcheo.server_registration.development_host_directory",
                         lambda: pytest.fail("Unexpected development lookup"))
-    monkeypatch.setattr("orcheo.profile_store.configure_registration_environment", lambda: None)
+    monkeypatch.setattr("orcheo.profile_store.configure_registration_environment", lambda root: None)
     args = SimpleNamespace(development=False)
     configure_add_environment(args)
     assert not args.development

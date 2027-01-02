@@ -516,23 +516,37 @@ def profile_lock(path):
         fail("Run as a host administrator with write access to ORCHEO_PROFILES and its directory")
 
 
-def save_profile(path, name, profile):
-    # Serialize writers using a separate lock so the file can be replaced atomically.
-    with profile_lock(path):
-        profiles = read_profiles(path)
-        if name in profiles:
-            fail("Profile already exists")
-        original = path.read_bytes()
-        if path.suffix == ".toml":
+def profile_addition(original, path, name, profile):
+    """Prepare and verify an edit without changing the original registry."""
+    if path.suffix == ".toml":
+        try:
+            config = tomllib.loads(original.decode())
+            if name in config["profiles"]:
+                fail("Profile already exists")
+            config["profiles"][name] = profile
             addition = "\n[profiles." + toml_value(name) + "]\n"
             addition += "".join(toml_value(k) + " = " + toml_value(v) + "\n"
                                 for k, v in profile.items())
             data = original + addition.encode()
-            tomllib.loads(data.decode())
-        else:
-            config = parse_json(original)
-            config.setdefault("profiles", {})[name] = profile
-            data = json.dumps(config, indent=2, ensure_ascii=False).encode() + b"\n"
+            if tomllib.loads(data.decode()) != config:
+                raise ValueError
+            return data
+        except (ValueError, KeyError, TypeError, UnicodeError):
+            fail("Cannot safely extend this TOML layout; use separate [profiles.NAME] tables")
+    if path.suffix != ".json":
+        fail("Use a JSON or TOML profile registry")
+    config = parse_json(original)
+    if name in config["profiles"]:
+        fail("Profile already exists")
+    config["profiles"][name] = profile
+    return json.dumps(config, indent=2, ensure_ascii=False).encode() + b"\n"
+
+
+def save_profile(path, name, profile):
+    # Serialize writers using a separate lock so the file can be replaced atomically.
+    with profile_lock(path):
+        read_profiles(path)
+        data = profile_addition(path.read_bytes(), path, name, profile)
         stat = path.stat()
         temporary = None
         try:
@@ -597,7 +611,7 @@ def configure_add_environment(args):
     root = None
     if not any(os.environ.get(key) for key in ("ORCHEO_DSN", "ORCHEO_PROFILES", "ORCHEO_URL")):
         root = development_host_directory()
-    configure_registration_environment()
+    configure_registration_environment(root)
     if (root and os.environ.get("ORCHEO_PROFILES")
             and Path(os.environ["ORCHEO_PROFILES"]).resolve() in {
                 (root / ".orcheo-dev" / name).resolve() for name in ("profiles.toml", "profiles.json")
@@ -863,6 +877,12 @@ def register_server(args, api):
         fail("Profile already exists")
     if args.replace and previous is None:
         fail("No existing profile to replace")
+    # Check the registry layout before installing or launching any server. The
+    # actual edit is checked again under the writer lock when it is committed.
+    if args.replace:
+        without_profile(path, args.name)
+    else:
+        profile_addition(path.read_bytes(), path, args.name, {})
     status = api("GET", "/workspace")
     if "administer" not in status["permissions"] or not status["verified"]:
         raise Diagnostic("ACCESS_DENIED", exit_code=3)

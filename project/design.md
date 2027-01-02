@@ -1646,7 +1646,9 @@ the remaining checks still run without exposing the URL or credentials.
 
 `orcheo-deploy uninstall` inventories the managed default installation without
 reading workspace environment files or connecting to PostgreSQL. It previews
-the exact paths and requires `--confirm` to remove them. It stops and disables
+the exact paths and returns a digest. `--confirm DIGEST` recomputes the inventory
+and requires the same digest, rejecting changes until a new preview is reviewed.
+It stops and disables
 the API, worker and Beat before removing verified managed files. A root-only
 journal outside the configuration directory records resource identities and
 the removal phase; repeating the command with confirmation resumes an
@@ -1656,13 +1658,14 @@ inspection. File change times protect configuration against edits in place
 without reading its contents. The supported legacy helper link is removed
 without deleting its checkout.
 New installs record the state directory, whether the installer created the
-service account, and the identity of a newly created TOML profile registry.
+service account, and the identity of an exclusively created TOML profile registry.
 Uninstall requires the operator to specify the active state path; it must
 match the recorded path when present. Since the helper never reads workspace
 environment files, a moved directory must be verified and the record updated
 before removal. Older installs require an explicit path to remove state.
-Only the recorded, unchanged profile file is eligible for removal; existing
-registries and legacy JSON are preserved. Host-wide server releases are managed
+Only a recorded, unchanged, explicitly exclusive profile file is eligible for
+removal. Migrated registries, legacy JSON and older ambiguous ownership records
+are preserved. Host-wide server releases are managed
 independently and are preserved. Account and backup removal are separate
 opt-ins. Databases, roles, shared packages, source checkouts and unrecognized
 resources remain untouched. Version 3 removal journals are required for resume;

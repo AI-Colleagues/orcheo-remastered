@@ -362,7 +362,8 @@ Preview the paths before confirming:
 ```sh
 # Substitute the verified active state directory if it differs.
 sudo orcheo-deploy uninstall --state-dir /var/lib/orcheo-state/workspace
-sudo orcheo-deploy uninstall --state-dir /var/lib/orcheo-state/workspace --confirm
+# Set DIGEST to the digest returned by the preview after reviewing its paths.
+sudo orcheo-deploy uninstall --state-dir /var/lib/orcheo-state/workspace --confirm "$DIGEST"
 ```
 
 New installations record the state directory. Verify the active path and
@@ -374,21 +375,25 @@ before uninstalling. Older installations without a record require the same
 option to include state; without it, state is preserved.
 Use `--delete-backups` to remove managed backup dumps and
 `--remove-account` to remove an installer-created service account. These
-options must be supplied to both preview and confirmation. The account home
+options must be supplied to both preview and confirmation. Confirmation checks
+the current inventory against the supplied preview digest. If anything changes,
+run a new preview and review its digest before confirming. The account home
 is retained for separate inspection. Existing or shared accounts are never
 removed automatically. Other workspace configurations or custom units require
 manual review.
 
 The command stops and disables the API, worker and Beat before removing files.
-If interrupted, preview again and repeat with `--confirm` to continue the
+If interrupted, preview again and repeat with `--confirm "$DIGEST"` using the
+returned digest to continue the
 recorded removal. The helper stops and disables services again on resume and
 checks that they are stopped. It preserves the legacy checkout when removing
-its supported helper link. If the installed helper has already been removed, use the
+its supported helper link. Migrated profile registries and older registries
+without explicit exclusive ownership are preserved. If the installed helper has already been removed, use the
 trusted bootstrap:
 
 ```sh
 sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall --state-dir /var/lib/orcheo-state/workspace
-sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall --state-dir /var/lib/orcheo-state/workspace --confirm
+sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall --state-dir /var/lib/orcheo-state/workspace --confirm "$DIGEST"
 ```
 
 The journal is `/var/lib/orcheo-deploy-uninstall.json`. Version 3 is required

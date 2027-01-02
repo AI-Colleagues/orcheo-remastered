@@ -31,11 +31,16 @@ def setup_removal(tmp_path, monkeypatch):
     return resource, calls
 
 
+def confirm_removal():
+    preview = deploy.uninstall(SimpleNamespace(confirm=None))
+    return deploy.uninstall(SimpleNamespace(confirm=preview["digest"]))
+
+
 def test_preview_and_confirm_stop_before_removal(tmp_path, monkeypatch):
     resource, calls = setup_removal(tmp_path, monkeypatch)
     preview = deploy.uninstall(SimpleNamespace(confirm=False))
     assert preview["confirmationRequired"] and resource.exists() and not calls
-    result = deploy.uninstall(SimpleNamespace(confirm=True))
+    result = confirm_removal()
     assert result["removed"] and not resource.exists()
     assert [call[0] for call in calls] == ["stop", "disable", "daemon-reload"]
     assert not deploy.UNINSTALL_JOURNAL.exists()
@@ -48,13 +53,13 @@ def test_interrupted_removal_rejects_replaced_resource(tmp_path, monkeypatch):
             raise RuntimeError("interrupted")
     monkeypatch.setattr(deploy, "systemctl", fail_disable)
     with pytest.raises(RuntimeError):
-        deploy.uninstall(SimpleNamespace(confirm=True))
+        confirm_removal()
     assert resource.exists() and deploy.UNINSTALL_JOURNAL.exists()
     resource.rename(tmp_path / "original")
     resource.mkdir()
     monkeypatch.setattr(deploy, "systemctl", lambda *args: calls.append(args))
     with pytest.raises(Diagnostic, match="DEPLOY_FAILED"):
-        deploy.uninstall(SimpleNamespace(confirm=True))
+        confirm_removal()
     assert resource.exists() and deploy.UNINSTALL_JOURNAL.exists()
 
 
@@ -72,11 +77,11 @@ def test_resume_stops_and_disables_restarted_services(tmp_path, monkeypatch):
     resource, calls = setup_removal(tmp_path, monkeypatch)
     save = interrupt_after_stopping(monkeypatch)
     with pytest.raises(RuntimeError):
-        deploy.uninstall(SimpleNamespace(confirm=True))
+        confirm_removal()
     assert resource.exists()
     monkeypatch.setattr(deploy, "save_journal", save)
     calls.clear()
-    deploy.uninstall(SimpleNamespace(confirm=True))
+    confirm_removal()
     assert [call[0] for call in calls] == ["stop", "disable", "daemon-reload"]
     assert not resource.exists()
 
@@ -87,7 +92,7 @@ def test_resume_refuses_active_or_enabled_service(tmp_path, monkeypatch):
         "ActiveState": "active", "UnitFileState": "enabled", "LoadState": "loaded",
     })
     with pytest.raises(Diagnostic, match="DEPLOY_FAILED"):
-        deploy.uninstall(SimpleNamespace(confirm=True))
+        confirm_removal()
     assert resource.exists() and deploy.UNINSTALL_JOURNAL.exists()
 
 
@@ -95,12 +100,12 @@ def test_resume_checks_unit_before_stopping_it(tmp_path, monkeypatch):
     resource, calls = setup_removal(tmp_path, monkeypatch)
     save = interrupt_after_stopping(monkeypatch)
     with pytest.raises(RuntimeError):
-        deploy.uninstall(SimpleNamespace(confirm=True))
+        confirm_removal()
     (tmp_path / "orcheo-api@.service").write_text("changed stop command")
     monkeypatch.setattr(deploy, "save_journal", save)
     calls.clear()
     with pytest.raises(Diagnostic, match="DEPLOY_FAILED"):
-        deploy.uninstall(SimpleNamespace(confirm=True))
+        confirm_removal()
     assert resource.exists() and not calls
 
 
@@ -138,11 +143,11 @@ def test_resume_preserves_in_place_configuration_changes(tmp_path, monkeypatch):
     monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "journal")
     save = interrupt_after_stopping(monkeypatch)
     with pytest.raises(RuntimeError):
-        deploy.uninstall(SimpleNamespace(confirm=True))
+        confirm_removal()
     deploy.CONFIG.write_text("synthetic replacement")
     monkeypatch.setattr(deploy, "save_journal", save)
     with pytest.raises(Diagnostic, match="DEPLOY_FAILED") as exc:
-        deploy.uninstall(SimpleNamespace(confirm=True))
+        confirm_removal()
     assert exc.value.data["step"] == "uninstall-resource-changed"
     assert deploy.CONFIG.read_text() == "synthetic replacement"
 
@@ -181,7 +186,7 @@ def test_inventory_preserves_shared_profiles_and_server_releases(tmp_path, monke
     assert str(deploy.MANAGED_SERVERS) not in paths
     info = deploy.PROFILES.lstat()
     settings["profileOwned"] = {"device": info.st_dev, "inode": info.st_ino,
-                                "ctimeNs": info.st_ctime_ns}
+                                "ctimeNs": info.st_ctime_ns, "exclusive": True}
     paths = {item["path"] for item in deploy.uninstall_plan(inventory_args())["resources"]}
     assert str(deploy.PROFILES) in paths and str(legacy) not in paths
     deploy.PROFILES.rename(tmp_path / "retained")
@@ -220,8 +225,11 @@ def test_profile_creation_records_only_new_toml(tmp_path, monkeypatch, existing)
         assert owned is None
     else:
         info = deploy.PROFILES.lstat()
-        assert owned == {"device": info.st_dev, "inode": info.st_ino,
-                         "ctimeNs": info.st_ctime_ns}
+        if existing == "json":
+            assert owned is None
+        else:
+            assert owned == {"device": info.st_dev, "inode": info.st_ino,
+                             "ctimeNs": info.st_ctime_ns, "exclusive": True}
     if existing == "json":
         assert deploy.PROFILES.with_suffix(".json").exists()
 
@@ -237,3 +245,83 @@ def test_inventory_accepts_explicit_active_state(tmp_path, monkeypatch):
     plan = deploy.uninstall_plan(inventory_args(str(active)))
     assert str(active) in {item["path"] for item in plan["resources"]}
     assert not plan["stateUnrecorded"]
+
+
+@pytest.mark.parametrize("change", ["configuration", "backup", "release"])
+def test_confirmation_rejects_inventory_changes_until_new_preview(tmp_path, monkeypatch, change):
+    inventory_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "journal")
+    monkeypatch.setattr(deploy, "protected_release", lambda path: True)
+    calls = []
+    monkeypatch.setattr(deploy, "systemctl", lambda *args: calls.append(args))
+    deploy.CONFIG.write_text("synthetic original")
+    deploy.BACKUPS.mkdir()
+    deploy.RELEASES.mkdir()
+    args = SimpleNamespace(confirm=None, state_dir=None, delete_backups=True, remove_account=False)
+    preview = deploy.uninstall(args)
+    if change == "configuration":
+        deploy.CONFIG.write_text("synthetic changed")
+    elif change == "backup":
+        (deploy.BACKUPS / "pre-deploy-123.dump").write_text("synthetic backup")
+    else:
+        release = deploy.RELEASES / "orcheo-release-abcdef0"
+        release.mkdir()
+        (release / ".orcheo-deploy-revision").write_text("abcdef0" + "0" * 33)
+    args.confirm = preview["digest"]
+    with pytest.raises(Diagnostic) as exc:
+        deploy.uninstall(args)
+    assert exc.value.data["step"] == "uninstall-preview-changed-run-preview"
+    assert not calls and not deploy.UNINSTALL_JOURNAL.exists()
+    args.confirm = None
+    assert deploy.uninstall(args)["digest"] != preview["digest"]
+
+
+def test_release_nested_changes_invalidate_preview(tmp_path, monkeypatch):
+    inventory_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(deploy, "protected_release", lambda path: True)
+    release = deploy.RELEASES / "orcheo-release-abcdef0"
+    (release / "nested").mkdir(parents=True)
+    (release / ".orcheo-deploy-revision").write_text("abcdef0" + "0" * 33)
+    file = release / "nested" / "data"
+    file.write_text("synthetic")
+    args = inventory_args()
+    args.confirm = None
+    preview = deploy.uninstall(args)
+    file.write_text("changed")
+    args.confirm = preview["digest"]
+    with pytest.raises(Diagnostic) as exc:
+        deploy.uninstall(args)
+    assert exc.value.data["step"] == "uninstall-preview-changed-run-preview"
+
+
+def test_inventory_accepts_shallow_state_path(tmp_path, monkeypatch):
+    import pwd
+    import tempfile
+
+    settings = inventory_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=0))
+    with tempfile.TemporaryDirectory(prefix="orcheo-test-", dir="/tmp") as directory:
+        from pathlib import Path
+        state = Path(directory)
+        assert len(state.parts) == 3
+        settings["state"] = str(state)
+        plan = deploy.uninstall_plan(inventory_args(str(state)))
+        assert str(state) in {item["path"] for item in plan["resources"]}
+
+
+def test_migrated_profile_remains_shared_even_if_legacy_is_removed(tmp_path, monkeypatch):
+    import os
+
+    settings = inventory_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(os, "fchown", lambda *args: None)
+    legacy = deploy.PROFILES.with_suffix(".json")
+    legacy.write_text('{"profiles": {"shared": {"command": ["synthetic"]}}}')
+    settings["profileOwned"] = deploy.initialize_profiles(os.getgid())
+    assert settings["profileOwned"] is None
+    legacy.unlink()
+    info = deploy.PROFILES.lstat()
+    # Older records do not distinguish migrations from exclusive creations.
+    settings["profileOwned"] = {"device": info.st_dev, "inode": info.st_ino,
+                                "ctimeNs": info.st_ctime_ns}
+    paths = {item["path"] for item in deploy.uninstall_plan(inventory_args())["resources"]}
+    assert str(deploy.PROFILES) not in paths

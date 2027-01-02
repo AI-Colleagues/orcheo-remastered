@@ -86,8 +86,8 @@ def add_arguments(commands):
     commands.add_parser("status", help="Show the installed release and service states")
     commands.add_parser("doctor", help="Run the host checks with the workspace configuration")
     uninstall = commands.add_parser("uninstall", help="Preview or remove the managed installation")
-    uninstall.add_argument("--confirm", action="store_true", help="Confirm permanent removal of the previewed resources")
-    uninstall.add_argument("--state-dir", help="Explicit state directory for an older installation without recorded ownership")
+    uninstall.add_argument("--confirm", metavar="DIGEST", help="Confirm the inventory digest returned by preview")
+    uninstall.add_argument("--state-dir", help="Verified active state directory to remove")
     uninstall.add_argument("--delete-backups", action="store_true", help="Also remove managed database backup files")
     uninstall.add_argument("--remove-account", action="store_true", help="Also remove the installer-created service account and its home")
 
@@ -590,7 +590,8 @@ def initialize_profiles(group):
     legacy = PROFILES.with_suffix(".json")
     if legacy.is_symlink():
         failed("unsafe-profile-registry")
-    if legacy.exists():
+    migrated = legacy.exists()
+    if migrated:
         info = legacy.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             failed("unsafe-profile-registry")
@@ -611,7 +612,10 @@ def initialize_profiles(group):
     finally:
         os.unlink(name)
     info = PROFILES.lstat()
-    return {"device": info.st_dev, "inode": info.st_ino, "ctimeNs": info.st_ctime_ns}
+    if migrated:
+        return None  # The imported registry may be shared with other installations.
+    return {"device": info.st_dev, "inode": info.st_ino, "ctimeNs": info.st_ctime_ns,
+            "exclusive": True}
 
 
 def sync_directory(path):
@@ -1014,7 +1018,7 @@ def uninstall_plan(args):
         info = PROFILES.lstat()
         if (stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
                 and owned_profile == {"device": info.st_dev, "inode": info.st_ino,
-                                      "ctimeNs": info.st_ctime_ns}):
+                                      "ctimeNs": info.st_ctime_ns, "exclusive": True}):
             add(PROFILES, "configuration")
     for path in (CONFIG, SETTINGS, INSTALL_JOURNAL, UPGRADE_JOURNAL):
         if path.exists() or path.is_symlink():
@@ -1042,7 +1046,7 @@ def uninstall_plan(args):
     state = args.state_dir
     if state:
         path = Path(state)
-        if (not path.is_absolute() or path == Path("/") or len(path.parts) < 4
+        if (not path.is_absolute() or path == Path("/")
                 or path != Path(os.path.normpath(path)) or not root_controlled_directory(path.parent)):
             failed("unsafe-state-directory")
         if path.exists() or path.is_symlink():
@@ -1078,11 +1082,45 @@ def uninstall_plan(args):
         # configuration contents to establish whether they changed.
         if item["kind"] in ("configuration", "unit", "link", "backup"):
             item["ctimeNs"] = info.st_ctime_ns
+        elif stat.S_ISDIR(info.st_mode):
+            # Compare directory changes at confirmation time. State can change
+            # while services stop, so this is not a removal-time constraint.
+            item["previewCtimeNs"] = info.st_ctime_ns
+            item["directoryMode"] = info.st_mode
+            item["directoryOwner"] = info.st_uid
+            if item["kind"] in ("release", "helper"):
+                item["treeDigest"] = uninstall_tree_digest(path)
     return {"resources": paths, "removeAccount": account.pw_uid if args.remove_account else None,
             "stateUnrecorded": not bool(state),
             "preserved": ["PostgreSQL databases and roles", "shared packages, Redis and uv",
                           "bootstrap and source checkouts", "shared server releases and unowned profiles",
                           "unselected backups and custom resources"]}
+
+
+def uninstall_digest(plan):
+    """Bind confirmation to the complete, deterministic preview inventory."""
+    data = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(("orcheo-uninstall-v3\n" + data).encode()).hexdigest()
+
+
+def uninstall_tree_digest(path):
+    """Fingerprint directory metadata without opening file contents or following links."""
+    digest = hashlib.sha256()
+
+    def visit(directory):
+        try:
+            for child in sorted(directory.iterdir()):
+                info = child.lstat()
+                relative = str(child.relative_to(path))
+                record = [relative, info.st_dev, info.st_ino, info.st_mode, info.st_ctime_ns]
+                digest.update(json.dumps(record, ensure_ascii=True).encode() + b"\n")
+                if stat.S_ISDIR(info.st_mode):
+                    visit(child)
+        except OSError:
+            failed("uninstall-resource-unreadable", path=str(directory))
+
+    visit(path)
+    return digest.hexdigest()
 
 
 def uninstall_unit_state(unit):
@@ -1136,9 +1174,17 @@ def uninstall_resource_info(item, mounts):
     if ((info.st_dev, info.st_ino) != (item["device"], item["inode"])
             or ("ctimeNs" in item and info.st_ctime_ns != item["ctimeNs"])):
         failed("uninstall-resource-changed", path=str(path))
+    if ("directoryMode" in item and (info.st_mode != item["directoryMode"]
+            or info.st_uid != item["directoryOwner"])):
+        failed("uninstall-resource-changed", path=str(path))
+    if (item["kind"] in ("release", "helper") and "previewCtimeNs" in item
+            and info.st_ctime_ns != item["previewCtimeNs"]):
+        failed("uninstall-resource-changed", path=str(path))
     if item["kind"] not in ("link", "unit", "configuration", "backup"):
         if any(m == path or path in m.parents for m in mounts):
             failed("mounted-resource-requires-manual-removal", path=str(path))
+    if "treeDigest" in item and uninstall_tree_digest(path) != item["treeDigest"]:
+        failed("uninstall-resource-changed", path=str(path))
     return info
 
 
@@ -1157,8 +1203,12 @@ def uninstall(args):
         except (ValueError, KeyError, TypeError):
             failed("unsafe-uninstall-journal")
     plan = journal["plan"] if journal else uninstall_plan(args)
+    digest = uninstall_digest(plan)
     if not args.confirm:
-        return {"preview": plan, "interrupted": bool(journal), "confirmationRequired": True}
+        return {"preview": plan, "digest": digest, "interrupted": bool(journal), "confirmationRequired": True}
+    if (not isinstance(args.confirm, str) or not re.fullmatch(r"[0-9a-f]{64}", args.confirm)
+            or not secrets.compare_digest(args.confirm, digest)):
+        failed("uninstall-preview-changed-run-preview")
     progress("Permanent removal preview: " + json.dumps(plan, sort_keys=True))
     if not journal:
         journal = {"version": 3, "phase": "stopping", "plan": plan}

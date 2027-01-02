@@ -202,7 +202,8 @@ AI agents can use the same authoring and operating steps as MCP tools:
                      help="Absolute file or directory to include in the build (repeatable)")
     add.add_argument("--read-only-path", action="append", default=[],
                      help="Additional absolute sandbox mount (repeatable)")
-    add.add_argument("--network", action="store_true", help="Allow the server host network")
+    add.add_argument("--network", action="store_true",
+                     help="Allow host network access and mount system DNS and CA paths in production")
     add.add_argument("--test-command-json", help="JSON argv for a disposable offline test server")
     add.add_argument("--credential-env", help="Environment variable used by the server for its secret")
     add.add_argument("--secret-id", help="Existing workspace secret ID")

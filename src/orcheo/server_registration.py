@@ -25,6 +25,8 @@ from .mcp import StdioSession, build_digest, fingerprint, launch, verify_product
 from .profile_store import read_profiles
 from .schemas import first_error
 
+
+SYSTEM_NETWORK_MOUNTS = ("/etc/resolv.conf", "/etc/ssl/certs")
 MANAGED_SERVERS = Path("/opt/orcheo-servers")
 
 
@@ -220,6 +222,8 @@ def make_profile(args):
         *([str(definition_path)] if definition_path else []),
     ]))
     extra_mounts = [*args.read_only_path, *sandbox.get("read_only_paths", [])]
+    if args.network and not args.development:
+        extra_mounts.extend(SYSTEM_NETWORK_MOUNTS)
     for path in [*artifacts, *extra_mounts]:
         if not Path(path).is_absolute() or not Path(path).exists():
             fail("Artifact and mount paths must exist and be absolute")

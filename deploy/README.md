@@ -1037,6 +1037,10 @@ Use `--artifact /absolute/path` for additional dependencies or directories
 that must be included in the build. Repeat `--read-only-path /absolute/path`
 for additional mounts. Executables and absolute paths in their arguments are
 included automatically. Do not put credentials in command arguments.
+With `--network` in production, registration also mounts `/etc/resolv.conf`
+and `/etc/ssl/certs` read only. Both paths must exist on the host. Add any
+custom CA file with `--read-only-path` if the server needs one. These defaults
+are saved in new profiles and do not change existing registrations.
 Development mode runs without confinement and requires the API and worker
 to use their development mode too.
 

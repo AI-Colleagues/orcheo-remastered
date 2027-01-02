@@ -3493,6 +3493,10 @@ at the project root for `.venv/bin` executables. Version 1 declares secret
 environment names, build artifacts, requested sandbox mounts and network
 access, and optional offline verification paths. The operator reviews the
 definition before registration. Network access requires an explicit grant.
+When `servers add` grants network access outside development mode, the
+generated profile also mounts `/etc/resolv.conf` and `/etc/ssl/certs` read
+only. Both paths must exist. Explicit and definition mounts are deduplicated
+with these defaults. Existing profiles are unchanged.
 A source directory may declare its server and installation argument arrays.
 For production, the host CLI copies the checkout to
 `/opt/orcheo-servers/NAME` before installation and registration. It excludes

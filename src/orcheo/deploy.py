@@ -585,7 +585,7 @@ def initialize_profiles(group):
             read_profiles(PROFILES)
         except Diagnostic:
             failed("invalid-profile-registry")
-        return
+        return None  # Existing registries may be shared.
     contents = "[profiles]\n"
     legacy = PROFILES.with_suffix(".json")
     if legacy.is_symlink():
@@ -610,6 +610,8 @@ def initialize_profiles(group):
         sync_directory(PROFILES.parent)
     finally:
         os.unlink(name)
+    info = PROFILES.lstat()
+    return {"device": info.st_dev, "inode": info.st_ino, "ctimeNs": info.st_ctime_ns}
 
 
 def sync_directory(path):
@@ -957,6 +959,7 @@ def uninstall_plan(args):
     if pending_install:
         settings.setdefault("state", pending_install["state"])
         settings.setdefault("accountOwned", pending_install.get("accountOwned", False))
+        settings.setdefault("profileOwned", pending_install.get("profileOwned"))
     if any(p.name != "default.env" for p in CONFIG.parent.glob("*.env")):
         failed("multiple-workspaces-require-manual-uninstall")
     check_units()
@@ -992,25 +995,23 @@ def uninstall_plan(args):
                     or not protected_release(path)):
                 failed("unsafe-deployment-helper")
             add(path, "helper")
-    for path in (CONFIG, PROFILES, PROFILES.with_suffix(".json"), SETTINGS, INSTALL_JOURNAL, UPGRADE_JOURNAL):
+    # Only the TOML file created by this installation has ownership evidence.
+    # JSON registries and independently created TOML files can be shared.
+    owned_profile = settings.get("profileOwned")
+    if owned_profile and (PROFILES.exists() or PROFILES.is_symlink()):
+        info = PROFILES.lstat()
+        if (stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
+                and owned_profile == {"device": info.st_dev, "inode": info.st_ino,
+                                      "ctimeNs": info.st_ctime_ns}):
+            add(PROFILES, "configuration")
+    for path in (CONFIG, SETTINGS, INSTALL_JOURNAL, UPGRADE_JOURNAL):
         if path.exists() or path.is_symlink():
             info = path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
                 failed("unsafe-deployment-configuration", path=str(path))
             add(path, "configuration")
-    server_releases = MANAGED_SERVERS / ".releases"
-    if server_releases.exists() or server_releases.is_symlink():
-        if not root_controlled_directory(server_releases):
-            failed("unsafe-managed-server-directory")
-        for parent in sorted(server_releases.iterdir()):
-            if not re.fullmatch(r"[a-zA-Z0-9_-]+", parent.name) or not root_controlled_directory(parent):
-                continue
-            for release in sorted(parent.iterdir()):
-                if re.fullmatch(r"[0-9a-f]{32}", release.name) and root_controlled_directory(release):
-                    add(release, "local servers")
-            add(parent, "empty directory")
-        add(server_releases, "empty directory")
-        add(MANAGED_SERVERS, "empty directory")
+    # Server registration manages host-wide releases independently of this
+    # workspace. Names and root ownership do not prove exclusive ownership.
     if args.delete_backups and BACKUPS.exists():
         if not root_controlled_directory(BACKUPS):
             failed("unsafe-backup-directory")
@@ -1019,9 +1020,14 @@ def uninstall_plan(args):
                 failed("unsafe-backup-directory")
             add(path, "backup")
     recorded = settings.get("state")
-    if recorded and args.state_dir and str(Path(args.state_dir)) != recorded:
+    # A supported state move retains the old directory for recovery. The
+    # environment is deliberately never read, so require the operator to
+    # confirm the active path and reconcile the record before removing it.
+    if recorded and not args.state_dir:
+        failed("active-state-directory-confirmation-required")
+    if recorded and str(Path(args.state_dir)) != recorded:
         failed("state-directory-mismatch")
-    state = recorded or args.state_dir
+    state = args.state_dir
     if state:
         path = Path(state)
         if (not path.is_absolute() or path == Path("/") or len(path.parts) < 4
@@ -1059,7 +1065,8 @@ def uninstall_plan(args):
     return {"resources": paths, "removeAccount": account.pw_uid if args.remove_account else None,
             "stateUnrecorded": not bool(state),
             "preserved": ["PostgreSQL databases and roles", "shared packages, Redis and uv",
-                          "bootstrap and source checkouts", "unselected backups and custom resources"]}
+                          "bootstrap and source checkouts", "shared server releases and unowned profiles",
+                          "unselected backups and custom resources"]}
 
 
 def uninstall(args):
@@ -1071,7 +1078,8 @@ def uninstall(args):
             failed("unsafe-uninstall-journal")
         try:
             journal = json.loads(UNINSTALL_JOURNAL.read_text())
-            if journal["phase"] not in ("stopping", "removing", "account") or not isinstance(journal["plan"]["resources"], list):
+            if (journal.get("version") != 2 or journal["phase"] not in ("stopping", "removing", "account")
+                    or not isinstance(journal["plan"]["resources"], list)):
                 failed("unsafe-uninstall-journal")
         except (ValueError, KeyError, TypeError):
             failed("unsafe-uninstall-journal")
@@ -1080,7 +1088,7 @@ def uninstall(args):
         return {"preview": plan, "interrupted": bool(journal), "confirmationRequired": True}
     progress("Permanent removal preview: " + json.dumps(plan, sort_keys=True))
     if not journal:
-        journal = {"phase": "stopping", "plan": plan}
+        journal = {"version": 2, "phase": "stopping", "plan": plan}
         save_journal(UNINSTALL_JOURNAL, journal)
     if journal["phase"] == "stopping":
         templates = {Path(item["path"]).name for item in plan["resources"] if item["kind"] == "unit"}
@@ -1153,7 +1161,7 @@ def record_installation(source, user, ownership=None):
     install_cli_entry()
     previous = read_settings()
     data = {"source": str(source), "deployUser": user.pw_name}
-    for key in ("state", "accountOwned"):
+    for key in ("state", "accountOwned", "profileOwned"):
         if key in previous:
             data[key] = previous[key]
     if ownership:
@@ -1522,11 +1530,11 @@ def execute_locked(args):
             if not values:
                 failed("installation-configuration-required")
             database_preflight(release, values)
-            initialize_profiles(account.pw_gid)
+            profile_owned = initialize_profiles(account.pw_gid)
             journal = {
                 "phase": "prepared", "state": str(state), "source": str(source),
                 "release": str(release), "revision": revision, "deployUser": user.pw_name,
-                "accountOwned": account_created,
+                "accountOwned": account_created, "profileOwned": profile_owned,
             }
             save_install_journal(journal)
             write_config(values, account.pw_gid)
@@ -1574,7 +1582,8 @@ def execute_locked(args):
     for unit in UNITS:
         systemctl("is-active", f"orcheo-{unit}@default")
     if installing:
-        record_installation(source, user, {"state": str(state), "accountOwned": bool(journal.get("accountOwned"))})
+        record_installation(source, user, {"state": str(state), "accountOwned": bool(journal.get("accountOwned")),
+                                           "profileOwned": journal.get("profileOwned")})
     else:
         record_installation(source, user)
     if installing:

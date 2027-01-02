@@ -360,13 +360,18 @@ unselected backups in place.
 Preview the paths before confirming:
 
 ```sh
-sudo orcheo-deploy uninstall
-sudo orcheo-deploy uninstall --confirm
+# Substitute the verified active state directory if it differs.
+sudo orcheo-deploy uninstall --state-dir /var/lib/orcheo-state/workspace
+sudo orcheo-deploy uninstall --state-dir /var/lib/orcheo-state/workspace --confirm
 ```
 
-New installations record the state directory. Older installations do not:
-provide the exact dedicated state directory with `--state-dir /absolute/path`
-to include it in the preview and removal. Without it, state is preserved.
+New installations record the state directory. Verify the active path and
+supply it with `--state-dir /absolute/path` for both preview and confirmation.
+The helper refuses a missing or mismatched path for a recorded installation;
+it never reads the protected environment file. If state was moved, reconcile
+the recorded path as described in [Move an existing state directory](#move-an-existing-state-directory)
+before uninstalling. Older installations without a record require the same
+option to include state; without it, state is preserved.
 Use `--delete-backups` to remove managed backup dumps and
 `--remove-account` to remove an installer-created service account. These
 options must be supplied to both preview and confirmation. The account home
@@ -380,8 +385,8 @@ recorded removal. If the installed helper has already been removed, use the
 trusted bootstrap:
 
 ```sh
-sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall
-sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall --confirm
+sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall --state-dir /var/lib/orcheo-state/workspace
+sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall --state-dir /var/lib/orcheo-state/workspace --confirm
 ```
 
 The journal is `/var/lib/orcheo-deploy-uninstall.json`. If a resource changed
@@ -512,6 +517,12 @@ for recovery. Securely update ORCHEO_STATE_DIR in the protected configuration
 without changing the database URL, token or keys. Verify history against the
 database before starting the API and resuming execution. If verification fails,
 keep execution paused and follow the [restore checklist](#restore-checklist).
+
+After verifying the new active directory, securely update only the `state`
+field in the root-owned `/etc/orcheo/deploy.json` to the new absolute path
+before using uninstall. Preserve all other fields and the file permissions.
+Keep the original recovery copy outside the active path. Uninstall requires
+the explicit active path to match this record; inspect both before confirming.
 
 For installations predating Beat or using custom units, follow the
 [runtime update procedure](#runtime-and-server-updates) and the cutover steps

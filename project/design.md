@@ -1651,10 +1651,18 @@ the API, worker and Beat before removing verified managed files. A root-only
 journal outside the configuration directory records resource identities and
 the removal phase; repeating the command with confirmation resumes an
 interrupted removal. Changed paths and mounts block removal for inspection.
-New installs record the state directory and whether the installer created the
-service account. Older installs require an explicit state directory to remove
-state. Account and backup removal are separate opt-ins. Databases, roles,
-shared packages, source checkouts and unrecognized resources remain untouched.
+New installs record the state directory, whether the installer created the
+service account, and the identity of a newly created TOML profile registry.
+Uninstall requires the operator to specify the active state path; it must
+match the recorded path when present. Since the helper never reads workspace
+environment files, a moved directory must be verified and the record updated
+before removal. Older installs require an explicit path to remove state.
+Only the recorded, unchanged profile file is eligible for removal; existing
+registries and legacy JSON are preserved. Host-wide server releases are managed
+independently and are preserved. Account and backup removal are separate
+opt-ins. Databases, roles, shared packages, source checkouts and unrecognized
+resources remain untouched. Version 2 removal journals are required for resume;
+older journals require manual inspection.
 
 The deployment helper prepares a single default workspace on Ubuntu 24.04.
 The standalone `deploy/orcheo-deploy.py` exposes the commands before

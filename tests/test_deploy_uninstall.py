@@ -52,3 +52,94 @@ def test_interrupted_removal_rejects_replaced_resource(tmp_path, monkeypatch):
     with pytest.raises(Diagnostic, match="DEPLOY_FAILED"):
         deploy.uninstall(SimpleNamespace(confirm=True))
     assert resource.exists() and deploy.UNINSTALL_JOURNAL.exists()
+
+
+def inventory_host(tmp_path, monkeypatch):
+    """Use real paths and ownership identities in a synthetic host layout."""
+    import os
+    from pathlib import Path
+
+    for name in ("RELEASES", "ROOT", "CONFIG", "PROFILES", "SETTINGS", "ENTRY",
+                 "CLI_ENTRY", "CLI_TARGET", "HELPER", "UNIT_DIR", "INSTALL_JOURNAL",
+                 "UPGRADE_JOURNAL", "MANAGED_SERVERS", "BACKUPS"):
+        monkeypatch.setattr(deploy, name, tmp_path / name.lower())
+    monkeypatch.setattr(deploy, "read_settings", lambda: settings)
+    monkeypatch.setattr(deploy, "install_journal", lambda: None)
+    monkeypatch.setattr(deploy, "check_units", lambda: None)
+    monkeypatch.setattr(deploy, "uninstall_mounts", lambda: set())
+    monkeypatch.setattr(deploy, "root_controlled_directory", lambda path: True)
+    original = Path.lstat
+    def root_lstat(path):
+        info = original(path)
+        from types import SimpleNamespace
+        return SimpleNamespace(st_mode=info.st_mode, st_uid=0, st_gid=info.st_gid,
+                               st_dev=info.st_dev, st_ino=info.st_ino,
+                               st_ctime_ns=info.st_ctime_ns)
+    monkeypatch.setattr(Path, "lstat", root_lstat)
+    settings = {}
+    return settings
+
+
+def inventory_args(state=None):
+    return SimpleNamespace(state_dir=state, delete_backups=False, remove_account=False)
+
+
+def test_inventory_preserves_shared_profiles_and_server_releases(tmp_path, monkeypatch):
+    settings = inventory_host(tmp_path, monkeypatch)
+    deploy.PROFILES.write_text("[profiles]\n")
+    legacy = deploy.PROFILES.with_suffix(".json")
+    legacy.write_text('{"profiles": {}}')
+    release = deploy.MANAGED_SERVERS / ".releases" / "other" / ("a" * 32)
+    release.mkdir(parents=True)
+    (release / "artifact").write_text("synthetic")
+    plan = deploy.uninstall_plan(inventory_args())
+    paths = {item["path"] for item in plan["resources"]}
+    assert str(deploy.PROFILES) not in paths
+    assert str(legacy) not in paths
+    assert str(release) not in paths
+    assert str(deploy.MANAGED_SERVERS) not in paths
+    info = deploy.PROFILES.lstat()
+    settings["profileOwned"] = {"device": info.st_dev, "inode": info.st_ino,
+                                "ctimeNs": info.st_ctime_ns}
+    paths = {item["path"] for item in deploy.uninstall_plan(inventory_args())["resources"]}
+    assert str(deploy.PROFILES) in paths and str(legacy) not in paths
+    deploy.PROFILES.rename(tmp_path / "retained")
+    deploy.PROFILES.write_text("[profiles]\n")
+    paths = {item["path"] for item in deploy.uninstall_plan(inventory_args())["resources"]}
+    assert str(deploy.PROFILES) not in paths
+
+
+def test_inventory_rejects_moved_state_without_reconciliation(tmp_path, monkeypatch):
+    settings = inventory_host(tmp_path, monkeypatch)
+    old = tmp_path / "state" / "old"
+    active = tmp_path / "state" / "active"
+    old.mkdir(parents=True, mode=0o700)
+    active.mkdir(mode=0o700)
+    settings["state"] = str(old)
+    for selected in (None, str(active)):
+        with pytest.raises(Diagnostic, match="DEPLOY_FAILED"):
+            deploy.uninstall_plan(inventory_args(selected))
+    assert old.exists() and active.exists()
+
+
+@pytest.mark.parametrize("existing", ["toml", "json", "none"])
+def test_profile_creation_records_only_new_toml(tmp_path, monkeypatch, existing):
+    import os
+
+    inventory_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(deploy, "PROFILES", tmp_path / "profiles.toml")
+    monkeypatch.setattr(os, "fchown", lambda *args: None)
+    if existing == "toml":
+        deploy.PROFILES.write_text("[profiles]\n")
+        deploy.PROFILES.chmod(0o640)
+    if existing == "json":
+        deploy.PROFILES.with_suffix(".json").write_text('{"profiles": {}}')
+    owned = deploy.initialize_profiles(os.getgid())
+    if existing == "toml":
+        assert owned is None
+    else:
+        info = deploy.PROFILES.lstat()
+        assert owned == {"device": info.st_dev, "inode": info.st_ino,
+                         "ctimeNs": info.st_ctime_ns}
+    if existing == "json":
+        assert deploy.PROFILES.with_suffix(".json").exists()

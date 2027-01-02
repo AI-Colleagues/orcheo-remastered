@@ -143,3 +143,16 @@ def test_profile_creation_records_only_new_toml(tmp_path, monkeypatch, existing)
                          "ctimeNs": info.st_ctime_ns}
     if existing == "json":
         assert deploy.PROFILES.with_suffix(".json").exists()
+
+
+def test_inventory_accepts_explicit_active_state(tmp_path, monkeypatch):
+    import pwd
+
+    settings = inventory_host(tmp_path, monkeypatch)
+    active = tmp_path / "state" / "active"
+    active.mkdir(parents=True, mode=0o700)
+    settings["state"] = str(active)
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=0))
+    plan = deploy.uninstall_plan(inventory_args(str(active)))
+    assert str(active) in {item["path"] for item in plan["resources"]}
+    assert not plan["stateUnrecorded"]

@@ -1062,6 +1062,8 @@ def uninstall_plan(args):
                 failed("mounted-resource-requires-manual-removal", path=str(path))
         info = path.lstat()
         item.update(device=info.st_dev, inode=info.st_ino)
+        if path == PROFILES:
+            item["ctimeNs"] = info.st_ctime_ns
     return {"resources": paths, "removeAccount": account.pw_uid if args.remove_account else None,
             "stateUnrecorded": not bool(state),
             "preserved": ["PostgreSQL databases and roles", "shared packages, Redis and uv",
@@ -1106,7 +1108,8 @@ def uninstall(args):
             if not path.exists() and not path.is_symlink():
                 continue
             info = path.lstat()
-            if (info.st_dev, info.st_ino) != (item["device"], item["inode"]):
+            if ((info.st_dev, info.st_ino) != (item["device"], item["inode"])
+                    or ("ctimeNs" in item and info.st_ctime_ns != item["ctimeNs"])):
                 failed("uninstall-resource-changed", path=str(path))
             if item["kind"] not in ("link", "unit", "configuration", "backup"):
                 if any(m == path or path in m.parents for m in mounts):

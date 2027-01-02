@@ -328,7 +328,7 @@ def test_partial_install_can_be_uninstalled(tmp_path, monkeypatch, point):
     assert preview["preview"]["installWorkspaceCheck"]["release"] == str(release)
     args.confirm = preview["digest"]
     assert deploy.uninstall(args)["removed"]
-    assert checks == [(release, phase), (release, phase)]
+    assert checks == [(release, phase, str(state)), (release, phase, str(state))]
     assert not state.exists() and not release.exists() and not deploy.CONFIG.exists()
 
 
@@ -462,7 +462,7 @@ def test_partial_install_rejects_other_workspaces_before_removal(tmp_path, monke
     monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "uninstall-journal")
     monkeypatch.setattr(deploy, "systemctl", lambda *a: None)
     monkeypatch.setattr(deploy, "service_command", lambda command, **kw: command)
-    monkeypatch.setattr(deploy, "run", lambda *a, **kw: b'["other"]')
+    monkeypatch.setattr(deploy, "run", lambda *a, **kw: b'{"ids":["other"],"stateMatches":true}')
     args = inventory_args(str(state))
     args.confirm = None
     args.confirm = deploy.uninstall(args)["digest"]
@@ -484,16 +484,68 @@ def test_partial_workspace_check_is_read_only(monkeypatch, tmp_path, phase, ids,
     monkeypatch.setattr(deploy, "service_command", lambda command, **kw: command)
     def run(step, command):
         calls.append(command)
-        return json.dumps(ids).encode()
+        return json.dumps({"ids": ids, "stateMatches": True}).encode()
     monkeypatch.setattr(deploy, "run", run)
     if allowed:
-        deploy.require_install_uninstall_workspaces(tmp_path, phase)
+        deploy.require_install_uninstall_workspaces(tmp_path, phase, tmp_path)
     else:
         with pytest.raises(Diagnostic):
-            deploy.require_install_uninstall_workspaces(tmp_path, phase)
-    code = calls[0][-1]
+            deploy.require_install_uninstall_workspaces(tmp_path, phase, tmp_path)
+    code = calls[0][-2]
     assert "SET TRANSACTION READ ONLY" in code and "to_regclass" in code
     assert str(tmp_path / ".venv/bin/python") == str(calls[0][0])
+
+
+@pytest.mark.parametrize("configured, expected", [("same", True), ("other", False),
+                                                   ("relative", False), ("", False)])
+def test_service_probe_compares_state_without_returning_configuration(tmp_path, monkeypatch, configured, expected):
+    import contextlib
+    import io
+    import json
+    import sys
+
+    class Cursor:
+        def fetchone(self):
+            return (True,)
+
+        def __iter__(self):
+            return iter([("default",)])
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, query):
+            return Cursor()
+
+    state = tmp_path / "selected"
+    values = {"same": str(state), "other": str(tmp_path / "active"), "relative": "selected", "": ""}
+    monkeypatch.setenv("ORCHEO_STATE_DIR", values[configured])
+    monkeypatch.setenv("ORCHEO_DSN", "synthetic-dsn-secret")
+    monkeypatch.setenv("PGPASSWORD", "synthetic-password-secret")
+    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=lambda *a, **kw: Connection()))
+    monkeypatch.setattr(deploy, "service_command", lambda command, **kw: command)
+
+    def run(step, command):
+        monkeypatch.setattr(sys, "argv", ["-c", command[-1]])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            exec(command[-2], {})
+        result = output.getvalue()
+        assert "secret" not in result and str(tmp_path) not in result
+        assert json.loads(result)["stateMatches"] is expected
+        return result.encode()
+
+    monkeypatch.setattr(deploy, "run", run)
+    if expected:
+        deploy.require_install_uninstall_workspaces(tmp_path, "installed", state)
+    else:
+        with pytest.raises(Diagnostic) as exc:
+            deploy.require_install_uninstall_workspaces(tmp_path, "installed", state)
+        assert exc.value.data["step"] == "state-directory-mismatch"
 
 
 def owned_server_host(tmp_path, monkeypatch):
@@ -932,8 +984,9 @@ def test_database_workspace_check_after_services_stop(tmp_path, monkeypatch):
     deploy.CONFIG.write_text("synthetic configuration")
     monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "journal")
     monkeypatch.setattr(deploy, "stop_uninstall_units", lambda plan: None)
-    def reject(release, phase):
+    def reject(release, phase, state_path):
         assert release == deploy.ROOT and phase == "installed"
+        assert state_path == str(state)
         deploy.failed("shared-workspace-uninstall-requires-manual-coordination")
     monkeypatch.setattr(deploy, "require_install_uninstall_workspaces", reject)
     args = SimpleNamespace(confirm=None, state_dir=str(state), delete_backups=False, remove_account=False)
@@ -947,7 +1000,8 @@ def test_database_workspace_check_after_services_stop(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("partial_install", [False, True])
 @pytest.mark.parametrize("interruption", ["phase", "resource", "finalizing"])
-def test_resume_rechecks_database_and_preserves_recovery_files(tmp_path, monkeypatch, partial_install, interruption):
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_resume_rechecks_database_and_preserves_recovery_files(tmp_path, monkeypatch, partial_install, interruption, mismatch):
     settings = inventory_host(tmp_path, monkeypatch)
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
@@ -967,12 +1021,14 @@ def test_resume_rechecks_database_and_preserves_recovery_files(tmp_path, monkeyp
     monkeypatch.setattr(deploy, "stop_uninstall_units", lambda plan: events.append("stop"))
     monkeypatch.setattr(deploy, "systemctl", lambda *a: None)
     ids = ["default"]
+    matches = True
     monkeypatch.setattr(deploy, "service_command", lambda command, **kw: command)
     def query(step, command):
-        assert "SET TRANSACTION READ ONLY" in command[-1]
+        assert "SET TRANSACTION READ ONLY" in command[-2]
         events.append("query")
         import json
-        return json.dumps(ids).encode()
+        assert command[-1] == str(state)
+        return json.dumps({"ids": ids, "stateMatches": matches}).encode()
     monkeypatch.setattr(deploy, "run", query)
     save = deploy.save_journal
     remove = deploy.remove_uninstall_directory
@@ -994,11 +1050,15 @@ def test_resume_rechecks_database_and_preserves_recovery_files(tmp_path, monkeyp
     assert deploy.CONFIG.exists() and release.exists() and deploy.ROOT.exists()
     monkeypatch.setattr(deploy, "save_journal", save)
     monkeypatch.setattr(deploy, "remove_uninstall_directory", remove)
-    ids.append("other")
+    if mismatch:
+        matches = False
+    else:
+        ids.append("other")
     events.clear()
     with pytest.raises(Diagnostic) as exc:
         deploy.uninstall(args)
-    assert exc.value.data["step"] == "shared-workspace-uninstall-requires-manual-coordination"
+    assert exc.value.data["step"] == ("state-directory-mismatch" if mismatch else
+                                       "shared-workspace-uninstall-requires-manual-coordination")
     assert events == ["stop", "query"]
     assert deploy.CONFIG.exists() and release.exists() and deploy.ROOT.exists()
 

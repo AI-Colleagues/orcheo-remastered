@@ -1708,7 +1708,12 @@ each stop, including resume. Configuration and executable releases are retained
 until state removal finishes. Finalization checks again while configuration is
 available and removes it before executable releases. After configuration is gone,
 only non-state resources remain and the helper verifies units are stopped.
-State is checked again on resume before keys are removed. Version 4 journals record this check; older journals require
+The service-account check compares the configured state path to the confirmed
+path and returns only a match result, never the environment. It applies to
+recorded and legacy installations and staged installs, including when a state
+directory has been renamed for deletion. The confirmed path is retained in
+the journal and checked again on resume before keys are removed. Version 5
+journals record this path; older journals require
 manual inspection.
 New installs record the state directory, whether the installer created the
 service account, and the identity of an exclusively created TOML profile registry.
@@ -1727,7 +1732,7 @@ entries reference selected releases. The operator must also attest that no
 other database or registry uses the selected releases. Unmarked releases and
 shared or ambiguous registries require manual inspection. Account and backup removal are separate
 opt-ins. Databases, roles, shared packages, source checkouts and unrecognized
-resources remain untouched. Version 4 removal journals are required for resume;
+resources remain untouched. Version 5 removal journals are required for resume;
 older journals require manual inspection.
 
 The deployment helper prepares a single default workspace on Ubuntu 24.04.

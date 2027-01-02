@@ -971,10 +971,13 @@ def install_uninstall_release(journal):
     return release
 
 
-def require_install_uninstall_workspaces(release, phase):
-    """Read workspace IDs without initializing a missing schema or touching state."""
+def require_install_uninstall_workspaces(release, phase, state_path=None):
+    """Check workspace IDs and the selected state path without exposing configuration."""
     code = """
-import json, os, psycopg
+import json, os, sys, psycopg
+configured = os.environ.get('ORCHEO_STATE_DIR', '')
+matches = (bool(configured) and os.path.isabs(configured) and
+           os.path.realpath(configured) == os.path.realpath(sys.argv[1]))
 with psycopg.connect(os.environ['ORCHEO_DSN'], password=os.environ['PGPASSWORD'], connect_timeout=10) as conn:
     conn.execute('SET TRANSACTION READ ONLY')
     exists = conn.execute("SELECT to_regclass('workspaces')").fetchone()[0]
@@ -985,15 +988,19 @@ with psycopg.connect(os.environ['ORCHEO_DSN'], password=os.environ['PGPASSWORD']
         tables = conn.execute("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
                               "WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','f')").fetchone()[0]
         ids = [] if not tables else None
-    print(json.dumps(ids))
+    print(json.dumps({'ids': ids, 'stateMatches': matches}))
 """
     output = run("inspect-install-workspaces", service_command(
-        [release / ".venv/bin/python", "-I", "-c", code], release=release,
+        [release / ".venv/bin/python", "-I", "-c", code, str(state_path or "")], release=release,
     ))
     try:
-        ids = json.loads(output)
-    except (ValueError, TypeError):
+        result = json.loads(output)
+        ids = result["ids"]
+        matches = result["stateMatches"]
+    except (ValueError, TypeError, KeyError):
         failed("inspect-install-workspaces")
+    if matches is not True:
+        failed("state-directory-mismatch")
     allowed = (["default"],) if phase == "installed" else (([],) if phase == "prepared" else ([], ["default"]))
     if ids not in allowed:
         failed("shared-workspace-uninstall-requires-manual-coordination")
@@ -1400,6 +1407,7 @@ def uninstall_plan(args):
             if item["kind"] in ("release", "helper", "server release"):
                 item["treeDigest"] = uninstall_tree_digest(path)
     return {"resources": paths, "removeAccount": settings["accountIdentity"] if args.remove_account else None,
+            "activeStatePath": str(Path(args.state_dir)) if args.state_dir else None,
             "workspaceCheck": CONFIG.exists(), "installWorkspaceCheck": install_check,
             "stateUnrecorded": not bool(args.state_dir),
             "serverReleaseAttestation": bool(selected_servers),
@@ -1621,12 +1629,15 @@ def remove_uninstall_directory(item, journal, mounts):
 
 def uninstall_workspace_check(plan):
     """Check the database using the retained configuration and release."""
+    state = plan.get("activeStatePath")
+    if plan.get("workspaceCheck") and not state:
+        failed("active-state-directory-confirmation-required")
     if plan.get("installWorkspaceCheck"):
         check = plan["installWorkspaceCheck"]
         release = install_uninstall_release(check)
-        require_install_uninstall_workspaces(release, check["phase"])
+        require_install_uninstall_workspaces(release, check["phase"], state)
     elif plan.get("workspaceCheck"):
-        require_install_uninstall_workspaces(ROOT, "installed")
+        require_install_uninstall_workspaces(ROOT, "installed", state)
 
 
 def uninstall(args):
@@ -1638,7 +1649,7 @@ def uninstall(args):
             failed("unsafe-uninstall-journal")
         try:
             journal = json.loads(UNINSTALL_JOURNAL.read_text())
-            if (journal.get("version") != 4 or journal["phase"] not in ("stopping", "removing", "finalizing", "account")
+            if (journal.get("version") != 5 or journal["phase"] not in ("stopping", "removing", "finalizing", "account")
                     or not isinstance(journal["plan"]["resources"], list)):
                 failed("unsafe-uninstall-journal")
         except (ValueError, KeyError, TypeError):
@@ -1653,7 +1664,7 @@ def uninstall(args):
     check_uninstall_switch_link(plan)
     progress("Permanent removal preview: " + json.dumps(plan, sort_keys=True))
     if not journal:
-        journal = {"version": 4, "phase": "stopping", "plan": plan}
+        journal = {"version": 5, "phase": "stopping", "plan": plan}
         save_journal(UNINSTALL_JOURNAL, journal)
     if journal["phase"] in ("stopping", "removing"):
         mounts = uninstall_mounts()

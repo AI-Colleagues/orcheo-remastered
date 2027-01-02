@@ -374,8 +374,11 @@ The helper does not read the protected environment file itself. After services
 stop, systemd supplies it to a service-account process for the read-only
 workspace check. If state was moved, reconcile
 the recorded path as described in [Move an existing state directory](#move-an-existing-state-directory)
-before uninstalling. Older installations also require the verified active
-state path when configuration is present.
+before uninstalling. For older installations, supply the verified active
+state path when configuration is present. The service-account check compares
+the configured path with the confirmed path without displaying the environment.
+A mismatch blocks removal, including on resume. Resolve the configuration and
+state record before retrying.
 If installation stopped before the release switch or workspace initialization,
 use the state path recorded by the install journal. The helper uses the verified
 staged release for a read-only database check. It accepts an empty database or,
@@ -445,7 +448,7 @@ workspace's regular `default.json`, `default.lock`, `default.worker.lock` and
 `default.worker-active` files or its `default.exports` directory. Other entries
 and symlinks block automatic removal.
 
-The journal is `/var/lib/orcheo-deploy-uninstall.json`. Version 4 is required
+The journal is `/var/lib/orcheo-deploy-uninstall.json`. Version 5 is required
 for automatic resume; older journals require manual inspection. If a resource changed
 or is mounted, removal stops. Inspect the journal and resource ownership and
 mounts before resolving the conflict; do not delete the journal to bypass it.

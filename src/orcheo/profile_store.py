@@ -8,6 +8,41 @@ from pathlib import Path
 from .core import Diagnostic, parse_json
 
 
+def toml_value(value):
+    """Encode the JSON-shaped values used in a host profile as TOML."""
+    import json
+
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if type(value) in (int, float):
+        return json.dumps(value, allow_nan=False)
+    if isinstance(value, list):
+        return "[" + ", ".join(toml_value(v) for v in value) + "]"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(toml_value(k) + " = " + toml_value(v)
+                                  for k, v in value.items()) + " }"
+    raise Diagnostic("INVALID_CONFIG")
+
+
+def profiles_toml(profiles):
+    """Render profiles without changing their values during a format migration."""
+    if not isinstance(profiles, dict):
+        raise Diagnostic("INVALID_CONFIG")
+    lines = ["[profiles]\n"]
+    for name, profile in profiles.items():
+        if not isinstance(name, str) or not isinstance(profile, dict):
+            raise Diagnostic("INVALID_CONFIG")
+        lines.append("\n[profiles." + toml_value(name) + "]\n")
+        lines.extend(toml_value(key) + " = " + toml_value(value) + "\n"
+                     for key, value in profile.items())
+    result = "".join(lines)
+    if tomllib.loads(result)["profiles"] != profiles:
+        raise Diagnostic("INVALID_CONFIG")
+    return result
+
+
 def read_profiles(path):
     try:
         data = Path(path).read_bytes()
@@ -44,7 +79,7 @@ class ProfileStore(dict):
 
 def development_profile_path():
     """Return the checkout's existing development registry, when available."""
-    path = Path(__file__).resolve().parents[2] / ".orcheo-dev" / "profiles.json"
+    path = Path(__file__).resolve().parents[2] / ".orcheo-dev" / "profiles.toml"
     return str(path) if path.is_file() else None
 
 def configure_registration_environment():
@@ -52,7 +87,7 @@ def configure_registration_environment():
     if os.environ.get("ORCHEO_PROFILES"):
         return
     candidates = [Path.cwd() / ".orcheo-dev", Path(__file__).resolve().parents[2] / ".orcheo-dev"]
-    directory = next((p for p in candidates if (p / "profiles.json").is_file()), None)
+    directory = next((p for p in candidates if (p / "profiles.toml").is_file()), None)
     if directory:
         env_file = directory.parent / ".env"
         if env_file.is_file():
@@ -70,7 +105,7 @@ def configure_registration_environment():
                         raise Diagnostic("INVALID_CONFIG")
                     os.environ[key] = parts[0] if parts else ""
         if not os.environ.get("ORCHEO_PROFILES"):
-            os.environ["ORCHEO_PROFILES"] = str(directory / "profiles.json")
+            os.environ["ORCHEO_PROFILES"] = str(directory / "profiles.toml")
         os.environ.setdefault("ORCHEO_SHARED_WORKSPACES", "1")
     if not os.environ.get("ORCHEO_PROFILES"):
         production = Path("/etc/orcheo/profiles.toml")

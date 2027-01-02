@@ -22,14 +22,18 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from .core import Diagnostic, envelope
 from .defaults import DEFAULT_API_PORT
 from .public_url import prompt_public_url, public_origin
+from .profile_store import profiles_toml, read_profiles
 from .smtp_setup import prompt_admin_email, prompt_smtp
 
 
 RELEASES = Path("/opt")
 ROOT = Path("/opt/orcheo")
 CONFIG = Path("/etc/orcheo/default.env")
+PROFILES = Path("/etc/orcheo/profiles.toml")
 SETTINGS = Path("/etc/orcheo/deploy.json")
 ENTRY = Path("/usr/local/bin/orcheo-deploy")
+CLI_ENTRY = Path("/usr/local/bin/orcheo")
+CLI_TARGET = ROOT / ".venv/bin/orcheo"
 HELPER = Path("/usr/local/lib/orcheo-deploy")
 BOOTSTRAP = Path("/opt/orcheo-bootstrap")
 UNIT_DIR = Path("/etc/systemd/system")
@@ -129,7 +133,9 @@ def require_root():
     launcher = HELPER / "run" if module == HELPER / "orcheo/deploy.py" else (
         BOOTSTRAP / "deploy/orcheo-deploy.py"
     )
-    files = [module.parent / name for name in ("deploy.py", "core.py", "__init__.py")]
+    files = [module.parent / name for name in (
+        "deploy.py", "core.py", "defaults.py", "public_url.py", "smtp_setup.py", "profile_store.py", "__init__.py",
+    )]
     for path in (*files, launcher, *launcher.parents, *module.parents):
         if path.is_symlink():
             failed("unsafe-deployment-helper")
@@ -235,6 +241,36 @@ def prerequisites(installing):
             message="Installing uv")
     if installing:
         systemctl("enable", "--now", "redis-server")
+
+
+def service_account():
+    import pwd
+
+    try:
+        return pwd.getpwnam("orcheo")
+    except KeyError:
+        run("create service account", [
+            "useradd", "--system", "--user-group", "--create-home", "--home-dir",
+            "/var/lib/orcheo", "--shell", "/usr/sbin/nologin", "orcheo",
+        ])
+        return pwd.getpwnam("orcheo")
+
+
+def sandbox_preflight(user):
+    """Check the worker's namespace access before staging the release."""
+    command = as_user(user.pw_name, "/usr/bin/bwrap", "--unshare-all", "--die-with-parent",
+                      "--new-session", "--ro-bind", "/", "/", "--proc", "/proc",
+                      "--dev", "/dev", "--tmpfs", "/tmp", "--", "/usr/bin/true")
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=10, check=False)
+        available = result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        available = False
+    if not available:
+        failed("sandbox-preflight", codes=["USER_NAMESPACES_UNAVAILABLE"],
+               guidance="Allow Bubblewrap to create user namespaces for the orcheo account. "
+                        "On Ubuntu, review the bwrap-userns-restrict AppArmor profile in "
+                        "apparmor-profiles. See the operator guide before retrying install.")
 
 
 def postgres_client(major):
@@ -343,7 +379,7 @@ def protected_release(release, owner=0):
         return False
 
 
-def seal_release(release, uid):
+def seal_release(release, uid, *, private=False):
     """Copy the build to new root-owned inodes before making it reusable.
 
     Chown alone cannot revoke writable descriptors held by the build user.
@@ -353,8 +389,8 @@ def seal_release(release, uid):
     holding = Path(tempfile.mkdtemp(prefix=".orcheo-build-", dir=release.parent))
     build = holding / "tree"
     release.rename(build)
-    release.mkdir(mode=0o755)
-    release.chmod(0o755)
+    release.mkdir(mode=0o700 if private else 0o755)
+    release.chmod(0o700 if private else 0o755)
 
     def onerror(exc):
         raise exc
@@ -379,8 +415,8 @@ def seal_release(release, uid):
             if stat.S_ISLNK(info.st_mode):
                 links.append((target, os.readlink(name, dir_fd=fd)))
             elif stat.S_ISDIR(info.st_mode):
-                target.mkdir(mode=0o755)
-                target.chmod(0o755)
+                target.mkdir(mode=0o700 if private else 0o755)
+                target.chmod(0o700 if private else 0o755)
                 copied_dirs.add(relative / name)
             elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
                 source_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
@@ -391,7 +427,7 @@ def seal_release(release, uid):
                         failed("unsafe-release-build")
                     with target.open("xb") as out:
                         shutil.copyfileobj(source, out)
-                    target.chmod(0o644 | (current.st_mode & 0o111))
+                    target.chmod((0o600 if private else 0o644) | (current.st_mode & 0o111))
             else:
                 failed("unsafe-release-build")
     # Every parent above was created as a directory by this process. Reject
@@ -521,6 +557,48 @@ def write_config(values, group):
             os.fsync(file.fileno())
         os.link(name, CONFIG)  # Publish a complete file without replacing an existing one.
         sync_directory(CONFIG.parent)
+    finally:
+        os.unlink(name)
+
+
+def initialize_profiles(group):
+    """Create the host registry without replacing an existing file."""
+    PROFILES.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+    if not root_controlled_directory(PROFILES.parent):
+        failed("unsafe-profile-registry")
+    if PROFILES.exists() or PROFILES.is_symlink():
+        info = PROFILES.lstat()
+        readable = bool(info.st_mode & 0o004 or (info.st_gid == group and info.st_mode & 0o040))
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                or info.st_mode & 0o022 or not readable):
+            failed("unsafe-profile-registry")
+        try:
+            read_profiles(PROFILES)
+        except Diagnostic:
+            failed("invalid-profile-registry")
+        return
+    contents = "[profiles]\n"
+    legacy = PROFILES.with_suffix(".json")
+    if legacy.is_symlink():
+        failed("unsafe-profile-registry")
+    if legacy.exists():
+        info = legacy.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            failed("unsafe-profile-registry")
+        try:
+            contents = profiles_toml(read_profiles(legacy))
+        except Diagnostic:
+            failed("invalid-profile-registry")
+    fd, name = tempfile.mkstemp(dir=PROFILES.parent)
+    try:
+        with os.fdopen(fd, "w") as file:
+            os.fchown(file.fileno(), 0, group)
+            os.fchmod(file.fileno(), 0o640)
+            file.write(contents)
+            file.flush()
+            os.fsync(file.fileno())
+        os.link(name, PROFILES)
+        sync_directory(PROFILES.parent)
     finally:
         os.unlink(name)
 
@@ -857,17 +935,47 @@ def deployment_lock():
 
 def record_installation(source, user):
     install_helper()
+    install_cli_entry()
     SETTINGS.write_text(json.dumps({"source": str(source), "deployUser": user.pw_name}) + "\n")
+
+
+def check_cli_entry():
+    """Reserve the standard command name without replacing a custom installation."""
+    for parent in (CLI_ENTRY.parent, *CLI_ENTRY.parent.parents):
+        info = parent.stat()
+        if parent.resolve() != parent or info.st_uid != 0 or info.st_mode & 0o022:
+            failed("unsafe-cli-entry-directory")
+    if CLI_ENTRY.is_symlink():
+        target = Path(os.path.abspath(CLI_ENTRY.parent / os.readlink(CLI_ENTRY)))
+        if target == CLI_TARGET:
+            return True
+    elif not CLI_ENTRY.exists():
+        return False
+    failed("custom-cli-entry", path=str(CLI_ENTRY))
+
+
+def install_cli_entry():
+    if not CLI_TARGET.is_file() or not os.access(CLI_TARGET, os.X_OK):
+        failed("missing-installed-cli")
+    if not check_cli_entry():
+        # Creating a symlink fails if another process has occupied the path.
+        CLI_ENTRY.symlink_to(CLI_TARGET)
 
 
 def install_helper():
     """Keep privileged code independent of releases fetched by the build user."""
-    from . import core
-
+    source = Path(__file__).resolve().parent
+    modules = ("deploy.py", "core.py", "defaults.py", "public_url.py", "smtp_setup.py", "profile_store.py")
     if HELPER.exists() or HELPER.is_symlink():
         if not protected_release(HELPER):
             failed("unsafe-deployment-helper")
-    else:
+    # Only the independently provisioned bootstrap may refresh the helper.
+    refresh = (source == BOOTSTRAP / "src/orcheo" and HELPER.exists() and any(
+        not (HELPER / "orcheo" / name).is_file()
+        or (HELPER / "orcheo" / name).read_bytes() != (source / name).read_bytes()
+        for name in modules
+    ))
+    if not HELPER.exists() or refresh:
         # The parent must be controlled by root before creating the snapshot.
         for parent in (HELPER.parent, *HELPER.parent.parents):
             info = parent.stat()
@@ -878,8 +986,8 @@ def install_helper():
         package.mkdir()
         package.chmod(0o755)
         (package / "__init__.py").write_text("")
-        shutil.copyfile(Path(__file__), package / "deploy.py")
-        shutil.copyfile(Path(core.__file__), package / "core.py")
+        for name in modules:
+            shutil.copyfile(source / name, package / name)
         launcher = temp / "run"
         launcher.write_text(
             "#!/usr/bin/python3 -I\n"
@@ -895,7 +1003,17 @@ def install_helper():
         temp.chmod(0o755)
         if not protected_release(temp):
             failed("unsafe-deployment-helper")
-        temp.rename(HELPER)
+        run("verify deployment helper", ["/usr/bin/python3", "-I", temp / "run", "status"])
+        previous = None
+        if refresh:
+            previous = HELPER.with_name(HELPER.name + ".previous-" + secrets.token_hex(8))
+            HELPER.rename(previous)
+        try:
+            temp.rename(HELPER)
+        except OSError:
+            if previous is not None:
+                previous.rename(HELPER)
+            raise
     if ENTRY.exists() or ENTRY.is_symlink():
         if ENTRY.is_symlink() and ENTRY.resolve() == HELPER / "run":
             return
@@ -1068,9 +1186,8 @@ def continue_upgrade(journal):
 
 
 def execute_locked(args):
-    import pwd
-
     require_ubuntu()
+    check_cli_entry()
     pending = upgrade_journal()
     if getattr(args, "resume", False):
         if not pending or args.source or args.deploy_user:
@@ -1134,6 +1251,7 @@ def execute_locked(args):
         values = {
             "ORCHEO_DSN": url, "PGPASSWORD": password,
             "ORCHEO_STATE_DIR": str(state), "ORCHEO_PUBLIC_URL": public_url,
+            "ORCHEO_PROFILES": str(PROFILES),
             "ORCHEO_PORT": str(DEFAULT_API_PORT),
             "ORCHEO_SHARED_WORKSPACES": "1",
             "ORCHEO_PAYLOAD_KEY": base64.urlsafe_b64encode(os.urandom(32)).decode(),
@@ -1146,6 +1264,9 @@ def execute_locked(args):
             values["ORCHEO_BOOTSTRAP_EMAIL"] = prompt_admin_email()
     if (installing and not journal) or not uv_binary() or not (PG_BIN / "pg_dump").exists():
         prerequisites(installing and not journal)
+    if installing:
+        account = service_account()
+        sandbox_preflight(account)
     if journal:
         revision = journal["revision"]
         release = Path(journal["release"])
@@ -1169,18 +1290,11 @@ def execute_locked(args):
         record_installation(source, user)
         return {"release": revision, "changed": False}
     if installing:
-        try:
-            account = pwd.getpwnam("orcheo")
-        except KeyError:
-            run("create service account", [
-                "useradd", "--system", "--user-group", "--create-home", "--home-dir",
-                "/var/lib/orcheo", "--shell", "/usr/sbin/nologin", "orcheo",
-            ])
-            account = pwd.getpwnam("orcheo")
         if not CONFIG.exists():
             if not values:
                 failed("installation-configuration-required")
             database_preflight(release, values)
+            initialize_profiles(account.pw_gid)
             journal = {
                 "phase": "prepared", "state": str(state), "source": str(source),
                 "release": str(release), "revision": revision, "deployUser": user.pw_name,

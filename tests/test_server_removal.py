@@ -48,9 +48,9 @@ def test_host_environment_loads_postgres_password_without_overriding(tmp_path, m
 
 
 def test_host_environment_detects_development_checkout(tmp_path, monkeypatch):
-    registry = tmp_path / ".orcheo-dev" / "profiles.json"
+    registry = tmp_path / ".orcheo-dev" / "profiles.toml"
     registry.parent.mkdir()
-    registry.write_text('{"profiles": {}}')
+    registry.write_text("[profiles]\n")
     (tmp_path / ".env").write_text("ORCHEO_DSN=postgresql://localhost/dev\nPGPASSWORD=test\n")
     monkeypatch.chdir(tmp_path)
     for key in ("ORCHEO_DSN", "ORCHEO_PROFILES", "PGPASSWORD"):
@@ -85,7 +85,7 @@ def test_add_selects_development_only_for_local_checkout(tmp_path, monkeypatch, 
     monkeypatch.setattr("orcheo.server_registration.development_host_directory", lambda: tmp_path)
 
     def configure():
-        monkeypatch.setenv("ORCHEO_PROFILES", str(tmp_path / ".orcheo-dev" / "profiles.json"))
+        monkeypatch.setenv("ORCHEO_PROFILES", str(tmp_path / ".orcheo-dev" / "profiles.toml"))
         monkeypatch.setenv("ORCHEO_URL", url)
 
     monkeypatch.setattr("orcheo.profile_store.configure_registration_environment", configure)

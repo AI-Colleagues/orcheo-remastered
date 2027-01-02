@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -138,6 +139,7 @@ def test_switch_preserves_directory_and_restores_it_on_failure(tmp_path, monkeyp
 
 
 def test_upgrade_rejects_bad_state_before_pausing_or_changing_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(deploy, "check_cli_entry", lambda: None)
     root = tmp_path / "release"
     root.mkdir()
     config = tmp_path / "default.env"
@@ -169,6 +171,7 @@ def test_upgrade_rejects_bad_state_before_pausing_or_changing_config(tmp_path, m
 
 def test_settings_contain_no_credentials(tmp_path, monkeypatch):
     monkeypatch.setattr(deploy, "install_helper", lambda: None)
+    monkeypatch.setattr(deploy, "install_cli_entry", lambda: None)
     monkeypatch.setattr(deploy, "SETTINGS", tmp_path / "deploy.json")
     monkeypatch.setattr(deploy, "ROOT", tmp_path / "release")
     monkeypatch.setattr(deploy, "ENTRY", tmp_path / "orcheo-deploy")
@@ -557,6 +560,12 @@ def test_helper_snapshot_is_independent_and_never_replaced_by_upgrade(tmp_path, 
 
     monkeypatch.setattr(Path, "stat", root_owned)
     monkeypatch.setattr(deploy, "protected_release", lambda _: True)
+    def verify_helper(step, args):
+        assert step == "verify deployment helper"
+        subprocess.run([sys.executable, "-I", str(args[2]), "status"], check=True,
+                       capture_output=True)
+
+    monkeypatch.setattr(deploy, "run", verify_helper)
     deploy.install_helper()
     assert entry.resolve() == helper / "run"
     assert (helper / "orcheo/deploy.py").is_file()
@@ -600,6 +609,8 @@ def test_privileged_helper_requires_trusted_isolated_code_and_cleans_environment
 def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_path, monkeypatch, public_url):
     import pwd
 
+    for name in ("check_cli_entry", "sandbox_preflight", "initialize_profiles"):
+        monkeypatch.setattr(deploy, name, lambda *args: None)
     source = tmp_path / "source"
     (source / ".git").mkdir(parents=True)
     release = tmp_path / "release"

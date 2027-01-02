@@ -99,10 +99,14 @@ class WorkspaceSecrets:
                 raise Diagnostic("INVALID_CONNECTION_CONFIG")
             for item in requirements:
                 id = bindings.get(item["env"])
-                if id is not None or (item["required"] and not allow_pending):
+                if id is None and item["required"] and not allow_pending:
+                    raise Diagnostic("WORKSPACE_SECRET_UNBOUND", exit_code=3)
+                if id is not None:
                     self.validate(conn, id)
         elif profile.get("credentialEnv"):
-            if binding.get("secretId") is not None or not allow_pending:
+            if binding.get("secretId") is None and not allow_pending:
+                raise Diagnostic("WORKSPACE_SECRET_UNBOUND", exit_code=3)
+            if binding.get("secretId") is not None:
                 self.validate(conn, binding.get("secretId"))
 
     def unseal_value(self, conn, id):
@@ -120,5 +124,7 @@ class WorkspaceSecrets:
             self.validate_bindings(conn, binding, profile)
             return {env: self.unseal_value(conn, id)
                     for env, id in binding.get("secretBindings", {}).items() if id is not None}
+        if profile.get("credentialEnv"):
+            self.validate_bindings(conn, binding, profile)
         id = binding.get("secretId")
         return self.unseal_value(conn, id) if id else None

@@ -37,7 +37,7 @@ This mode uses the workspace execution lock and normal build and tool
 checks, while running local stdio commands on the host without cgroups or
 filesystem sandboxing. Custom contract tests require a disposable test
 command. When no profile path is configured, the launcher creates a private
-`.orcheo-dev/profiles.json` and supplies it to the services. Development
+`.orcheo-dev/profiles.toml` and supplies it to the services. Development
 services also resolve that existing file when launched with an older
 environment lacking the setting. Production
 startup continues to require the confined runtime.
@@ -1663,6 +1663,19 @@ The installer prompts for the browser-facing public origin unless
 it to the selected environment file. Both use the API's origin validation
 and allow HTTP only on loopback.
 The installer initializes the workspace and installs the systemd units.
+Before staging a release, a new installation checks Bubblewrap as the service
+account. A failed check reports the host policy issue for the operator to fix.
+New installations create a protected TOML profile registry and set
+`ORCHEO_PROFILES` in the service environment. Existing configured registries
+are preserved. A legacy JSON registry can be read explicitly, and initialization
+copies its profiles into TOML when no TOML registry exists.
+The installed helper snapshot includes its standard library modules. A trusted
+bootstrap can refresh that snapshot during installation or upgrade, retaining
+the previous snapshot for recovery.
+Successful installation and upgrade ensure a root-managed
+`/usr/local/bin/orcheo` symlink points through `/opt/orcheo` to the active
+virtual environment. The helper checks the destination directory and refuses
+to replace a custom command before deployment.
 Before creating configuration or state it checks database connectivity,
 the absence of an existing workspace schema. It
 records a protected journal before publishing the configuration atomically.
@@ -3500,10 +3513,35 @@ at the project root for `.venv/bin` executables. Version 1 declares secret
 environment names, build artifacts, requested sandbox mounts and network
 access, and optional offline verification paths. The operator reviews the
 definition before registration. Network access requires an explicit grant.
+When `servers add` grants network access outside development mode, the
+generated profile also mounts `/etc/resolv.conf` and `/etc/ssl/certs` read
+only. Both paths must exist. Explicit and definition mounts are deduplicated
+with these defaults. Existing profiles are unchanged.
 A source directory may declare its server and installation argument arrays.
+For production, the host CLI copies the checkout to
+`/opt/orcheo-servers/.releases/NAME/RELEASE` before installation and registration.
+It excludes Git metadata, virtual environments, Node dependencies, caches and
+environment files, and rejects source symlinks. The dedicated build account runs
+the installation in a private directory. Production discovery runs as the
+`orcheo` account inside the sandbox. The completed build is copied into
+fresh root-owned files accessible to the `orcheo` group. Existing releases are
+never overwritten. Development uses the original checkout and current user.
 After host authorization and explicit operator approval, a missing executable
-can be installed in that directory with a restricted environment. Installation
-runs with the operator's host permissions. Existing executables are reused.
+can be installed with a restricted environment. The `--install` flag also
+runs the installation when the launcher exists. Unused copies are removed after
+preview or failure before profile creation. Copies are retained once profile
+creation begins for recovery. A replacement stages a new release under the
+existing profile while every workspace using it is paused and drained. It
+retains the previous access settings and rejects changes to registered tool
+fingerprints before writing the profile. The previous release's own files are
+not carried into the new profile: managed releases, the directory holding its
+definition and the paths in its commands. The CLI lists those it leaves out of
+an older checkout or installation. Local package manifests are immutable
+even after profile removal; changed contracts require a new package name.
+Services must restart to load the profile before the existing server approval
+process tests the new build. Host writes to history state preserve ownership
+by the state directory's owner, so root administration leaves files usable by
+the service account. An empty profile registry is valid.
 The profile registry is generated on the host. Workspace administrators
 bind secret IDs after registration, and execution requires all required
 bindings. Without a reviewed offline fixture, registration verifies schemas
@@ -3894,6 +3932,7 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | `INVALID_WORKSPACE_SECRET` | Supply a valid name and nonempty value. |
 | `WORKSPACE_SECRET_NAME_IN_USE` | Choose a different workspace secret name. |
 | `WORKSPACE_SECRET_UNAVAILABLE` | The secret is absent, revoked or unusable in this workspace. |
+| `WORKSPACE_SECRET_UNBOUND` | A local connection has no binding for a required secret. Bind it before execution. |
 | `WORKSPACE_SECRET_MIGRATION_REQUIRED` | Replace the legacy credential reference with a workspace secret ID. |
 | `LOCAL_CREDENTIAL_EXPOSED` | A local server returned credential material. Its response was withheld. |
 

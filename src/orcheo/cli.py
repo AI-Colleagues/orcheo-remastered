@@ -202,14 +202,17 @@ AI agents can use the same authoring and operating steps as MCP tools:
                      help="Absolute file or directory to include in the build (repeatable)")
     add.add_argument("--read-only-path", action="append", default=[],
                      help="Additional absolute sandbox mount (repeatable)")
-    add.add_argument("--network", action="store_true", help="Allow the server host network")
+    add.add_argument("--network", action="store_true",
+                     help="Allow host network access and mount system DNS and CA paths in production")
     add.add_argument("--test-command-json", help="JSON argv for a disposable offline test server")
     add.add_argument("--credential-env", help="Environment variable used by the server for its secret")
     add.add_argument("--secret-id", help="Existing workspace secret ID")
     add.add_argument("--worker-unit", help="Systemd worker unit to stop and start for verification")
     add.add_argument("--development", action="store_true", help=argparse.SUPPRESS)
     add.add_argument("--install", action="store_true",
-                     help="Approve running the source definition's installation command if needed")
+                     help="Run the source definition's installation command even if the launcher exists")
+    add.add_argument("--replace", action="store_true",
+                     help="Stage a replacement for an existing profile while execution is paused")
     add.add_argument("--trust-definition", action="store_true",
                      help="Approve the discovered definition's artifact and mount paths")
     add.add_argument("--use-definition-verification", action="store_true",
@@ -610,7 +613,7 @@ def command(args):
 
             return add_server(args, api), [], 0
         if args.operation == "discover":
-            from .mcp import (StdioSession, build_digest, fingerprint, launch, PROTOCOL,
+            from .mcp import (StdioSession, build_digest, discovery_identity, fingerprint, launch, PROTOCOL,
                               verify_production_tools)
 
             profile = load_config(os.environ["ORCHEO_PROFILES"])["profiles"][
@@ -624,12 +627,14 @@ def command(args):
                 synthetic=args.synthetic,
                 development=args.development,
             )
-            session = StdioSession(command, env, profile.get("timeout", 30))
+            identity = discovery_identity(development=args.development, synthetic=args.synthetic)
+            session = StdioSession(command, env, profile.get("timeout", 30), process_identity=identity)
             try:
                 session.verify({})
                 production_notifications = verify_production_tools(
                     profile, {"package": profile["package"], "build": build},
                     session.schemas, synthetic=args.synthetic, development=args.development,
+                    process_identity=identity,
                 )
                 return (
                     {
@@ -776,9 +781,12 @@ def main():
 
             load_host_environment(args)
         if args.command == "servers" and args.operation == "add":
-            from .server_registration import configure_add_environment
+            from .server_registration import configure_add_environment, load_host_environment
 
             configure_add_environment(args)
+            if args.replace and args.development:
+                args.env_file = None
+                load_host_environment(args)
             args.server_command = server_command
         if args.command == "mcp":
             # The protocol owns stdout, so no result envelope follows.

@@ -1,6 +1,7 @@
 """Run Orcheo services with source watching for local development."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -97,7 +98,15 @@ def configure_profiles(settings):
     if directory.is_symlink():
         raise ValueError("The development configuration directory must not be a symbolic link.")
     directory.mkdir(mode=0o700, exist_ok=True)
-    path = directory / "profiles.json"
+    path = directory / "profiles.toml"
+    contents = "[profiles]\n"
+    legacy = directory / "profiles.json"
+    if not path.exists() and legacy.is_symlink():
+        raise ValueError("The legacy development profile store must not be a symbolic link.")
+    if not path.exists() and legacy.is_file():
+        from orcheo.profile_store import profiles_toml
+
+        contents = profiles_toml(json.loads(legacy.read_text())["profiles"])
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     except FileExistsError:
@@ -105,7 +114,7 @@ def configure_profiles(settings):
             raise ValueError("The development profile store must be a regular file.") from None
     else:
         with os.fdopen(fd, "w") as file:
-            file.write('{"profiles": {}}\n')
+            file.write(contents)
     settings["ORCHEO_PROFILES"] = str(path)
 
 

@@ -966,6 +966,10 @@ def check_connections(report, env, profiles, conn, workspace):
             continue
         if bundled.is_builtin(record):
             secret_id = record.get("secretId")
+            if record["package"] == "inference" and secret_id is None:
+                report.add(name, "fail", "WORKSPACE_SECRET_UNBOUND",
+                           "Bind a workspace secret on the Connections page before execution.")
+                continue
             if record["package"] == "inference" and secret_id is not None:
                 found = conn.execute(
                     "SELECT 1 FROM workspace_secrets WHERE workspace_id=%s AND id=%s "
@@ -1034,20 +1038,28 @@ def check_connections(report, env, profiles, conn, workspace):
             continue
         if "credentialRequirements" in profile:
             bindings = record.get("secretBindings", {})
-            missing = []
+            unbound = []
+            unavailable = []
             for requirement in profile["credentialRequirements"]:
                 secret_id = bindings.get(requirement["env"])
-                if not secret_id and not requirement["required"]:
+                if secret_id is None:
+                    if requirement["required"]:
+                        unbound.append(requirement["env"])
                     continue
                 found = isinstance(secret_id, str) and conn.execute(
                     "SELECT 1 FROM workspace_secrets WHERE workspace_id=%s AND id=%s "
                     "AND NOT revoked AND sealed IS NOT NULL", (workspace, secret_id)
                 ).fetchone()
                 if not found:
-                    missing.append(requirement["env"])
-            if missing:
+                    unavailable.append(requirement["env"])
+            if unavailable:
                 report.add(name, "fail", "WORKSPACE_SECRET_UNAVAILABLE",
-                           "Bind active workspace secrets on the Connections page.", missing=missing)
+                           "Replace unavailable workspace secrets on the Connections page.",
+                           unavailable=unavailable, unbound=unbound)
+            elif unbound:
+                report.add(name, "fail", "WORKSPACE_SECRET_UNBOUND",
+                           "Bind the required workspace secrets on the Connections page "
+                           "before executing this connection.", unbound=unbound)
             else:
                 report.add(name, "pass", build=installed)
             continue
@@ -1065,8 +1077,9 @@ def check_connections(report, env, profiles, conn, workspace):
                            "Check the workspace secret and the profile credentialEnv.")
                 continue
         elif profile.get("credentialEnv"):
-            report.add(name, "fail", "WORKSPACE_SECRET_UNAVAILABLE",
-                       "Bind a workspace secret to this connection.")
+            report.add(name, "fail", "WORKSPACE_SECRET_UNBOUND",
+                       "Bind a workspace secret on the Connections page before executing "
+                       "this connection.")
             continue
         report.add(name, "pass", build=installed)
     if unset and local:

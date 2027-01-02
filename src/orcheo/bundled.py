@@ -112,7 +112,7 @@ def launch_server(binding, storage, *, synthetic=False, development=False, testi
         if testing:
             command.append("--fixture")
         elif not credential:
-            raise Diagnostic("WORKSPACE_SECRET_UNAVAILABLE", exit_code=3)
+            raise Diagnostic("WORKSPACE_SECRET_UNBOUND", exit_code=3)
         else:
             env["OPENAI_API_KEY"] = credential
     elif name == "filesystem":

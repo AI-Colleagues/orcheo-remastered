@@ -64,7 +64,7 @@ def test_export_directories_are_private_and_not_symlinks(tmp_path):
 def test_inference_launch_requires_a_scoped_secret(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "ambient-synthetic-value")
     binding = bundled.connection_for("inference")
-    with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNAVAILABLE"):
+    with pytest.raises(Diagnostic, match="WORKSPACE_SECRET_UNBOUND"):
         bundled.launch_server(binding, None, synthetic=True)
     _, env = bundled.launch_server(binding, None, synthetic=True, credential="workspace-value")
     assert env["OPENAI_API_KEY"] == "workspace-value"

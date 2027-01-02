@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import fcntl
+import grp
 import json
 import os
+import pwd
 import re
+import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,9 +22,15 @@ from jsonschema import Draft202012Validator
 
 from . import bundled, server_definition
 from .core import Diagnostic, parse_json
-from .mcp import StdioSession, build_digest, fingerprint, launch, verify_production_tools
-from .profile_store import read_profiles
+from .deploy import UV as MANAGED_UV, seal_release
+from .mcp import (StdioSession, build_digest, discovery_identity, fingerprint, launch,
+                  verify_production_tools)
+from .profile_store import read_profiles, toml_value
 from .schemas import first_error
+
+
+SYSTEM_NETWORK_MOUNTS = ("/etc/resolv.conf", "/etc/ssl/certs")
+MANAGED_SERVERS = Path("/opt/orcheo-servers")
 
 
 def fail(reason, **details):
@@ -48,16 +58,124 @@ def json_option(value, label):
 
 
 
-def trust_definition(args, definition_path):
+def trust_definition(args, definition_path, definition=None):
     if not definition_path or args.trust_definition:
         return
-    definition = server_definition.load(definition_path)
+    definition = definition or server_definition.load(definition_path)
     sys.stderr.write(f"Server definition: {definition_path}\n"
                      f"Artifacts: {definition['build']['artifacts']!r}\n"
                      f"Additional mounts: {definition['sandbox']['read_only_paths']!r}\n")
     if not sys.stdin.isatty() or ask("Trust this definition and its paths? [y/N]:").lower() != "y":
         fail("Review the definition and pass --trust-definition for unattended registration")
     args.trust_definition = True
+
+
+def stage_managed_source(args, root):
+    """Copy a checkout privately to a new release at its final path."""
+    if os.geteuid() != 0:
+        fail("Production source registration requires root access to /opt/orcheo-servers")
+    try:
+        group = grp.getgrnam("orcheo").gr_gid
+        for parent in (MANAGED_SERVERS.parent, *MANAGED_SERVERS.parent.parents):
+            info = parent.stat()
+            if parent.resolve() != parent or info.st_uid != 0 or info.st_mode & 0o022:
+                fail("The managed server directory must be controlled by root")
+        if not MANAGED_SERVERS.exists() and not MANAGED_SERVERS.is_symlink():
+            MANAGED_SERVERS.mkdir(mode=0o755)
+            MANAGED_SERVERS.chmod(0o755)
+        info = MANAGED_SERVERS.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            fail("The managed server directory must be controlled by root")
+        MANAGED_SERVERS.chmod(0o755)
+        releases = MANAGED_SERVERS / ".releases"
+        parent = releases / args.name
+        destination = parent / secrets.token_hex(16)
+        if root == destination or root in destination.parents:
+            fail("The source checkout cannot contain the managed destination")
+        for directory in (releases, parent):
+            directory.mkdir(mode=0o755, exist_ok=True)
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                fail("The managed release directory must be controlled by root")
+            directory.chmod(0o755)
+        builder = build_account()
+        destination.mkdir(mode=0o700)
+        args._managed_directory = destination
+        ignored = shutil.ignore_patterns(".git", ".venv", "node_modules", ".env", ".env.*",
+                                         "__pycache__", "*.pyc", ".pytest_cache", ".ruff_cache", ".mypy_cache")
+        def copy_error(exc):
+            raise exc
+
+        for directory, dirs, files, fd in os.fwalk(root, follow_symlinks=False, onerror=copy_error):
+            excluded = ignored(directory, dirs + files)
+            dirs[:] = [name for name in dirs if name not in excluded]
+            relative = Path(directory).relative_to(root)
+            target = destination / relative
+            for name in dirs:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISDIR(info.st_mode):
+                    fail("Managed source checkouts cannot contain symbolic links")
+                (target / name).mkdir(mode=0o700)
+            for name in files:
+                if name in excluded:
+                    continue
+                source_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                with os.fdopen(source_fd, "rb") as source:
+                    info = os.fstat(source.fileno())
+                    if not stat.S_ISREG(info.st_mode):
+                        fail("Managed source checkouts must contain regular files")
+                    with (target / name).open("xb") as out:
+                        shutil.copyfileobj(source, out)
+                        os.fchmod(out.fileno(), 0o700 if info.st_mode & 0o111 else 0o600)
+        for directory, dirs, files in os.walk(destination):
+            for path in [Path(directory), *(Path(directory) / n for n in dirs + files)]:
+                os.chown(path, builder.pw_uid, builder.pw_gid)
+        args._build_account = builder
+        args._managed_group = group
+        return destination
+    except (OSError, KeyError):
+        fail("Cannot stage the managed server checkout")
+
+
+def build_account():
+    """Use a dedicated account with no service or operator credentials."""
+    name = "orcheo-build"
+    try:
+        account = pwd.getpwnam(name)
+    except KeyError:
+        try:
+            subprocess.run(["/usr/sbin/useradd", "--system", "--user-group", "--no-create-home", "--shell",
+                            "/usr/sbin/nologin", name], check=True, capture_output=True, timeout=30)
+            account = pwd.getpwnam(name)
+        except (OSError, KeyError, subprocess.SubprocessError):
+            fail("Cannot create the server build account")
+    try:
+        group = grp.getgrnam(name)
+    except KeyError:
+        fail("The server build account must have its own group")
+    if (account.pw_uid == 0 or account.pw_gid != group.gr_gid or
+            account.pw_shell not in ("/usr/sbin/nologin", "/sbin/nologin", "/bin/false")):
+        fail("The server build account must be a non-login, unprivileged account")
+    return account
+
+
+def seal_managed_source(root, group):
+    """Allow the service account to read and execute the installed release."""
+    try:
+        for directory, dirs, files in os.walk(root, followlinks=False):
+            for path in [Path(directory), *(Path(directory) / name for name in dirs + files)]:
+                info = path.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    os.chown(path, 0, group, follow_symlinks=False)
+                    continue
+                if not stat.S_ISDIR(info.st_mode) and (
+                    not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                ):
+                    fail("The managed installation contains an unsupported file")
+                os.chown(path, 0, group)
+                path.chmod(0o750 if stat.S_ISDIR(info.st_mode) or info.st_mode & 0o111 else 0o640)
+    except OSError:
+        fail("Cannot protect the managed server installation")
 
 
 def prepare_source(args):
@@ -68,24 +186,30 @@ def prepare_source(args):
             fail("--install requires a source directory after --")
         return
     root = Path(command[0]).resolve()
+    if not args.development:
+        root = stage_managed_source(args, root)
     definition_path = root / "orcheo-server.toml"
     if not definition_path.is_file():
         fail("The source directory needs an orcheo-server.toml")
-    definition = server_definition.load(definition_path)
-    trust_definition(args, definition_path)
+    definition_bytes = definition_path.read_bytes()
+    definition = server_definition.load(definition_path, contents=definition_bytes)
+    trust_definition(args, definition_path, definition)
     server = definition["server"].get("command")
     if not server:
         fail("The source definition needs a server.command")
-    if not shutil.which(server[0]):
+    if args.install or not shutil.which(server[0]):
         install = definition["install"].get("command")
         if not install:
             fail("The server is not installed and the definition has no install.command")
         executable = shutil.which(install[0])
+        if (not executable and install[0] == "uv" and MANAGED_UV.is_file()
+                and os.access(MANAGED_UV, os.X_OK)):
+            executable = str(MANAGED_UV)
         if not executable:
             fail("The installation executable was not found", executable=install[0])
         sys.stderr.write(
             f"Install server from {root} using {install!r}?\n"
-            "This runs code on the host with your permissions and may access the network.\n"
+            "This runs code on the host and may access the network.\n"
         )
         if not args.install:
             if not sys.stdin.isatty() or ask("Run this installation command? [y/N]:").lower() != "y":
@@ -94,13 +218,32 @@ def prepare_source(args):
         env = {key: os.environ[key] for key in
                ("PATH", "HOME", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR", "UV_CACHE_DIR")
                if key in os.environ}
+        if getattr(args, "_managed_directory", None):
+            env.update(UV_LINK_MODE="copy", UV_PYTHON_PREFERENCE="only-system",
+                       UV_PYTHON_DOWNLOADS="never")
+        home = None
         try:
+            options = {}
+            if getattr(args, "_managed_directory", None):
+                builder = args._build_account
+                home = Path(tempfile.mkdtemp(prefix="orcheo-build-"))
+                os.chown(home, builder.pw_uid, builder.pw_gid)
+                env.update(HOME=str(home), UV_CACHE_DIR=str(home / "cache"))
+                options = {"user": builder.pw_uid, "group": builder.pw_gid, "extra_groups": []}
             result = subprocess.run([os.path.abspath(executable), *install[1:]], cwd=root, env=env,
-                                    stdout=sys.stderr, stderr=sys.stderr, timeout=900)
+                                    stdout=sys.stderr, stderr=sys.stderr, timeout=900, **options)
         except (OSError, subprocess.TimeoutExpired):
             fail("Server installation could not complete")
+        finally:
+            if home:
+                shutil.rmtree(home, ignore_errors=True)
         if result.returncode or not shutil.which(server[0]):
             fail("Installation failed or did not produce the declared server executable")
+    if getattr(args, "_managed_directory", None):
+        seal_release(root, args._build_account.pw_uid, private=True)
+        seal_managed_source(root, args._managed_group)
+        if definition_path.read_bytes() != definition_bytes:
+            fail("The server definition changed during installation; review it again")
     args.server_command = [*server, *command[1:]]
     args.source_definition = definition_path
 
@@ -139,6 +282,7 @@ def make_profile(args):
     if sandbox.get("network") and not args.network:
         fail("The server requests network access; review it and pass --network to grant it")
     artifacts = list(dict.fromkeys([
+        *([str(args._managed_directory)] if getattr(args, "_managed_directory", None) else []),
         command[0],
         *[os.path.abspath(p) for p in command[1:] if os.path.isabs(p) and Path(p).exists()],
         *([test[0]] if test else []),
@@ -147,6 +291,8 @@ def make_profile(args):
         *([str(definition_path)] if definition_path else []),
     ]))
     extra_mounts = [*args.read_only_path, *sandbox.get("read_only_paths", [])]
+    if args.network and not args.development:
+        extra_mounts.extend(SYSTEM_NETWORK_MOUNTS)
     for path in [*artifacts, *extra_mounts]:
         if not Path(path).is_absolute() or not Path(path).exists():
             fail("Artifact and mount paths must exist and be absolute")
@@ -173,10 +319,12 @@ def make_profile(args):
 def discover(profile, development):
     binding = {"package": profile["package"], "build": build_digest(profile)}
     command, env = launch(profile, binding, testing=True, development=development)
-    session = StdioSession(command, env, profile.get("timeout", 30))
+    identity = discovery_identity(development=development)
+    session = StdioSession(command, env, profile.get("timeout", 30), process_identity=identity)
     try:
         session.verify({})
-        verify_production_tools(profile, binding, session.schemas, development=development)
+        verify_production_tools(profile, binding, session.schemas, development=development,
+                                process_identity=identity)
         return {name: {"schema": tool["inputSchema"], "output": tool.get("outputSchema"),
                        "fingerprint": fingerprint(tool)}
                 for name, tool in sorted(session.schemas.items())}
@@ -356,21 +504,6 @@ def make_schema_manifest(package, tools):
     return manifest
 
 
-def toml_value(value):
-    if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if type(value) in (int, float):
-        return json.dumps(value, allow_nan=False)
-    if isinstance(value, list):
-        return "[" + ", ".join(toml_value(v) for v in value) + "]"
-    if isinstance(value, dict):
-        return "{ " + ", ".join(toml_value(k) + " = " + toml_value(v)
-                                  for k, v in value.items()) + " }"
-    fail("TOML cannot store null; use a JSON profile file for these cases")
-
-
 def save_profile(path, name, profile):
     # Serialize writers using a separate lock so the file can be replaced atomically.
     with open(str(path) + ".lock", "a", encoding="utf-8") as lock:
@@ -408,10 +541,38 @@ def save_profile(path, name, profile):
                 os.unlink(temporary)
 
 
+def replace_profile(path, name, previous, profile):
+    """Replace a reviewed host profile while retaining its previous definition."""
+    with open(str(path) + ".lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if read_profiles(path).get(name) != previous:
+            fail("The host profile changed during review")
+        original = path.read_bytes()
+        if path.suffix == ".toml":
+            data = without_profile(path, name)
+            addition = "\n[profiles." + toml_value(name) + "]\n"
+            addition += "".join(toml_value(k) + " = " + toml_value(v) + "\n"
+                                for k, v in profile.items())
+            data += addition.encode()
+            tomllib.loads(data.decode())
+        else:
+            config = parse_json(original)
+            config["profiles"][name] = profile
+            data = (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode()
+        backup = path.with_name(path.name + ".previous-" + secrets.token_hex(8))
+        fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as file:
+            file.write(original)
+            file.flush()
+            os.fsync(file.fileno())
+        replace_profile_file(path, data)
+        return backup
+
+
 def development_host_directory():
     """Find a checkout with a development registry and environment file."""
     for root in (Path.cwd(), Path(__file__).resolve().parents[2]):
-        if (root / ".orcheo-dev" / "profiles.json").is_file() and (root / ".env").is_file():
+        if (root / ".orcheo-dev" / "profiles.toml").is_file() and (root / ".env").is_file():
             return root
     return None
 
@@ -428,7 +589,7 @@ def configure_add_environment(args):
         root = development_host_directory()
     configure_registration_environment()
     if (root and os.environ.get("ORCHEO_PROFILES")
-            and Path(os.environ["ORCHEO_PROFILES"]).resolve() == (root / ".orcheo-dev" / "profiles.json").resolve()
+            and Path(os.environ["ORCHEO_PROFILES"]).resolve() == (root / ".orcheo-dev" / "profiles.toml").resolve()
             and urlsplit(api_url()).hostname in ("localhost", "127.0.0.1", "::1")):
         args.development = True
 
@@ -465,7 +626,7 @@ def load_host_environment(args):
             fail("Cannot read host environment file")
     if not os.environ.get("ORCHEO_PROFILES"):
         if root:
-            os.environ["ORCHEO_PROFILES"] = str(root / ".orcheo-dev" / "profiles.json")
+            os.environ["ORCHEO_PROFILES"] = str(root / ".orcheo-dev" / "profiles.toml")
         else:
             production = Path("/etc/orcheo/profiles.toml")
             if production.is_file():
@@ -598,23 +759,117 @@ def remove_server(args):
 
 
 def add_server(args, api):
+    """Clean up an unused managed checkout after preview or an early failure."""
+    try:
+        return register_server(args, api)
+    finally:
+        directory = getattr(args, "_managed_directory", None)
+        if directory and not getattr(args, "_keep_managed_directory", False):
+            try:
+                shutil.rmtree(directory)
+            except OSError:
+                sys.stderr.write(f"Could not remove unused managed checkout {directory}\n")
+
+
+def inherit_profile_options(args, previous):
+    """Retain host access granted to the previous release unless explicitly extended."""
+    if args.secret_id:
+        fail("Change workspace secret bindings separately from a replacement")
+    if args.credential_env and args.credential_env != previous.get("credentialEnv"):
+        fail("Change credential settings separately from a replacement")
+    args.credential_env = previous.get("credentialEnv")
+    args.network = bool(args.network or previous.get("network"))
+    # The new release brings its own files. Depending on the previous ones would
+    # break the server when they change or are removed.
+    releases = MANAGED_SERVERS / ".releases"
+    # A directory holding a definition is the previous release's source, which
+    # may be a checkout registered before releases were managed.
+    sources = [Path(p).parent for p in previous.get("artifacts", [])
+               if Path(p).name == "orcheo-server.toml"]
+    commands = {os.path.normpath(p) for p in (
+        *previous.get("command", []), *previous.get("offlineTestCommand", []))}
+    dropped = {}
+
+    def external(path):
+        location = Path(os.path.normpath(path))
+        if location.is_relative_to(releases):
+            return False
+        if str(location) in commands or any(location.is_relative_to(source) for source in sources):
+            dropped[path] = None
+            return False
+        return True
+
+    args.artifact = list(dict.fromkeys([
+        *(p for p in previous.get("artifacts", []) if external(p)), *args.artifact,
+    ]))
+    args.read_only_path = list(dict.fromkeys([
+        *(p for p in previous.get("readOnlyPaths", []) if external(p)), *args.read_only_path,
+    ]))
+    if dropped:
+        sys.stderr.write(f"Not carried over from the previous release: {', '.join(dropped)}\n"
+                         "Pass --artifact or --read-only-path for any the new release still needs.\n")
+
+
+def require_profile_workspaces_paused(name):
+    """Check every workspace using a host profile, including shared deployments."""
+    from .cli import local_service
+    from .storage import Storage
+
+    service = local_service()
+    with service.storage.connect() as conn:
+        service.authorize(conn, os.environ.get("ORCHEO_TOKEN"), "administer")
+        workspaces = [r["workspace_id"] for r in conn.execute(
+            "SELECT DISTINCT workspace_id FROM connections WHERE record->>'profile'=%s "
+            "AND NOT COALESCE((record->>'removed')::boolean,false) "
+            "AND COALESCE(record->>'kind','local')='local'", (name,))]
+    for workspace in workspaces:
+        storage = Storage(service.storage.dsn, workspace, service.storage.directory)
+        with storage.transaction(snapshot=True) as (conn, state, verified):
+            active = conn.execute(
+                "SELECT count(*) AS n FROM runs WHERE workspace_id=%s AND record->>'state'='running'",
+                (workspace,),
+            ).fetchone()["n"]
+            if not verified or not state["paused"] or active:
+                raise Diagnostic("WORKSPACE_PAUSE_REQUIRED", exit_code=3, workspace=workspace)
+
+
+def registered_manifest(api, name):
+    """Find the immutable local manifest used by this registration format."""
+    return next((m for m in api("GET", "/packages")["manifests"]
+                 if m["package"] == name and m["version"] == "1.0.0"
+                 and m.get("kind") != "remote"), None)
+
+
+def register_server(args, api):
     if not re.fullmatch(r"[a-z][a-z0-9_-]*", args.name) or bundled.reserved(args.name) or args.name == "github":
         fail("Choose an unused package name")
     configured = os.environ.get("ORCHEO_PROFILES")
     if not configured:
         fail("Set ORCHEO_PROFILES to the service's existing profile file")
     path = Path(configured).resolve()
-    if args.name in read_profiles(path):
+    previous = read_profiles(path).get(args.name)
+    if previous is not None and not args.replace:
         fail("Profile already exists")
+    if args.replace and previous is None:
+        fail("No existing profile to replace")
     status = api("GET", "/workspace")
     if "administer" not in status["permissions"] or not status["verified"]:
         raise Diagnostic("ACCESS_DENIED", exit_code=3)
+    if args.replace and (not status["paused"] or status["activeRuns"]):
+        raise Diagnostic("WORKSPACE_PAUSE_REQUIRED", exit_code=3)
+    if args.replace:
+        inherit_profile_options(args, previous)
+        require_profile_workspaces_paused(args.name)
     # A source directory can supply an installation command. Authorization is
     # checked above before any host-side installation runs.
     prepare_source(args)
     definition_path = getattr(args, "source_definition", None) or server_definition.locate(absolute_command(args.server_command))
     trust_definition(args, definition_path)
     profile = make_profile(args)
+    if args.replace:
+        profile["timeout"] = previous.get("timeout", 30)
+        if profile.get("credentialRequirements") != previous.get("credentialRequirements"):
+            fail("Change credential requirements separately from a replacement")
     if args.development:
         sys.stderr.write("Development discovery runs the server on the host without Linux confinement.\n")
     tools = discover(profile, args.development)
@@ -622,6 +877,35 @@ def add_server(args, api):
         fail("Server listed no tools")
     if args.preview:
         return {"profile": args.name, "build": build_digest(profile), "tools": tools}
+    if args.replace:
+        if not getattr(args, "_managed_directory", None):
+            fail("Replacement requires a managed source checkout")
+        if previous.get("package") != args.name:
+            fail("The existing profile belongs to another package")
+        if previous.get("offlineTestCommand") and not profile.get("offlineTestCommand"):
+            fail("Supply the new release's verification command before replacement")
+        if previous.get("contractTests"):
+            profile["contractTests"] = previous["contractTests"]
+            profile.pop("schemaOnly", None)
+        if previous.get("schemaOnly"):
+            profile["schemaOnly"] = True
+        manifest = registered_manifest(api, args.name)
+        if not manifest or any(
+            name not in tools or contract.get("upstreamFingerprint") != tools[name]["fingerprint"]
+            for name, contract in manifest["tools"].items()
+        ):
+            fail("Tool contracts changed; register the release under a new server name")
+        status = api("GET", "/workspace")
+        if "administer" not in status["permissions"] or not status["verified"]:
+            raise Diagnostic("ACCESS_DENIED", exit_code=3)
+        if not status["paused"] or status["activeRuns"]:
+            raise Diagnostic("WORKSPACE_PAUSE_REQUIRED", exit_code=3)
+        require_profile_workspaces_paused(args.name)
+        build = build_digest(profile)
+        args._keep_managed_directory = True
+        backup = replace_profile(path, args.name, previous, profile)
+        return {"profile": args.name, "build": build, "previousRegistry": str(backup),
+                "restartServices": True, "approvalRequired": True}
     schema_only = profile.get("schemaOnly") and not args.review
     if schema_only:
         review = None
@@ -640,6 +924,9 @@ def add_server(args, api):
     else:
         manifest, cases = make_manifest(args.name, tools, review)
         profile["contractTests"] = cases
+    existing = registered_manifest(api, args.name)
+    if existing is not None and existing != manifest:
+        fail("This name has a different immutable package; register the release under a new server name")
     build = build_digest(profile)
     connection_id = api("GET", "/connections/new-id")["id"]
     contracts = {args.name + "." + name: tools[name]["fingerprint"] for name in review}
@@ -688,6 +975,8 @@ def add_server(args, api):
         (recovery / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         (recovery / "connections.json").write_text(json.dumps({"connections": [connection]}, indent=2) + "\n")
         stage = "profile"
+        # A profile may refer to this directory even if a later step fails.
+        args._keep_managed_directory = True
         save_profile(path, args.name, profile)
         stage = "pause"
         if not status["paused"]:

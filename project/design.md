@@ -1690,8 +1690,12 @@ after initialization began, the default workspace alone. A missing workspace
 table is accepted only in an otherwise empty public schema. A missing state
 directory is allowed before initialization; an empty root-owned directory
 interrupted before ownership was set is preserved. A failed check blocks deletion
-and requires manual coordination. State is checked again on resume before keys
-are removed. Version 4 journals record this check; older journals require
+and requires manual coordination. The read-only database check repeats after
+each stop, including resume. Configuration and executable releases are retained
+until state removal finishes. Finalization checks again while configuration is
+available and removes it before executable releases. After configuration is gone,
+only non-state resources remain and the helper verifies units are stopped.
+State is checked again on resume before keys are removed. Version 4 journals record this check; older journals require
 manual inspection.
 New installs record the state directory, whether the installer created the
 service account, and the identity of an exclusively created TOML profile registry.

@@ -987,7 +987,7 @@ with psycopg.connect(os.environ['ORCHEO_DSN'], password=os.environ['PGPASSWORD']
         ids = json.loads(output)
     except (ValueError, TypeError):
         failed("inspect-install-workspaces")
-    allowed = ([],) if phase == "prepared" else ([], ["default"])
+    allowed = (["default"],) if phase == "installed" else (([],) if phase == "prepared" else ([], ["default"]))
     if ids not in allowed:
         failed("shared-workspace-uninstall-requires-manual-coordination")
 
@@ -1543,6 +1543,16 @@ def remove_uninstall_directory(item, journal, mounts):
     save_journal(UNINSTALL_JOURNAL, journal)
 
 
+def uninstall_workspace_check(plan):
+    """Check the database using the retained configuration and release."""
+    if plan.get("installWorkspaceCheck"):
+        check = plan["installWorkspaceCheck"]
+        release = install_uninstall_release(check)
+        require_install_uninstall_workspaces(release, check["phase"])
+    elif plan.get("workspaceCheck"):
+        require_install_uninstall_workspaces(ROOT, "installed")
+
+
 def uninstall(args):
     """Stop services before removing the confirmed inventory; resume from a root-only journal."""
     journal = None
@@ -1552,7 +1562,7 @@ def uninstall(args):
             failed("unsafe-uninstall-journal")
         try:
             journal = json.loads(UNINSTALL_JOURNAL.read_text())
-            if (journal.get("version") != 4 or journal["phase"] not in ("stopping", "removing", "account")
+            if (journal.get("version") != 4 or journal["phase"] not in ("stopping", "removing", "finalizing", "account")
                     or not isinstance(journal["plan"]["resources"], list)):
                 failed("unsafe-uninstall-journal")
         except (ValueError, KeyError, TypeError):
@@ -1577,20 +1587,15 @@ def uninstall(args):
                 info = uninstall_resource_info(item, mounts)
                 if item["kind"] == "state" and info is not None:
                     check_uninstall_state_workspaces(Path(item["path"]))
-    if journal["phase"] == "stopping":
+    if journal["phase"] in ("stopping", "removing"):
         stop_uninstall_units(plan)
-        if plan.get("installWorkspaceCheck"):
-            check = plan["installWorkspaceCheck"]
-            release = install_uninstall_release(check)
-            require_install_uninstall_workspaces(release, check["phase"])
-        elif plan.get("workspaceCheck"):
-            # The database is authoritative. Check again with managed services
-            # stopped so a workspace cannot be created between preview and removal.
-            require_single_workspace(ROOT, operation="uninstall")
-        journal["phase"] = "removing"
-        save_journal(UNINSTALL_JOURNAL, journal)
-    elif journal["phase"] == "removing":
-        stop_uninstall_units(plan)
+        uninstall_workspace_check(plan)
+        if journal["phase"] == "stopping":
+            journal["phase"] = "removing"
+            save_journal(UNINSTALL_JOURNAL, journal)
+    # Keep the configuration and executable releases available until all
+    # state has been removed. A crash can occur after any individual unlink.
+    deferred = {"configuration", "release", "helper", "link"}
     if journal["phase"] == "removing":
         # Check shared state before deleting configuration or keys on resume.
         for item in plan["resources"]:
@@ -1604,6 +1609,8 @@ def uninstall(args):
                 if path.is_dir():
                     check_uninstall_state_workspaces(path)
         for item in plan["resources"]:
+            if item["kind"] in deferred:
+                continue
             path = Path(item["path"])
             if (journal.get("deletion", {}).get("path") == str(path)
                     or (path.is_dir() and not path.is_symlink())) and item["kind"] != "empty directory":
@@ -1624,6 +1631,31 @@ def uninstall(args):
             else:
                 path.unlink()
         systemctl("daemon-reload")
+        journal["phase"] = "finalizing"
+        save_journal(UNINSTALL_JOURNAL, journal)
+    if journal["phase"] == "finalizing":
+        # No units or state may remain in this phase. Verify stopped units
+        # without issuing another stop after configuration has been removed.
+        for item in plan["resources"]:
+            if item["kind"] not in deferred and (Path(item["path"]).exists()
+                    or Path(item["path"]).is_symlink()):
+                failed("uninstall-resource-changed", path=item["path"])
+            if item["kind"] in deferred and journal.get("deletion", {}).get("path") != item["path"]:
+                uninstall_resource_info(item, uninstall_mounts())
+        stop_uninstall_units(plan)
+        if CONFIG.exists() or CONFIG.is_symlink():
+            uninstall_workspace_check(plan)
+        # Configuration is removed first, while the executable still exists.
+        # After that point only non-state resources remain on interruption.
+        remaining = [item for item in plan["resources"] if item["kind"] in deferred]
+        remaining.sort(key=lambda item: Path(item["path"]) != CONFIG)
+        for item in remaining:
+            path = Path(item["path"])
+            if (journal.get("deletion", {}).get("path") == str(path)
+                    or (path.is_dir() and not path.is_symlink())):
+                remove_uninstall_directory(item, journal, mounts=uninstall_mounts())
+            elif uninstall_resource_info(item, uninstall_mounts()) is not None:
+                path.unlink()
         journal["phase"] = "account"
         save_journal(UNINSTALL_JOURNAL, journal)
     if plan["removeAccount"] is not None:

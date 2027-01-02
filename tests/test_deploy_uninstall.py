@@ -208,6 +208,7 @@ def inventory_host(tmp_path, monkeypatch):
 
 def test_resume_preserves_in_place_configuration_changes(tmp_path, monkeypatch):
     inventory_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(deploy, "require_install_uninstall_workspaces", lambda *a: None)
     deploy.CONFIG.write_text("synthetic original")
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
@@ -270,7 +271,7 @@ def test_partial_install_can_be_uninstalled(tmp_path, monkeypatch, point):
     assert preview["preview"]["installWorkspaceCheck"]["release"] == str(release)
     args.confirm = preview["digest"]
     assert deploy.uninstall(args)["removed"]
-    assert checks == [(release, phase)]
+    assert checks == [(release, phase), (release, phase)]
     assert not state.exists() and not release.exists() and not deploy.CONFIG.exists()
 
 
@@ -348,6 +349,7 @@ def owned_server_host(tmp_path, monkeypatch):
 
 def test_owned_server_release_requires_opt_in_and_is_removed(tmp_path, monkeypatch):
     settings, release, args = owned_server_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(deploy, "require_install_uninstall_workspaces", lambda *a: None)
     default = inventory_args(args.state_dir)
     assert str(release) not in {r["path"] for r in deploy.uninstall_plan(default)["resources"]}
     monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "journal")
@@ -713,10 +715,10 @@ def test_database_workspace_check_after_services_stop(tmp_path, monkeypatch):
     deploy.CONFIG.write_text("synthetic configuration")
     monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "journal")
     monkeypatch.setattr(deploy, "stop_uninstall_units", lambda plan: None)
-    def reject(release, *, operation):
-        assert operation == "uninstall"
+    def reject(release, phase):
+        assert release == deploy.ROOT and phase == "installed"
         deploy.failed("shared-workspace-uninstall-requires-manual-coordination")
-    monkeypatch.setattr(deploy, "require_single_workspace", reject)
+    monkeypatch.setattr(deploy, "require_install_uninstall_workspaces", reject)
     args = SimpleNamespace(confirm=None, state_dir=str(state), delete_backups=False, remove_account=False)
     preview = deploy.uninstall(args)
     args.confirm = preview["digest"]
@@ -724,3 +726,96 @@ def test_database_workspace_check_after_services_stop(tmp_path, monkeypatch):
         deploy.uninstall(args)
     assert state.exists() and deploy.CONFIG.exists()
     assert deploy.UNINSTALL_JOURNAL.exists()
+
+
+@pytest.mark.parametrize("partial_install", [False, True])
+@pytest.mark.parametrize("interruption", ["phase", "resource", "finalizing"])
+def test_resume_rechecks_database_and_preserves_recovery_files(tmp_path, monkeypatch, partial_install, interruption):
+    settings = inventory_host(tmp_path, monkeypatch)
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    settings["state"] = str(state)
+    deploy.CONFIG.write_text("synthetic configuration")
+    release = deploy.RELEASES / "orcheo-release-abcdef0"
+    release.mkdir(parents=True)
+    revision = "abcdef0" + "0" * 33
+    (release / ".orcheo-deploy-revision").write_text(revision)
+    deploy.ROOT.symlink_to(release)
+    monkeypatch.setattr(deploy, "protected_release", lambda path: path == release)
+    if partial_install:
+        monkeypatch.setattr(deploy, "install_journal", lambda: {
+            "state": str(state), "release": str(release), "revision": revision, "phase": "initializing"})
+    monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "journal")
+    events = []
+    monkeypatch.setattr(deploy, "stop_uninstall_units", lambda plan: events.append("stop"))
+    monkeypatch.setattr(deploy, "systemctl", lambda *a: None)
+    ids = ["default"]
+    monkeypatch.setattr(deploy, "service_command", lambda command, **kw: command)
+    def query(step, command):
+        assert "SET TRANSACTION READ ONLY" in command[-1]
+        events.append("query")
+        import json
+        return json.dumps(ids).encode()
+    monkeypatch.setattr(deploy, "run", query)
+    save = deploy.save_journal
+    remove = deploy.remove_uninstall_directory
+    def interrupt_save(path, journal):
+        save(path, journal)
+        if (interruption == "phase" and journal["phase"] == "removing") or (
+                interruption == "finalizing" and journal["phase"] == "finalizing"):
+            raise RuntimeError("interrupted")
+    def interrupt_remove(item, journal, mounts):
+        remove(item, journal, mounts)
+        if interruption == "resource" and item["kind"] == "state":
+            raise RuntimeError("interrupted")
+    monkeypatch.setattr(deploy, "save_journal", interrupt_save)
+    monkeypatch.setattr(deploy, "remove_uninstall_directory", interrupt_remove)
+    args = SimpleNamespace(confirm=None, state_dir=str(state), delete_backups=False, remove_account=False)
+    args.confirm = deploy.uninstall(args)["digest"]
+    with pytest.raises(RuntimeError):
+        deploy.uninstall(args)
+    assert deploy.CONFIG.exists() and release.exists() and deploy.ROOT.exists()
+    monkeypatch.setattr(deploy, "save_journal", save)
+    monkeypatch.setattr(deploy, "remove_uninstall_directory", remove)
+    ids.append("other")
+    events.clear()
+    with pytest.raises(Diagnostic) as exc:
+        deploy.uninstall(args)
+    assert exc.value.data["step"] == "shared-workspace-uninstall-requires-manual-coordination"
+    assert events == ["stop", "query"]
+    assert deploy.CONFIG.exists() and release.exists() and deploy.ROOT.exists()
+
+
+def test_finalization_after_config_unlink_only_removes_nonstate_resources(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    settings = inventory_host(tmp_path, monkeypatch)
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    settings["state"] = str(state)
+    deploy.CONFIG.write_text("synthetic configuration")
+    release = deploy.RELEASES / "orcheo-release-abcdef0"
+    release.mkdir(parents=True)
+    (release / ".orcheo-deploy-revision").write_text("abcdef0" + "0" * 33)
+    deploy.ROOT.symlink_to(release)
+    monkeypatch.setattr(deploy, "protected_release", lambda path: path == release)
+    monkeypatch.setattr(deploy, "UNINSTALL_JOURNAL", tmp_path / "journal")
+    monkeypatch.setattr(deploy, "stop_uninstall_units", lambda plan: None)
+    monkeypatch.setattr(deploy, "systemctl", lambda *a: None)
+    checks = []
+    monkeypatch.setattr(deploy, "require_install_uninstall_workspaces", lambda *a: checks.append(a))
+    unlink = Path.unlink
+    def interrupt(path, *args, **kwargs):
+        unlink(path, *args, **kwargs)
+        if path == deploy.CONFIG:
+            raise RuntimeError("interrupted")
+    monkeypatch.setattr(Path, "unlink", interrupt)
+    args = SimpleNamespace(confirm=None, state_dir=str(state), delete_backups=False, remove_account=False)
+    args.confirm = deploy.uninstall(args)["digest"]
+    with pytest.raises(RuntimeError):
+        deploy.uninstall(args)
+    assert not state.exists() and not deploy.CONFIG.exists() and release.exists()
+    monkeypatch.setattr(Path, "unlink", unlink)
+    checks.clear()
+    assert deploy.uninstall(args)["removed"]
+    assert not checks and not release.exists()

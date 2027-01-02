@@ -411,7 +411,12 @@ The command stops and disables the API, worker and Beat before removing files.
 If interrupted, preview again and repeat with `--confirm "$DIGEST"` using the
 returned digest to continue the
 recorded removal. The helper stops and disables services again on resume and
-checks that they are stopped. Before stopping, it rechecks the effective systemd
+checks that they are stopped. The database workspace check repeats after each
+stop. Configuration and executable releases remain available until state removal
+finishes. Finalization checks again while configuration is available, then
+removes it before executable releases. If interrupted after configuration is
+removed, only non-state resources remain and the helper verifies units are
+stopped. Before stopping, it rechecks the effective systemd
 units and rejects changed drop-ins, instance overrides or pending reloads. If a
 template is missing but its instance is running, inspect and resolve it manually
 before resuming. Directory removal first renames each verified tree to a

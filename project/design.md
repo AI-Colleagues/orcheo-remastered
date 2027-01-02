@@ -1663,6 +1663,17 @@ The installer prompts for the browser-facing public origin unless
 it to the selected environment file. Both use the API's origin validation
 and allow HTTP only on loopback.
 The installer initializes the workspace and installs the systemd units.
+Before staging a release, a new installation checks Bubblewrap as the service
+account. A failed check reports the host policy issue for the operator to fix.
+New installations create a protected empty JSON profile registry and set
+`ORCHEO_PROFILES` in the service environment. Existing registries are preserved.
+The installed helper snapshot includes its standard library modules. A trusted
+bootstrap can refresh that snapshot during installation or upgrade, retaining
+the previous snapshot for recovery.
+Successful installation and upgrade ensure a root-managed
+`/usr/local/bin/orcheo` symlink points through `/opt/orcheo` to the active
+virtual environment. The helper checks the destination directory and refuses
+to replace a custom command before deployment.
 Before creating configuration or state it checks database connectivity,
 the absence of an existing workspace schema. It
 records a protected journal before publishing the configuration atomically.
@@ -3483,9 +3494,16 @@ environment names, build artifacts, requested sandbox mounts and network
 access, and optional offline verification paths. The operator reviews the
 definition before registration. Network access requires an explicit grant.
 A source directory may declare its server and installation argument arrays.
-After host authorization and explicit operator approval, a missing executable
-can be installed in that directory with a restricted environment. Installation
-runs with the operator's host permissions. Existing executables are reused.
+For production, the host CLI copies the checkout to
+`/opt/orcheo-servers/NAME` before installation and registration. It excludes
+Git metadata, virtual environments, caches and environment files, and rejects
+source symlinks. The installed files are owned by root with access for the
+`orcheo` group. Existing managed destinations are never overwritten.
+Development uses the original checkout. After host authorization and explicit
+operator approval, a missing executable can be installed with a restricted
+environment and the operator's permissions. Unused copies are removed after
+preview or failure before profile creation. Copies are retained once profile
+creation begins for recovery.
 The profile registry is generated on the host. Workspace administrators
 bind secret IDs after registration, and execution requires all required
 bindings. Without a reviewed offline fixture, registration verifies schemas
@@ -3875,6 +3893,7 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | `INVALID_WORKSPACE_SECRET` | Supply a valid name and nonempty value. |
 | `WORKSPACE_SECRET_NAME_IN_USE` | Choose a different workspace secret name. |
 | `WORKSPACE_SECRET_UNAVAILABLE` | The secret is absent, revoked or unusable in this workspace. |
+| `WORKSPACE_SECRET_UNBOUND` | A local connection has no binding for a required secret. Bind it before execution. |
 | `WORKSPACE_SECRET_MIGRATION_REQUIRED` | Replace the legacy credential reference with a workspace secret ID. |
 | `LOCAL_CREDENTIAL_EXPOSED` | A local server returned credential material. Its response was withheld. |
 

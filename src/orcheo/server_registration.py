@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import fcntl
+import grp
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,9 +20,12 @@ from jsonschema import Draft202012Validator
 
 from . import bundled, server_definition
 from .core import Diagnostic, parse_json
+from .deploy import UV as MANAGED_UV
 from .mcp import StdioSession, build_digest, fingerprint, launch, verify_production_tools
 from .profile_store import read_profiles
 from .schemas import first_error
+
+MANAGED_SERVERS = Path("/opt/orcheo-servers")
 
 
 def fail(reason, **details):
@@ -60,6 +65,64 @@ def trust_definition(args, definition_path):
     args.trust_definition = True
 
 
+def stage_managed_source(args, root):
+    """Copy a production checkout to its final location before creating its venv."""
+    if os.geteuid() != 0:
+        fail("Production source registration requires root access to /opt/orcheo-servers")
+    try:
+        group = grp.getgrnam("orcheo").gr_gid
+        for parent in (MANAGED_SERVERS.parent, *MANAGED_SERVERS.parent.parents):
+            info = parent.stat()
+            if parent.resolve() != parent or info.st_uid != 0 or info.st_mode & 0o022:
+                fail("The managed server directory must be controlled by root")
+        if not MANAGED_SERVERS.exists() and not MANAGED_SERVERS.is_symlink():
+            MANAGED_SERVERS.mkdir(mode=0o755)
+            MANAGED_SERVERS.chmod(0o755)
+        info = MANAGED_SERVERS.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            fail("The managed server directory must be controlled by root")
+        destination = MANAGED_SERVERS / args.name
+        if root == destination or root in destination.parents:
+            fail("The source checkout cannot contain the managed destination")
+        if destination.exists() or destination.is_symlink():
+            fail("The managed server directory already exists; register its executable or choose another name",
+                 path=str(destination))
+        destination.mkdir(mode=0o750)
+        args._managed_directory = destination
+        shutil.copytree(root, destination, dirs_exist_ok=True, symlinks=True,
+                        ignore=shutil.ignore_patterns(
+                            ".git", ".venv", ".env", ".env.*", "__pycache__", "*.pyc",
+                            ".pytest_cache", ".ruff_cache", ".mypy_cache",
+                        ))
+        # Source links could point outside the checkout or change the reviewed files.
+        for directory, dirs, files in os.walk(destination, followlinks=False):
+            if any((Path(directory) / name).is_symlink() for name in dirs + files):
+                fail("Managed source checkouts cannot contain symbolic links")
+        args._managed_group = group
+        return destination
+    except (OSError, KeyError):
+        fail("Cannot stage the managed server checkout")
+
+
+def seal_managed_source(root, group):
+    """Allow the service account to read and execute the installed release."""
+    try:
+        for directory, dirs, files in os.walk(root, followlinks=False):
+            for path in [Path(directory), *(Path(directory) / name for name in dirs + files)]:
+                info = path.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    os.chown(path, 0, group, follow_symlinks=False)
+                    continue
+                if not stat.S_ISDIR(info.st_mode) and (
+                    not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                ):
+                    fail("The managed installation contains an unsupported file")
+                os.chown(path, 0, group)
+                path.chmod(0o750 if stat.S_ISDIR(info.st_mode) or info.st_mode & 0o111 else 0o640)
+    except OSError:
+        fail("Cannot protect the managed server installation")
+
+
 def prepare_source(args):
     """Resolve a source directory and install its declared executable when absent."""
     command = args.server_command
@@ -68,6 +131,8 @@ def prepare_source(args):
             fail("--install requires a source directory after --")
         return
     root = Path(command[0]).resolve()
+    if not args.development:
+        root = stage_managed_source(args, root)
     definition_path = root / "orcheo-server.toml"
     if not definition_path.is_file():
         fail("The source directory needs an orcheo-server.toml")
@@ -81,6 +146,9 @@ def prepare_source(args):
         if not install:
             fail("The server is not installed and the definition has no install.command")
         executable = shutil.which(install[0])
+        if (not executable and install[0] == "uv" and MANAGED_UV.is_file()
+                and os.access(MANAGED_UV, os.X_OK)):
+            executable = str(MANAGED_UV)
         if not executable:
             fail("The installation executable was not found", executable=install[0])
         sys.stderr.write(
@@ -94,6 +162,9 @@ def prepare_source(args):
         env = {key: os.environ[key] for key in
                ("PATH", "HOME", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR", "UV_CACHE_DIR")
                if key in os.environ}
+        if getattr(args, "_managed_directory", None):
+            env.update(UV_LINK_MODE="copy", UV_PYTHON_PREFERENCE="only-system",
+                       UV_PYTHON_DOWNLOADS="never")
         try:
             result = subprocess.run([os.path.abspath(executable), *install[1:]], cwd=root, env=env,
                                     stdout=sys.stderr, stderr=sys.stderr, timeout=900)
@@ -101,6 +172,8 @@ def prepare_source(args):
             fail("Server installation could not complete")
         if result.returncode or not shutil.which(server[0]):
             fail("Installation failed or did not produce the declared server executable")
+    if getattr(args, "_managed_directory", None):
+        seal_managed_source(root, args._managed_group)
     args.server_command = [*server, *command[1:]]
     args.source_definition = definition_path
 
@@ -598,6 +671,19 @@ def remove_server(args):
 
 
 def add_server(args, api):
+    """Clean up an unused managed checkout after preview or an early failure."""
+    try:
+        return register_server(args, api)
+    finally:
+        directory = getattr(args, "_managed_directory", None)
+        if directory and not getattr(args, "_keep_managed_directory", False):
+            try:
+                shutil.rmtree(directory)
+            except OSError:
+                sys.stderr.write(f"Could not remove unused managed checkout {directory}\n")
+
+
+def register_server(args, api):
     if not re.fullmatch(r"[a-z][a-z0-9_-]*", args.name) or bundled.reserved(args.name) or args.name == "github":
         fail("Choose an unused package name")
     configured = os.environ.get("ORCHEO_PROFILES")
@@ -688,6 +774,8 @@ def add_server(args, api):
         (recovery / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         (recovery / "connections.json").write_text(json.dumps({"connections": [connection]}, indent=2) + "\n")
         stage = "profile"
+        # A profile may refer to this directory even if a later step fails.
+        args._keep_managed_directory = True
         save_profile(path, args.name, profile)
         stage = "pause"
         if not status["paused"]:

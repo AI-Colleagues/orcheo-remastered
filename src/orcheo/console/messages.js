@@ -27,6 +27,7 @@ const MESSAGES = {
   INVALID_GRANT_TOKEN: ["The token is invalid", "Use a random token of 32 to 1024 characters without spaces."],
   LOCAL_CREDENTIAL_EXPOSED: ["Credential in server response", "The response was withheld. Ask an administrator to inspect the server."],
   WORKSPACE_SECRET_UNAVAILABLE: ["Workspace secret unavailable", "Check the connection's workspace secret and its status."],
+  WORKSPACE_SECRET_UNBOUND: ["Workspace secret not bound", "Bind the required workspace secret on the Connections page."],
   WORKSPACE_SECRET_MIGRATION_REQUIRED: ["Secret migration required", "An administrator must bind a workspace secret to this connection."],
   INVALID_WORKSPACE_SECRET: ["Invalid secret", "Provide a valid name and a nonempty secret value."],
   WORKSPACE_SECRET_NAME_IN_USE: ["Secret name in use", "Choose another name."],

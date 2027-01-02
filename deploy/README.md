@@ -180,6 +180,10 @@ sections cover custom units and multiple workspaces.
 
 The installer creates the state directory on the system disk by default.
 Provision the trusted bootstrap before installing or adopting an installation.
+It also creates `/etc/orcheo/profiles.json` and sets `ORCHEO_PROFILES` in the
+service environment for local servers. Existing installations retain their
+configured registry. The managed `uv` executable is at
+`/opt/orcheo-tools/uv/bin/uv`.
 
 Before starting, confirm:
 
@@ -192,6 +196,26 @@ Before starting, confirm:
 - You can reach the host over SSH for first login, or have a TLS proxy and
   matching public URL ready. Arrange privileged access to the generated operator
   token through your approved secret management process.
+
+### Ubuntu sandbox prerequisites
+
+The installer checks Bubblewrap as the `orcheo` account after installing
+packages and before staging the release. If it reports `sandbox-preflight`,
+check the host's user namespace and AppArmor policy. Ubuntu 24.04 can require
+an AppArmor profile for `/usr/bin/bwrap`. The `apparmor-profiles` package
+provides `bwrap-userns-restrict` under `/usr/share/apparmor/extra-profiles`.
+Review the profile and any existing local policy before installing it. It applies
+to all uses of `/usr/bin/bwrap` on the host. On a host where that policy is
+appropriate and no local profile is already installed, run
+
+```sh
+sudo apt-get install -y apparmor-profiles
+sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+```
+
+Retry the installer after correcting the host policy. The installer does not
+change AppArmor settings or disable the host's namespace restrictions.
 
 ### Provision the trusted bootstrap
 
@@ -330,7 +354,21 @@ After installation, use these commands from any directory.
 sudo orcheo-deploy status
 sudo orcheo-deploy doctor
 sudo orcheo-deploy upgrade
+command -v orcheo
+orcheo --help
 ```
+
+The installer and upgraded helper create `/usr/local/bin/orcheo` as a symlink
+to `/opt/orcheo/.venv/bin/orcheo`. It follows the active release on upgrades.
+Ubuntu normally includes `/usr/local/bin` in the user's PATH. If your shell
+does not, add that directory to your shell's PATH or use the absolute command
+path. Commands needing workspace configuration still require the appropriate
+service environment and permissions.
+
+If `/usr/local/bin/orcheo` already belongs to a different installation, the
+helper stops with `custom-cli-entry` before deployment. Review and move the
+existing entry if it is safe to do so, then retry. The helper never overwrites it.
+Existing installations receive the link when the updated trusted helper runs.
 
 The upgrade fetches `origin/main` from the saved checkout as the deployment
 user. It stages the release and Chromium, verifies a PostgreSQL backup under
@@ -850,17 +888,48 @@ token in `ORCHEO_TOKEN`. The operator needs write access to the existing
 orcheo servers add myserver -- /opt/myserver/bin/server
 ```
 
-For a source checkout, pass the directory after `--` instead. Its
-`orcheo-server.toml` must declare a server command and may declare an
-installation command. If the executable is missing, Orcheo asks before
-running the installation on the host. For approved unattended installs, use
+For a managed installation, the CLI is at `/usr/local/bin/orcheo`, linked to
+`/opt/orcheo/.venv/bin/orcheo`. A root shell can load the protected
+environment and run registration with the configured profile file
+
+```bash
+sudo -i
+set -a
+. /etc/orcheo/default.env
+set +a
+/opt/orcheo/.venv/bin/orcheo servers add myserver -- /opt/myserver/bin/server
+```
+
+Exit the root shell after registration. New installations create the empty
+profile registry automatically. For an older installation without a registry,
+create a root-owned file readable by `orcheo`, set `ORCHEO_PROFILES` in the
+service environment and restart the API, worker and Beat after pausing and
+draining the workspace. Preserve any existing profiles.
+
+For a production source checkout, pass the directory after `--` instead.
+Run as root with the workspace environment loaded. The command copies the
+checkout to `/opt/orcheo-servers/NAME`, installs the server there and registers
+the copy. Its `orcheo-server.toml` must declare a server command and may
+declare an installation command. The copy excludes Git metadata, virtual
+environments, caches and `.env` files. Source symlinks are rejected. Installed
+files are owned by root and readable by the `orcheo` group.
+
+If the executable is missing, Orcheo asks before running the installation on
+the host. For approved unattended installs, use
 `--trust-definition --install`. Installation can download dependencies and
 run package build code with the operator's permissions. It receives a
 restricted environment without Orcheo tokens. Existing executables are reused.
+For `uv` installations, the CLI also looks at `/opt/orcheo-tools/uv/bin/uv`
+when `uv` is absent from `PATH`.
 
 ```sh
-orcheo servers add myserver --network -- /absolute/path/to/source
+orcheo servers add myserver --network -- /home/ubuntu/myserver
 ```
+
+An existing managed directory is never overwritten. Register its executable
+directly if it is the intended release, or choose another name for a new
+release. A preview or failure before profile creation removes the unused copy.
+Once profile creation begins, the directory is retained for recovery.
 
 A source definition can include
 
@@ -873,7 +942,8 @@ command = ["uv", "sync", "--locked", "--python", "3.12"]
 ```
 
 These tables go alongside the version and other settings shown below. The
-installation runs in the source directory. Use a trusted checkout and review
+installation runs in the managed copy, or in the original checkout for
+development. Use a trusted checkout and review
 the command before approving it. The `--network` flag controls server
 execution access, and installation may independently need network access.
 

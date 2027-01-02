@@ -182,6 +182,7 @@ under test."""
 HINTS = {
     "WORKSPACE_UNAVAILABLE": "Ask an administrator to check the API service and database, then retry.",
     "WORKSPACE_SECRET_UNAVAILABLE": "Ask an administrator to check the workspace secret binding.",
+    "WORKSPACE_SECRET_UNBOUND": "Ask an administrator to bind the required workspace secret on the Connections page.",
     "WORKSPACE_SECRET_MIGRATION_REQUIRED": "An administrator must migrate the local connection to a workspace secret.",
 
     "WORKFLOW_NOT_FOUND": "Use list_workflows to find the workflow in this workspace.",

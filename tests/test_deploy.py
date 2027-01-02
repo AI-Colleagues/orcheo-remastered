@@ -642,6 +642,8 @@ def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_pat
     monkeypatch.setattr(deploy, "wait_for_api", lambda: None)
     monkeypatch.setattr(deploy.os, "chown", lambda *a: None)
     monkeypatch.setattr(pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=1, pw_gid=1))
+    monkeypatch.setattr(deploy, "sandbox_preflight", lambda _: None)
+    monkeypatch.setattr(deploy, "initialize_profiles", lambda *args: None)
     monkeypatch.setattr(deploy.sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr("builtins.input", lambda: "postgresql://user@db.example/db")
     monkeypatch.setattr(deploy.getpass, "getpass", lambda _: "synthetic-password")

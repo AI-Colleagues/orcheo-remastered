@@ -1644,6 +1644,13 @@ the remaining checks still run without exposing the URL or credentials.
 
 ### Ubuntu deployment commands
 
+Installation records a unique ownership intent before creating the service account
+or an exclusive profile registry. The account comment and registry marker allow
+recovery to recognize creations interrupted before the ownership record is saved.
+Existing and migrated registries remain shared. Uninstall journals a verified
+directory's rename to a sibling before recursive deletion. Resume checks the
+sibling's identity and mount status before continuing a partial deletion.
+
 `orcheo-deploy uninstall` inventories the managed default installation without
 reading workspace environment files or connecting to PostgreSQL. It previews
 the exact paths and returns a digest. `--confirm DIGEST` recomputes the inventory

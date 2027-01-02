@@ -325,3 +325,64 @@ def test_migrated_profile_remains_shared_even_if_legacy_is_removed(tmp_path, mon
                                 "ctimeNs": info.st_ctime_ns}
     paths = {item["path"] for item in deploy.uninstall_plan(inventory_args())["resources"]}
     assert str(deploy.PROFILES) not in paths
+
+
+def test_resume_partially_deleted_directory(tmp_path, monkeypatch):
+    resource, _ = setup_removal(tmp_path, monkeypatch)
+    (resource / "second").write_text("synthetic")
+    remove = deploy.shutil.rmtree
+
+    def interrupt(path):
+        (path / "data").unlink()
+        raise RuntimeError("interrupted during rmtree")
+
+    monkeypatch.setattr(deploy.shutil, "rmtree", interrupt)
+    with pytest.raises(RuntimeError):
+        confirm_removal()
+    assert not resource.exists()
+    assert deploy.UNINSTALL_JOURNAL.exists()
+    monkeypatch.setattr(deploy.shutil, "rmtree", remove)
+    assert confirm_removal()["removed"]
+    assert not list(tmp_path.glob(".orcheo-uninstall-*"))
+
+
+def test_resume_profile_creation_uses_durable_intent(tmp_path, monkeypatch):
+    import os
+
+    inventory_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(os, "fchown", lambda *args: None)
+    monkeypatch.setattr(deploy, "PROFILES", tmp_path / "profiles.toml")
+    marker = "orcheo-install-synthetic"
+    owned = deploy.initialize_profiles(os.getgid(), marker)
+    assert owned["exclusive"]
+    assert deploy.initialize_profiles(os.getgid(), marker) == owned
+    assert deploy.initialize_profiles(os.getgid(), "different-intent") is None
+
+
+def test_resume_account_creation_uses_durable_intent(monkeypatch):
+    import pwd
+
+    accounts = {}
+    marker = "orcheo-install-synthetic"
+    journal = {"accountIntent": marker, "accountOwned": False}
+
+    def lookup(name):
+        if name not in accounts:
+            raise KeyError(name)
+        return accounts[name]
+
+    def create_account(label, command):
+        assert command[command.index("--comment") + 1] == marker
+        accounts["orcheo"] = SimpleNamespace(pw_gecos=marker)
+        raise RuntimeError("interrupted after useradd")
+
+    monkeypatch.setattr(pwd, "getpwnam", lookup)
+    monkeypatch.setattr(deploy, "run", create_account)
+    with pytest.raises(RuntimeError):
+        deploy.install_service_account(journal)
+    assert not journal["accountOwned"]
+    deploy.install_service_account(journal)
+    assert journal["accountOwned"]
+    accounts["orcheo"] = SimpleNamespace(pw_gecos="unrelated")
+    with pytest.raises(Diagnostic, match="DEPLOY_FAILED"):
+        deploy.install_service_account(journal)

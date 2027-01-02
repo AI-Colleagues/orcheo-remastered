@@ -386,7 +386,9 @@ The command stops and disables the API, worker and Beat before removing files.
 If interrupted, preview again and repeat with `--confirm "$DIGEST"` using the
 returned digest to continue the
 recorded removal. The helper stops and disables services again on resume and
-checks that they are stopped. It preserves the legacy checkout when removing
+checks that they are stopped. Directory removal first renames each verified tree to a
+journaled temporary sibling. An interrupted deletion resumes from that sibling.
+Do not move or modify it during recovery. It preserves the legacy checkout when removing
 its supported helper link. Migrated profile registries and older registries
 without explicit exclusive ownership are preserved. If the installed helper has already been removed, use the
 trusted bootstrap:

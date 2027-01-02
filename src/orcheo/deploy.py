@@ -252,7 +252,7 @@ def prerequisites(installing):
         systemctl("enable", "--now", "redis-server")
 
 
-def service_account():
+def service_account(marker=None):
     import pwd
 
     try:
@@ -260,9 +260,20 @@ def service_account():
     except KeyError:
         run("create service account", [
             "useradd", "--system", "--user-group", "--create-home", "--home-dir",
-            "/var/lib/orcheo", "--shell", "/usr/sbin/nologin", "orcheo",
+            "/var/lib/orcheo", "--shell", "/usr/sbin/nologin", *(["--comment", marker] if marker else []), "orcheo",
         ])
         return pwd.getpwnam("orcheo")
+
+
+def install_service_account(journal):
+    """Recognize only the account created with the durable installation intent."""
+    intent = journal.get("accountIntent")
+    account = service_account(intent) if intent else service_account()
+    if intent:
+        if account.pw_gecos != intent:
+            failed("custom-service-account")
+        journal["accountOwned"] = True
+    return account
 
 
 def sandbox_preflight(user):
@@ -570,7 +581,7 @@ def write_config(values, group):
         os.unlink(name)
 
 
-def initialize_profiles(group):
+def initialize_profiles(group, marker=None):
     """Create the host registry without replacing an existing file."""
     PROFILES.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
     if not root_controlled_directory(PROFILES.parent):
@@ -585,6 +596,13 @@ def initialize_profiles(group):
             read_profiles(PROFILES)
         except Diagnostic:
             failed("invalid-profile-registry")
+        if marker:
+            # Only a registry bearing this installation's durable intent is exclusive.
+            with PROFILES.open() as file:
+                owned = file.readline() == "# " + marker + "\n"
+            if owned:
+                return {"device": info.st_dev, "inode": info.st_ino,
+                        "ctimeNs": info.st_ctime_ns, "exclusive": True}
         return None  # Existing registries may be shared.
     contents = "[profiles]\n"
     legacy = PROFILES.with_suffix(".json")
@@ -599,6 +617,8 @@ def initialize_profiles(group):
             contents = profiles_toml(read_profiles(legacy))
         except Diagnostic:
             failed("invalid-profile-registry")
+    if marker and not migrated:
+        contents = "# " + marker + "\n" + contents
     fd, name = tempfile.mkstemp(dir=PROFILES.parent)
     try:
         with os.fdopen(fd, "w") as file:
@@ -964,6 +984,24 @@ def uninstall_plan(args):
         settings.setdefault("state", pending_install["state"])
         settings.setdefault("accountOwned", pending_install.get("accountOwned", False))
         settings.setdefault("profileOwned", pending_install.get("profileOwned"))
+        # Recover creation interrupted between the OS operation and journal update.
+        if pending_install.get("accountIntent") and not settings.get("accountOwned"):
+            try:
+                account = pwd.getpwnam("orcheo")
+            except KeyError:
+                pass
+            else:
+                if account.pw_gecos == pending_install["accountIntent"]:
+                    settings["accountOwned"] = True
+        if pending_install.get("profileIntent") and not settings.get("profileOwned"):
+            if PROFILES.exists() and not PROFILES.is_symlink():
+                info = PROFILES.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022:
+                    with PROFILES.open() as file:
+                        if file.readline() == "# " + pending_install["profileIntent"] + "\n":
+                            settings["profileOwned"] = {
+                                "device": info.st_dev, "inode": info.st_ino,
+                                "ctimeNs": info.st_ctime_ns, "exclusive": True}
     if any(p.name != "default.env" for p in CONFIG.parent.glob("*.env")):
         failed("multiple-workspaces-require-manual-uninstall")
     check_units()
@@ -1188,6 +1226,58 @@ def uninstall_resource_info(item, mounts):
     return info
 
 
+def remove_uninstall_directory(item, journal, mounts):
+    """Rename a verified tree before deletion so a partial rmtree can resume."""
+    path = Path(item["path"])
+    pending = journal.get("deletion")
+    if pending is None:
+        if uninstall_resource_info(item, mounts) is None:
+            return
+        tomb = path.with_name(".orcheo-uninstall-" + secrets.token_hex(16))
+        pending = {"path": str(path), "tomb": str(tomb), "phase": "renaming"}
+        journal["deletion"] = pending
+        save_journal(UNINSTALL_JOURNAL, journal)
+    if pending["path"] != str(path):
+        failed("unsafe-uninstall-journal")
+    tomb = Path(pending["tomb"])
+    if tomb.parent != path.parent or not re.fullmatch(r"\.orcheo-uninstall-[0-9a-f]{32}", tomb.name):
+        failed("unsafe-uninstall-journal")
+    if pending["phase"] == "renaming":
+        if not tomb.exists() and not tomb.is_symlink():
+            if uninstall_resource_info(item, mounts) is None:
+                failed("uninstall-resource-changed", path=str(path))
+            path.rename(tomb)
+            sync_directory(path.parent)
+        elif path.exists() or path.is_symlink():
+            failed("uninstall-resource-changed", path=str(path))
+        info = tomb.lstat()
+        if ((info.st_dev, info.st_ino) != (item["device"], item["inode"])
+                or not stat.S_ISDIR(info.st_mode)
+                or ("directoryMode" in item and (info.st_mode != item["directoryMode"]
+                    or info.st_uid != item["directoryOwner"]))
+                or ("treeDigest" in item and uninstall_tree_digest(tomb) != item["treeDigest"])):
+            failed("uninstall-resource-changed", path=str(tomb))
+        pending["phase"] = "deleting"
+        save_journal(UNINSTALL_JOURNAL, journal)
+    if pending["phase"] != "deleting":
+        failed("unsafe-uninstall-journal")
+    if path.exists() or path.is_symlink():
+        failed("uninstall-resource-changed", path=str(path))
+    if tomb.exists() or tomb.is_symlink():
+        info = tomb.lstat()
+        if ((info.st_dev, info.st_ino) != (item["device"], item["inode"])
+                or not stat.S_ISDIR(info.st_mode)
+                or ("directoryMode" in item and (info.st_mode != item["directoryMode"]
+                    or info.st_uid != item["directoryOwner"]))):
+            failed("uninstall-resource-changed", path=str(tomb))
+        if any(m == tomb or tomb in m.parents for m in mounts):
+            failed("mounted-resource-requires-manual-removal", path=str(tomb))
+        shutil.rmtree(tomb)
+        sync_directory(tomb.parent)
+    del journal["deletion"]
+    save_journal(UNINSTALL_JOURNAL, journal)
+
+
 def uninstall(args):
     """Stop services before removing the confirmed inventory; resume from a root-only journal."""
     journal = None
@@ -1218,7 +1308,8 @@ def uninstall(args):
         # Check unit files before asking systemd to stop them, as a changed
         # unit could have different stop commands.
         for item in plan["resources"]:
-            uninstall_resource_info(item, mounts)
+            if journal.get("deletion", {}).get("path") != item["path"]:
+                uninstall_resource_info(item, mounts)
     if journal["phase"] == "stopping":
         stop_uninstall_units(plan)
         journal["phase"] = "removing"
@@ -1228,6 +1319,10 @@ def uninstall(args):
     if journal["phase"] == "removing":
         for item in plan["resources"]:
             path = Path(item["path"])
+            if (journal.get("deletion", {}).get("path") == str(path)
+                    or (path.is_dir() and not path.is_symlink())) and item["kind"] != "empty directory":
+                remove_uninstall_directory(item, journal, mounts)
+                continue
             info = uninstall_resource_info(item, mounts)
             if info is None:
                 continue
@@ -1614,15 +1709,6 @@ def execute_locked(args):
             values["ORCHEO_BOOTSTRAP_EMAIL"] = prompt_admin_email()
     if (installing and not journal) or not uv_binary() or not (PG_BIN / "pg_dump").exists():
         prerequisites(installing and not journal)
-    if installing:
-        import pwd
-        try:
-            pwd.getpwnam("orcheo")
-            account_created = False
-        except KeyError:
-            account_created = True
-        account = service_account()
-        sandbox_preflight(account)
     if journal:
         revision = journal["revision"]
         release = Path(journal["release"])
@@ -1646,20 +1732,29 @@ def execute_locked(args):
         record_installation(source, user)
         return {"release": revision, "changed": False}
     if installing:
-        if not CONFIG.exists():
-            if not values:
-                failed("installation-configuration-required")
+        import pwd
+        if not CONFIG.exists() and not values:
+            failed("installation-configuration-required")
+        if not journal:
             database_preflight(release, values)
-            profile_owned = initialize_profiles(account.pw_gid)
+            try:
+                pwd.getpwnam("orcheo")
+                account_intent = None
+            except KeyError:
+                account_intent = "orcheo-install-" + secrets.token_hex(16)
             journal = {
                 "phase": "prepared", "state": str(state), "source": str(source),
                 "release": str(release), "revision": revision, "deployUser": user.pw_name,
-                "accountOwned": account_created, "profileOwned": profile_owned,
+                "accountOwned": False, "profileOwned": None,
+                "accountIntent": account_intent, "profileIntent": "orcheo-install-" + secrets.token_hex(16),
             }
             save_install_journal(journal)
+        account = install_service_account(journal)
+        sandbox_preflight(account)
+        if not CONFIG.exists():
+            journal["profileOwned"] = initialize_profiles(account.pw_gid, journal.get("profileIntent"))
+            save_install_journal(journal)
             write_config(values, account.pw_gid)
-        elif not journal:
-            failed("installation-already-exists")
         if journal["phase"] == "prepared":
             state.mkdir(mode=0o700, exist_ok=True)
             os.chown(state, account.pw_uid, account.pw_gid)

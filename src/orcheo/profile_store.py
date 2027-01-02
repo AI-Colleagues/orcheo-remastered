@@ -123,6 +123,9 @@ def migrate_profiles(source, destination):
             raise Diagnostic("INVALID_CONFIG", hint="Choose a regular profile registry as the source.")
         raw = source.read_bytes()
         config = tomllib.loads(raw.decode()) if source.suffix == ".toml" else parse_json(raw)
+        # Match read_profiles: an empty or comment-only TOML registry is valid.
+        if source.suffix == ".toml" and not config:
+            config = {"profiles": {}}
         if not isinstance(config, dict) or not isinstance(config.get("profiles"), dict):
             raise Diagnostic("INVALID_CONFIG")
         if source.suffix == ".toml":

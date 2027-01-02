@@ -265,6 +265,29 @@ def test_migration_copies_toml_verbatim(tmp_path):
     assert destination.read_text() == original
 
 
+@pytest.mark.parametrize("original", [b"", b" \n# Empty registry\n"])
+def test_migration_copies_empty_toml_registry(tmp_path, original):
+    source, destination = tmp_path / "source.toml", tmp_path / "copy.toml"
+    source.write_bytes(original)
+    assert profile_store.read_profiles(source) == {}
+    profile_store.migrate_profiles(source, destination)
+    assert source.read_bytes() == destination.read_bytes() == original
+    assert profile_store.read_profiles(destination) == {}
+    assert destination.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("content", ["other = 1\n", "profiles = []\n", "[profiles\n"])
+def test_migration_rejects_invalid_toml_registry(tmp_path, content):
+    source, destination = tmp_path / "source.toml", tmp_path / "copy.toml"
+    source.write_text(content)
+    with pytest.raises(Diagnostic, match="INVALID_CONFIG"):
+        profile_store.read_profiles(source)
+    with pytest.raises(Diagnostic, match="INVALID_CONFIG"):
+        profile_store.migrate_profiles(source, destination)
+    assert source.read_text() == content
+    assert not destination.exists()
+
+
 @pytest.mark.parametrize("content", [
     '{"profiles":{"one":{"value":null}}}',
     '{"profiles":{},"profiles":{}}',

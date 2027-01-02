@@ -1663,6 +1663,17 @@ workspace's allowed files and directories, including on the journaled sibling.
 Missing entries are permitted after partial deletion. Unexpected entries block
 removal before further configuration or key deletion.
 
+The version 6 journal records each resource as completed only after deletion
+and a sync of its parent directory. On resume, every absent inventoried path
+must have a completion record or a verified, journaled rename sibling. A
+completed path that reappears also blocks removal. A rename intent can recover
+from an interruption after the rename when the sibling still has the recorded
+identity. A deleting intent without its sibling cannot establish that deletion
+finished, so it blocks further removal. The same applies to a file unlinked
+before its completion record was saved. These cases require manual
+reconciliation. Configuration and keys remain protected from subsequent removal
+when state completion is unverified.
+
 `orcheo-deploy uninstall` inventories the managed default installation without
 reading workspace environment files in the helper. It previews
 the exact paths and returns a digest. `--confirm DIGEST` recomputes the inventory
@@ -1712,8 +1723,8 @@ The service-account check compares the configured state path to the confirmed
 path and returns only a match result, never the environment. It applies to
 recorded and legacy installations and staged installs, including when a state
 directory has been renamed for deletion. The confirmed path is retained in
-the journal and checked again on resume before keys are removed. Version 5
-journals record this path; older journals require
+the journal and checked again on resume before keys are removed. Version 6
+journals record this path and resource completion; older journals require
 manual inspection.
 New installs record the state directory, whether the installer created the
 service account, and the identity of an exclusively created TOML profile registry.
@@ -1732,7 +1743,7 @@ entries reference selected releases. The operator must also attest that no
 other database or registry uses the selected releases. Unmarked releases and
 shared or ambiguous registries require manual inspection. Account and backup removal are separate
 opt-ins. Databases, roles, shared packages, source checkouts and unrecognized
-resources remain untouched. Version 5 removal journals are required for resume;
+resources remain untouched. Version 6 removal journals are required for resume;
 older journals require manual inspection.
 
 The deployment helper prepares a single default workspace on Ubuntu 24.04.

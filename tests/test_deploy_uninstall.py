@@ -1063,9 +1063,7 @@ def test_resume_rechecks_database_and_preserves_recovery_files(tmp_path, monkeyp
     assert deploy.CONFIG.exists() and release.exists() and deploy.ROOT.exists()
 
 
-def test_finalization_after_config_unlink_only_removes_nonstate_resources(tmp_path, monkeypatch):
-    from pathlib import Path
-
+def test_finalization_after_recorded_config_removal_only_removes_nonstate_resources(tmp_path, monkeypatch):
     settings = inventory_host(tmp_path, monkeypatch)
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
@@ -1081,18 +1079,187 @@ def test_finalization_after_config_unlink_only_removes_nonstate_resources(tmp_pa
     monkeypatch.setattr(deploy, "systemctl", lambda *a: None)
     checks = []
     monkeypatch.setattr(deploy, "require_install_uninstall_workspaces", lambda *a: checks.append(a))
-    unlink = Path.unlink
-    def interrupt(path, *args, **kwargs):
-        unlink(path, *args, **kwargs)
-        if path == deploy.CONFIG:
+    save = deploy.save_journal
+    def interrupt(path, journal):
+        save(path, journal)
+        if str(deploy.CONFIG) in journal.get("completed", []):
             raise RuntimeError("interrupted")
-    monkeypatch.setattr(Path, "unlink", interrupt)
+    monkeypatch.setattr(deploy, "save_journal", interrupt)
     args = SimpleNamespace(confirm=None, state_dir=str(state), delete_backups=False, remove_account=False)
     args.confirm = deploy.uninstall(args)["digest"]
     with pytest.raises(RuntimeError):
         deploy.uninstall(args)
     assert not state.exists() and not deploy.CONFIG.exists() and release.exists()
-    monkeypatch.setattr(Path, "unlink", unlink)
+    monkeypatch.setattr(deploy, "save_journal", save)
     checks.clear()
     assert deploy.uninstall(args)["removed"]
     assert not checks and not release.exists()
+
+
+def setup_state_evidence(tmp_path, monkeypatch):
+    state, _ = setup_removal(tmp_path, monkeypatch)
+    (state / "data").unlink()
+    (state / "default.json").write_text("synthetic state")
+    plan = deploy.uninstall_plan(None)
+    plan["resources"][0]["kind"] = "state"
+    for path in (deploy.CONFIG, tmp_path / "synthetic-keys"):
+        path.write_text("synthetic configuration")
+        info = path.stat()
+        plan["resources"].append({"path": str(path), "kind": "configuration", "device": info.st_dev,
+                                  "inode": info.st_ino, "ctimeNs": info.st_ctime_ns})
+    return state, tmp_path / "synthetic-keys"
+
+
+@pytest.mark.parametrize("point", ["stopping", "removing", "renaming", "deleting"])
+def test_missing_inventoried_state_or_tomb_blocks_removal(tmp_path, monkeypatch, point):
+    state, keys = setup_state_evidence(tmp_path, monkeypatch)
+    save = deploy.save_journal
+
+    def interrupt(path, journal):
+        save(path, journal)
+        if journal.get("deletion", {}).get("phase", journal["phase"]) == point:
+            raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(deploy, "save_journal", interrupt)
+    with pytest.raises(RuntimeError):
+        confirm_removal()
+    monkeypatch.setattr(deploy, "save_journal", save)
+    if point == "deleting":
+        source, = tmp_path.glob(".orcheo-uninstall-*")
+    else:
+        source = state
+    moved = tmp_path / "externally-moved"
+    source.rename(moved)
+    with pytest.raises(Diagnostic) as exc:
+        confirm_removal()
+    assert exc.value.data["step"] == "uninstall-removal-unverified"
+    assert moved.exists() and deploy.CONFIG.exists() and keys.exists()
+    assert deploy.UNINSTALL_JOURNAL.exists()
+
+
+def test_resume_after_state_rename_before_journal_update(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    state, keys = setup_state_evidence(tmp_path, monkeypatch)
+    rename = Path.rename
+
+    def interrupt(path, target):
+        result = rename(path, target)
+        if path == state:
+            raise RuntimeError("interrupted after rename")
+        return result
+
+    monkeypatch.setattr(Path, "rename", interrupt)
+    with pytest.raises(RuntimeError):
+        confirm_removal()
+    assert not state.exists() and list(tmp_path.glob(".orcheo-uninstall-*"))
+    assert deploy.CONFIG.exists() and keys.exists()
+    monkeypatch.setattr(Path, "rename", rename)
+    assert confirm_removal()["removed"]
+    assert not keys.exists() and not list(tmp_path.glob(".orcheo-uninstall-*"))
+
+
+def test_missing_sibling_after_unrecorded_rename_blocks_and_can_be_restored(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    state, keys = setup_state_evidence(tmp_path, monkeypatch)
+    rename = Path.rename
+
+    def interrupt(path, target):
+        result = rename(path, target)
+        if path == state:
+            raise RuntimeError("interrupted after rename")
+        return result
+
+    monkeypatch.setattr(Path, "rename", interrupt)
+    with pytest.raises(RuntimeError):
+        confirm_removal()
+    monkeypatch.setattr(Path, "rename", rename)
+    tomb, = tmp_path.glob(".orcheo-uninstall-*")
+    moved = tomb.rename(tmp_path / "externally-moved")
+    with pytest.raises(Diagnostic) as exc:
+        confirm_removal()
+    assert exc.value.data["step"] == "uninstall-removal-unverified"
+    assert moved.exists() and deploy.CONFIG.exists() and keys.exists()
+    moved.rename(tomb)
+    assert confirm_removal()["removed"]
+
+
+def test_state_deleted_without_completion_record_requires_reconciliation(tmp_path, monkeypatch):
+    state, keys = setup_state_evidence(tmp_path, monkeypatch)
+    rmtree = deploy.shutil.rmtree
+
+    def interrupt(path):
+        rmtree(path)
+        raise RuntimeError("interrupted after deletion")
+
+    monkeypatch.setattr(deploy.shutil, "rmtree", interrupt)
+    with pytest.raises(RuntimeError):
+        confirm_removal()
+    monkeypatch.setattr(deploy.shutil, "rmtree", rmtree)
+    assert not state.exists() and not list(tmp_path.glob(".orcheo-uninstall-*"))
+    with pytest.raises(Diagnostic) as exc:
+        confirm_removal()
+    assert exc.value.data["step"] == "uninstall-removal-unverified"
+    assert deploy.CONFIG.exists() and keys.exists()
+
+
+def test_resume_after_recorded_state_removal(tmp_path, monkeypatch):
+    state, keys = setup_state_evidence(tmp_path, monkeypatch)
+    save = deploy.save_journal
+
+    def interrupt(path, journal):
+        save(path, journal)
+        if str(state) in journal.get("completed", []):
+            raise RuntimeError("interrupted after completion record")
+
+    monkeypatch.setattr(deploy, "save_journal", interrupt)
+    with pytest.raises(RuntimeError):
+        confirm_removal()
+    assert not state.exists() and deploy.CONFIG.exists() and keys.exists()
+    monkeypatch.setattr(deploy, "save_journal", save)
+    assert confirm_removal()["removed"]
+    assert not deploy.CONFIG.exists() and not keys.exists()
+
+
+def test_reappearing_completed_state_blocks_key_removal(tmp_path, monkeypatch):
+    state, keys = setup_state_evidence(tmp_path, monkeypatch)
+    save = deploy.save_journal
+
+    def interrupt(path, journal):
+        save(path, journal)
+        if str(state) in journal.get("completed", []):
+            raise RuntimeError("interrupted after completion record")
+
+    monkeypatch.setattr(deploy, "save_journal", interrupt)
+    with pytest.raises(RuntimeError):
+        confirm_removal()
+    monkeypatch.setattr(deploy, "save_journal", save)
+    state.mkdir()
+    (state / "default.json").write_text("synthetic replacement")
+    with pytest.raises(Diagnostic) as exc:
+        confirm_removal()
+    assert exc.value.data["step"] == "uninstall-resource-changed"
+    assert state.exists() and deploy.CONFIG.exists() and keys.exists()
+
+
+def test_config_unlink_without_completion_record_requires_reconciliation(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    state, keys = setup_state_evidence(tmp_path, monkeypatch)
+    unlink = Path.unlink
+
+    def interrupt(path, *args, **kwargs):
+        unlink(path, *args, **kwargs)
+        if path == deploy.CONFIG:
+            raise RuntimeError("interrupted after unlink")
+
+    monkeypatch.setattr(Path, "unlink", interrupt)
+    with pytest.raises(RuntimeError):
+        confirm_removal()
+    monkeypatch.setattr(Path, "unlink", unlink)
+    assert not state.exists() and not deploy.CONFIG.exists() and keys.exists()
+    with pytest.raises(Diagnostic) as exc:
+        confirm_removal()
+    assert exc.value.data["step"] == "uninstall-removal-unverified"
+    assert keys.exists()

@@ -1584,13 +1584,66 @@ def check_uninstall_tomb(item, tomb, mounts):
         check_uninstall_state_workspaces(tomb)
 
 
+def complete_uninstall_resource(item, journal):
+    """Record completion only after the removal and parent directory are synced."""
+    completed = journal["completed"]
+    path = item["path"]
+    if path in completed:
+        failed("unsafe-uninstall-journal")
+    completed.append(path)
+    if journal.get("deletion", {}).get("path") == path:
+        del journal["deletion"]
+    save_journal(UNINSTALL_JOURNAL, journal)
+
+
+def check_uninstall_completion(plan, journal, mounts):
+    """Require evidence for every absent resource before removing anything else."""
+    items = {item["path"]: item for item in plan["resources"]}
+    completed = journal.get("completed")
+    if (len(items) != len(plan["resources"]) or not isinstance(completed, list)
+            or any(not isinstance(path, str) or path not in items for path in completed)
+            or len(set(completed)) != len(completed)):
+        failed("unsafe-uninstall-journal")
+    pending = journal.get("deletion")
+    if pending is not None:
+        if (not isinstance(pending, dict) or pending.get("path") not in items
+                or pending["path"] in completed or pending.get("phase") not in ("renaming", "deleting")
+                or not isinstance(pending.get("tomb"), str)):
+            failed("unsafe-uninstall-journal")
+        tomb = uninstall_deletion_tomb(Path(pending["path"]), pending)
+        if tomb.exists() or tomb.is_symlink():
+            check_uninstall_tomb(items[pending["path"]], tomb, mounts)
+        elif pending["phase"] == "deleting":
+            # A missing tomb could have been moved externally. The deleting
+            # intent alone cannot prove that rmtree completed.
+            failed("uninstall-removal-unverified", path=str(tomb))
+    for path, item in items.items():
+        present = Path(path).exists() or Path(path).is_symlink()
+        if path in completed:
+            if present:
+                failed("uninstall-resource-changed", path=path)
+        elif pending and pending["path"] == path:
+            tomb = uninstall_deletion_tomb(Path(path), pending)
+            tomb_present = tomb.exists() or tomb.is_symlink()
+            if present and tomb_present or not present and not tomb_present:
+                failed("uninstall-removal-unverified", path=path)
+            if pending["phase"] == "deleting" and present:
+                failed("uninstall-resource-changed", path=path)
+            if present:
+                uninstall_resource_info(item, mounts)
+        elif not present:
+            failed("uninstall-removal-unverified", path=path)
+        else:
+            uninstall_resource_info(item, mounts)
+
+
 def remove_uninstall_directory(item, journal, mounts):
     """Rename a verified tree before deletion so a partial rmtree can resume."""
     path = Path(item["path"])
     pending = journal.get("deletion")
     if pending is None:
         if uninstall_resource_info(item, mounts) is None:
-            return
+            failed("uninstall-removal-unverified", path=str(path))
         if item["kind"] == "state":
             check_uninstall_state_workspaces(path)
         tomb = path.with_name(".orcheo-uninstall-" + secrets.token_hex(16))
@@ -1613,18 +1666,33 @@ def remove_uninstall_directory(item, journal, mounts):
                     or info.st_uid != item["directoryOwner"]))
                 or ("treeDigest" in item and uninstall_tree_digest(tomb) != item["treeDigest"])):
             failed("uninstall-resource-changed", path=str(tomb))
+        # A previous process may have stopped immediately after rename.
+        sync_directory(path.parent)
         pending["phase"] = "deleting"
         save_journal(UNINSTALL_JOURNAL, journal)
     if pending["phase"] != "deleting":
         failed("unsafe-uninstall-journal")
     if path.exists() or path.is_symlink():
         failed("uninstall-resource-changed", path=str(path))
-    if tomb.exists() or tomb.is_symlink():
-        check_uninstall_tomb(item, tomb, mounts)
-        shutil.rmtree(tomb)
-        sync_directory(tomb.parent)
-    del journal["deletion"]
-    save_journal(UNINSTALL_JOURNAL, journal)
+    if not tomb.exists() and not tomb.is_symlink():
+        failed("uninstall-removal-unverified", path=str(tomb))
+    check_uninstall_tomb(item, tomb, mounts)
+    shutil.rmtree(tomb)
+    sync_directory(tomb.parent)
+    complete_uninstall_resource(item, journal)
+
+
+def remove_uninstall_file(item, journal, mounts):
+    path = Path(item["path"])
+    info = uninstall_resource_info(item, mounts)
+    if info is None:
+        failed("uninstall-removal-unverified", path=str(path))
+    if item["kind"] == "empty directory":
+        path.rmdir()
+    else:
+        path.unlink()
+    sync_directory(path.parent)
+    complete_uninstall_resource(item, journal)
 
 
 def uninstall_workspace_check(plan):
@@ -1649,7 +1717,7 @@ def uninstall(args):
             failed("unsafe-uninstall-journal")
         try:
             journal = json.loads(UNINSTALL_JOURNAL.read_text())
-            if (journal.get("version") != 5 or journal["phase"] not in ("stopping", "removing", "finalizing", "account")
+            if (journal.get("version") != 6 or journal["phase"] not in ("stopping", "removing", "finalizing", "account")
                     or not isinstance(journal["plan"]["resources"], list)):
                 failed("unsafe-uninstall-journal")
         except (ValueError, KeyError, TypeError):
@@ -1664,14 +1732,18 @@ def uninstall(args):
     check_uninstall_switch_link(plan)
     progress("Permanent removal preview: " + json.dumps(plan, sort_keys=True))
     if not journal:
-        journal = {"version": 5, "phase": "stopping", "plan": plan}
+        journal = {"version": 6, "phase": "stopping", "plan": plan, "completed": []}
         save_journal(UNINSTALL_JOURNAL, journal)
+    mounts = uninstall_mounts()
+    check_uninstall_completion(plan, journal, mounts)
+    if journal["phase"] == "account" and len(journal["completed"]) != len(plan["resources"]):
+        failed("unsafe-uninstall-journal")
     if journal["phase"] in ("stopping", "removing"):
-        mounts = uninstall_mounts()
         # Check unit files before asking systemd to stop them, as a changed
         # unit could have different stop commands.
         for item in plan["resources"]:
-            if journal.get("deletion", {}).get("path") != item["path"]:
+            if (item["path"] not in journal["completed"]
+                    and journal.get("deletion", {}).get("path") != item["path"]):
                 info = uninstall_resource_info(item, mounts)
                 if item["kind"] == "state" and info is not None:
                     check_uninstall_state_workspaces(Path(item["path"]))
@@ -1697,7 +1769,7 @@ def uninstall(args):
                 if path.is_dir():
                     check_uninstall_state_workspaces(path)
         for item in plan["resources"]:
-            if item["kind"] in deferred:
+            if item["kind"] in deferred or item["path"] in journal["completed"]:
                 continue
             if item["kind"] == "state":
                 verify_uninstall_units_stopped(plan)
@@ -1706,20 +1778,7 @@ def uninstall(args):
                     or (path.is_dir() and not path.is_symlink())) and item["kind"] != "empty directory":
                 remove_uninstall_directory(item, journal, mounts)
                 continue
-            info = uninstall_resource_info(item, mounts)
-            if info is None:
-                continue
-            if item["kind"] == "empty directory":
-                try:
-                    path.rmdir()
-                except OSError as exc:
-                    import errno
-                    if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
-                        raise
-            elif stat.S_ISDIR(info.st_mode):
-                shutil.rmtree(path)
-            else:
-                path.unlink()
+            remove_uninstall_file(item, journal, mounts)
         systemctl("daemon-reload")
         journal["phase"] = "finalizing"
         save_journal(UNINSTALL_JOURNAL, journal)
@@ -1741,13 +1800,15 @@ def uninstall(args):
         remaining.sort(key=lambda item: Path(item["path"]) != CONFIG)
         for item in remaining:
             path = Path(item["path"])
+            if item["path"] in journal["completed"]:
+                continue
             if path == CONFIG:
                 verify_uninstall_units_stopped(plan)
             if (journal.get("deletion", {}).get("path") == str(path)
                     or (path.is_dir() and not path.is_symlink())):
                 remove_uninstall_directory(item, journal, mounts=uninstall_mounts())
-            elif uninstall_resource_info(item, uninstall_mounts()) is not None:
-                path.unlink()
+            else:
+                remove_uninstall_file(item, journal, uninstall_mounts())
         journal["phase"] = "account"
         save_journal(UNINSTALL_JOURNAL, journal)
     if plan["removeAccount"] is not None:

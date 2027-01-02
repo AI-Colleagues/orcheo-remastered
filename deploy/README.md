@@ -448,8 +448,20 @@ workspace's regular `default.json`, `default.lock`, `default.worker.lock` and
 `default.worker-active` files or its `default.exports` directory. Other entries
 and symlinks block automatic removal.
 
-The journal is `/var/lib/orcheo-deploy-uninstall.json`. Version 5 is required
-for automatic resume; older journals require manual inspection. If a resource changed
+The journal is `/var/lib/orcheo-deploy-uninstall.json`. Version 6 is required
+for automatic resume; older journals require manual inspection. The helper
+records each removal only after syncing the resource's parent directory.
+An absent path without a completion record blocks removal unless its verified
+rename sibling is present. If the sibling is missing during deletion, or a file
+was unlinked before its completion record was saved, the helper cannot establish
+what happened. It stops before removing further resources.
+
+Keep the journal and backups. With services stopped, inspect the recorded path,
+the journaled sibling and any external moves. If the original resource or sibling
+can be returned with its identity intact, restore it to its recorded location
+and retry. Otherwise, have the operator reconcile the inventory and actual
+resources manually, including state and keys, before completing removal.
+Do not edit or delete the journal to bypass the check. If a resource changed
 or is mounted, removal stops. Inspect the journal and resource ownership and
 mounts before resolving the conflict; do not delete the journal to bypass it.
 Additional systemd instances or newly installed managed units also block removal.

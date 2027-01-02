@@ -81,8 +81,9 @@ Other package changes restart all selected services. The browser refresh
 reloads the page, so unsaved form edits can be lost.
 
 Use a disposable development database and Redis instance. Start the launcher
-in a terminal with `uv run --locked scripts/dev.py`. On first use it prompts
-for the PostgreSQL session URL, a hidden password and the state directory.
+in a terminal with `uv run --locked scripts/dev.py`. On first use it accepts
+the complete PostgreSQL session URL at a hidden prompt, or asks for the
+password separately if the URL has none. It also prompts for the state directory.
 It also prompts for the browser-facing public URL if
 `ORCHEO_PUBLIC_URL` is unset, and saves it to the selected environment file.
 Use the origin where the console is opened, such as
@@ -101,6 +102,15 @@ configure `ORCHEO_DSN`, `ORCHEO_STATE_DIR`, `ORCHEO_PAYLOAD_KEY` and
 `ORCHEO_BROKER_URL` if Redis is not at the default
 `redis://127.0.0.1:6379/0`. Use a private state directory. Keep alternate
 environment files outside the checkout with restricted permissions.
+
+For Supabase, set `ORCHEO_DSN` in the private `.env` to the complete **Session
+pooler** URL from the Supabase Connect panel, using port `5432` and replacing
+the password placeholder. Percent encode special characters in the password.
+The launcher can generate the remaining keys and token on first use; accept the
+default state directory and follow the initialization prompt. Supabase URLs
+use verified TLS with the bundled Supabase CA by default. To use a different
+provider CA file, add `sslrootcert` to the URL. Keep the existing state
+directory and keys when connecting to an initialized workspace.
 
 The launcher reads `.env` from the repository root when present. Use
 `--env-file /path/to/dev.env` to select another file. Shell environment
@@ -216,16 +226,24 @@ git rev-parse origin/main
 sudo /usr/bin/python3 -I "$PWD/deploy/orcheo-deploy.py" install
 ```
 
-The installer asks for a PostgreSQL session URL and password, then offers
+The installer asks for a PostgreSQL session URL, then offers
 SMTP configuration for email sign-in. If enabled, enter the SMTP host,
 TLS mode, port, sender and optional credentials. The password is entered
 without echo. The installer also asks for the initial administrator's email
 address. Skipping SMTP leaves token sign-in available.
 
-For Supabase, use the direct or session pooler URL on port 5432, for example
-`postgresql://postgres.PROJECT_REF@REGION.pooler.supabase.com:5432/postgres`.
-Enter the password at the hidden prompt. The helper adds TLS verification
-for remote connections. See [Hosted databases](#hosted-databases) for role
+For Supabase, paste the complete direct or session pooler URL on port 5432
+at the hidden prompt, for example
+`postgresql://postgres:PASSWORD@db.PROJECT_REF.supabase.co:5432/postgres`.
+Percent encode special characters in the password. If you omit the password,
+the installer prompts for it separately. The installer stores the password in
+`PGPASSWORD` and removes it from `ORCHEO_DSN`.
+For Supabase hosts, the helper installs the bundled public CA at
+`/opt/orcheo-tools/supabase-root-2021.crt` and enables TLS verification.
+An explicit `sslrootcert` URL parameter overrides the bundled CA. Direct
+connections require IPv6 connectivity unless your project has IPv4 access.
+Use the session pooler URL from the Supabase Connect panel if needed.
+See [Hosted databases](#hosted-databases) for role
 permissions and API access restrictions. The installer does not create a
 Supabase project or configure its permissions.
 
@@ -495,6 +513,20 @@ is retained for inspection. Inspect and remove abandoned
 directories after confirming no service uses them.
 
 ### Resume a failed installation
+
+For `DEPLOY_FAILED` with `step=database-preflight`, inspect the `reason`
+field. The installer reports fixed reasons without including connection
+strings or passwords.
+
+| Reason | What to check |
+| --- | --- |
+| `network-unreachable` | Network route and IPv6 access. Supabase direct hosts may require IPv6. Use the session pooler on port 5432 if needed. |
+| `dns-failed`, `connection-refused`, `connection-timeout` | Host, port, DNS, firewall and database availability. |
+| `tls-verification-failed`, `ca-certificate-unavailable` | Certificate path, trusted CA and hostname. Supabase defaults to the bundled CA. |
+| `authentication-failed`, `authorization-failed` | Database password and the username shown in the Supabase Connect panel. |
+| `database-not-found`, `permission-denied` | Database name and login privileges. |
+| `workspace-table-exists` | The database already has a visible `workspaces` table. Fresh installation requires a database without that table. |
+| `driver-unavailable`, `preflight-process-failed`, `database-error` | Inspect the staged release and host setup. The helper suppresses raw driver output to protect credentials. |
 
 The installer records account ownership intent and creates or verifies the
 service account before checking database connectivity and the absence of an

@@ -18,6 +18,7 @@ from psycopg.types.json import Jsonb
 from .background import SCHEMA as BACKGROUND_SCHEMA
 from .background import CHANNEL as SCHEDULE_CHANNEL
 from .core import Diagnostic, canonical, conflict, new_id, parse_json
+from .database import supabase_connection_url
 from .events import SCHEMA as EVENTS_SCHEMA
 from .events import record_event, run_finished
 from .reminders import SCHEMA as REMINDERS_SCHEMA
@@ -284,7 +285,7 @@ class Storage:
         self.lock_path = self.directory / f"{workspace}.lock"
 
     def connect(self):
-        conn = psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=5)
+        conn = psycopg.connect(supabase_connection_url(self.dsn), row_factory=dict_row, connect_timeout=5)
         # Text from a database that isn't UTF-8, such as SQL_ASCII, arrives
         # undecoded and would fail far from its cause. The server reports its
         # encoding when the session starts, so this check costs no round trip.

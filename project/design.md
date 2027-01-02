@@ -8,9 +8,12 @@ to settle before restarting services. Console changes restart only the API.
 Other package changes restart every selected service. The launcher gives
 processes time to exit and cleans up remaining processes in their groups.
 
-On first use, the launcher can collect a PostgreSQL session URL and hidden
-password, choose a state directory, and generate private local keys and a
-token. It checks for existing workspaces before generating keys and asks
+On first use, the launcher accepts a complete PostgreSQL session URL at a
+hidden prompt or through `ORCHEO_DSN`. A password supplied at the prompt is
+saved separately as `PGPASSWORD`. Supabase URLs use verified TLS and the
+bundled Supabase CA unless the URL specifies TLS options. The launcher
+can choose a state directory and generate private local keys and a token.
+It checks for existing workspaces before generating keys and asks
 before initializing a workspace. Existing configurations can launch without
 prompts. Unattended launches require a complete, initialized configuration.
 
@@ -1755,8 +1758,11 @@ accept the root-owned installed helper snapshot. The application environment
 cannot run privileged deployment commands. The helper installs
 the PostgreSQL client, Redis, system
 dependencies and a locked Python environment. The operator supplies a
-PostgreSQL session URL and enters the password at a hidden prompt. Remote
-connections use TLS verification. The installer generates the payload key,
+PostgreSQL session URL at a hidden prompt. An embedded password is separated
+into `PGPASSWORD`; when absent, the installer prompts for it. Supabase hosts
+default to a bundled public CA installed under `/opt/orcheo-tools` for TLS
+verification. An explicit `sslrootcert` overrides this path. Other remote
+connections use the system CA by default. The installer generates the payload key,
 credential key and operator token in the protected workspace configuration.
 The installer prompts for the browser-facing public origin unless
 `--public-url` is supplied. The development launcher prompts for
@@ -1872,7 +1878,10 @@ environment. `orcheo workspace status` reports the authenticated workspace's
 pause and history verification state.
 
 `DEPLOY_FAILED` is a CLI diagnostic. Its `step` identifies the failed
-operation without including command output or credentials. A failed staging
+operation without including command output or credentials. Database preflight
+adds a `reason` selected from fixed categories for connection, TLS,
+authentication, permissions, an existing workspace table or process failure.
+Raw driver errors never leave the preflight process. A failed staging
 operation can leave a release directory for inspection. A previous installation
 directory is retained under `/opt/orcheo-before-<timestamp>` when adopting it.
 The deployment lock

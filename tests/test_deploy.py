@@ -26,7 +26,7 @@ def test_deploy_defaults_and_removed_override():
 @pytest.mark.parametrize("resume", [False, True])
 def test_database_preflight_runs_as_service_account_without_argument_secrets(tmp_path, monkeypatch, resume):
     calls = []
-    monkeypatch.setattr(deploy, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr(deploy, "run", lambda *args, **kwargs: calls.append((args, kwargs)) or b"ok")
     monkeypatch.setattr(deploy, "service_command", lambda command, **kwargs: ["systemd-run", *command])
     values = {"ORCHEO_DSN": "postgresql://synthetic/db", "PGPASSWORD": "synthetic-password"}
     deploy.database_preflight(tmp_path, None if resume else values)
@@ -620,6 +620,7 @@ def test_privileged_helper_requires_trusted_isolated_code_and_cleans_environment
 def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_path, monkeypatch, public_url):
     import pwd
 
+    monkeypatch.setattr(deploy, "prompt_smtp", lambda: {})
     for name in ("check_cli_entry", "sandbox_preflight", "initialize_profiles"):
         monkeypatch.setattr(deploy, name, lambda *args: None)
     source = tmp_path / "source"
@@ -674,8 +675,9 @@ def test_install_retries_without_losing_keys_or_repeating_uncertain_init(tmp_pat
     monkeypatch.setattr(deploy, "sandbox_preflight", lambda _: None)
     monkeypatch.setattr(deploy, "initialize_profiles", lambda *args: None)
     monkeypatch.setattr(deploy.sys, "stdin", SimpleNamespace(isatty=lambda: True))
-    monkeypatch.setattr("builtins.input", lambda: "postgresql://user@db.example/db")
-    monkeypatch.setattr(deploy.getpass, "getpass", lambda _: "synthetic-password")
+    monkeypatch.setattr(deploy.getpass, "getpass", lambda prompt: (
+        "postgresql://user@db.example/db" if "URL" in prompt else "synthetic-password"
+    ))
     prompts = []
     monkeypatch.setattr(deploy, "prompt_public_url",
                         lambda default: prompts.append(default) or "http://localhost:8745")

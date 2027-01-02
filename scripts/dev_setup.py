@@ -7,7 +7,7 @@ import secrets
 import shlex
 import subprocess
 import sys
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 
 REQUIRED = ("ORCHEO_DSN", "ORCHEO_STATE_DIR", "ORCHEO_PAYLOAD_KEY", "ORCHEO_TOKEN")
@@ -35,6 +35,23 @@ def database_url(value):
         raise ValueError("Enter a PostgreSQL session URL without a password.") from None
 
 
+def database_credentials(value):
+    """Accept a complete URL and keep its password out of the saved DSN."""
+    try:
+        parts = urlsplit(value)
+        password = None
+        if parts.password is not None:
+            userinfo, host = parts.netloc.rsplit("@", 1)
+            username, encoded = userinfo.split(":", 1)
+            password = unquote(encoded, errors="strict")
+            if not password or any(c in password for c in "\r\n\0"):
+                raise ValueError
+            parts = parts._replace(netloc=username + "@" + host)
+        return database_url(urlunsplit(parts)), password
+    except (ValueError, UnicodeError):
+        raise ValueError("Enter a valid PostgreSQL session URL.") from None
+
+
 def save_settings(path, values):
     """Append new assignments to a private regular file without following links."""
     if any(any(c in value for c in "\r\n\0") for value in values.values()):
@@ -54,12 +71,14 @@ def save_settings(path, values):
 
 def workspace_status(settings):
     import psycopg
+    from orcheo.database import supabase_connection_url
 
     options = {"connect_timeout": 5}
-    if settings.get("PGPASSWORD"):
+    dsn = settings["ORCHEO_DSN"]
+    if settings.get("PGPASSWORD") and urlsplit(dsn).password is None:
         options["password"] = settings["PGPASSWORD"]
     try:
-        with psycopg.connect(settings["ORCHEO_DSN"], **options) as conn:
+        with psycopg.connect(supabase_connection_url(dsn), **options) as conn:
             if not conn.execute("SELECT to_regclass('workspaces')").fetchone()[0]:
                 return False, False
             row = conn.execute(
@@ -102,16 +121,19 @@ def prepare_environment(settings, env_file, root):
         if "ORCHEO_DSN" in missing:
             while True:
                 try:
-                    added["ORCHEO_DSN"] = database_url(ask(
-                        "PostgreSQL session URL (without password)",
-                        "postgresql://orcheo@localhost/orcheo_dev",
-                    ))
+                    value = getpass.getpass(
+                        "PostgreSQL session URL [postgresql://orcheo@localhost/orcheo_dev]: "
+                    ).strip() or "postgresql://orcheo@localhost/orcheo_dev"
+                    url, password = database_credentials(value)
+                    added["ORCHEO_DSN"] = url
+                    if password is not None:
+                        added["PGPASSWORD"] = password
                     break
                 except ValueError as exc:
                     print(str(exc), file=sys.stderr)
         dsn = added.get("ORCHEO_DSN", settings.get("ORCHEO_DSN", ""))
         has_password = "://" in dsn and urlsplit(dsn).password is not None
-        if not settings.get("PGPASSWORD") and not has_password and "://" in dsn:
+        if not added.get("PGPASSWORD") and not settings.get("PGPASSWORD") and not has_password and "://" in dsn:
             password = getpass.getpass("Database password (leave empty for local trust or .pgpass): ")
             if password:
                 added["PGPASSWORD"] = password

@@ -18,7 +18,7 @@ import stat
 import tempfile
 import sys
 import time
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 from .core import Diagnostic, envelope, parse_json
 from .defaults import DEFAULT_API_PORT
@@ -44,6 +44,33 @@ MANAGED_SERVERS = Path("/opt/orcheo-servers")
 SERVICE_HOME = Path("/var/lib/orcheo")
 BACKUPS = Path("/var/backups/orcheo")
 UV = Path("/opt/orcheo-tools/uv/bin/uv")
+SUPABASE_CA = Path("/opt/orcheo-tools/supabase-root-2021.crt")
+# Public CA from https://supabase-downloads.s3-ap-southeast-1.amazonaws.com/prod/ssl/prod-ca-2021.crt
+# SHA-256: 807025AD50D4ED219D2C9C7D299C004F824EB00CF7F65AFEF607D07B72E6CAFA
+SUPABASE_CA_PEM = """-----BEGIN CERTIFICATE-----
+MIIDxDCCAqygAwIBAgIUbLxMod62P2ktCiAkxnKJwtE9VPYwDQYJKoZIhvcNAQEL
+BQAwazELMAkGA1UEBhMCVVMxEDAOBgNVBAgMB0RlbHdhcmUxEzARBgNVBAcMCk5l
+dyBDYXN0bGUxFTATBgNVBAoMDFN1cGFiYXNlIEluYzEeMBwGA1UEAwwVU3VwYWJh
+c2UgUm9vdCAyMDIxIENBMB4XDTIxMDQyODEwNTY1M1oXDTMxMDQyNjEwNTY1M1ow
+azELMAkGA1UEBhMCVVMxEDAOBgNVBAgMB0RlbHdhcmUxEzARBgNVBAcMCk5ldyBD
+YXN0bGUxFTATBgNVBAoMDFN1cGFiYXNlIEluYzEeMBwGA1UEAwwVU3VwYWJhc2Ug
+Um9vdCAyMDIxIENBMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqQXW
+QyHOB+qR2GJobCq/CBmQ40G0oDmCC3mzVnn8sv4XNeWtE5XcEL0uVih7Jo4Dkx1Q
+DmGHBH1zDfgs2qXiLb6xpw/CKQPypZW1JssOTMIfQppNQ87K75Ya0p25Y3ePS2t2
+GtvHxNjUV6kjOZjEn2yWEcBdpOVCUYBVFBNMB4YBHkNRDa/+S4uywAoaTWnCJLUi
+cvTlHmMw6xSQQn1UfRQHk50DMCEJ7Cy1RxrZJrkXXRP3LqQL2ijJ6F4yMfh+Gyb4
+O4XajoVj/+R4GwywKYrrS8PrSNtwxr5StlQO8zIQUSMiq26wM8mgELFlS/32Uclt
+NaQ1xBRizkzpZct9DwIDAQABo2AwXjALBgNVHQ8EBAMCAQYwHQYDVR0OBBYEFKjX
+uXY32CztkhImng4yJNUtaUYsMB8GA1UdIwQYMBaAFKjXuXY32CztkhImng4yJNUt
+aUYsMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAB8spzNn+4VU
+tVxbdMaX+39Z50sc7uATmus16jmmHjhIHz+l/9GlJ5KqAMOx26mPZgfzG7oneL2b
+VW+WgYUkTT3XEPFWnTp2RJwQao8/tYPXWEJDc0WVQHrpmnWOFKU/d3MqBgBm5y+6
+jB81TU/RG2rVerPDWP+1MMcNNy0491CTL5XQZ7JfDJJ9CCmXSdtTl4uUQnSuv/Qx
+Cea13BX2ZgJc7Au30vihLhub52De4P/4gonKsNHYdbWjg7OWKwNv/zitGDVDB9Y2
+CMTyZKG3XEu5Ghl1LEnI3QmEKsqaCLv12BnVjbkSeZsMnevJPs1Ye6TjjJwdik5P
+o/bKiIz+Fq8=
+-----END CERTIFICATE-----
+"""
 PG_BIN = Path("/usr/lib/postgresql/17/bin")
 SYSTEMCTL = "/usr/bin/systemctl"
 SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
@@ -713,6 +740,10 @@ def stage(source, user, revision):
     return release
 
 
+def supabase_host(host):
+    return bool(host and (host.endswith(".supabase.co") or host.endswith(".pooler.supabase.com")))
+
+
 def database_url(value):
     try:
         parts = urlsplit(value)
@@ -722,12 +753,61 @@ def database_url(value):
                 or any(k.lower() in ("password", "passfile", "sslpassword") for k in query)
                 or (parts.hostname.endswith(".supabase.com") and parts.port == 6543)):
             failed("invalid-database-url")
+        # Access the port even for non-Supabase URLs to reject invalid ports.
+        _ = parts.port
         if parts.hostname not in ("localhost", "127.0.0.1", "::1"):
             query["sslmode"] = "verify-full"
-            query.setdefault("sslrootcert", "/etc/ssl/certs/ca-certificates.crt")
+            query.setdefault("sslrootcert", str(SUPABASE_CA) if supabase_host(parts.hostname)
+                             else "/etc/ssl/certs/ca-certificates.crt")
         return urlunsplit(parts._replace(query=urlencode(query)))
     except ValueError:
         failed("invalid-database-url")
+
+
+def database_credentials(value):
+    """Separate an optional URL password before storing the connection settings."""
+    try:
+        parts = urlsplit(value)
+        password = None
+        if parts.password is not None:
+            userinfo, host = parts.netloc.rsplit("@", 1)
+            username, encoded = userinfo.split(":", 1)
+            password = unquote(encoded, errors="strict")
+            if not password or any(c in password for c in ("\n", "\r", "\0")):
+                failed("invalid-database-url")
+            parts = parts._replace(netloc=username + "@" + host)
+        return database_url(urlunsplit(parts)), password
+    except (ValueError, UnicodeError):
+        failed("invalid-database-url")
+
+
+def ensure_supabase_ca(values):
+    """Install the bundled public CA for Supabase connections using the default path."""
+    if not values:
+        return
+    parts = urlsplit(values["ORCHEO_DSN"])
+    if (not supabase_host(parts.hostname)
+            or dict(parse_qsl(parts.query)).get("sslrootcert") != str(SUPABASE_CA)):
+        return
+    ensure_state_parent(SUPABASE_CA.parent)
+    contents = SUPABASE_CA_PEM.encode()
+    if SUPABASE_CA.exists() or SUPABASE_CA.is_symlink():
+        info = SUPABASE_CA.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
+                or SUPABASE_CA.read_bytes() != contents):
+            failed("supabase-ca-file-conflict")
+        return
+    fd, name = tempfile.mkstemp(dir=SUPABASE_CA.parent)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            os.fchmod(file.fileno(), 0o644)
+            file.write(contents)
+            file.flush()
+            os.fsync(file.fileno())
+        os.link(name, SUPABASE_CA)
+        sync_directory(SUPABASE_CA.parent)
+    finally:
+        os.unlink(name)
 
 
 def env_value(value):
@@ -910,22 +990,68 @@ def upgrade_journal():
 
 
 def database_preflight(release, values):
-    # Credentials travel through stdin, never command arguments or diagnostics.
+    # Only fixed reason strings may leave the child. Driver errors can contain
+    # connection details, so never return their text.
     code = """
-import json, os, sys, psycopg
+import json, os, sys
 v = json.load(sys.stdin) if sys.argv[1] == 'stdin' else os.environ
-with psycopg.connect(v['ORCHEO_DSN'], password=v['PGPASSWORD'], connect_timeout=10) as conn:
-    if conn.execute("SELECT to_regclass('workspaces')").fetchone()[0] is not None:
-        sys.exit(1)
+try:
+    import psycopg
+except ImportError:
+    print('driver-unavailable')
+    sys.exit(0)
+try:
+    with psycopg.connect(v['ORCHEO_DSN'], password=v['PGPASSWORD'], connect_timeout=10) as conn:
+        exists = conn.execute("SELECT to_regclass('workspaces')").fetchone()[0] is not None
+    print('workspace-table-exists' if exists else 'ok')
+except Exception as exc:
+    message = str(exc).lower()
+    state = getattr(exc, 'sqlstate', None)
+    if 'certificate verify failed' in message or 'certificate verification failed' in message:
+        reason = 'tls-verification-failed'
+    elif 'root certificate' in message or 'sslrootcert' in message:
+        reason = 'ca-certificate-unavailable'
+    elif state == '28P01' or 'password authentication failed' in message:
+        reason = 'authentication-failed'
+    elif state == '3D000' or ('database ' in message and 'does not exist' in message):
+        reason = 'database-not-found'
+    elif 'could not translate host name' in message or 'name or service not known' in message:
+        reason = 'dns-failed'
+    elif 'network is unreachable' in message or 'no route to host' in message:
+        reason = 'network-unreachable'
+    elif 'connection refused' in message:
+        reason = 'connection-refused'
+    elif 'timeout' in message or 'timed out' in message:
+        reason = 'connection-timeout'
+    elif state == '42501':
+        reason = 'permission-denied'
+    elif state == '28000' or 'tenant or user not found' in message:
+        reason = 'authorization-failed'
+    else:
+        reason = 'database-error'
+    print(reason)
 """
     command = [release / ".venv/bin/python", "-I", "-c", code]
-    if values is None:
-        # Resume from the protected systemd environment file without reading it
-        # in the helper or exposing its contents in arguments.
-        run("database-preflight", service_command([*command, "environment"], release=release))
-    else:
-        run("database-preflight", as_user("orcheo", *command, "stdin"),
-            input=json.dumps(values).encode())
+    try:
+        if values is None:
+            # Resume from the protected systemd environment file without reading it
+            # in the helper or exposing its contents in arguments.
+            result = run("database-preflight", service_command([*command, "environment"], release=release))
+        else:
+            result = run("database-preflight", as_user("orcheo", *command, "stdin"),
+                         input=json.dumps(values).encode())
+    except Diagnostic as exc:
+        exc.data["reason"] = "preflight-process-failed"
+        raise
+    reason = (result or b"").decode("ascii", errors="replace").strip()
+    if reason != "ok":
+        known = {
+            "driver-unavailable", "workspace-table-exists", "tls-verification-failed",
+            "ca-certificate-unavailable", "authentication-failed", "database-not-found",
+            "dns-failed", "network-unreachable", "connection-refused", "connection-timeout",
+            "permission-denied", "authorization-failed", "database-error",
+        }
+        failed("database-preflight", reason=reason if reason in known else "preflight-process-failed")
 
 
 def initialization_state(release):
@@ -2162,9 +2288,11 @@ def execute_locked(args):
     if installing and not (journal and CONFIG.exists()):
         if not sys.stdin.isatty():
             failed("interactive-credentials-required")
-        print("PostgreSQL session URL (without password): ", end="", file=sys.stderr, flush=True)
-        url = database_url(input().strip())
-        password = getpass.getpass("Database password: ")
+        url, password = database_credentials(getpass.getpass(
+            "PostgreSQL session URL (password optional): "
+        ).strip())
+        if password is None:
+            password = getpass.getpass("Database password: ")
         if not password:
             failed("database-password-required")
         try:
@@ -2231,6 +2359,7 @@ def execute_locked(args):
         save_install_journal(journal)
         sandbox_preflight(account)
         if journal["phase"] == "prepared":
+            ensure_supabase_ca(values)
             database_preflight(release, values if not CONFIG.exists() else None)
         if not CONFIG.exists():
             journal["profileOwned"] = initialize_profiles(account.pw_gid, journal.get("profileIntent"))

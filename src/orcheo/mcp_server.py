@@ -238,6 +238,7 @@ HINTS = {
     "REMINDER_INACTIVE": "Create a new reminder; completed and cancelled reminders cannot be edited.",
     "TRIGGER_NOT_FOUND": "Call list_triggers for the workspace's trigger IDs.",
     "WEBHOOK_REQUIRES_CONSOLE": "Webhooks and their secrets are managed in the console. Agents can create schedules and pause, resume, re-point or delete any trigger.",
+    "WEBHOOK_RATE_LIMITED": "The webhook has reached its limit of new runs. Retry the delivery after the indicated seconds.",
     "INVALID_SCHEDULE": "Use a local DTSTART, IANA timezone and optional supported RRULE, or a five-field cron expression, as reason explains.",
     "TOOL_CONTRACT_CHANGED": "The remote server changed this tool's schema or read-only hint since the revision pinned it, so the step wasn't sent. Resolve with refresh_steps naming the step, update the workflow if its arguments changed, review the new plan and publish.",
     "SCHEMA_CHECK_LIMIT": "Checking a value didn't finish within its limits. For an input, simplify its pattern in the workflow. For an argument or a result, the schema is the remote server's: use another tool, or ask an administrator about the server.",

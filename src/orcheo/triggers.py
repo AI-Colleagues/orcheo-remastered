@@ -274,6 +274,17 @@ def valid_pointer(value):
     ) <= 256
 
 
+def check_rate_limit(rate):
+    if rate is None:
+        return None
+    if (not isinstance(rate, dict) or set(rate) != {"requests", "windowSeconds"}
+            or type(rate["requests"]) is not int or not 1 <= rate["requests"] <= 100000
+            or type(rate["windowSeconds"]) is not int
+            or not 1 <= rate["windowSeconds"] <= 86400):
+        raise Diagnostic("INVALID_WEBHOOK", path="/webhook/rateLimit")
+    return dict(rate)
+
+
 def check_webhook(config):
     if not isinstance(config, dict):
         raise Diagnostic("INVALID_WEBHOOK", path="/webhook")
@@ -285,6 +296,7 @@ def check_webhook(config):
         "inputs",
         "conditions",
         "queueLimit",
+        "rateLimit",
     }
     if set(config) - allowed:
         raise Diagnostic("INVALID_WEBHOOK", path="/webhook")
@@ -327,6 +339,9 @@ def check_webhook(config):
     if type(limit) is not int or not 1 <= limit <= QUEUE_LIMIT:
         raise Diagnostic("INVALID_WEBHOOK", path="/webhook/queueLimit")
     result.update(inputs=inputs, conditions=conditions, queueLimit=limit)
+    rate = check_rate_limit(config.get("rateLimit"))
+    if rate is not None:
+        result["rateLimit"] = rate
     return result
 
 
@@ -692,6 +707,11 @@ class Triggers:
             body["webhook"] = {"scheme": "workspace", "inputs": declaration["from_payload"]}
             if "delivery_header" in declaration:
                 body["webhook"]["deliveryHeader"] = declaration["delivery_header"]
+            if "rate_limit" in declaration:
+                rate = declaration["rate_limit"]
+                body["webhook"]["rateLimit"] = {
+                    "requests": rate["requests"], "windowSeconds": rate["window_seconds"],
+                }
         return body
 
     def create(self, token, body, *, mail_connection=None, _declaration=None):
@@ -1164,6 +1184,30 @@ class Triggers:
             (self.workspace, trigger["id"]),
         ).fetchone()["n"]
 
+    def rate_retry(self, conn, trigger):
+        """Seconds until another run can start, or None if within the limit.
+
+        Called under the workspace write lock, which also protects queue_run
+        and the firing insert. Only firings that started a run consume slots.
+        The database clock and persisted timestamps are shared by API instances.
+        """
+        rate = trigger["webhook"].get("rateLimit")
+        if rate is None:
+            return None
+        row = conn.execute(
+            """WITH moment AS MATERIALIZED (SELECT clock_timestamp() AS t)
+               SELECT greatest(1, ceil(extract(epoch FROM
+                   (created + %s * interval '1 second' - t))))::int AS retry
+               FROM firings CROSS JOIN moment
+               WHERE workspace_id=%s AND trigger_id=%s
+                 AND record->>'run' IS NOT NULL
+                 AND created > t - %s * interval '1 second'
+               ORDER BY created DESC OFFSET %s LIMIT 1""",
+            (rate["windowSeconds"], self.workspace, trigger["id"],
+             rate["windowSeconds"], rate["requests"] - 1),
+        ).fetchone()
+        return row["retry"] if row else None
+
     def due(self, conn, moment):
         rows = conn.execute(
             """
@@ -1396,6 +1440,13 @@ class Triggers:
                         **details,
                     )
                     return 422, firing
+                retry = self.rate_retry(conn, trigger)
+                if retry is not None:
+                    firing = self.record(
+                        conn, trigger, key, "refused", "WEBHOOK_RATE_LIMITED",
+                        retryAfter=retry, **details,
+                    )
+                    return 429, firing
                 if self.unfinished(conn, trigger) >= trigger["webhook"]["queueLimit"]:
                     firing = self.record(
                         conn, trigger, key, "refused", "QUEUE_FULL", **details

@@ -71,7 +71,8 @@ operator activates them.
 schedule("daily", cron="0 9 * * *", timezone="UTC",
          inputs={"owner": "acme", "repo": "product"})
 webhook("releases", inputs={"owner": "acme"},
-        from_payload={"repo": "/repository/name"}, delivery_header="X-Delivery-ID")
+        from_payload={"repo": "/repository/name"}, delivery_header="X-Delivery-ID",
+        rate_limit={"requests": 20, "window_seconds": 60})
 ```
 
 Schedules also accept `dtstart`, `timezone` and an optional `rrule` for
@@ -82,6 +83,10 @@ At delivery time Orcheo validates the mapped values before starting a run.
 An optional `delivery_header="X-Delivery-ID"` identifies a logical delivery for deduplication.
 Send the same value on retries and a fresh value for each new delivery. Without
 the header, Orcheo uses the request body digest.
+The optional rate limit counts new runs per trigger in a rolling window.
+Requests must be 1–100,000 and window seconds 1–86,400. Started delivery
+retries do not consume another slot; a limited delivery can retry after the
+`Retry-After` delay. Omitting the limit leaves the queue limit in force.
 
 Declared webhooks accept workspace API keys with execute permission in the
 Authorization bearer header. The trigger runs as its owner with the stored

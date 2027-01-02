@@ -2437,6 +2437,9 @@ An optional `delivery_header="X-Delivery-ID"` identifies a delivery. Declared
 webhooks accept only this header name to avoid recording credential headers.
 Without a header value, the raw body digest is used for deduplication. Senders
 should reuse the identifier on retries and generate a new one for each event.
+An optional `rate_limit={"requests": 20, "window_seconds": 60}` limits new
+runs for this webhook. It is included in the reviewed declaration and applied
+when activated or promoted; omitted limits leave existing behavior unchanged.
 
 Declarations are included in the signed plan and its digest. Publishing
 leaves live triggers unchanged. An actor with execute access activates a
@@ -2553,6 +2556,20 @@ failure.
   or invalid input `422`, a body that isn't JSON `400`, a failed
   verification `401` and an unknown trigger `404`. The answer names the
   outcome, any code and the run, never the inputs.
+- **Rate limit.** A webhook may set `rateLimit` to
+  `{"requests":20,"windowSeconds":60}` (1–100,000 runs, 1–86,400 seconds).
+  The rolling window is per workspace and trigger, shared by both URL forms and
+  all API instances. Under the workspace write lock, the API counts started
+  firings in the database using the database clock, then queues and records the
+  run in the same transaction. Completed and cancelled runs still count until
+  their firing ages out. Retries of started deliveries return the original
+  run without consuming a slot. Invalid, nonmatching, paused and refused
+  deliveries do not consume slots. At capacity the API records
+  `WEBHOOK_RATE_LIMITED`, answers `429` with `Retry-After` in seconds and does
+  not queue a run; the same delivery can be retried. The separate queue limit
+  still applies. Editing or promoting a trigger retains its recent history;
+  removing the limit disables the check. No configured limit means unlimited
+  starts subject to the queue limit.
 - **Request keys.** A firing submits through the same path as `POST /runs`
   with a key the service derives from the restore epoch and the trigger ID
   with either the scheduled time or the delivery ID. A scheduler restart or
@@ -3081,9 +3098,10 @@ request that waits, `GET /events` with `wait` or `get_run` and `list_events`
 with `wait_seconds` at `/mcp`, does hold a thread, so only half the pool may
 wait at once. Beyond that, or beyond one actor's share, it is refused with
 `STREAM_LIMIT`, and requests that don't wait are still served. Run a
-single Uvicorn process, because rate limits, lock handles and event fan-out
-are kept in memory. More processes would first need those moved to the
-database.
+single Uvicorn process, because authentication rate limits, lock handles and
+event fan-out are kept in memory. Webhook run limits use the shared firing
+history and workspace write lock. API instances for the same workspace must
+share the state volume and its filesystem locks.
 
 **Limits.** Each limit has a documented default and an environment
 setting, and `orcheo doctor` reports the values in force. The API refuses to
@@ -3759,7 +3777,7 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | `REMINDER_NOT_FOUND` | The caller has no reminder with that ID in this workspace. |
 | `REMINDER_INACTIVE` | A completed or cancelled reminder cannot be edited. |
 | `INVALID_SCHEDULE` | The calendar rule, start, timezone or legacy cron is invalid, or calendar evaluation exceeds its bound. |
-| `INVALID_WEBHOOK` | The webhook mapping isn't valid. |
+| `INVALID_WEBHOOK` | The webhook settings, including any rate limit, aren't valid. |
 | `INVALID_WEBHOOK_SECRET` | A webhook secret isn't 16 to 256 printable ASCII characters, or was given for a schedule. |
 | `WEBHOOK_REQUIRES_CONSOLE` | Agents can't create webhooks or rotate their secrets. |
 | `TRIGGER_NOT_FOUND` | The workspace has no such trigger. |
@@ -3767,6 +3785,7 @@ IDs. Provider-enforced grant expiry can still require interactive sign-in.
 | `MISSED` | A scheduled time passed too long ago to fire. |
 | `PREVIOUS_RUN_UNFINISHED` | A schedule was skipped because its last run hadn't finished. |
 | `QUEUE_FULL` | A delivery was refused because too many runs are unfinished. |
+| `WEBHOOK_RATE_LIMITED` | The webhook's rolling limit of new runs was reached; retry after the indicated seconds. |
 | `INVALID_DELIVERY` | A verified delivery's body isn't valid JSON. |
 | `DELIVERY_FIELD_MISSING` | A delivery lacks a field that the mapping reads. |
 | `PAUSED_BY_CALLER` | A person or agent paused the trigger. |

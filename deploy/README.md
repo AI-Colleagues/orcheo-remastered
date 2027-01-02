@@ -426,6 +426,10 @@ sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall
 sudo /usr/bin/python3 -I /opt/orcheo-bootstrap/deploy/orcheo-deploy.py uninstall --state-dir /var/lib/orcheo-state/workspace --confirm "$DIGEST"
 ```
 
+On resume, the helper checks the remaining entries in the renamed state
+directory before continuing deletion. If an unexpected entry is found, inspect
+it and the journal before resolving the conflict.
+
 The journal is `/var/lib/orcheo-deploy-uninstall.json`. Version 4 is required
 for automatic resume; older journals require manual inspection. If a resource changed
 or is mounted, removal stops. Inspect the journal and resource ownership and

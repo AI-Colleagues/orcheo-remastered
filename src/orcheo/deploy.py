@@ -1478,6 +1478,28 @@ def uninstall_resource_info(item, mounts):
     return info
 
 
+def uninstall_deletion_tomb(path, pending):
+    if pending["path"] != str(path):
+        failed("unsafe-uninstall-journal")
+    tomb = Path(pending["tomb"])
+    if tomb.parent != path.parent or not re.fullmatch(r"\.orcheo-uninstall-[0-9a-f]{32}", tomb.name):
+        failed("unsafe-uninstall-journal")
+    return tomb
+
+
+def check_uninstall_tomb(item, tomb, mounts):
+    info = tomb.lstat()
+    if ((info.st_dev, info.st_ino) != (item["device"], item["inode"])
+            or not stat.S_ISDIR(info.st_mode)
+            or ("directoryMode" in item and (info.st_mode != item["directoryMode"]
+                or info.st_uid != item["directoryOwner"]))):
+        failed("uninstall-resource-changed", path=str(tomb))
+    if any(m == tomb or tomb in m.parents for m in mounts):
+        failed("mounted-resource-requires-manual-removal", path=str(tomb))
+    if item["kind"] == "state":
+        check_uninstall_state_workspaces(tomb)
+
+
 def remove_uninstall_directory(item, journal, mounts):
     """Rename a verified tree before deletion so a partial rmtree can resume."""
     path = Path(item["path"])
@@ -1491,11 +1513,7 @@ def remove_uninstall_directory(item, journal, mounts):
         pending = {"path": str(path), "tomb": str(tomb), "phase": "renaming"}
         journal["deletion"] = pending
         save_journal(UNINSTALL_JOURNAL, journal)
-    if pending["path"] != str(path):
-        failed("unsafe-uninstall-journal")
-    tomb = Path(pending["tomb"])
-    if tomb.parent != path.parent or not re.fullmatch(r"\.orcheo-uninstall-[0-9a-f]{32}", tomb.name):
-        failed("unsafe-uninstall-journal")
+    tomb = uninstall_deletion_tomb(path, pending)
     if pending["phase"] == "renaming":
         if not tomb.exists() and not tomb.is_symlink():
             if uninstall_resource_info(item, mounts) is None:
@@ -1518,14 +1536,7 @@ def remove_uninstall_directory(item, journal, mounts):
     if path.exists() or path.is_symlink():
         failed("uninstall-resource-changed", path=str(path))
     if tomb.exists() or tomb.is_symlink():
-        info = tomb.lstat()
-        if ((info.st_dev, info.st_ino) != (item["device"], item["inode"])
-                or not stat.S_ISDIR(info.st_mode)
-                or ("directoryMode" in item and (info.st_mode != item["directoryMode"]
-                    or info.st_uid != item["directoryOwner"]))):
-            failed("uninstall-resource-changed", path=str(tomb))
-        if any(m == tomb or tomb in m.parents for m in mounts):
-            failed("mounted-resource-requires-manual-removal", path=str(tomb))
+        check_uninstall_tomb(item, tomb, mounts)
         shutil.rmtree(tomb)
         sync_directory(tomb.parent)
     del journal["deletion"]
@@ -1583,8 +1594,15 @@ def uninstall(args):
     if journal["phase"] == "removing":
         # Check shared state before deleting configuration or keys on resume.
         for item in plan["resources"]:
-            if item["kind"] == "state" and Path(item["path"]).is_dir():
-                check_uninstall_state_workspaces(Path(item["path"]))
+            if item["kind"] == "state":
+                path = Path(item["path"])
+                pending = journal.get("deletion")
+                if pending and pending["path"] == str(path):
+                    tomb = uninstall_deletion_tomb(path, pending)
+                    if tomb.exists() or tomb.is_symlink():
+                        check_uninstall_tomb(item, tomb, mounts)
+                if path.is_dir():
+                    check_uninstall_state_workspaces(path)
         for item in plan["resources"]:
             path = Path(item["path"])
             if (journal.get("deletion", {}).get("path") == str(path)

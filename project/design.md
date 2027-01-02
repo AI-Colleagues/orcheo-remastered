@@ -1657,7 +1657,11 @@ verifies both, along with the expected home and shell, at preview and immediatel
 before deletion. Older records without this identity cannot authorize removal.
 Existing and migrated registries remain shared. Uninstall journals a verified
 directory's rename to a sibling before recursive deletion. Resume checks the
-sibling's identity and mount status before continuing a partial deletion.
+sibling's identity and mount status before continuing a partial deletion. State
+deletion also checks the remaining top-level entries against the default
+workspace's allowed files and directories, including on the journaled sibling.
+Missing entries are permitted after partial deletion. Unexpected entries block
+removal before further configuration or key deletion.
 
 `orcheo-deploy uninstall` inventories the managed default installation without
 reading workspace environment files in the helper. It previews

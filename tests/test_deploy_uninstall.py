@@ -562,6 +562,37 @@ def test_resume_partially_deleted_directory(tmp_path, monkeypatch):
     assert not list(tmp_path.glob(".orcheo-uninstall-*"))
 
 
+@pytest.mark.parametrize("foreign", [False, True])
+def test_resume_state_tomb_checks_workspace_entries(tmp_path, monkeypatch, foreign):
+    state, _ = setup_removal(tmp_path, monkeypatch)
+    plan = deploy.uninstall_plan(None)
+    plan["resources"][0]["kind"] = "state"
+    (state / "data").unlink()
+    (state / "default.json").write_text("synthetic")
+    (state / "default.lock").write_text("synthetic")
+    remove = deploy.shutil.rmtree
+
+    def interrupt(tomb):
+        (tomb / "default.lock").unlink()
+        raise RuntimeError("interrupted during state deletion")
+
+    monkeypatch.setattr(deploy.shutil, "rmtree", interrupt)
+    with pytest.raises(RuntimeError):
+        confirm_removal()
+    tomb, = tmp_path.glob(".orcheo-uninstall-*")
+    unit = tmp_path / "orcheo-api@.service"
+    monkeypatch.setattr(deploy.shutil, "rmtree", remove)
+    if foreign:
+        (tomb / "other.json").write_text("synthetic other workspace")
+        with pytest.raises(Diagnostic) as exc:
+            confirm_removal()
+        assert exc.value.data["step"] == "multiple-workspaces-require-manual-uninstall"
+        assert (tomb / "other.json").exists() and unit.exists()
+    else:
+        assert confirm_removal()["removed"]
+        assert not tomb.exists() and not unit.exists()
+
+
 def test_resume_profile_creation_uses_durable_intent(tmp_path, monkeypatch):
     import os
 
